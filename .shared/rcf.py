@@ -428,6 +428,14 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
     except re.error as exc:
         raise ValueError("Invalid requirement_pattern: " + str(exc))
+    for key in ("protected_paths", "safety_paths"):
+        for glob in policy.get(key, []):
+            if not isinstance(glob, str) or not glob or glob.startswith("/") or ".." in glob.split("/"):
+                raise ValueError("Invalid " + key + " entry: " + repr(glob))
+            if glob.endswith("/*"):
+                # Globs are segment-aware: dir/* is only the files directly in dir. Make the intent explicit.
+                raise ValueError(key + " entry " + glob + " covers only the files directly in its folder; write "
+                                 + glob[:-1] + "** for the whole tree, or name the files")
     for pattern in fixture_globs(policy):
         if not any(matches(pattern, [p]) or pattern == p for p in policy.get("protected_paths", [])):
             raise ValueError("Oracle fixtures must also be protected paths: " + pattern)

@@ -197,6 +197,11 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(rcf.overlaps(first, second), want, (first, second))
             self.assertEqual(rcf.overlaps(second, first), want, (second, first))
 
+    def test_policy_refuses_dir_star_in_protected_and_safety_paths(self):
+        for key in ("protected_paths", "safety_paths"):
+            with self.assertRaisesRegex(ValueError, r"\.github/\*\*"):
+                rcf.validate_policy(policy(**{key: [".github/*", "conformance/oracle/**"]}))
+
 
 @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
 class IsolationTests(unittest.TestCase):
