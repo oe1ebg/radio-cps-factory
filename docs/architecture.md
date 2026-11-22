@@ -93,13 +93,14 @@ The single-oracle form (`oracle`, `oracle_checks`, `oracle_fixtures`) is the sam
 
 ## Install
 
-```sh
-ln -s "$PWD/.archon/workflows/radio-cps-factory" ~/.archon/workflows/radio-cps-factory   # development
-python3 tools/rcf_release.py v2.0.0                                                       # pin a signed release
-python3 tools/rcf_release.py --dev | --show
-```
+The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `deliver` (`rcf-deliver/`) and `oracle` (`rcf-oracle/`); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 
-A run freezes the pack it starts with. `archon plugin add` is not used: it cannot install a private repository, and an installed pack cannot include Archon's bundled workflows.
+| Use | Install | Run |
+| --- | --- | --- |
+| Published release | `archon plugin add oe1ebg/radio-cps-factory@v1.0.0` (public repository only) | `archon workflow run oe1ebg/radio-cps-factory:deliver "…"` |
+| Development, or a private repository | `python3 tools/rcf_release.py --dev`, or `python3 tools/rcf_release.py v1.0.0` for a signed tag | `archon workflow run rcf-deliver "…"` |
+
+Use one of the two on a machine, not both. A run freezes the pack it starts with, so an install or update affects only new runs. The pack does not include Archon's bundled workflows, so it works installed as well as linked.
 
 Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automation identity, see [Install](../README.md#install)), each deny list variable the policies name, and each oracle source variable. For a repository reference, the oracle desk keeps one clone per oracle under `~/.archon/radio-cps-factory/oracles/`, fetches it before each run and checks out the reference detached. That clone is outside every project repository and is reused, so it leaves nothing behind. Set them there, not only in your shell: after an approval the run continues in the Archon server, which does not see your shell's variables. Neither the oracle path nor its repository reference appears in a project repository.
 

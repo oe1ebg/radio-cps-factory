@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SHARED = Path(__file__).resolve().parents[1] / ".archon/workflows/radio-cps-factory/.shared"
+SHARED = Path(__file__).resolve().parents[1] / ".shared"
 sys.path.insert(0, str(SHARED))
 spec = importlib.util.spec_from_file_location("rcf", SHARED / "rcf.py")
 rcf = importlib.util.module_from_spec(spec)
@@ -149,6 +149,14 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(rcf.archon_supported("0.14.12"))
         self.assertFalse(rcf.archon_supported("Archon CLI v0.15.0"))
         self.assertFalse(rcf.archon_supported("v10.14.0"))
+
+    def test_sibling_run_branches(self):
+        linked = rcf.sibling_branches("archon/task-rcf-deliver-1795304761306")
+        self.assertTrue(linked.fullmatch("archon/task-rcf-deliver-1795309999999"))
+        self.assertFalse(linked.fullmatch("archon/task-other-1795309999999"))
+        installed = rcf.sibling_branches("archon/task-owner-radio-cps-factory-deliver-1795304761306")
+        self.assertTrue(installed.fullmatch("archon/task-owner-radio-cps-factory-deliver-1795400000000"))
+        self.assertIsNone(rcf.sibling_branches("feature/my-work"))
 
     def test_glob_overlap(self):
         self.assertTrue(rcf.overlaps("src/write/**", "src/write/backup.py"))

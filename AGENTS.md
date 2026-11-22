@@ -11,7 +11,7 @@ This repository holds one Archon 0.14 workflow pack: a delivery process for radi
 
 ## Layout
 
-- `.archon/workflows/radio-cps-factory/` is the plugin root with `archon-plugin.json`. Workflows live in `<name>/<name>.yaml` with their `commands/` and `scripts/`.
+- The repository root is the plugin root, with `archon-plugin.json`. Each workflow lives in `<name>/<name>.yaml` with its `commands/` and `scripts/`; a folder with exactly one direct YAML file is a workflow, so keep YAML files out of `tests/`, `docs/` and `tools/`.
 - `.shared/rcf.py` holds every gate, `.shared/leakguard.py` the leak filter, `.shared/bridge.ts` runs a gate action from a script node.
 - `tools/` holds helpers that run outside workflows.
 
@@ -31,7 +31,7 @@ This repository holds one Archon 0.14 workflow pack: a delivery process for radi
 
 ```sh
 python3 -m unittest discover -s tests
-archon --cwd . validate workflows
+archon validate workflows rcf-deliver && archon validate workflows rcf-oracle   # with this checkout linked (tools/rcf_release.py --dev)
 ```
 
 Add a test for every new gate rule, including the failure case. A change to a workflow's wiring also needs a live run on a disposable fixture.

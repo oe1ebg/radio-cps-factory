@@ -14,26 +14,30 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 ## Layout
 
+The repository root is the plugin root.
+
 ```text
-.archon/workflows/radio-cps-factory/   plugin root (archon-plugin.json)
-├── .shared/rcf.py                     every gate
-├── .shared/leakguard.py               leak filter
-├── rcf-deliver/                       entrypoint: one change, end to end
-└── rcf-oracle/                        oracle desk (child run, one per oracle)
-tools/rcf_release.py                   pin the installed pack to a signed tag
-tools/rcf_sweep.py                     remove one project's leftover worktrees, after saving their work
-tests/                                 gate, filter, contract and tool tests
+archon-plugin.json      manifest: entrypoints deliver and oracle
+.shared/rcf.py          every gate
+.shared/leakguard.py    leak filter
+rcf-deliver/            entrypoint "deliver": one change, end to end
+rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
+tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
+tools/rcf_sweep.py      remove one project's leftover worktrees, after saving their work
+tests/                  gate, filter, contract and tool tests
 ```
 
 ## Install
 
 1. Archon 0.14 with the Claude provider, logged in.
-2. Link the pack for development, or pin a signed release:
+2. Install a release, or link a checkout for development:
 
    ```sh
-   python3 tools/rcf_release.py --dev        # ~/.archon/workflows/radio-cps-factory -> this checkout
-   python3 tools/rcf_release.py v1.0.0       # -> an extracted, signed tag
+   archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:deliver
+   python3 tools/rcf_release.py --dev                   # runs as rcf-deliver, from this checkout
    ```
+
+   `archon plugin add` reads public repositories only. Use one of the two, not both.
 
 3. An automation signing identity, separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
 4. In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable and each oracle source variable your project policies name. Restart `archon serve` after a change; approved runs continue in the server.
@@ -45,7 +49,8 @@ The project holds `.archon/radio-cps-factory.json`: checks, protected and safety
 ## Run
 
 ```sh
-archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"
+archon --cwd /path/to/project workflow run oe1ebg/radio-cps-factory:deliver "Describe the change"   # installed
+archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"                         # linked
 archon workflow approve RUN_ID "decision"     # when the specification needs the owner
 archon workflow abandon RUN_ID                # after an escalation; removes the run's worktree
 ```
@@ -53,8 +58,9 @@ archon workflow abandon RUN_ID                # after an escalation; removes the
 ## Maintain
 
 ```sh
+python3 tools/rcf_release.py --dev      # once: link this checkout
 python3 -m unittest discover -s tests
-archon --cwd . validate workflows
+archon validate workflows rcf-deliver && archon validate workflows rcf-oracle
 ```
 
 ## License

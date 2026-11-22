@@ -233,6 +233,13 @@ def safe_argv(argv: Any) -> None:
         raise ValueError("Shell commands are not accepted; use direct argv")
 
 
+def sibling_branches(current: str) -> "re.Pattern[str] | None":
+    """Branches of other runs of the same workflow. Archon names a run branch <workflow slug>-<timestamp>,
+    and the slug differs between an installed pack (owner/plugin:entrypoint) and a linked one."""
+    own = re.fullmatch(r"(.+)-\d{6,}", current)
+    return re.compile(re.escape(own.group(1)) + r"-\d{6,}") if own else None
+
+
 def oracles(policy: dict[str, Any]) -> list[dict[str, Any]]:
     """Every oracle of a policy as {id, source_env, fixtures, checks, deny_list_env}. The single-oracle form
     (oracle + oracle_checks + oracle_fixtures) is one oracle with id "default". source_env is None when the
@@ -984,7 +991,11 @@ class Gates:
             return {"status": "SKIPPED", "reason": "Open PRs unavailable"}
         target = policy.get("target_branch", "main")
         current = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
-        run_branch = re.compile(r"(?:archon/task-)?rcf-deliver-\d+")
+        # Archon names run branches after the workflow, which differs between an installed pack
+        # (owner/plugin:entrypoint) and a linked one; other runs of this workflow share this run's prefix.
+        run_branch = sibling_branches(current)
+        if run_branch is None:
+            return {"status": "SKIPPED", "reason": "The run branch " + current + " is not a generated run branch"}
         ours = {p["headRefName"]: p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")
                 and run_branch.fullmatch(str(p.get("headRefName", ""))) and p["headRefName"] != current}
         bases = {p["baseRefName"] for p in ours.values()}

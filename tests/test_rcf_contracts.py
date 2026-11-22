@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1] / ".archon/workflows/radio-cps-factory"
+ROOT = Path(__file__).resolve().parents[1]
 REF = re.compile(r"\$([a-z][a-z0-9-]*)\.output\.([a-z_][a-z0-9_]*)")
 
 
