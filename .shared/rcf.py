@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import fnmatch
+import functools
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -49,17 +50,55 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+PORT_PATTERN = re.compile(r"/dev/(?:(?:cu|tty)\.[A-Za-z0-9._-]+|tty(?:USB|ACM)[0-9]+|serial/by-(?:id|path)/[A-Za-z0-9._:+-]+)")
+
+
+def port_key(port: str) -> str:
+    """One name per physical port: symlinks resolved, macOS tty. folded onto cu."""
+    return re.sub(r"^/dev/tty\.", "/dev/cu.", os.path.realpath(port))
+
+
+@functools.lru_cache(maxsize=None)
+def bwrap_works(bwrap: str) -> str:
+    """Empty when bubblewrap can build the isolation on this machine, else the reason it cannot."""
+    try:
+        probe = subprocess.run([bwrap, "--bind", "/", "/", "--dev", "/dev", "--", "true"],
+                               capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    return "" if probe.returncode == 0 else (probe.stderr.strip()[:300] or "exit " + str(probe.returncode))
+
+
 def isolation_prefix(allow_devices: bool, device: str | None = None) -> list[str]:
     """Commands run without serial/USB device access unless the policy allows it. With device, exactly that
-    radio port (both its cu. and tty. names) is opened up and every other device stays denied. Fails closed."""
+    radio port is opened up and every other device stays denied. Fails closed.
+    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names).
+    Linux: bubblewrap mounts the host filesystem without device nodes and an empty /dev (null, zero,
+    random, tty, pts, shm); the port alone is bound into it."""
     if allow_devices:
         return []
-    if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
+    system = platform.system()
+    if system == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
         profile = DEVICE_PROFILE
         if device:
             names = sorted({device, re.sub(r"^/dev/(cu|tty)\.", lambda m: "/dev/" + ("tty" if m.group(1) == "cu" else "cu") + ".", device)})
             profile += "(allow file-read* file-write* file-ioctl " + " ".join('(literal "' + n + '")' for n in names) + ")"
         return ["/usr/bin/sandbox-exec", "-p", profile]
+    if system == "Linux":
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            raise ValueError("Device isolation on Linux needs bubblewrap (bwrap); install it, or set "
+                             "allow_device_access only if no radio can be attached")
+        reason = bwrap_works(bwrap)
+        if reason:
+            raise ValueError("bubblewrap cannot isolate devices here (unprivileged user namespaces "
+                             "may be disabled): " + reason)
+        prefix = [bwrap, "--bind", "/", "/", "--dev", "/dev"]
+        if device:
+            real = os.path.realpath(device)
+            for name in sorted({real, device}):
+                prefix += ["--dev-bind", real, name]
+        return [*prefix, "--"]
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
@@ -299,6 +338,11 @@ def radio_checks_for(requirements: list[dict[str, Any]], policy: dict[str, Any])
     return [{**c, "radio": r["id"]} for r in radios(policy) for c in r["checks"] if c["id"] in wanted]
 
 
+def validated_by(policy: dict[str, Any]) -> str:
+    """What a validated round passed, naming oracle checks only when the project has them."""
+    return "checks, oracle checks and independent QA" if any(e["checks"] for e in oracles(policy)) else "checks and independent QA"
+
+
 def coverage_after_radio(status: str, requirement: dict[str, Any], verdict: dict[str, Any]) -> str:
     if status != "PENDING":
         return status
@@ -327,7 +371,7 @@ class radio_lock:
     """One run at a time per radio, machine-wide. The kernel releases the lock when the holder dies."""
     def __init__(self, port: str, wait_seconds: int):
         home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
-        self.path = home / "radio-cps-factory" / "locks" / (hashlib.sha256(port.encode()).hexdigest()[:16] + ".lock")
+        self.path = home / "radio-cps-factory" / "locks" / (hashlib.sha256(port_key(port).encode()).hexdigest()[:16] + ".lock")
         self.wait = wait_seconds
 
     def __enter__(self) -> bool:
@@ -981,6 +1025,11 @@ class Gates:
             else:
                 ok = checks.get(method[6:], {}).get("exit_code") == 0
             coverage[rid] = "PASS" if ok else "FAIL"
+        # A requirement QA was to test but wrote no test for is QA's gap, not a product defect: QA runs again.
+        untested = sorted(rid for rid, req in requirements.items()
+                          if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in results))
+        problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
+                     if not any(rid in str(d) for d in defects)]
         if report.get("status") == "BLOCKED":
             status = "BLOCKED"
         elif stray or problems:
@@ -1067,14 +1116,15 @@ class Gates:
                 if not any(c["radio"] == radio["id"] for c in used):
                     continue
                 port = os.environ.get(radio["port_env"], "")
-                if not re.fullmatch(r"/dev/(cu|tty)\.[A-Za-z0-9._-]+", port):
-                    problem = radio["port_env"] + " is not set to a /dev/cu.* or /dev/tty.* device"
+                if not PORT_PATTERN.fullmatch(port):
+                    problem = (radio["port_env"] + " is not set to a serial device (/dev/cu.* or /dev/tty.* on macOS;"
+                               " /dev/ttyUSB*, /dev/ttyACM* or /dev/serial/by-id/* on Linux)")
                 elif not Path(port).exists():
                     problem = "The radio " + ("`" + radio["id"] + "` " if radio["id"] != "default" else "") + "is not attached (" + port + " is missing)"
                 if problem:
                     break
                 ports[radio["id"]] = (port, radio.get("lock_wait_seconds", 1800))
-            if len({p for p, _ in ports.values()}) != len(ports):
+            if len({port_key(p) for p, _ in ports.values()}) != len(ports):
                 problem = "Two radios share one port"
             if problem:
                 result.update(status="BLOCKED", reason=problem)
@@ -1117,7 +1167,7 @@ class Gates:
         ok = result["status"] == "PASS" and all(r["verification"][6:] in passed for r in radio_reqs)
         verdict.update(ready=bool(verdict.get("ready")) and ok and result["commit"] == verdict.get("commit"), radio_pending=False,
                        radio={"status": result["status"], "checks": {c["id"]: c["exit_code"] for c in result["checks"]}},
-                       reason=("Ready: checks, oracle checks, independent QA and the radio session passed at " + self.head()[:12])
+                       reason=("Ready: " + validated_by(policy) + " and the radio session passed at " + self.head()[:12])
                        if ok else "Radio stage " + result["status"].lower() + ": " + result["reason"],
                        failing_radio=[{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]}
                                       for c in result["checks"] if c["exit_code"] != 0])
@@ -1152,7 +1202,7 @@ class Gates:
                     and not point["markers"] and point["fixtures_unchanged"])
         exhausted = number >= self.policy().get("max_rounds", 4)
         stop = ready or blocked or repeated or exhausted
-        reason = (("Validated: checks, oracle checks and independent QA passed at " + self.head()[:12]
+        reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
                   "No progress since the previous round" if repeated else
@@ -1234,7 +1284,9 @@ class Gates:
             c["id"] + (" (oracle " + str(c["oracle"]) + ")" if c["oracle"] else "") + " ✓" for c in point["checks"]),
             "**Independent QA:** " + str(len(qa["tests"])) + (" test" if len(qa["tests"]) == 1 else " tests")
             + " written from the specification, all passed.",
-            "**Oracle fixtures:** " + ("unchanged" if point["fixtures_unchanged"] else "CHANGED"),
+            *(["**Oracle checks:** " + ", ".join(c["id"] for c in point["checks"] if c["oracle"]) + " passed"]
+              if any(c["oracle"] for c in point["checks"]) else []),
+            *(["**Oracle fixtures:** " + ("unchanged" if point["fixtures_unchanged"] else "CHANGED")] if fixture_globs(self.policy()) else []),
             "**Device access during checks:** " + ("allowed by policy" if self.policy().get("allow_device_access") else "blocked"),
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),

@@ -45,3 +45,22 @@ class PromptReferenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SandboxTests(unittest.TestCase):
+    """Agents may write the tool caches they build with, never devices, the signing key or the whole home."""
+    def test_agent_sandbox(self):
+        sandbox = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["sandbox"]
+        fs = sandbox["filesystem"]
+        self.assertTrue(sandbox["enabled"])
+        self.assertFalse(sandbox["allowUnsandboxedCommands"])
+        for device in ("/dev/cu.*", "/dev/tty.*"):
+            self.assertIn(device, fs["denyRead"])
+            self.assertIn(device, fs["denyWrite"])
+        self.assertIn("~/.archon/factory/signing", fs["denyRead"])
+        for cache in ("~/.cache/uv", "~/Library/Caches/pnpm", "~/.cache/pnpm", "~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"):
+            self.assertIn(cache, fs["allowWrite"])  # macOS and Linux locations
+        for path in fs["allowWrite"]:
+            self.assertTrue(path.startswith("~/") and len(path.strip("/")) > 2, path)  # inside home, never home itself
+            self.assertNotIn(".archon", path)
+            self.assertNotIn("..", path)
