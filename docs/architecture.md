@@ -137,7 +137,7 @@ Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automatio
 | --- | --- |
 | `schema_version` | `1` |
 | `checks` | `[{id, argv, timeout_seconds}]`, run at every round. Required. |
-| `oracle_checks` | Checks that compare the product against the exported oracle fixtures. Requirements with `verification: oracle` need them. |
+| `oracle_checks` | Checks that compare the product with the oracle. A check may name `{oracle}` in its argv: the gate replaces it with the path of the oracle's pinned clone, so the check can run the oracle's own decoder on the project's synthetic files. Records keep the placeholder and mask the path. Requirements with `verification: oracle` need them. |
 | `oracle_fixtures` | Globs of the exported fixtures. They must also be in `protected_paths`. Their digests must not change during a run. |
 | `protected_paths` | Globs only the owner may change. Agents' edits there are reverted. |
 | `safety_paths` | Radio-safety code: write paths, session machine, refusal tests. Only opus edits them, and the owner approves such a specification (`approve_safety_changes`, default `true`). |

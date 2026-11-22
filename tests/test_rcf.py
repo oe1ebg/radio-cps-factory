@@ -812,3 +812,70 @@ class SeveralRadiosTests(Repo):
         self.assertEqual(radio["status"], "BLOCKED")
         self.assertIn("`beta` is not attached", radio["reason"])
         self.assertFalse((self.gates.artifacts / "rounds/1/radio/alpha-read/ok").exists())
+
+
+class LiveOracleCheckTests(Repo):
+    """An oracle check runs against the pinned oracle clone; the clone's path never shows in records."""
+    def make_oracle(self):
+        src = self.root / "oracle-src"
+        src.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "t"), ("config", "user.email", "t@localhost"),
+                     ("config", "commit.gpgsign", "false")):
+            subprocess.run(["git", *args], cwd=src, check=True)
+        (src / "width.txt").write_text("8\n")
+        subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+        subprocess.run(["git", "commit", "-qm", "facts"], cwd=src, check=True)
+        bare = self.root / "oracle.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True)
+        return "file://" + str(bare)
+
+    def setUp(self):
+        super().setUp()
+        self.write("conformance/live.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\n"
+                   "oracle = int(open(sys.argv[1] + '/width.txt').read())\nprint('oracle at', sys.argv[1])\n"
+                   "sys.exit(0 if width() == oracle else 'jayt %d, oracle %d' % (width(), oracle))\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "live oracle check")
+        env = patch.dict(os.environ, {"RCF_LIVE_ORACLE": self.make_oracle(), "ARCHON_HOME": str(self.root / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def live_policy(self, **overrides):
+        return policy(oracle={"enabled": True, "source_env": "RCF_LIVE_ORACLE"}, oracle_fixtures=[],
+                      oracle_checks=[{"id": "oracle-live", "argv": [PY, "conformance/live.py", "{oracle}"]}], **overrides)
+
+    def test_placeholder_only_in_oracle_checks(self):
+        rcf.validate_policy(self.live_policy())
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(self.live_policy(checks=[{"id": "unit", "argv": [PY, "x.py", "{oracle}"]}]))
+        with self.assertRaises(ValueError):  # an oracle without a source has no clone to fill in
+            rcf.validate_policy(policy(oracle_checks=[{"id": "o", "argv": [PY, "x.py", "{oracle}"]}]))
+
+    def round(self, width):
+        self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
+        self.gates.approve({"check": self.spec()})
+        self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return %d\n" % width)
+        point = self.gates.checkpoint({"report": {}})
+        return point, self.gates.read("rounds/1/checkpoint.json")
+
+    def test_agreeing_change_passes_and_the_clone_path_stays_hidden(self):
+        point, record = self.round(8)
+        self.assertNotIn("oracle-live", point["failing"])
+        live = next(c for c in record["checks"] if c["id"] == "oracle-live")
+        log = Path(live["log"]).read_text()
+        self.assertIn("oracle at {oracle}", log)
+        self.assertNotIn(str(self.root / "home"), log)
+        self.assertIn("{oracle}", log.splitlines()[0])  # the command line keeps the placeholder
+
+    def test_disagreeing_change_fails_the_oracle_check(self):
+        point, record = self.round(7)
+        self.assertIn("oracle-live", point["failing"])
+        self.assertFalse(point["qa"])
+        live = next(c for c in record["checks"] if c["id"] == "oracle-live")
+        self.assertIn("jayt 7, oracle 8", "\n".join(live["digest"]) + Path(live["log"]).read_text())
+
+    def test_unavailable_oracle_fails_closed(self):
+        with patch.dict(os.environ, {"RCF_LIVE_ORACLE": "file://" + str(self.root / "missing.git")}):
+            point, _ = self.round(8)
+        self.assertIn("oracle-live", point["failing"])

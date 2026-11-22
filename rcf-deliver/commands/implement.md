@@ -10,7 +10,7 @@ $start.output.brief
 
 - Read `AGENTS.md` and follow the project's rules. Use `explorer` subagents in parallel for independent research questions; edit files yourself.
 - When the brief lists merge conflicts, resolve them first: remove every conflict marker, keep both sides' intent.
-- Run the project's checks from the policy (`checks`, `oracle_checks`) yourself before you finish, and fix what fails. The gate runs them again and decides.
+- Run the project's `checks` from the policy yourself before you finish, and fix what fails. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.
 - Install missing dependencies only with the project's package manager in locked mode. A new dependency must be in the specification.
 
 ## Boundaries (the gate enforces them and undoes violations)

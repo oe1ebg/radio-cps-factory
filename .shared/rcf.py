@@ -251,6 +251,13 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
             seen.add(check["id"])
         if not isinstance(radio.get("lock_wait_seconds", 1800), int) or not 0 <= radio.get("lock_wait_seconds", 1800) <= 14400:
             raise ValueError("lock_wait_seconds must be 0..14400")
+    def uses_oracle(items: Any) -> bool:
+        return any("{oracle}" in a for item in items or [] for a in item.get("argv", []))
+    if uses_oracle(policy["checks"]) or uses_oracle(policy.get("qa_setup")) or any(uses_oracle(r["checks"]) for r in radios(policy)):
+        raise ValueError("{oracle} may appear only in an oracle's own checks")
+    for entry in oracles(policy):
+        if entry["source_env"] is None and uses_oracle(entry["checks"]):
+            raise ValueError("Oracle " + entry["id"] + " uses {oracle} but has no source_env")
     if radios(policy) and not any(e["checks"] for e in oracles(policy)):
         raise ValueError("Radio checks need oracle checks: a candidate is validated against the oracle before it reaches the radio")
     if desk_ids(policy) and not deny_envs(policy):
@@ -839,7 +846,7 @@ class Gates:
         elif leaks_or_markers:
             git(self.cwd, "reset", "-q")
         checks = [self.run(c) for c in policy["checks"]]
-        oracle = [{**self.run(c), "oracle": c["oracle"]} for c in oracle_checks(policy)]
+        oracle = [self.run_oracle_check(c) for c in oracle_checks(policy)]
         fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
@@ -860,6 +867,24 @@ class Gates:
         self.state.put(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
                 "leaks": len(leaks), "qa": not failing and not leaks and not escalate_model and not leaks_or_markers and fixtures_ok}
+
+    def run_oracle_check(self, check: dict[str, Any]) -> dict[str, Any]:
+        """An oracle check; {oracle} becomes the path of that oracle's pinned clone. The record keeps the
+        placeholder, and the path is masked in the output, so logs and briefs never show where the oracle is."""
+        template, path = check["argv"], None
+        if any("{oracle}" in a for a in template):
+            entry = next(e for e in oracles(self.policy()) if e["id"] == check["oracle"])
+            try:
+                path, _ = oracle_checkout(parse_oracle_source(os.environ.get(str(entry["source_env"]), "")))
+            except ValueError:
+                return {"id": check["id"], "oracle": check["oracle"], "argv": template, "isolated": True, "started_at": now(),
+                        "exit_code": None, "timed_out": False, "stdout": "",
+                        "stderr": "The oracle " + check["oracle"] + " is not available on this machine"}
+        result = self.run({**check, "argv": [a.replace("{oracle}", str(path)) for a in template] if path else template})
+        if path:
+            for key in ("stdout", "stderr"):
+                result[key] = result[key].replace(str(path), "{oracle}")
+        return {**result, "argv": template, "oracle": check["oracle"]}
 
     def restore(self, name: str) -> None:
         if execute(["git", "cat-file", "-e", "HEAD:" + name], self.cwd)["exit_code"] == 0:
