@@ -133,13 +133,15 @@ Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automatio
 
 ## Project policy: `.archon/radio-cps-factory.json`
 
+Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segment; `**` as a whole segment matches any number of segments (`dir/**` is the whole tree, `**/x` is `x` at any depth). The specification check reports a glob in `affected_paths` only when some path can match both it and a protected or safety glob, and its stop message names each pair.
+
 | Key | Meaning |
 | --- | --- |
 | `schema_version` | `1` |
 | `checks` | `[{id, argv, timeout_seconds}]`, run at every round. Required. |
 | `oracle_checks` | Checks that compare the product with the oracle. A check may name `{oracle}` in its argv: the gate replaces it with the path of the oracle's pinned clone, so the check can run the oracle's own decoder on the project's synthetic files. Records keep the placeholder and mask the path. Requirements with `verification: oracle` need them. |
 | `oracle_fixtures` | Globs of the exported fixtures. They must also be in `protected_paths`. Their digests must not change during a run. |
-| `protected_paths` | Globs only the owner may change. Agents' edits there are reverted. |
+| `protected_paths` | Globs only the owner may change. Agents' edits there are reverted. `dir/*` is refused here and in `safety_paths`: write `dir/**` for the whole tree, or name the files. |
 | `safety_paths` | Radio-safety code: write paths, session machine, refusal tests. Only opus edits them, and the owner approves such a specification (`approve_safety_changes`, default `true`). |
 | `safety_requirements` | Spec IDs every safety change must cite, for example the backup-before-write rule. |
 | `qa_allowed_executables` | The only `argv[0]` values QA tests may use. No shells. |

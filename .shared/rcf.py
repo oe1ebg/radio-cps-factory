@@ -8,7 +8,6 @@ devices unless the project policy allows it. Nothing confidential from an oracle
 from __future__ import annotations
 
 import fcntl
-import fnmatch
 import functools
 from datetime import datetime, timezone
 import hashlib
@@ -151,22 +150,146 @@ def changed(cwd: Path) -> list[str]:
     return sorted(set(names))
 
 
+# Path globs, as in gitignore: `*` and `?` stay within one path segment, `[...]` is one character of a segment,
+# `**` as a whole segment matches any number of segments (`dir/**` is the whole tree below dir, `**/x` is x at
+# any depth, `a/**/b` is b anywhere below a, a/b included).
+GLOB_ANY, GLOB_SEGMENT = "any", "segment"  # character labels: any character, or any character but /
+
+
+def glob_tokens(glob: str) -> list[tuple[str, Any]]:
+    """('lit', c), ('one', None) for ? and [...], ('star', None), ('deep', None) for **/ and ('tree', None) for /**."""
+    tokens: list[tuple[str, Any]] = []
+    i = 0
+    while i < len(glob):
+        if glob.startswith("**", i) and (i == 0 or glob[i - 1] == "/"):
+            if glob.startswith("**/", i):
+                tokens.append(("deep", None))
+                i += 3
+                continue
+            if i + 2 == len(glob):
+                tokens.append(("tree", None))
+                i += 2
+                continue
+        c = glob[i]
+        if c == "*":
+            tokens.append(("star", None))
+            while i + 1 < len(glob) and glob[i + 1] == "*":
+                i += 1
+        elif c == "?":
+            tokens.append(("one", None))
+        elif c == "[" and "]" in glob[i + 2:]:
+            close = glob.index("]", i + 2)
+            body = glob[i + 1:close]
+            tokens.append(("one", ("^" + body[1:]) if body.startswith("!") else body))
+            i = close
+        else:
+            tokens.append(("lit", c))
+        i += 1
+    return tokens
+
+
+def glob_regex(glob: str) -> re.Pattern[str]:
+    parts = []
+    for kind, value in glob_tokens(glob):
+        if kind == "lit":
+            parts.append(re.escape(value))
+        elif kind == "one":
+            parts.append("[^/]" if value is None else "(?!/)[" + value.replace("\\", "\\\\") + "]")
+        elif kind == "star":
+            parts.append("[^/]*")
+        elif kind == "deep":
+            parts.append("(?:.*/)?")
+        else:
+            parts.append(".*")
+    return re.compile("".join(parts), re.S)
+
+
 def matches(name: str, patterns: list[str]) -> bool:
-    """A path against globs; fnmatch's * also crosses /, so dir/** covers the whole tree."""
-    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+    """A path against globs, segment-aware (see glob_tokens)."""
+    return any(glob_regex(p).fullmatch(name) for p in patterns)
+
+
+def glob_automaton(glob: str) -> tuple[list[list[tuple[Any, int]]], list[list[int]], int]:
+    """A small NFA: per state its labelled moves (label: a character, GLOB_SEGMENT or GLOB_ANY) and epsilon moves.
+    A character class counts as GLOB_SEGMENT, which can only widen the result towards "overlap"."""
+    moves: list[list[tuple[Any, int]]] = [[]]
+    eps: list[list[int]] = [[]]
+
+    def new() -> int:
+        moves.append([])
+        eps.append([])
+        return len(moves) - 1
+
+    state = 0
+    for kind, value in glob_tokens(glob):
+        nxt = new()
+        if kind == "lit":
+            moves[state].append((value, nxt))
+        elif kind == "one":
+            moves[state].append((GLOB_SEGMENT, nxt))
+        elif kind == "star":
+            moves[state].append((GLOB_SEGMENT, state))
+            eps[state].append(nxt)
+        elif kind == "tree":
+            moves[state].append((GLOB_ANY, state))
+            eps[state].append(nxt)
+        else:  # deep: (.*/)?
+            inner = new()
+            eps[state].append(nxt)
+            moves[state].append((GLOB_ANY, inner))
+            moves[inner].append((GLOB_ANY, inner))
+            moves[inner].append(("/", nxt))
+            moves[state].append(("/", nxt))
+        state = nxt
+    return moves, eps, state
+
+
+def labels_meet(a: Any, b: Any) -> bool:
+    if a == GLOB_ANY or b == GLOB_ANY:
+        return True
+    if a == GLOB_SEGMENT and b == GLOB_SEGMENT:
+        return True
+    if a == GLOB_SEGMENT:
+        return b != "/"
+    if b == GLOB_SEGMENT:
+        return a != "/"
+    return a == b
 
 
 def overlaps(first: str, second: str) -> bool:
-    """Whether two globs (or paths) can name a common file: either matches the other, or one's fixed prefix
-    lies inside the other's."""
-    if fnmatch.fnmatchcase(first, second) or fnmatch.fnmatchcase(second, first):
-        return True
-    a, b = re.split(r"[*?\[]", first)[0], re.split(r"[*?\[]", second)[0]
-    return (a != first and b.startswith(a)) or (b != second and a.startswith(b))
+    """Whether some path matches both globs: a search over the product of their automata. Exact, except that
+    a character class counts as any character of a segment, so an undecided case reports an overlap."""
+    (m1, e1, end1), (m2, e2, end2) = glob_automaton(first), glob_automaton(second)
+
+    def closure(states: set[tuple[int, int]]) -> set[tuple[int, int]]:
+        todo, seen = list(states), set(states)
+        while todo:
+            a, b = todo.pop()
+            for pair in [(n, b) for n in e1[a]] + [(a, n) for n in e2[b]]:
+                if pair not in seen:
+                    seen.add(pair)
+                    todo.append(pair)
+        return seen
+
+    seen = closure({(0, 0)})
+    todo = list(seen)
+    while todo:
+        a, b = todo.pop()
+        if (a, b) == (end1, end2):
+            return True
+        for la, na in m1[a]:
+            for lb, nb in m2[b]:
+                if labels_meet(la, lb):
+                    for pair in closure({(na, nb)}):
+                        if pair not in seen:
+                            seen.add(pair)
+                            todo.append(pair)
+    return False
 
 
-def overlaps_any(globs: list[str], patterns: list[str]) -> list[str]:
-    return [g for g in globs if any(overlaps(g, p) for p in patterns)]
+def overlapping(globs: list[str], patterns: list[str]) -> list[str]:
+    """Each overlapping pair as 'glob overlaps pattern'."""
+    return [g + (" overlaps " + p if g != p else "") for g in globs for p in patterns if overlaps(g, p)]
 
 
 def tail(text: str, limit: int = 4000) -> str:
@@ -307,8 +430,16 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
     except re.error as exc:
         raise ValueError("Invalid requirement_pattern: " + str(exc))
+    for key in ("protected_paths", "safety_paths"):
+        for glob in policy.get(key, []):
+            if not isinstance(glob, str) or not glob or glob.startswith("/") or ".." in glob.split("/"):
+                raise ValueError("Invalid " + key + " entry: " + repr(glob))
+            if glob.endswith("/*"):
+                # Globs are segment-aware: dir/* is only the files directly in dir. Make the intent explicit.
+                raise ValueError(key + " entry " + glob + " covers only the files directly in its folder; write "
+                                 + glob[:-1] + "** for the whole tree, or name the files")
     for pattern in fixture_globs(policy):
-        if not any(fnmatch.fnmatchcase(pattern, p) or pattern == p for p in policy.get("protected_paths", [])):
+        if not any(matches(pattern, [p]) or pattern == p for p in policy.get("protected_paths", [])):
             raise ValueError("Oracle fixtures must also be protected paths: " + pattern)
     return policy
 
@@ -725,15 +856,17 @@ class Gates:
         affected = [p for p in report.get("affected_paths", []) if isinstance(p, str)]
         if not affected:
             problems.append("affected_paths must list the files or globs the change will touch")
-        protected = overlaps_any(affected, policy.get("protected_paths", []))
+        protected = overlapping(affected, policy.get("protected_paths", []))
         if protected:
-            problems.append("The change needs protected paths, which only the owner may change: " + ", ".join(protected))
-        safety = bool(overlaps_any(affected, policy.get("safety_paths", [])))
+            problems.append("The change needs protected paths, which only the owner may change: " + "; ".join(protected))
+        safety_pairs = overlapping(affected, policy.get("safety_paths", []))
+        safety = bool(safety_pairs)
         if safety:
             covered = {ref for r in reqs for ref in r.get("spec_refs", [])}
             missing = sorted(set(policy.get("safety_requirements", [])) - covered)
             if missing:
-                problems.append("The change touches safety paths; add requirements for " + ", ".join(missing))
+                problems.append("The change touches safety paths (" + "; ".join(safety_pairs) + "); add requirements for "
+                                + ", ".join(missing))
             if policy.get("approve_safety_changes", True):
                 reasons.append("The change touches radio-safety paths")
         if report.get("decisions"):
