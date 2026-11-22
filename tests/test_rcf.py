@@ -682,6 +682,60 @@ class RoundTests(Repo):
         self.assertTrue(point["qa"], point)
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
 
+    def advance_target(self, name="docs/notes.md", text="note\n"):
+        """Another PR lands on the target (for example the stacked parent) while the run works."""
+        other = self.root / ("other-" + str(len(list(self.root.glob("other-*")))))
+        subprocess.run(["git", "clone", "-q", str(self.root / "origin.git"), str(other)], check=True)
+        (other / name).parent.mkdir(parents=True, exist_ok=True)
+        (other / name).write_text(text, encoding="utf-8")
+        for args in (["add", "-A"], ["-c", "user.name=O", "-c", "user.email=o@localhost", "-c", "commit.gpgsign=false",
+                                     "commit", "-qm", "upstream: " + name], ["push", "-q", "origin", "HEAD:main"]):
+            subprocess.run(["git", *args], cwd=other, check=True)
+
+    def validated_then_target_moves(self):
+        start = self.gates.round_start({})
+        if start["implement"]:
+            self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.advance_target("docs/notes-%d.md" % start["round"])
+        return start, self.gates.verdict({"start": start})
+
+    def test_target_that_advanced_after_a_ready_round_gets_a_sync_round(self):
+        self.start(max_rounds=1)
+        self.gates.approve({"check": self.spec()})
+        _, verdict = self.validated_then_target_moves()
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertIn("the target advanced; the next round merges it and validates again", verdict["reason"])
+        start = self.gates.round_start({})  # max_rounds=1 is used up, but a sync round does not count
+        self.assertEqual((start["allowed"], start["implement"]), (True, False))
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        self.assertTrue((self.repo / "docs/notes-1.md").exists())
+        self.assertTrue(self.gates.checkpoint({"report": {}})["qa"])
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.assertTrue(self.gates.verdict({"start": start})["ready"])
+        self.assertEqual(self.gates.publish({})["status"], "PUSHED")
+
+    def test_target_that_keeps_advancing_stops_after_the_sync_rounds(self):
+        self.approved()
+        for _ in range(rcf.SYNC_ROUNDS):
+            self.assertFalse(self.validated_then_target_moves()[1]["stop"])
+        verdict = self.validated_then_target_moves()[1]
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("kept advancing after %d sync rounds" % rcf.SYNC_ROUNDS, verdict["reason"])
+        with self.assertRaisesRegex(ValueError, "No ready verdict"):
+            self.gates.publish({})
+
+    def test_sync_round_with_conflicts_goes_to_the_implementer(self):
+        self.approved()
+        self.validated_then_target_moves()
+        self.advance_target("src/channels.py", "def width():\n    return 6\n")
+        start = self.gates.round_start({})
+        self.assertTrue(start["implement"])
+        self.assertIn("src/channels.py", json.loads(start["brief"])["conflicts"])
+
     def test_finish_removes_qa_scratch(self):
         self.approved()
         self.write(".factory-qa/left.py", "")
