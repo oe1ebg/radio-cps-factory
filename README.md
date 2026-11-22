@@ -31,6 +31,7 @@ tests/                  gate, filter, contract and tool tests
 ## Install
 
 1. Archon 0.14 with the Claude provider, logged in.
+   macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 2. Install a release, or link a checkout for development:
 
    ```sh

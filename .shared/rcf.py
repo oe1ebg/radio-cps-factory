@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import fnmatch
+import functools
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -49,17 +50,55 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+PORT_PATTERN = re.compile(r"/dev/(?:(?:cu|tty)\.[A-Za-z0-9._-]+|tty(?:USB|ACM)[0-9]+|serial/by-(?:id|path)/[A-Za-z0-9._:+-]+)")
+
+
+def port_key(port: str) -> str:
+    """One name per physical port: symlinks resolved, macOS tty. folded onto cu."""
+    return re.sub(r"^/dev/tty\.", "/dev/cu.", os.path.realpath(port))
+
+
+@functools.lru_cache(maxsize=None)
+def bwrap_works(bwrap: str) -> str:
+    """Empty when bubblewrap can build the isolation on this machine, else the reason it cannot."""
+    try:
+        probe = subprocess.run([bwrap, "--bind", "/", "/", "--dev", "/dev", "--", "true"],
+                               capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    return "" if probe.returncode == 0 else (probe.stderr.strip()[:300] or "exit " + str(probe.returncode))
+
+
 def isolation_prefix(allow_devices: bool, device: str | None = None) -> list[str]:
     """Commands run without serial/USB device access unless the policy allows it. With device, exactly that
-    radio port (both its cu. and tty. names) is opened up and every other device stays denied. Fails closed."""
+    radio port is opened up and every other device stays denied. Fails closed.
+    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names).
+    Linux: bubblewrap mounts the host filesystem without device nodes and an empty /dev (null, zero,
+    random, tty, pts, shm); the port alone is bound into it."""
     if allow_devices:
         return []
-    if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
+    system = platform.system()
+    if system == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
         profile = DEVICE_PROFILE
         if device:
             names = sorted({device, re.sub(r"^/dev/(cu|tty)\.", lambda m: "/dev/" + ("tty" if m.group(1) == "cu" else "cu") + ".", device)})
             profile += "(allow file-read* file-write* file-ioctl " + " ".join('(literal "' + n + '")' for n in names) + ")"
         return ["/usr/bin/sandbox-exec", "-p", profile]
+    if system == "Linux":
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            raise ValueError("Device isolation on Linux needs bubblewrap (bwrap); install it, or set "
+                             "allow_device_access only if no radio can be attached")
+        reason = bwrap_works(bwrap)
+        if reason:
+            raise ValueError("bubblewrap cannot isolate devices here (unprivileged user namespaces "
+                             "may be disabled): " + reason)
+        prefix = [bwrap, "--bind", "/", "/", "--dev", "/dev"]
+        if device:
+            real = os.path.realpath(device)
+            for name in sorted({real, device}):
+                prefix += ["--dev-bind", real, name]
+        return [*prefix, "--"]
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
@@ -332,7 +371,7 @@ class radio_lock:
     """One run at a time per radio, machine-wide. The kernel releases the lock when the holder dies."""
     def __init__(self, port: str, wait_seconds: int):
         home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
-        self.path = home / "radio-cps-factory" / "locks" / (hashlib.sha256(port.encode()).hexdigest()[:16] + ".lock")
+        self.path = home / "radio-cps-factory" / "locks" / (hashlib.sha256(port_key(port).encode()).hexdigest()[:16] + ".lock")
         self.wait = wait_seconds
 
     def __enter__(self) -> bool:
@@ -1077,14 +1116,15 @@ class Gates:
                 if not any(c["radio"] == radio["id"] for c in used):
                     continue
                 port = os.environ.get(radio["port_env"], "")
-                if not re.fullmatch(r"/dev/(cu|tty)\.[A-Za-z0-9._-]+", port):
-                    problem = radio["port_env"] + " is not set to a /dev/cu.* or /dev/tty.* device"
+                if not PORT_PATTERN.fullmatch(port):
+                    problem = (radio["port_env"] + " is not set to a serial device (/dev/cu.* or /dev/tty.* on macOS;"
+                               " /dev/ttyUSB*, /dev/ttyACM* or /dev/serial/by-id/* on Linux)")
                 elif not Path(port).exists():
                     problem = "The radio " + ("`" + radio["id"] + "` " if radio["id"] != "default" else "") + "is not attached (" + port + " is missing)"
                 if problem:
                     break
                 ports[radio["id"]] = (port, radio.get("lock_wait_seconds", 1800))
-            if len({p for p, _ in ports.values()}) != len(ports):
+            if len({port_key(p) for p, _ in ports.values()}) != len(ports):
                 problem = "Two radios share one port"
             if problem:
                 result.update(status="BLOCKED", reason=problem)

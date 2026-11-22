@@ -21,6 +21,21 @@ DARWIN = platform.system() == "Darwin"
 PY = sys.executable
 
 
+def _isolated() -> bool:
+    try:
+        rcf.isolation_prefix(False)
+        return True
+    except ValueError:
+        return False
+
+
+ISOLATED = _isolated()  # macOS sandbox-exec, or Linux bubblewrap
+# Stand-in radio ports: on macOS two serial devices every Mac has; on Linux create them as root with
+# `mknod /dev/ttyUSB90 c 1 3; mknod /dev/ttyUSB91 c 1 3; chmod 666 /dev/ttyUSB9?` (both are /dev/null).
+RADIO_PORT, SECOND_PORT = (("/dev/cu.debug-console", "/dev/cu.Bluetooth-Incoming-Port") if DARWIN
+                           else ("/dev/ttyUSB90", "/dev/ttyUSB91"))
+
+
 class MemoryState:
     def __init__(self):
         self.revision, self.value = 0, {}
@@ -43,7 +58,7 @@ def policy(**overrides):
             "protected_paths": ["src/gate.py", "conformance/oracle/**"],
             "safety_paths": ["src/write/**"], "safety_requirements": ["R10"],
             "qa_allowed_executables": [PY], "deny_list_env": ["RCF_TEST_DENY"],
-            "allow_device_access": not DARWIN, "min_free_gb": 0, "max_rounds": 3}
+            "allow_device_access": not ISOLATED, "min_free_gb": 0, "max_rounds": 3}
     base.update(overrides)
     return base
 
@@ -72,6 +87,7 @@ class Repo(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.write("SPEC.md", "# Spec\n\nR1 Read channels. R10 Never write without a backup.\n")
+        self.write(".gitignore", "__pycache__/\n")  # build output stays out, as in a real project (Linux Python writes it here)
         self.write("src/__init__.py", "")
         self.write("src/channels.py", "def width():\n    return 4\n")
         self.write("src/gate.py", "ALLOWED = []\n")
@@ -164,16 +180,66 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(rcf.overlaps("src/channels.py", "src/write/**"))
 
 
-@unittest.skipUnless(DARWIN, "device isolation uses macOS sandbox-exec")
+@unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
 class IsolationTests(unittest.TestCase):
     def test_devices_are_blocked_and_tools_still_run(self):
-        devices = sorted(Path("/dev").glob("cu.*"))
+        devices = sorted([*Path("/dev").glob("cu.*"), *Path("/dev").glob("ttyUSB*"), *Path("/dev").glob("ttyACM*")])
         if devices:
             probe = rcf.execute([PY, "-c", "import os,sys; os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)", str(devices[0])],
                                 Path.cwd(), isolate=True)
             self.assertNotEqual(probe["exit_code"], 0)
-            self.assertIn("Operation not permitted", probe["stderr"])
+            self.assertRegex(probe["stderr"], "Operation not permitted|No such file")  # macOS denies, Linux hides
         self.assertEqual(rcf.execute([PY, "-c", "print(1)"], Path.cwd(), isolate=True)["exit_code"], 0)
+
+
+class LinuxIsolationTests(unittest.TestCase):
+    """On Linux, bubblewrap gives gate commands an empty /dev; only the radio port is bound in. Fails closed."""
+    def linux(self, which="/usr/bin/bwrap", probe=""):
+        return (patch.object(rcf.platform, "system", return_value="Linux"),
+                patch.object(rcf.shutil, "which", return_value=which),
+                patch.object(rcf, "bwrap_works", return_value=probe))
+
+    def test_prefix_hides_devices(self):
+        a, b, c = self.linux()
+        with a, b, c:
+            self.assertEqual(rcf.isolation_prefix(False), ["/usr/bin/bwrap", "--bind", "/", "/", "--dev", "/dev", "--"])
+            self.assertEqual(rcf.isolation_prefix(True), [])
+
+    def test_port_is_bound_under_both_names(self):
+        a, b, c = self.linux()
+        with a, b, c, patch.object(rcf.os.path, "realpath", return_value="/dev/ttyUSB0"):
+            prefix = rcf.isolation_prefix(False, "/dev/serial/by-id/usb-radio-if00")
+        self.assertEqual(prefix[6:], ["--dev-bind", "/dev/ttyUSB0", "/dev/serial/by-id/usb-radio-if00",
+                                      "--dev-bind", "/dev/ttyUSB0", "/dev/ttyUSB0", "--"])
+
+    def test_missing_or_broken_bwrap_fails_closed(self):
+        a, b, c = self.linux(which=None)
+        with a, b, c, self.assertRaisesRegex(ValueError, "bubblewrap"):
+            rcf.isolation_prefix(False)
+        a, b, c = self.linux(probe="setting up uid map: Permission denied")
+        with a, b, c, self.assertRaisesRegex(ValueError, "user namespaces"):
+            rcf.isolation_prefix(False)
+
+    def test_other_platforms_fail_closed(self):
+        with patch.object(rcf.platform, "system", return_value="Windows"), self.assertRaises(ValueError):
+            rcf.isolation_prefix(False)
+
+
+class PortTests(unittest.TestCase):
+    def test_port_names(self):
+        for good in ("/dev/cu.usbserial-1410", "/dev/tty.usbmodem14201", "/dev/ttyUSB0", "/dev/ttyACM12",
+                     "/dev/serial/by-id/usb-Silicon_Labs_CP2105-if00-port0", "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0"):
+            self.assertTrue(rcf.PORT_PATTERN.fullmatch(good), good)
+        for bad in ("/dev/sda", "/dev/ttyS0", "/dev/tty", "/dev/serial/by-id/../sda", "/tmp/ttyUSB0", "/dev/ttyUSB0 x"):
+            self.assertFalse(rcf.PORT_PATTERN.fullmatch(bad), bad)
+
+    def test_one_key_per_physical_port(self):
+        self.assertEqual(rcf.port_key("/dev/tty.not-attached-x"), rcf.port_key("/dev/cu.not-attached-x"))
+        with tempfile.TemporaryDirectory() as tmp:
+            real, link = Path(tmp) / "ttyUSB0", Path(tmp) / "by-id"
+            real.touch()
+            link.symlink_to(real)
+            self.assertEqual(rcf.port_key(str(link)), rcf.port_key(str(real)))
 
 
 class SpecificationTests(Repo):
@@ -594,23 +660,21 @@ if __name__ == "__main__":
     unittest.main()
 
 
-RADIO_PORT = "/dev/cu.debug-console"
 RADIO_SCRIPT = (
     "import os, sys\n"
     "port, out = sys.argv[1], sys.argv[2]\n"
     "os.close(os.open(port, os.O_RDWR | os.O_NONBLOCK))\n"
-    "others = [p for p in ('/dev/cu.Bluetooth-Incoming-Port',) if os.path.exists(p)]\n"
-    "for other in others:\n"
+    "for other in (%r,):\n"
     "    try:\n"
     "        os.close(os.open(other, os.O_RDWR | os.O_NONBLOCK))\n"
     "        sys.exit('another device was open: ' + other)\n"
-    "    except PermissionError:\n"
+    "    except (PermissionError, FileNotFoundError):\n"
     "        pass\n"
     "open(os.path.join(out, 'image.bin'), 'wb').write(b'x')\n"
     "sys.exit(int(os.environ.get('RCF_FAKE_RADIO_EXIT', '0')))\n")
 
 
-@unittest.skipUnless(DARWIN and Path(RADIO_PORT).exists(), "needs macOS sandbox-exec and a stand-in device")
+@unittest.skipUnless(ISOLATED and Path(RADIO_PORT).exists(), "needs device isolation and a stand-in device")
 class RadioTests(Repo):
     """The physical radio is planned with the operator and used only after the rounds validated the candidate
     against the project and the oracle, through one open port."""
@@ -626,7 +690,7 @@ class RadioTests(Repo):
 
     def setUp(self):
         super().setUp()
-        self.write("radio_check.py", RADIO_SCRIPT)
+        self.write("radio_check.py", RADIO_SCRIPT % (SECOND_PORT,))
         self.git("add", "-A")
         self.git("commit", "-qm", "radio stand-in")
         env = patch.dict(os.environ, {"RCF_TEST_PORT": RADIO_PORT, "ARCHON_HOME": str(self.root / "archon-home")})
@@ -761,7 +825,6 @@ class RadioTests(Repo):
         self.assertEqual(self.gates.radio({"decision": self.APPROVE})["status"], "SKIPPED")
 
 
-SECOND_PORT = "/dev/cu.Bluetooth-Incoming-Port"
 PORT_CHECK = (
     "import os, sys\n"
     "port, other, out = sys.argv[1], sys.argv[2], sys.argv[3]\n"
@@ -769,12 +832,12 @@ PORT_CHECK = (
     "try:\n"
     "    os.close(os.open(other, os.O_RDWR | os.O_NONBLOCK))\n"
     "    sys.exit('the other radio port was open: ' + other)\n"
-    "except PermissionError:\n"
+    "except (PermissionError, FileNotFoundError):\n"
     "    pass\n"
     "open(os.path.join(out, 'ok'), 'w').write(port)\n")
 
 
-@unittest.skipUnless(DARWIN and Path(RADIO_PORT).exists() and Path(SECOND_PORT).exists(), "needs two stand-in devices")
+@unittest.skipUnless(ISOLATED and Path(RADIO_PORT).exists() and Path(SECOND_PORT).exists(), "needs two stand-in devices")
 class SeveralRadiosTests(Repo):
     """One project, two radios on two ports: one session, each radio's checks see only that radio's port."""
     def setUp(self):

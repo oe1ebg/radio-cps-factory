@@ -9,6 +9,8 @@ sandbox:
   allowUnsandboxedCommands: false
   filesystem:
     # Tool caches the implementer and QA need to build and test; everything else outside the checkout stays read-only.
+    # macOS and Linux locations both; a path that does not exist on this machine is skipped. On Linux the sandbox
+    # gives agents an empty /dev, so no serial port is visible there whatever denyRead says.
     allowWrite:
       - "~/.cache/uv"
       - "~/.local/share/uv"
@@ -17,8 +19,11 @@ sandbox:
       - "~/.rustup"
       - "~/Library/pnpm"
       - "~/Library/Caches/pnpm"
+      - "~/.local/share/pnpm"
+      - "~/.cache/pnpm"
       - "~/.npm"
       - "~/Library/Caches/ms-playwright"
+      - "~/.cache/ms-playwright"
     denyRead: ["/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing"]
     denyWrite: ["/dev/cu.*", "/dev/tty.*"]
   network:

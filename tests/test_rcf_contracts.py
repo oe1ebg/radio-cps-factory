@@ -58,7 +58,8 @@ class SandboxTests(unittest.TestCase):
             self.assertIn(device, fs["denyRead"])
             self.assertIn(device, fs["denyWrite"])
         self.assertIn("~/.archon/factory/signing", fs["denyRead"])
-        self.assertIn("~/.cache/uv", fs["allowWrite"])
+        for cache in ("~/.cache/uv", "~/Library/Caches/pnpm", "~/.cache/pnpm", "~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"):
+            self.assertIn(cache, fs["allowWrite"])  # macOS and Linux locations
         for path in fs["allowWrite"]:
             self.assertTrue(path.startswith("~/") and len(path.strip("/")) > 2, path)  # inside home, never home itself
             self.assertNotIn(".archon", path)
