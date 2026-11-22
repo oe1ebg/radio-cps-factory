@@ -29,6 +29,9 @@ import leakguard  # noqa: E402
 POLICY_FILE = ".archon/radio-cps-factory.json"
 STATE_PREFIX = "rcf/orders/"
 QA_DIR = ".factory-qa"
+# The run keeps QA's test sources as evidence, not build output: these directories, symlinks and large files stay out.
+QA_ARCHIVE_SKIP = {"target", "node_modules", "__pycache__", ".pytest_cache", ".venv", "build", "dist", ".gradle"}
+QA_ARCHIVE_MAX_BYTES = 256 * 1024
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
@@ -295,6 +298,16 @@ def overlapping(globs: list[str], patterns: list[str]) -> list[str]:
 
 def tail(text: str, limit: int = 4000) -> str:
     return text if len(text) <= limit else "…" + text[-limit:]
+
+
+def qa_archive_skip(directory: str, names: list[str]) -> set[str]:
+    """copytree ignore function: keep QA's sources, leave build output, symlinks and large files behind."""
+    skipped = set()
+    for name in names:
+        path = Path(directory) / name
+        if name in QA_ARCHIVE_SKIP or path.is_symlink() or path.is_file() and path.stat().st_size > QA_ARCHIVE_MAX_BYTES:
+            skipped.add(name)
+    return skipped
 
 
 def digest_lines(output: str, limit: int = 60) -> list[str]:
@@ -1182,7 +1195,7 @@ class Gates:
             stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
             saved = self.artifacts / "rounds" / str(number) / "qa-tests"
             if (self.cwd / QA_DIR).is_dir():
-                shutil.copytree(self.cwd / QA_DIR, saved, dirs_exist_ok=True)
+                shutil.copytree(self.cwd / QA_DIR, saved, dirs_exist_ok=True, ignore=qa_archive_skip)
         finally:
             self.clean_qa()
         checks = {c["id"]: c for c in self.read("rounds/" + str(number) + "/checkpoint.json")["checks"]}
