@@ -356,6 +356,65 @@ class RoundTests(Repo):
         self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
         self.assertEqual(opened[0][opened[0].index("--base") + 1], "main")
 
+    def start_on(self, ref, publish_earlier=False, **overrides):
+        pol = policy(publication="pull-request", **overrides)
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", "archon/task-earlier")
+        self.write("src/earlier.py", "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: earlier run's work")
+        if publish_earlier:
+            self.git("push", "-q", "origin", "archon/task-earlier")
+        self.git("switch", "-q", "-c", "archon/task-now")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        return self.gates.init({"preflight": pre, "target_ref": ref})
+
+    def publish_with_fake_gh(self):
+        opened, real = [], rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                opened.append(argv)
+                return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            published = self.gates.publish({})
+        return published, opened[0][opened[0].index("--base") + 1], (self.gates.artifacts / "pr-body.md").read_text()
+
+    def test_local_only_target_ref_is_planned_at_the_start_and_named_in_the_pr(self):
+        """Issue #11: continuing from an unpublished run's branch."""
+        context = self.start_on("refs/heads/archon/task-earlier")
+        self.assertEqual(context["pr_base"], {"branch": "main", "carried": {"branch": "archon/task-earlier", "commits": 1}})
+        check = self.spec()
+        self.assertTrue(check["approval_required"])
+        self.assertIn("carry 1 unpublished commits of archon/task-earlier", " ".join(check["reasons"]))
+        self.gates.approve({"check": check, "decision": {"decision": "approve"}})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        published, base, body = self.publish_with_fake_gh()
+        self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+        self.assertIn("**Earlier work included:** 1 commits of the unpublished branch `archon/task-earlier`", body)
+
+    def test_published_target_ref_is_the_pr_base(self):
+        context = self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
+        self.assertEqual(context["pr_base"], {"branch": "archon/task-earlier", "carried": None})
+        self.gates.approve({"check": self.spec()})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        _, base, body = self.publish_with_fake_gh()
+        self.assertEqual(base, "archon/task-earlier")
+        self.assertNotIn("Earlier work included", body)
+
+    def test_unknown_target_ref_fails_at_the_start(self):
+        with self.assertRaisesRegex(ValueError, "neither a branch in this checkout nor on origin"):
+            self.start_on("refs/heads/no-such-branch")
+        for bad in ("main", "refs/heads/../x", "refs/tags/v1"):
+            with self.assertRaisesRegex(ValueError, "target_ref must be"):
+                self.gates.plan_base(policy(), bad)
+
     def test_project_without_oracle_is_not_told_about_oracle_checks(self):
         self.start(oracle_checks=[], oracle_fixtures=[], protected_paths=["src/gate.py"])
         self.gates.approve({"check": self.spec()})

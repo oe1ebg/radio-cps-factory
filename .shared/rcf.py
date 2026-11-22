@@ -734,17 +734,36 @@ class Gates:
         else:
             parent = self.stack_parent(policy)
             target_ref = parent.get("ref") if parent.get("status") == "STACKED" else None
+        pr_base = self.plan_base(policy, target_ref)
         spec_file = self.cwd / policy.get("spec_file", "SPEC.md")
         ids = sorted(set(re.findall(r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b",
                                     spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
         context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
             "identity_public": preflight["identity_public"], "target_ref": target_ref, "stack_parent": parent,
-            "spec_ids": ids, "fixtures": self.fixture_digest(policy)}
+            "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base}
         self.save("context.json", context)
         self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet"})
-        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent")} | {
+        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+
+    def plan_base(self, policy: dict[str, Any], target_ref: str | None) -> dict[str, Any]:
+        """Which branch the PR will go to, decided at the start. A target_ref that exists only here (the kept
+        branch of an earlier, unpublished run) gives a PR to target_branch that carries that branch's commits."""
+        remote, main = policy.get("target_remote", "origin"), policy.get("target_branch", "main")
+        if not target_ref:
+            return {"branch": main, "carried": None}
+        if not isinstance(target_ref, str) or not re.fullmatch(r"refs/(heads|remotes)/[A-Za-z0-9._/-]+", target_ref) \
+                or ".." in target_ref:
+            raise ValueError("target_ref must be refs/heads/<branch> or refs/remotes/<remote>/<branch>")
+        branch = target_ref.removeprefix("refs/remotes/" + remote + "/").removeprefix("refs/heads/")
+        if self.on_remote(remote, branch):
+            return {"branch": branch, "carried": None}
+        if not target_ref.startswith("refs/heads/") or execute(
+                ["git", "rev-parse", "--verify", "--quiet", target_ref + "^{commit}"], self.cwd)["exit_code"] != 0:
+            raise ValueError("target_ref " + target_ref + " is neither a branch in this checkout nor on " + remote)
+        count = git(self.cwd, "rev-list", "--count", target_ref, "--not", "--remotes=" + remote)
+        return {"branch": main, "carried": {"branch": branch, "commits": int(count)}}
 
     def fixture_digest(self, policy: dict[str, Any]) -> dict[str, str]:
         files = git(self.cwd, "ls-files", "-z").split("\0")
@@ -869,6 +888,10 @@ class Gates:
                                 + ", ".join(missing))
             if policy.get("approve_safety_changes", True):
                 reasons.append("The change touches radio-safety paths")
+        carried = (self.context().get("pr_base") or {}).get("carried")
+        if carried:
+            reasons.append("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
+                           + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
         if report.get("decisions"):
             reasons.append("Decisions for the owner: " + "; ".join(str(d) for d in report["decisions"]))
         if report.get("dependencies"):
@@ -1472,6 +1495,11 @@ class Gates:
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),
             "**Rounds:** " + str(verdict["round"]) + (" · implemented by opus (safety paths)" if self.read("approved-spec.json").get("safety") else "")]
+        carried = (context.get("pr_base") or {}).get("carried")
+        if carried and base != carried["branch"]:
+            lines += ["", "**Earlier work included:** " + str(carried["commits"]) + " commits of the unpublished branch `"
+                      + carried["branch"] + "` (an earlier run that this run continued). The leak filter scanned every "
+                      "commit since `" + base + "`, and the checks and QA above cover the whole candidate."]
         parent = context.get("stack_parent") or {}
         if parent.get("status") == "STACKED" and base == parent.get("branch"):
             lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
