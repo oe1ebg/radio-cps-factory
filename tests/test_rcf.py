@@ -179,6 +179,24 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(rcf.overlaps("src/**", "src/write/**"))
         self.assertFalse(rcf.overlaps("src/channels.py", "src/write/**"))
 
+    def test_globs_are_segment_aware(self):
+        for name, glob, want in [("src/gate/x.rs", "src/gate/**", True), ("src/a/b.rs", "src/*", False),
+                                 ("src/a.rs", "src/*", True), ("a/b", "a/**/b", True), ("a/x/y/b", "a/**/b", True),
+                                 ("x/y/b", "**/b", True), ("src/c.rs", "src/[ab].rs", False), ("src/b.rs", "src/[!b].rs", False)]:
+            self.assertEqual(rcf.matches(name, [glob]), want, (name, glob))
+
+    def test_glob_overlap_is_exact(self):
+        """Issue #10: a wildcard in a directory overlaps only what it can really match."""
+        for first, second, want in [("src/*tests.rs", "src/gate.rs", False),      # sibling file, same directory
+                                    ("src/*tests.rs", "src/gate/**", False),      # * does not enter a subdirectory
+                                    ("src/**", "src/gate/x.rs", True),            # ** does
+                                    ("src/gate.rs", "src/gate.rs", True),         # identical paths
+                                    ("src/*.rs", "src/gate.rs", True), ("**/gate.rs", "src/a/gate.rs", True),
+                                    ("tools/protocol_gate*.py", "tools/*.py", True), ("*.py", "tools/x.py", False),
+                                    ("src/[ab].rs", "src/c.rs", True)]:           # a class is undecided: overlap
+            self.assertEqual(rcf.overlaps(first, second), want, (first, second))
+            self.assertEqual(rcf.overlaps(second, first), want, (second, first))
+
 
 @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
 class IsolationTests(unittest.TestCase):
@@ -252,6 +270,14 @@ class SpecificationTests(Repo):
         self.start()
         req = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
+
+    def test_stop_names_the_overlapping_pair(self):
+        self.start()
+        check = self.spec(affected_paths=["src/*/backup.py", "src/*tests.py"])
+        self.assertEqual(check["status"], "STOP")
+        problems = " ".join(check["problems"])
+        self.assertIn("src/*/backup.py overlaps src/write/**", problems)
+        self.assertNotIn("src/*tests.py", problems)
 
     def test_protected_paths_stop(self):
         self.start()
