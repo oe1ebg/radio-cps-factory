@@ -749,6 +749,9 @@ class Gates:
             parent = self.stack_parent(policy)
             target_ref = parent.get("ref") if parent.get("status") == "STACKED" else None
         pr_base = self.plan_base(policy, target_ref)
+        if data.get("target_ref"):
+            # Like a stack parent: the oracle desk, the specification and the implementer see the target's tree.
+            git(self.cwd, "reset", "-q", "--keep", self.resolve_ref(policy, target_ref))
         spec_file = self.cwd / policy.get("spec_file", "SPEC.md")
         ids = sorted(set(re.findall(r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b",
                                     spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
@@ -778,6 +781,17 @@ class Gates:
             raise ValueError("target_ref " + target_ref + " is neither a branch in this checkout nor on " + remote)
         count = git(self.cwd, "rev-list", "--count", target_ref, "--not", "--remotes=" + remote)
         return {"branch": main, "carried": {"branch": branch, "commits": int(count)}}
+
+    def resolve_ref(self, policy: dict[str, Any], target_ref: str) -> str:
+        """The commit of a validated target_ref: a local branch as it is here, a remote branch freshly fetched."""
+        remote = policy.get("target_remote", "origin")
+        if target_ref.startswith("refs/heads/") and execute(
+                ["git", "rev-parse", "--verify", "--quiet", target_ref + "^{commit}"], self.cwd)["exit_code"] == 0:
+            return git(self.cwd, "rev-parse", "--verify", target_ref + "^{commit}")
+        branch = target_ref.removeprefix("refs/remotes/" + remote + "/").removeprefix("refs/heads/")
+        tracking = "refs/remotes/" + remote + "/" + branch
+        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + tracking)
+        return git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
 
     def fixture_digest(self, policy: dict[str, Any]) -> dict[str, str]:
         files = git(self.cwd, "ls-files", "-z").split("\0")
