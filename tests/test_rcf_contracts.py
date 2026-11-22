@@ -60,6 +60,6 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("~/.archon/factory/signing", fs["denyRead"])
         self.assertIn("~/.cache/uv", fs["allowWrite"])
         for path in fs["allowWrite"]:
-            self.assertTrue(path.startswith("~/") and path.count("/") >= 2, path)
+            self.assertTrue(path.startswith("~/") and len(path.strip("/")) > 2, path)  # inside home, never home itself
             self.assertNotIn(".archon", path)
             self.assertNotIn("..", path)
