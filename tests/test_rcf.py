@@ -356,7 +356,7 @@ class RoundTests(Repo):
         self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
         self.assertEqual(opened[0][opened[0].index("--base") + 1], "main")
 
-    def start_on(self, ref, publish_earlier=False, **overrides):
+    def start_on(self, ref, publish_earlier=False, cut_from_main=False, **overrides):
         pol = policy(publication="pull-request", **overrides)
         self.write(".archon/radio-cps-factory.json", json.dumps(pol))
         self.git("commit", "-q", "--allow-empty", "-am", "policy")
@@ -367,7 +367,8 @@ class RoundTests(Repo):
         self.git("commit", "-q", "-m", "feat: earlier run's work")
         if publish_earlier:
             self.git("push", "-q", "origin", "archon/task-earlier")
-        self.git("switch", "-q", "-c", "archon/task-now")
+        # A real run's branch is cut from the target branch, not from the earlier run's branch.
+        self.git("switch", "-q", "-c", "archon/task-now", "origin/main" if cut_from_main else "HEAD")
         pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
                "identity_public": self.gates.identity()}
         return self.gates.init({"preflight": pre, "target_ref": ref})
@@ -407,6 +408,16 @@ class RoundTests(Repo):
         _, base, body = self.publish_with_fake_gh()
         self.assertEqual(base, "archon/task-earlier")
         self.assertNotIn("Earlier work included", body)
+
+    def test_target_ref_moves_the_checkout_before_the_specification(self):
+        for ref, publish in (("refs/heads/archon/task-earlier", False), ("refs/remotes/origin/archon/task-earlier", True)):
+            with self.subTest(ref=ref):
+                self.setUp()
+                context = self.start_on(ref, publish_earlier=publish, cut_from_main=True)
+                earlier = self.git("rev-parse", "archon/task-earlier")
+                self.assertEqual((context["base_sha"], self.gates.head()), (earlier, earlier))
+                self.assertTrue((self.repo / "src/earlier.py").exists())
+                self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-now")
 
     def test_unknown_target_ref_fails_at_the_start(self):
         with self.assertRaisesRegex(ValueError, "neither a branch in this checkout nor on origin"):
