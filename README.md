@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.14 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges, never force-pushes and never talks to a radio.
+An [Archon](https://github.com/coleam00/Archon) 0.14 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
 
 ## What a run does
 
@@ -8,7 +8,8 @@ An [Archon](https://github.com/coleam00/Archon) 0.14 workflow pack that delivers
 2. **Oracle desk**: protocol questions go to one read-only child run per oracle. Only answers that pass a deterministic leak filter come back.
 3. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies and radio-safety changes.
 4. **Rounds**: one implementer with a sandboxed shell (opus for radio-safety code), a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
-5. **Publication**: a push without force and a pull request, after a leak check of the PR text.
+5. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
+6. **Publication**: a push without force and a pull request, after a leak check of the PR text.
 
 Details: [docs/architecture.md](docs/architecture.md).
 

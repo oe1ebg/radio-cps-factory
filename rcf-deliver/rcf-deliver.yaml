@@ -1,5 +1,5 @@
 name: rcf-deliver
-description: "Deliver one change to a radio CPS project: oracle questions through the leak-filtered oracle desk, a specification traced to the project spec, one implementer with a sandboxed shell (opus for radio-safety code), signed commits, project and oracle checks, independent QA, then a signed branch and a PR. Never merges, never force-pushes, never touches a radio."
+description: "Deliver one change to a radio CPS project: oracle questions through the leak-filtered oracle desk, a specification traced to the project spec, one implementer with a sandboxed shell (opus for radio-safety code), signed commits, project and oracle checks, independent QA, then the policy's fixed radio checks on the physical radio only after all of that passed, then a signed branch and a PR. Agents never access a device. Never merges, never force-pushes."
 provider: claude
 worktree:
   enabled: true
@@ -299,6 +299,8 @@ nodes:
                 type: string
               implement:
                 type: boolean
+              radio:
+                type: boolean
               brief:
                 type: string
             required: [allowed, round, implement]
@@ -489,9 +491,55 @@ nodes:
             required: [ready, stop, reason]
             additionalProperties: true
 
+  # ---------------------------------------------------------------- physical radio, with the operator
+  - id: radio-plan
+    depends_on: [rounds]
+    script: radio-plan
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        reason:
+          type: string
+        session:
+          type: string
+      required: [ready, reason, session]
+      additionalProperties: false
+
+  - id: radio-session
+    depends_on: [radio-plan]
+    when: "$radio-plan.output.ready == true"
+    wait:
+      attention: "Radio session needed.\n\n$radio-plan.output.session"
+      form: approval
+
+  - id: radio
+    depends_on: [radio-plan, radio-session]
+    when: "$radio-plan.output.ready == true"
+    trigger_rule: none_failed_min_one_success
+    script: radio
+    runtime: bun
+    timeout: 21600000
+    with:
+      decision:
+        from: $radio-session.output
+        if_skipped: null
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+        reason:
+          type: string
+      required: [status, reason]
+      additionalProperties: true
+
   # ---------------------------------------------------------------- end
   - id: finish
-    depends_on: [rounds]
+    depends_on: [rounds, radio-plan, radio-session, radio]
     trigger_rule: all_done
     script: finish
     runtime: bun

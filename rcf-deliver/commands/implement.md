@@ -10,7 +10,7 @@ $start.output.brief
 
 - Read `AGENTS.md` and follow the project's rules. Use `explorer` subagents in parallel for independent research questions; edit files yourself.
 - When the brief lists merge conflicts, resolve them first: remove every conflict marker, keep both sides' intent.
-- Run the project's checks from the policy (`checks`, `oracle_checks`) yourself before you finish, and fix what fails. The gate runs them again and decides.
+- Run the project's `checks` from the policy yourself before you finish, and fix what fails. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.
 - Install missing dependencies only with the project's package manager in locked mode. A new dependency must be in the specification.
 
 ## Boundaries (the gate enforces them and undoes violations)
@@ -18,7 +18,7 @@ $start.output.brief
 - Do not commit, push, rebase or change git configuration. The gate commits with the automation identity.
 - Do not change `protected_paths`, or anything under `.factory-qa/`.
 - Change `safety_paths` only when this round runs on opus; otherwise the gate undoes those edits and the next round runs on opus.
-- Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths.
+- Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths. When the specification uses radio checks, the gate runs them on the radio after your round passed every other check; a failure comes back to you in the brief (`failing_radio`, with its log).
 - Do not read anything outside this repository. Never write vendor tool names, raw captures, personal data or how something was found into code, comments, tests or notes. The gate scans the diff.
 
 Return `DONE` with a short summary, or `BLOCKED` with the reason when the specification cannot be met without an owner decision.

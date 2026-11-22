@@ -559,3 +559,323 @@ class OracleSourceTests(Repo):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+RADIO_PORT = "/dev/cu.debug-console"
+RADIO_SCRIPT = (
+    "import os, sys\n"
+    "port, out = sys.argv[1], sys.argv[2]\n"
+    "os.close(os.open(port, os.O_RDWR | os.O_NONBLOCK))\n"
+    "others = [p for p in ('/dev/cu.Bluetooth-Incoming-Port',) if os.path.exists(p)]\n"
+    "for other in others:\n"
+    "    try:\n"
+    "        os.close(os.open(other, os.O_RDWR | os.O_NONBLOCK))\n"
+    "        sys.exit('another device was open: ' + other)\n"
+    "    except PermissionError:\n"
+    "        pass\n"
+    "open(os.path.join(out, 'image.bin'), 'wb').write(b'x')\n"
+    "sys.exit(int(os.environ.get('RCF_FAKE_RADIO_EXIT', '0')))\n")
+
+
+@unittest.skipUnless(DARWIN and Path(RADIO_PORT).exists(), "needs macOS sandbox-exec and a stand-in device")
+class RadioTests(Repo):
+    """The physical radio is planned with the operator and used only after the rounds validated the candidate
+    against the project and the oracle, through one open port."""
+    APPROVE = {"decision": "approve", "text": "connected"}
+
+    def radio_policy(self, **overrides):
+        radio = {"port_env": "RCF_TEST_PORT", "lock_wait_seconds": 0, "setup": "Connect the radio by USB and power it on.",
+                 "checks": [{"id": "radio-read", "argv": [PY, "radio_check.py", "{port}", "{out}"], "timeout_seconds": 60,
+                             "operator": "Press the transfer key when the display shows WAIT."},
+                            {"id": "radio-write", "argv": [PY, "radio_check.py", "{port}", "{out}"], "writes": True}]}
+        radio.update(overrides)
+        return radio
+
+    def setUp(self):
+        super().setUp()
+        self.write("radio_check.py", RADIO_SCRIPT)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "radio stand-in")
+        env = patch.dict(os.environ, {"RCF_TEST_PORT": RADIO_PORT, "ARCHON_HOME": str(self.root / "archon-home")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def approve_radio(self, check="radio-read"):
+        self.start(radio=self.radio_policy(), allow_device_access=False)
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:" + check}]
+        result = self.spec(requirements=reqs)
+        self.assertEqual(result["status"], "READY", result)
+        self.assertEqual(self.gates.approve({"check": result, "decision": self.APPROVE})["status"], "PASS")
+        return result
+
+    def validated_round(self, width=8, qa_expected=8):
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return %d\n" % width)
+        point = self.gates.checkpoint({"report": {}})
+        if point["qa"]:
+            self.gates.qa_prepare({})
+            self.write(".factory-qa/t.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\n"
+                       "assert width() == %d\n" % qa_expected)
+            self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+                {"id": "t", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]}]}})
+        return self.gates.verdict({"start": start})
+
+    def session(self, decision=APPROVE):
+        plan = self.gates.radio_plan({})
+        radio = self.gates.radio({"decision": decision if plan["ready"] else None})
+        return plan, radio, self.gates.result({})
+
+    def test_policy_rules(self):
+        rcf.validate_policy(policy(radio=self.radio_policy()))
+        with self.assertRaises(ValueError):  # radio without oracle checks
+            rcf.validate_policy(policy(radio=self.radio_policy(), oracle_checks=[], oracle_fixtures=[]))
+        with self.assertRaises(ValueError):  # the port must be an argument the gate fills in
+            rcf.validate_policy(policy(radio=self.radio_policy(checks=[{"id": "r", "argv": [PY, "x.py"]}])))
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radio=self.radio_policy(port_env="lower")))
+        with self.assertRaises(ValueError):  # the operator must know how to set up the radio
+            rcf.validate_policy(policy(radio=self.radio_policy(setup="")))
+
+    def test_every_radio_order_is_planned_with_the_owner(self):
+        result = self.approve_radio("radio-read")
+        self.assertTrue(result["approval_required"])
+        text = " ".join(result["reasons"])
+        self.assertIn("radio session", text)
+        self.assertIn("Press the transfer key", text)
+        self.assertIn("read only", text)
+        self.start(radio=self.radio_policy())
+        bad = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:nope"}]
+        self.assertEqual(self.spec(requirements=bad)["status"], "STOP")
+
+    def test_rounds_validate_first_then_the_operator_session_runs_the_radio(self):
+        self.approve_radio()
+        verdict = self.validated_round()
+        self.assertTrue(verdict["stop"] and verdict["ready"], verdict)
+        self.assertFalse(self.gates.result({})["ready"])  # validated, but the radio session is still pending
+        plan, radio, result = self.session()
+        self.assertTrue(plan["ready"])
+        self.assertIn("Setup: Connect the radio", plan["session"])
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertTrue(result["ready"], result)
+        self.assertTrue((self.gates.artifacts / "rounds/1/radio/radio-read/image.bin").exists())
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
+        self.assertIn("PASS (radio)", body)
+        self.assertIn("Physical radio", body)
+
+    def test_no_session_before_validation(self):
+        self.approve_radio()
+        verdict = self.validated_round(width=8, qa_expected=9)
+        self.assertFalse(verdict["ready"])
+        plan, radio, result = self.session()
+        self.assertFalse(plan["ready"])
+        self.assertEqual(radio["status"], "DECLINED")
+        self.assertFalse((self.gates.artifacts / "rounds/1/radio/radio-read").exists())
+        self.assertFalse(result["ready"])
+
+    def test_gate_refuses_an_unvalidated_candidate_even_with_approval(self):
+        self.approve_radio()
+        self.validated_round(width=8, qa_expected=9)
+        self.assertEqual(self.gates.radio({"decision": self.APPROVE})["status"], "REFUSED")
+        self.assertFalse((self.gates.artifacts / "rounds/1/radio/radio-read").exists())
+
+    def test_operator_can_decline(self):
+        self.approve_radio()
+        self.validated_round()
+        _, radio, result = self.session({"decision": "reject", "text": "not today"})
+        self.assertEqual(radio["status"], "DECLINED")
+        self.assertFalse(result["ready"])
+        self.assertIn("did not start the radio session", result["detail"])
+
+    def test_radio_failure_escalates_with_its_log(self):
+        self.approve_radio()
+        self.validated_round()
+        with patch.dict(os.environ, {"RCF_FAKE_RADIO_EXIT": "3"}):
+            _, radio, result = self.session()
+        self.assertEqual(radio["status"], "FAIL")
+        self.assertFalse(result["ready"])
+        self.assertIn("Failing radio checks: radio-read (log ", result["detail"])
+
+    def test_missing_radio_blocks(self):
+        self.approve_radio()
+        self.validated_round()
+        with patch.dict(os.environ, {"RCF_TEST_PORT": "/dev/cu.not-attached"}):
+            _, radio, result = self.session()
+        self.assertEqual(radio["status"], "BLOCKED")
+        self.assertIn("not attached", result["detail"])
+
+    def test_one_run_at_a_time_per_radio(self):
+        self.approve_radio()
+        self.validated_round()
+        with rcf.radio_lock(RADIO_PORT, 0) as held:
+            self.assertTrue(held)
+            _, radio, _ = self.session()
+        self.assertEqual((radio["status"], radio["reason"]), ("BLOCKED", "Another run holds the radio"))
+
+    def test_one_session_per_run(self):
+        self.approve_radio()
+        self.validated_round()
+        self.session()
+        self.gates.state.value["verdict"]["radio_pending"] = True  # even if someone tried to reopen it
+        self.assertEqual(self.gates.radio({"decision": self.APPROVE})["status"], "BLOCKED")
+
+    def test_order_without_radio_requirement_never_touches_the_radio(self):
+        self.start(radio=self.radio_policy())
+        self.gates.approve({"check": self.spec()})
+        start = self.gates.round_start({})
+        self.assertFalse(start["radio"])
+        self.assertFalse(self.gates.radio_plan({})["ready"])
+        self.assertEqual(self.gates.radio({"decision": self.APPROVE})["status"], "SKIPPED")
+
+
+SECOND_PORT = "/dev/cu.Bluetooth-Incoming-Port"
+PORT_CHECK = (
+    "import os, sys\n"
+    "port, other, out = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "os.close(os.open(port, os.O_RDWR | os.O_NONBLOCK))\n"
+    "try:\n"
+    "    os.close(os.open(other, os.O_RDWR | os.O_NONBLOCK))\n"
+    "    sys.exit('the other radio port was open: ' + other)\n"
+    "except PermissionError:\n"
+    "    pass\n"
+    "open(os.path.join(out, 'ok'), 'w').write(port)\n")
+
+
+@unittest.skipUnless(DARWIN and Path(RADIO_PORT).exists() and Path(SECOND_PORT).exists(), "needs two stand-in devices")
+class SeveralRadiosTests(Repo):
+    """One project, two radios on two ports: one session, each radio's checks see only that radio's port."""
+    def setUp(self):
+        super().setUp()
+        self.write("port_check.py", PORT_CHECK)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "port check")
+        env = patch.dict(os.environ, {"RCF_PORT_A": RADIO_PORT, "RCF_PORT_B": SECOND_PORT,
+                                      "ARCHON_HOME": str(self.root / "archon-home")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def radios(self):
+        return [
+            {"id": "alpha", "port_env": "RCF_PORT_A", "setup": "Connect alpha by USB.", "lock_wait_seconds": 0,
+             "checks": [{"id": "alpha-read", "argv": [PY, "port_check.py", "{port}", SECOND_PORT, "{out}"],
+                         "operator": "Nothing to press."}]},
+            {"id": "beta", "port_env": "RCF_PORT_B", "setup": "Connect beta by its cable.", "lock_wait_seconds": 0,
+             "checks": [{"id": "beta-read", "argv": [PY, "port_check.py", "{port}", RADIO_PORT, "{out}"],
+                         "operator": "Put beta into clone mode; press send when the tool waits."}]}]
+
+    def test_policy_forms(self):
+        rcf.validate_policy(policy(radios=self.radios()))
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radios=self.radios(), radio=self.radios()[0]))
+        dup = self.radios()
+        dup[1]["id"] = "alpha"
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radios=dup))
+        clash = self.radios()
+        clash[1]["checks"][0]["id"] = "alpha-read"
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radios=clash))
+
+    def run_both(self, env=None):
+        self.start(radios=self.radios())
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:alpha-read"},
+                {"id": "REQ-3", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:beta-read"}]
+        check = self.spec(requirements=reqs)
+        self.assertTrue(check["approval_required"])
+        self.assertIn("Radio `beta`. Setup: Connect beta", " ".join(check["reasons"]))
+        self.gates.approve({"check": check, "decision": {"decision": "approve"}})
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return 8\n")
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/t.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\nassert width() == 8\n")
+        self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+            {"id": "t", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]}]}})
+        self.assertTrue(self.gates.verdict({"start": start})["ready"])
+        plan = self.gates.radio_plan({})
+        self.assertIn("Put beta into clone mode", plan["session"])
+        with patch.dict(os.environ, env or {}):
+            radio = self.gates.radio({"decision": {"decision": "approve"}})
+        return radio, self.gates.result({})
+
+    def test_each_radio_sees_only_its_own_port(self):
+        radio, result = self.run_both()
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertTrue(result["ready"], result)
+        record = json.loads((self.gates.artifacts / "rounds/1/radio.json").read_text())
+        self.assertEqual([(c["radio"], c["id"], c["exit_code"]) for c in record["checks"]],
+                         [("alpha", "alpha-read", 0), ("beta", "beta-read", 0)])
+
+    def test_a_missing_second_radio_blocks_before_anything_runs(self):
+        radio, result = self.run_both({"RCF_PORT_B": "/dev/cu.not-attached"})
+        self.assertEqual(radio["status"], "BLOCKED")
+        self.assertIn("`beta` is not attached", radio["reason"])
+        self.assertFalse((self.gates.artifacts / "rounds/1/radio/alpha-read/ok").exists())
+
+
+class LiveOracleCheckTests(Repo):
+    """An oracle check runs against the pinned oracle clone; the clone's path never shows in records."""
+    def make_oracle(self):
+        src = self.root / "oracle-src"
+        src.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "t"), ("config", "user.email", "t@localhost"),
+                     ("config", "commit.gpgsign", "false")):
+            subprocess.run(["git", *args], cwd=src, check=True)
+        (src / "width.txt").write_text("8\n")
+        subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+        subprocess.run(["git", "commit", "-qm", "facts"], cwd=src, check=True)
+        bare = self.root / "oracle.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True)
+        return "file://" + str(bare)
+
+    def setUp(self):
+        super().setUp()
+        self.write("conformance/live.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\n"
+                   "oracle = int(open(sys.argv[1] + '/width.txt').read())\nprint('oracle at', sys.argv[1])\n"
+                   "sys.exit(0 if width() == oracle else 'jayt %d, oracle %d' % (width(), oracle))\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "live oracle check")
+        env = patch.dict(os.environ, {"RCF_LIVE_ORACLE": self.make_oracle(), "ARCHON_HOME": str(self.root / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def live_policy(self, **overrides):
+        return policy(oracle={"enabled": True, "source_env": "RCF_LIVE_ORACLE"}, oracle_fixtures=[],
+                      oracle_checks=[{"id": "oracle-live", "argv": [PY, "conformance/live.py", "{oracle}"]}], **overrides)
+
+    def test_placeholder_only_in_oracle_checks(self):
+        rcf.validate_policy(self.live_policy())
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(self.live_policy(checks=[{"id": "unit", "argv": [PY, "x.py", "{oracle}"]}]))
+        with self.assertRaises(ValueError):  # an oracle without a source has no clone to fill in
+            rcf.validate_policy(policy(oracle_checks=[{"id": "o", "argv": [PY, "x.py", "{oracle}"]}]))
+
+    def round(self, width):
+        self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
+        self.gates.approve({"check": self.spec()})
+        self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return %d\n" % width)
+        point = self.gates.checkpoint({"report": {}})
+        return point, self.gates.read("rounds/1/checkpoint.json")
+
+    def test_agreeing_change_passes_and_the_clone_path_stays_hidden(self):
+        point, record = self.round(8)
+        self.assertNotIn("oracle-live", point["failing"])
+        live = next(c for c in record["checks"] if c["id"] == "oracle-live")
+        log = Path(live["log"]).read_text()
+        self.assertIn("oracle at {oracle}", log)
+        self.assertNotIn(str(self.root / "home"), log)
+        self.assertIn("{oracle}", log.splitlines()[0])  # the command line keeps the placeholder
+
+    def test_disagreeing_change_fails_the_oracle_check(self):
+        point, record = self.round(7)
+        self.assertIn("oracle-live", point["failing"])
+        self.assertFalse(point["qa"])
+        live = next(c for c in record["checks"] if c["id"] == "oracle-live")
+        self.assertIn("jayt 7, oracle 8", "\n".join(live["digest"]) + Path(live["log"]).read_text())
+
+    def test_unavailable_oracle_fails_closed(self):
+        with patch.dict(os.environ, {"RCF_LIVE_ORACLE": "file://" + str(self.root / "missing.git")}):
+            point, _ = self.round(8)
+        self.assertIn("oracle-live", point["failing"])
