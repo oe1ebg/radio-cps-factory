@@ -12,7 +12,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 2. **Init.** Records the policy and the oracle fixture digests, and stacks on the newest open `rcf-deliver` PR (policy `stack`).
 3. **Oracle desk** (only with `oracle.enabled`). An agent lists the protocol facts the change needs. The `rcf-oracle` child workflow answers them from the oracle, and only filtered answers come back (see below).
 4. **Specification** (opus). Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, with acceptance criteria and a verification method: `test`, `oracle` or `check:<id>`. The gate stops the run on open questions, unknown spec IDs, a protected path or missing safety requirements. The owner is asked only when the specification has decisions, new dependencies or safety paths.
-5. **Rounds** (at most `max_rounds`):
+5. **Rounds** (at most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-only retries):
    - The gate merges the latest target into the candidate (a signed merge commit, never a rebase). Conflicts go to the implementer.
    - **One implementer** with a sandboxed shell. It can start parallel read-only `explorer` subagents. It runs on sonnet, or on opus when the change touches `safety_paths`.
    - **Checkpoint gate.** Reverts edits to protected paths and `.factory-qa/`. Undoes safety edits from a sonnet round and switches the next round to opus. Discards files whose diff fails the leak filter. Commits with the automation identity. Runs `checks` and `oracle_checks` without device access. Verifies that the oracle fixtures are unchanged.
@@ -149,6 +149,7 @@ Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automatio
 | `oracle` | `{enabled, source_env}`. `source_env` names the variable that holds the oracle source: a local directory, or a repository reference (`owner/repo[@ref]` on GitHub, or a git URL ending in `.git`, optionally `@ref`). The policy names only the variable; the value lives in `~/.archon/.env`. |
 | `spec_file`, `requirement_pattern` | Default `SPEC.md` and `R\d+[a-z]?`. |
 | `max_rounds` | 1–8, default 4. |
+| `max_qa_retries` | 0–4, default 2. QA-only retries (QA left requirements untested, the candidate is unchanged). They do not use up `max_rounds`. |
 | `publication` | `pull-request` (default), `push` or `none`. |
 | `stack` | Default `true`: stack on the newest open `rcf-deliver` PR. |
 | `target_remote`, `target_branch` | Default `origin`, `main`. |

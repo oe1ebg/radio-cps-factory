@@ -428,7 +428,7 @@ class RoundTests(Repo):
         self.assertEqual(result["status"], "QA_DEFECT")
         self.assertIn("no test for REQ-2; write one from its acceptance criteria", result["problems"])
         verdict = self.gates.verdict({"start": start})
-        self.assertIn("QA runs again", verdict["reason"])
+        self.assertEqual(verdict["reason"], "QA did not test REQ-2; QA runs again without a new implementation")
         self.assertFalse(self.gates.round_start({})["implement"])
 
     def qa_for(self, rid, expected=8):
@@ -436,11 +436,41 @@ class RoundTests(Repo):
         self.write(name, "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\nassert width() == %d\n" % expected)
         return {"status": "PASS", "defects": [], "tests": [{"id": rid, "argv": [PY, name], "requirement_ids": [rid]}]}
 
-    def two_test_requirements(self):
-        self.start()
-        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
-                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["b"], "verification": "test"}]
+    def two_test_requirements(self, count=2, **policy_overrides):
+        self.start(**policy_overrides)
+        reqs = [{"id": "REQ-%d" % i, "spec_refs": ["R1"], "statement": "s", "acceptance": ["a%d" % i], "verification": "test"}
+                for i in range(1, count + 1)]
         self.gates.approve({"check": self.spec(requirements=reqs)})
+
+    def qa_round(self, rid):
+        start = self.gates.round_start({})
+        if start["implement"]:
+            self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for(rid)})
+        return start, self.gates.verdict({"start": start})
+
+    def test_disjoint_qa_rounds_at_one_commit_end_ready_without_using_up_max_rounds(self):
+        self.two_test_requirements(count=3, max_rounds=1, max_qa_retries=2)
+        verdicts = [self.qa_round(rid)[1] for rid in ("REQ-1", "REQ-2", "REQ-3")]
+        self.assertEqual(verdicts[0]["reason"], "QA did not test REQ-2, REQ-3; QA runs again without a new implementation")
+        self.assertEqual(verdicts[1]["reason"], "QA did not test REQ-3; QA runs again without a new implementation")
+        self.assertTrue(verdicts[2]["ready"], verdicts[2]["reason"])
+
+    def test_qa_retries_have_their_own_limit(self):
+        self.two_test_requirements(count=3, max_rounds=3, max_qa_retries=1)
+        _, first = self.qa_round("REQ-1")
+        self.assertFalse(first["stop"])
+        _, second = self.qa_round("REQ-2")  # progress, but REQ-3 is still untested and the one retry is used
+        self.assertTrue(second["stop"])
+        self.assertEqual(second["reason"], "QA retry limit exhausted")
+        self.assertFalse(self.gates.round_start({})["allowed"])
+
+    def test_max_qa_retries_is_validated(self):
+        for bad in (-1, 5, "2"):
+            with self.assertRaises(ValueError):
+                rcf.validate_policy(policy(max_qa_retries=bad))
 
     def test_qa_retry_keeps_tests_that_passed_at_the_same_commit(self):
         self.two_test_requirements()

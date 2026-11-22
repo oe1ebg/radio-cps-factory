@@ -230,6 +230,8 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Policy publication must be pull-request, push or none")
     if not isinstance(policy.get("max_rounds", 4), int) or not 1 <= policy.get("max_rounds", 4) <= 8:
         raise ValueError("Policy max_rounds must be 1..8")
+    if not isinstance(policy.get("max_qa_retries", 2), int) or not 0 <= policy.get("max_qa_retries", 2) <= 4:
+        raise ValueError("Policy max_qa_retries must be 0..4")
     for key in ("target_remote", "target_branch"):
         if not re.fullmatch(r"[A-Za-z0-9._/-]+", str(policy.get(key, "x"))) or ".." in str(policy.get(key, "")):
             raise ValueError("Invalid " + key)
@@ -787,8 +789,9 @@ class Gates:
         self.approved()
         revision, state = self.state.get()
         number = state.get("round", 0) + 1
-        limit = self.policy().get("max_rounds", 4)
-        if number > limit:
+        limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
+        if ((state.get("verdict") or {}).get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
+                or not (state.get("verdict") or {}).get("qa_retry") and number - 1 - retries >= limit):
             return {"allowed": False, "round": number, "reason": "Round limit exhausted", "model": state.get("model")}
         merge = self.sync()
         state.update(round=number, stage="IMPLEMENTING", sync=merge)
@@ -799,6 +802,10 @@ class Gates:
                               "reverted", "leaks", "qa_defects", "qa_problems")} if last else None}
         # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
         implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
+        if not implement:  # a QA-only retry has its own budget and does not use up max_rounds
+            revision, state = self.state.get()
+            state.update(qa_retries=state.get("qa_retries", 0) + 1)
+            self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": state.get("model", "sonnet"), "implement": implement,
                 "radio": bool(self.approved().get("radio_checks")),
@@ -1209,13 +1216,21 @@ class Gates:
         blocked = qa is not None and qa["status"] == "BLOCKED"
         qa_retry = (qa is not None and qa["status"] == "QA_DEFECT" and not failing and not point["leaks"]
                     and not point["markers"] and point["fixtures_unchanged"])
-        exhausted = number >= self.policy().get("max_rounds", 4)
+        retries = state.get("qa_retries", 0)
+        if qa_retry:
+            exhausted = retries >= self.policy().get("max_qa_retries", 2)
+        else:
+            exhausted = number - retries >= self.policy().get("max_rounds", 4)
+        untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
+                    if str(p).startswith("no test for ")]
+        only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
         stop = ready or blocked or repeated or exhausted
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
                   "No progress since the previous round" if repeated else
-                  "Round limit exhausted" if exhausted else
+                  ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
+                  "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
                   "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else "Repair needed")
         result = {"round": number, "commit": self.head(), "ready": ready, "stop": stop, "reason": reason,
                   "radio_pending": ready and radio_needed,

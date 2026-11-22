@@ -296,7 +296,7 @@ nodes:
     depends_on: [approve]
     when: "$approve.output.status == 'PASS'"
     loop_group:
-      max_iterations: 8
+      max_iterations: 12  # max_rounds (<= 8) + max_qa_retries (<= 4); the gates enforce both
       on_exhausted: complete
       fresh_context: true
       until_bash: "stop=$verdict.output.stop; test \"$stop\" = \"true\""
