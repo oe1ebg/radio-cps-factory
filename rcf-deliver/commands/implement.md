@@ -18,7 +18,7 @@ $start.output.brief
 - Do not commit, push, rebase or change git configuration. The gate commits with the automation identity.
 - Do not change `protected_paths`, or anything under `.factory-qa/`.
 - Change `safety_paths` only when this round runs on opus; otherwise the gate undoes those edits and the next round runs on opus.
-- Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths.
+- Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths. When the specification uses radio checks, the gate runs them on the radio after your round passed every other check; a failure comes back to you in the brief (`failing_radio`, with its log).
 - Do not read anything outside this repository. Never write vendor tool names, raw captures, personal data or how something was found into code, comments, tests or notes. The gate scans the diff.
 
 Return `DONE` with a short summary, or `BLOCKED` with the reason when the specification cannot be met without an owner decision.

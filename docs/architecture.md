@@ -1,6 +1,6 @@
 # Architecture
 
-`radio-cps-factory` is an Archon 0.14 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle. It delivers one change per run as a signed branch and a PR. It never merges, never force-pushes and never talks to a radio.
+`radio-cps-factory` is an Archon 0.14 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle. It delivers one change per run as a signed branch and a PR. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a radio session planned with the operator, after the candidate was validated against the project and the oracle.
 
 It replaces the earlier generic Factory pack for these projects. That pack stays in its own repository until a side-by-side comparison on real orders is done.
 
@@ -18,8 +18,9 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
    - **Checkpoint gate.** Reverts edits to protected paths and `.factory-qa/`. Undoes safety edits from a sonnet round and switches the next round to opus. Discards files whose diff fails the leak filter. Commits with the automation identity. Runs `checks` and `oracle_checks` without device access. Verifies that the oracle fixtures are unchanged.
    - **Independent QA** writes tests under `.factory-qa/` from the specification. The gate runs them at the exact commit, computes coverage for every requirement, then deletes them.
    - **Verdict**: ready, repair, or stop (blocked, no progress or round limit).
-6. **Finish** (runs after success and failure) removes QA scratch.
-7. **Publish**: leak filter on the PR title, body and commit messages, then a push without force and a PR. Otherwise the owner gets an escalation with the reason and the evidence path.
+6. **Radio session** (only when a requirement verifies with `radio:<id>`): the run pauses and asks the operator to connect and prepare the radio, with the steps for each radio check. On approval, the gate runs the policy's fixed radio checks with only the radio's port open. See [Physical radio](#physical-radio).
+7. **Finish** (runs after success and failure) removes QA scratch.
+8. **Publish**: leak filter on the PR title, body and commit messages, then a push without force and a PR. Otherwise the owner gets an escalation with the reason and the evidence path.
 
 ## Why one implementer
 
@@ -78,6 +79,31 @@ A shared kit must stay correct for every radio family that uses it, so its polic
 
 The single-oracle form (`oracle`, `oracle_checks`, `oracle_fixtures`) is the same as one oracle with the id `default`.
 
+## Physical radio
+
+The hard reverse-engineering work happens in the oracle repositories. The factory uses the real radio only to confirm a change that already passed everything else, and only with the operator at the bench.
+
+- **Agents never touch a device.** The implementer and QA run in a sandbox that denies every serial and USB device. No agent can send a command to the radio.
+- **Fixed commands only.** The radio checks are argv commands in the project policy (for example a read into a local file), and `.archon/*` is protected, so a run cannot change them.
+- **Planned at the specification.** A requirement verifies with `radio:<check id>` only when the real radio is needed. Every such specification needs the owner's approval; the review shows the setup, each check in order, whether it writes, and the operator's steps.
+- **Validated first.** The rounds must have passed every project check, every oracle check (a radio policy requires oracle checks), unchanged oracle fixtures and independent QA at the exact commit. The gate checks this again before any radio command runs.
+- **Operator session.** After the rounds the run pauses with an attention item: the candidate, the setup and the steps. The operator approves when the radio is connected and they are present; the run can wait as long as needed. Rejecting ends the radio stage without touching the radio.
+- **One port.** Each radio command runs under a sandbox that opens only the radio's port (from the machine variable named by `port_env`, both its `cu.` and `tty.` names); every other device stays denied. One run at a time per radio, machine-wide.
+- **One session per run.** The checks run in order and stop at the first failure. A failure escalates to the owner with its log; a fix is a new run from the run's branch, with its own session.
+- **Radio data stays local.** Outputs go to the run's local artifacts (`{out}`); the PR shows only pass or fail.
+
+```json
+"radio": {
+  "port_env": "PROJECT_RADIO_PORT",
+  "setup": "Connect the radio by USB, power it on, leave the menu closed.",
+  "lock_wait_seconds": 1800,
+  "checks": [
+    {"id": "radio-read", "argv": ["tool", "read", "--port", "{port}", "-o", "{out}/image.bin"],
+     "timeout_seconds": 900, "writes": false, "operator": "Start the transfer on the radio when the tool waits."}
+  ]
+}
+```
+
 ## Devices
 
 - **Gate commands** (checks, oracle checks, QA tests, `qa_setup`) run under macOS `sandbox-exec` with a profile that denies `/dev/cu.*`, `/dev/tty.*`, `/dev/usb*`, `/dev/hid*` and `/dev/bpf*`. Other platforms have no isolation yet: preflight refuses to run unless the policy sets `allow_device_access: true`.
@@ -125,7 +151,8 @@ Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automatio
 | `publication` | `pull-request` (default), `push` or `none`. |
 | `stack` | Default `true`: stack on the newest open `rcf-deliver` PR. |
 | `target_remote`, `target_branch` | Default `origin`, `main`. |
-| `allow_device_access` | Default `false`. |
+| `allow_device_access` | Default `false`: no command gets device access. Leave it `false` and use `radio` instead. |
+| `radio` | Radio session: `{port_env, setup, checks: [{id, argv with {port} and optionally {out}, timeout_seconds, writes, operator}], lock_wait_seconds}`. See [Physical radio](#physical-radio). Needs oracle checks. |
 | `min_free_gb`, `max_worktrees` | Default 20 and 30. |
 | `required_tools` | Executables preflight must find. |
 
