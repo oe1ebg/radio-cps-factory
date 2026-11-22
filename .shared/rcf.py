@@ -1590,6 +1590,13 @@ class Gates:
         ready = (bool(verdict.get("ready")) and not verdict.get("radio_pending") and verdict.get("commit") == self.head()
                  and not changed(self.cwd))
         failing = ", ".join(c["id"] for c in verdict.get("failing_checks", [])) or "none"
+        if state.get("round", 0) > verdict.get("round", 0):
+            # A node of the round failed before the verdict (an agent error, a provider usage limit, a gate error).
+            # No gate judged this round, so the verdict of an earlier round would mislead.
+            return {"ready": False, "stage": state.get("stage"), "detail": (
+                "Round " + str(state["round"]) + " did not reach a verdict: a node failed (" + str(state.get("stage"))
+                + "), for example the agent provider's usage limit. The error is in the transcript: archon workflow logs "
+                + self.order_id + ". Evidence: " + str(self.artifacts / "rounds"))}
         detail = ("Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))
                   + ". Failing checks: " + failing
                   + (". Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])

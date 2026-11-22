@@ -753,6 +753,21 @@ class RoundTests(Repo):
         self.assertTrue(start["implement"])
         self.assertIn("src/channels.py", json.loads(start["brief"])["conflicts"])
 
+    def test_round_that_failed_before_its_verdict_is_named_in_the_escalation(self):
+        self.approved()
+        self.gates.round_start({})  # the implementer then fails, for example on the provider's usage limit
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Round 1 did not reach a verdict: a node failed (IMPLEMENTING)", detail)
+        self.assertIn("archon workflow logs run1", detail)
+        self.assertNotIn("Failing checks: none", detail)
+        _, _, verdict = self.round(width=3)  # round 2 finishes: repair needed
+        self.assertEqual(verdict["reason"], "Repair needed")
+        self.gates.round_start({})  # round 3 fails before its verdict
+        result = self.gates.result({})
+        self.assertFalse(result["ready"])
+        self.assertIn("Round 3 did not reach a verdict", result["detail"])
+        self.assertNotIn("Repair needed", result["detail"])
+
     def test_finish_removes_qa_scratch(self):
         self.approved()
         self.write(".factory-qa/left.py", "")
