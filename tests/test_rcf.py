@@ -388,11 +388,15 @@ class RoundTests(Repo):
         """Issue #11: continuing from an unpublished run's branch."""
         context = self.start_on("refs/heads/archon/task-earlier")
         self.assertEqual(context["pr_base"], {"branch": "main", "carried": {"branch": "archon/task-earlier", "commits": 1}})
-        self.gates.approve({"check": self.spec(), "decision": {"decision": "approve"}})
+        check = self.spec()
+        self.assertTrue(check["approval_required"])
+        self.assertIn("carry 1 unpublished commits of archon/task-earlier", " ".join(check["reasons"]))
+        self.gates.approve({"check": check, "decision": {"decision": "approve"}})
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
         published, base, body = self.publish_with_fake_gh()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+        self.assertIn("**Earlier work included:** 1 commits of the unpublished branch `archon/task-earlier`", body)
 
     def test_published_target_ref_is_the_pr_base(self):
         context = self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
@@ -402,6 +406,7 @@ class RoundTests(Repo):
         self.assertTrue(verdict["ready"], verdict)
         _, base, body = self.publish_with_fake_gh()
         self.assertEqual(base, "archon/task-earlier")
+        self.assertNotIn("Earlier work included", body)
 
     def test_unknown_target_ref_fails_at_the_start(self):
         with self.assertRaisesRegex(ValueError, "neither a branch in this checkout nor on origin"):

@@ -888,6 +888,10 @@ class Gates:
                                 + ", ".join(missing))
             if policy.get("approve_safety_changes", True):
                 reasons.append("The change touches radio-safety paths")
+        carried = (self.context().get("pr_base") or {}).get("carried")
+        if carried:
+            reasons.append("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
+                           + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
         if report.get("decisions"):
             reasons.append("Decisions for the owner: " + "; ".join(str(d) for d in report["decisions"]))
         if report.get("dependencies"):
@@ -1491,6 +1495,11 @@ class Gates:
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),
             "**Rounds:** " + str(verdict["round"]) + (" · implemented by opus (safety paths)" if self.read("approved-spec.json").get("safety") else "")]
+        carried = (context.get("pr_base") or {}).get("carried")
+        if carried and base != carried["branch"]:
+            lines += ["", "**Earlier work included:** " + str(carried["commits"]) + " commits of the unpublished branch `"
+                      + carried["branch"] + "` (an earlier run that this run continued). The leak filter scanned every "
+                      "commit since `" + base + "`, and the checks and QA above cover the whole candidate."]
         parent = context.get("stack_parent") or {}
         if parent.get("status") == "STACKED" and base == parent.get("branch"):
             lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
