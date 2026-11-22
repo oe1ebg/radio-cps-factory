@@ -29,6 +29,7 @@ import leakguard  # noqa: E402
 POLICY_FILE = ".archon/radio-cps-factory.json"
 STATE_PREFIX = "rcf/orders/"
 QA_DIR = ".factory-qa"
+SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
                   '(deny file-read* file-write* file-ioctl (regex #"^/dev/(cu|tty)\\.") (regex #"^/dev/(usb|hid|bpf)"))')
@@ -945,22 +946,30 @@ class Gates:
         self.approved()
         revision, state = self.state.get()
         number = state.get("round", 0) + 1
+        last = state.get("verdict") or {}
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
-        if ((state.get("verdict") or {}).get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
-                or not (state.get("verdict") or {}).get("qa_retry") and number - 1 - retries >= limit):
+        # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
+        if not last.get("target_moved") and (
+                last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
+                or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0) >= limit):
             return {"allowed": False, "round": number, "reason": "Round limit exhausted", "model": state.get("model")}
         merge = self.sync()
         state.update(round=number, stage="IMPLEMENTING", sync=merge)
         self.state.put(revision, state)
-        last = state.get("verdict") or {}
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "leaks", "qa_defects", "qa_problems")} if last else None}
-        # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
-        implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
-        if not implement:  # a QA-only retry has its own budget and does not use up max_rounds
+        if last.get("target_moved"):
+            # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
+            # only when the merge has conflicts.
+            implement, counter = bool(merge.get("conflicts")), "sync_rounds"
+        else:
+            # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
+            implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
+            counter = None if implement else "qa_retries"
+        if counter:
             revision, state = self.state.get()
-            state.update(qa_retries=state.get("qa_retries", 0) + 1)
+            state.update({counter: state.get(counter, 0) + 1})
             self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": state.get("model", "sonnet"), "implement": implement,
@@ -1376,9 +1385,14 @@ class Gates:
         ready = (not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
                  and qa is not None and qa["status"] == "PASS" and qa["commit"] == self.head()
                  and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
+        # Evidence binds to the candidate as merged with the target. A target that advanced during the round (for
+        # example a stacked parent PR that was merged) needs a sync round: merge it and validate again.
+        moved = ready and execute(["git", "merge-base", "--is-ancestor", self.target()[1], "HEAD"], self.cwd)["exit_code"] != 0
+        ready = ready and not moved
+        syncs = state.get("sync_rounds", 0)
         signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing),
                          "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", []))})
-        repeated = not ready and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
+        repeated = not ready and not moved and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
         blocked = qa is not None and qa["status"] == "BLOCKED"
         qa_retry = (qa is not None and qa["status"] == "QA_DEFECT" and not failing and not point["leaks"]
                     and not point["markers"] and point["fixtures_unchanged"])
@@ -1386,7 +1400,9 @@ class Gates:
         if qa_retry:
             exhausted = retries >= self.policy().get("max_qa_retries", 2)
         else:
-            exhausted = number - retries >= self.policy().get("max_rounds", 4)
+            exhausted = number - retries - syncs >= self.policy().get("max_rounds", 4)
+        if moved:
+            exhausted = syncs >= SYNC_ROUNDS
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
@@ -1395,6 +1411,9 @@ class Gates:
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
                   "No progress since the previous round" if repeated else
+                  ("The target kept advancing after " + str(syncs) + " sync rounds; start a new run from this branch"
+                   if exhausted else "Validated at " + self.head()[:12] + ", but the target advanced; the next round "
+                   "merges it and validates again") if moved else
                   ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
                   "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
                   "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else "Repair needed")
@@ -1407,9 +1426,9 @@ class Gates:
                   "reverted": point["reverted"], "leaks": point["leaks"],
                   "fixtures_unchanged": point["fixtures_unchanged"]}
         self.save("rounds/" + str(number) + "/verdict.json", result)
-        result["qa_retry"] = qa_retry
+        result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
-                                           "reverted", "fixtures_unchanged", "qa_retry")}
+                                           "reverted", "fixtures_unchanged", "qa_retry", "target_moved")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
