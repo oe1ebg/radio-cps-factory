@@ -682,6 +682,23 @@ class RoundTests(Repo):
         self.assertTrue(point["qa"], point)
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
 
+    def test_qa_archive_keeps_sources_but_not_build_output(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        report = self.qa_report()
+        self.write(".factory-qa/helpers/util.py", "X = 1\n")
+        self.write(".factory-qa/target/debug/libbig.rlib", "x" * (rcf.QA_ARCHIVE_MAX_BYTES + 1))
+        self.write(".factory-qa/__pycache__/t.pyc", "")
+        self.write(".factory-qa/dump.bin", "x" * (rcf.QA_ARCHIVE_MAX_BYTES + 1))
+        (self.repo / ".factory-qa/outside").symlink_to(self.repo / "src")
+        self.assertEqual(self.gates.qa({"report": report})["status"], "PASS")
+        saved = self.gates.artifacts / "rounds/1/qa-tests"
+        kept = sorted(str(p.relative_to(saved)) for p in saved.rglob("*") if p.is_file())
+        self.assertEqual(kept, ["helpers/util.py", "test_req1.py"])
+
     def test_finish_removes_qa_scratch(self):
         self.approved()
         self.write(".factory-qa/left.py", "")
