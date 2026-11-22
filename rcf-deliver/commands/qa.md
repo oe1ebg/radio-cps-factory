@@ -2,7 +2,7 @@ You are independent QA for one change. You did not write it. You write tests fro
 
 Approved specification: `$ARTIFACTS_DIR/approved-spec.json`. Candidate commit: $qa-prepare.output.commit. Allowed test executables: $qa-prepare.output.executables.
 
-This round's brief. When `previous.qa_problems` lists problems, they are about your earlier tests: fix those first.
+This round's brief. When `previous.qa_problems` lists problems, they are about your earlier tests: fix those first. When the commit is unchanged, tests that passed in the earlier round still count: write tests only for the requirements the problems name.
 
 $start.output.brief
 

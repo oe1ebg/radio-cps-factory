@@ -16,7 +16,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
    - The gate merges the latest target into the candidate (a signed merge commit, never a rebase). Conflicts go to the implementer.
    - **One implementer** with a sandboxed shell. It can start parallel read-only `explorer` subagents. It runs on sonnet, or on opus when the change touches `safety_paths`.
    - **Checkpoint gate.** Reverts edits to protected paths and `.factory-qa/`. Undoes safety edits from a sonnet round and switches the next round to opus. Discards files whose diff fails the leak filter. Commits with the automation identity. Runs `checks` and `oracle_checks` without device access. Verifies that the oracle fixtures are unchanged.
-   - **Independent QA** writes tests under `.factory-qa/` from the specification. The gate runs them at the exact commit, computes coverage for every requirement, then deletes them.
+   - **Independent QA** writes tests under `.factory-qa/` from the specification. The gate runs them at the exact commit, computes coverage for every requirement, then deletes them. A requirement without a test is QA's gap: QA runs again on the same commit, without a new implementation, and tests that already passed at that commit still count. A new commit starts coverage from zero.
    - **Verdict**: ready, repair, or stop (blocked, no progress or round limit).
 6. **Radio session** (only when a requirement verifies with `radio:<id>`): the run pauses and asks the operator to connect and prepare the radio, with the steps for each radio check. On approval, the gate runs the policy's fixed radio checks with only the radio's port open. See [Physical radio](#physical-radio).
 7. **Finish** (runs after success and failure) removes QA scratch.

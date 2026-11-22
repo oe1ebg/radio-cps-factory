@@ -431,6 +431,57 @@ class RoundTests(Repo):
         self.assertIn("QA runs again", verdict["reason"])
         self.assertFalse(self.gates.round_start({})["implement"])
 
+    def qa_for(self, rid, expected=8):
+        name = ".factory-qa/test_" + rid.lower().replace("-", "") + ".py"
+        self.write(name, "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\nassert width() == %d\n" % expected)
+        return {"status": "PASS", "defects": [], "tests": [{"id": rid, "argv": [PY, name], "requirement_ids": [rid]}]}
+
+    def two_test_requirements(self):
+        self.start()
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["b"], "verification": "test"}]
+        self.gates.approve({"check": self.spec(requirements=reqs)})
+
+    def test_qa_retry_keeps_tests_that_passed_at_the_same_commit(self):
+        self.two_test_requirements()
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.assertEqual(self.gates.qa({"report": self.qa_for("REQ-1")})["status"], "QA_DEFECT")
+        self.gates.verdict({"start": start})
+        start = self.gates.round_start({})
+        self.assertFalse(start["implement"])
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_for("REQ-2")})  # only the missing test
+        self.assertEqual((result["status"], result["coverage"]), ("PASS", {"REQ-1": "PASS", "REQ-2": "PASS"}))
+        saved = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+        self.assertEqual([(t["id"], t["round"]) for t in saved["carried_tests"]], [("REQ-1", 1)])
+        self.assertTrue(self.gates.verdict({"start": start})["ready"])
+
+    def test_carried_tests_do_not_cover_a_new_commit_or_a_failure(self):
+        self.two_test_requirements()
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        self.gates.verdict({"start": start})
+        state = self.gates.state.value
+        state["qa_passed"]["commit"] = "0" * 40  # as if the implementer had committed again
+        self.gates.round_start({})
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_for("REQ-2")})
+        self.assertEqual(result["status"], "QA_DEFECT")
+        self.assertIn("no test for REQ-1; write one from its acceptance criteria", result["problems"])
+        state["qa_passed"] = {"commit": self.gates.head(), "tests": [{"id": "REQ-1", "round": 1, "requirement_ids": ["REQ-1"], "exit_code": 0}]}
+        self.gates.qa_prepare({})
+        report = self.qa_for("REQ-1", expected=9)  # the same requirement now fails at this commit
+        report["tests"] += self.qa_for("REQ-2")["tests"]
+        self.assertEqual(self.gates.qa({"report": report})["coverage"]["REQ-1"], "FAIL")
+
     def test_qa_side_effects_are_cleaned_and_fail_the_round(self):
         self.approved()
         self.gates.round_start({})

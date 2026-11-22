@@ -1010,11 +1010,16 @@ class Gates:
         finally:
             self.clean_qa()
         checks = {c["id"]: c for c in self.read("rounds/" + str(number) + "/checkpoint.json")["checks"]}
+        # A QA retry tests the same commit again. Tests that passed there in an earlier round still count, so a
+        # retry adds the missing tests instead of starting over. A new commit starts coverage from zero.
+        earlier = state.get("qa_passed") or {}
+        carried = [t for t in earlier.get("tests", []) if earlier.get("commit") == commit]
+        evidence = results + carried
         coverage = {}
         for rid, req in requirements.items():
             method = req["verification"]
             if method == "test":
-                ran = [t for t in results if rid in t["requirement_ids"]]
+                ran = [t for t in evidence if rid in t["requirement_ids"]]
                 ok = bool(ran) and all(t["exit_code"] == 0 for t in ran)
             elif method == "oracle" or method.startswith("oracle:"):
                 oracle = [c for c in checks.values() if c["oracle"] and method in ("oracle", "oracle:" + str(c["oracle"]))]
@@ -1027,7 +1032,7 @@ class Gates:
             coverage[rid] = "PASS" if ok else "FAIL"
         # A requirement QA was to test but wrote no test for is QA's gap, not a product defect: QA runs again.
         untested = sorted(rid for rid, req in requirements.items()
-                          if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in results))
+                          if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in evidence))
         problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
                      if not any(rid in str(d) for d in defects)]
         if report.get("status") == "BLOCKED":
@@ -1037,10 +1042,14 @@ class Gates:
         else:
             status = "PASS" if all(v in ("PASS", "PENDING") for v in coverage.values()) and not defects else "FAIL"
         result = {"round": number, "commit": commit, "status": status, "coverage": coverage, "tests": results,
+                  "carried_tests": [{"id": t["id"], "round": t["round"], "requirement_ids": t["requirement_ids"]} for t in carried],
                   "defects": defects, "problems": problems, "stray": stray, "observations": report.get("observations", []),
                   "blocked_reason": report.get("blocked_reason")}
         self.save("rounds/" + str(number) + "/qa.json", result)
-        state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")})
+        state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
+                     qa_passed={"commit": commit, "tests": carried + [
+                         {"id": t["id"], "round": number, "requirement_ids": t["requirement_ids"], "exit_code": 0}
+                         for t in results if t["exit_code"] == 0]})
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
 
