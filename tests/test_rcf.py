@@ -666,6 +666,59 @@ class RoundTests(Repo):
         self.assertNotIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                          capture_output=True, text=True).stdout)
 
+    def validated_round(self, extra=None):
+        start = self.gates.round_start({})
+        self.implement()
+        for name in extra or []:
+            self.write(name, "X = 1\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        return self.gates.verdict({"start": start})
+
+    def test_changes_outside_affected_paths_escalate_to_the_owner(self):
+        self.approved()  # affected_paths: src/channels.py
+        verdict = self.validated_round(extra=["src/extra.py", "docs/new.md"])
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("Changes outside the approved affected_paths: docs/new.md, src/extra.py", verdict["reason"])
+        self.assertTrue((self.repo / "src/extra.py").exists())  # the work stays on the branch
+        with self.assertRaisesRegex(ValueError, "No ready verdict"):
+            self.gates.publish({})
+
+    def test_target_changes_do_not_count_against_the_scope(self):
+        self.approved()
+        self.advance_target("docs/upstream.md")
+        self.gates.sync()  # the target's own files arrive with a merge
+        self.assertTrue(self.validated_round()["ready"])
+
+    def test_blocked_implementer_without_changes_skips_checks_and_qa(self):
+        self.approved()
+        start = self.gates.round_start({})
+        point = self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The spec names paths that do not exist."}})
+        self.assertEqual((point["qa"], point["failing"]), (False, []))
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual((saved["checks"], saved["blocked"]), ([], True))
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertIn("blocked and changed nothing: The spec names paths that do not exist.", verdict["reason"])
+        again = self.gates.round_start({})
+        self.assertTrue(again["implement"])
+        self.assertIn("paths that do not exist", json.loads(again["brief"])["previous"]["reason"])
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "Still the same problem."}})
+        verdict = self.gates.verdict({"start": again})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("blocked twice and changed nothing: Still the same problem.", verdict["reason"])
+
+    def test_blocked_report_with_changes_is_checked_as_usual(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "partly done"}})
+        self.assertTrue(point["qa"])
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.assertTrue(self.gates.verdict({"start": start})["ready"])
+
     def test_target_merge_conflict_goes_to_the_implementer(self):
         self.approved()
         self.git("switch", "-q", "main")

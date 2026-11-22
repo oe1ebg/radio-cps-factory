@@ -1074,13 +1074,16 @@ class Gates:
             commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")), True
         elif leaks_or_markers:
             git(self.cwd, "reset", "-q")
-        checks = [self.run(c) for c in policy["checks"]]
-        oracle = [self.run_oracle_check(c) for c in oracle_checks(policy)]
+        # The implementer stopped and nothing was committed: the candidate is unchanged, so checks and QA would only
+        # repeat. The verdict passes the implementer's reason to the next round.
+        blocked = report.get("status") == "BLOCKED" and not committed
+        checks = [] if blocked else [self.run(c) for c in policy["checks"]]
+        oracle = [] if blocked else [self.run_oracle_check(c) for c in oracle_checks(policy)]
         fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
-                  "model_next": "opus" if escalate_model else state.get("model", "sonnet"),
+                  "model_next": "opus" if escalate_model else state.get("model", "sonnet"), "blocked": blocked,
                   "report": {k: report.get(k) for k in ("status", "summary", "notes")}}
         stored = []
         for c in checks + oracle:
@@ -1095,7 +1098,8 @@ class Gates:
                      | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
         self.state.put(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
-                "leaks": len(leaks), "qa": not failing and not leaks and not escalate_model and not leaks_or_markers and fixtures_ok}
+                "leaks": len(leaks), "qa": not blocked and not failing and not leaks and not escalate_model
+                and not leaks_or_markers and fixtures_ok}
 
     def run_oracle_check(self, check: dict[str, Any]) -> dict[str, Any]:
         """An oracle check; {oracle} becomes the path of that oracle's pinned clone. The record keeps the
@@ -1400,12 +1404,21 @@ class Gates:
                  and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
         # Evidence binds to the candidate as merged with the target. A target that advanced during the round (for
         # example a stacked parent PR that was merged) needs a sync round: merge it and validate again.
-        moved = ready and execute(["git", "merge-base", "--is-ancestor", self.target()[1], "HEAD"], self.cwd)["exit_code"] != 0
-        ready = ready and not moved
+        target = self.target()[1] if ready else None
+        moved = ready and execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] != 0
+        # The owner approved a scope. The files of this run's own commits (after base_sha, not from the target, merge
+        # commits aside) must stay inside affected_paths.
+        own = git(self.cwd, "log", "--no-merges", "--name-only", "--format=", "HEAD", "^" + self.context()["base_sha"],
+                  "^" + target) if ready and not moved else ""
+        outside = sorted({n for n in own.splitlines() if n and not matches(n, self.approved().get("affected_paths", []))})
+        ready = ready and not moved and not outside
+        blocked_now = bool(point.get("blocked"))
+        blocked_again = blocked_now and bool((state.get("verdict") or {}).get("blocked"))
+        why = str((point.get("report") or {}).get("summary") or "no reason given")[:600]
         syncs = state.get("sync_rounds", 0)
         signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing),
                          "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", []))})
-        repeated = not ready and not moved and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
+        repeated = not ready and not moved and not blocked_now and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
         blocked = qa is not None and qa["status"] == "BLOCKED"
         qa_retry = (qa is not None and qa["status"] == "QA_DEFECT" and not failing and not point["leaks"]
                     and not point["markers"] and point["fixtures_unchanged"])
@@ -1419,10 +1432,16 @@ class Gates:
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
-        stop = ready or blocked or repeated or exhausted
+        stop = ready or blocked or repeated or exhausted or bool(outside) or blocked_again
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
+                  ("Changes outside the approved affected_paths: " + ", ".join(outside[:10])
+                   + (" and " + str(len(outside) - 10) + " more" if len(outside) > 10 else "")
+                   + ". The owner decides: continue with a new run from this branch whose specification lists them")
+                  if outside else
+                  "The implementer was blocked twice and changed nothing: " + why if blocked_again else
+                  "The implementer was blocked and changed nothing: " + why + ". The next round gets this reason" if blocked_now and not exhausted else
                   "No progress since the previous round" if repeated else
                   ("The target kept advancing after " + str(syncs) + " sync rounds; start a new run from this branch"
                    if exhausted else "Validated at " + self.head()[:12] + ", but the target advanced; the next round "
@@ -1437,11 +1456,12 @@ class Gates:
                   "uncovered": [k for k, v in (qa or {}).get("coverage", {}).items() if v != "PASS"],
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
-                  "fixtures_unchanged": point["fixtures_unchanged"]}
+                  "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
-                                           "reverted", "fixtures_unchanged", "qa_retry", "target_moved")}
+                                           "reverted", "fixtures_unchanged", "qa_retry", "target_moved", "outside_scope",
+                                           "blocked")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
