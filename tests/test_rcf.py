@@ -349,6 +349,22 @@ class RoundTests(Repo):
         self.gates.qa({"report": self.qa_report()})
         self.assertTrue(self.gates.verdict({"start": again})["ready"])
 
+    def test_untested_requirement_is_qa_s_gap_not_a_repair(self):
+        self.start()
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["b"], "verification": "test"}]
+        self.gates.approve({"check": self.spec(requirements=reqs)})
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_report()})  # one test, for REQ-1 only
+        self.assertEqual(result["status"], "QA_DEFECT")
+        self.assertIn("no test for REQ-2; write one from its acceptance criteria", result["problems"])
+        verdict = self.gates.verdict({"start": start})
+        self.assertIn("QA runs again", verdict["reason"])
+        self.assertFalse(self.gates.round_start({})["implement"])
+
     def test_qa_side_effects_are_cleaned_and_fail_the_round(self):
         self.approved()
         self.gates.round_start({})

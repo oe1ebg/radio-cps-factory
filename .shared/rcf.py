@@ -986,6 +986,11 @@ class Gates:
             else:
                 ok = checks.get(method[6:], {}).get("exit_code") == 0
             coverage[rid] = "PASS" if ok else "FAIL"
+        # A requirement QA was to test but wrote no test for is QA's gap, not a product defect: QA runs again.
+        untested = sorted(rid for rid, req in requirements.items()
+                          if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in results))
+        problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
+                     if not any(rid in str(d) for d in defects)]
         if report.get("status") == "BLOCKED":
             status = "BLOCKED"
         elif stray or problems:
