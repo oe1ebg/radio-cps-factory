@@ -230,6 +230,8 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Policy publication must be pull-request, push or none")
     if not isinstance(policy.get("max_rounds", 4), int) or not 1 <= policy.get("max_rounds", 4) <= 8:
         raise ValueError("Policy max_rounds must be 1..8")
+    if not isinstance(policy.get("max_qa_retries", 2), int) or not 0 <= policy.get("max_qa_retries", 2) <= 4:
+        raise ValueError("Policy max_qa_retries must be 0..4")
     for key in ("target_remote", "target_branch"):
         if not re.fullmatch(r"[A-Za-z0-9._/-]+", str(policy.get(key, "x"))) or ".." in str(policy.get(key, "")):
             raise ValueError("Invalid " + key)
@@ -787,8 +789,9 @@ class Gates:
         self.approved()
         revision, state = self.state.get()
         number = state.get("round", 0) + 1
-        limit = self.policy().get("max_rounds", 4)
-        if number > limit:
+        limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
+        if ((state.get("verdict") or {}).get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
+                or not (state.get("verdict") or {}).get("qa_retry") and number - 1 - retries >= limit):
             return {"allowed": False, "round": number, "reason": "Round limit exhausted", "model": state.get("model")}
         merge = self.sync()
         state.update(round=number, stage="IMPLEMENTING", sync=merge)
@@ -799,6 +802,10 @@ class Gates:
                               "reverted", "leaks", "qa_defects", "qa_problems")} if last else None}
         # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
         implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
+        if not implement:  # a QA-only retry has its own budget and does not use up max_rounds
+            revision, state = self.state.get()
+            state.update(qa_retries=state.get("qa_retries", 0) + 1)
+            self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": state.get("model", "sonnet"), "implement": implement,
                 "radio": bool(self.approved().get("radio_checks")),
@@ -991,8 +998,12 @@ class Gates:
                 if argv[0] not in policy["qa_allowed_executables"] or "-c" in argv or "-e" in argv:
                     problems.append(str(test.get("id")) + ": executable not allowed, or inline code")
                     continue
-                files = [a for a in argv[1:] if a.startswith(QA_DIR + "/")]
-                if not files or any(not (self.cwd / f).is_file() or (self.cwd / f).is_symlink() for f in files):
+                # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory,
+                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR.
+                paths = [a.split("=", 1)[1] if a.startswith("--") and "=" in a else a for a in argv[1:]]
+                paths = [a for a in paths if a.startswith(QA_DIR + "/")]
+                files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
+                if not files or any(not self.inside_qa(a) for a in paths):
                     problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
                     continue
                 refs = [r for r in test.get("requirement_ids", []) if r in requirements]
@@ -1010,11 +1021,16 @@ class Gates:
         finally:
             self.clean_qa()
         checks = {c["id"]: c for c in self.read("rounds/" + str(number) + "/checkpoint.json")["checks"]}
+        # A QA retry tests the same commit again. Tests that passed there in an earlier round still count, so a
+        # retry adds the missing tests instead of starting over. A new commit starts coverage from zero.
+        earlier = state.get("qa_passed") or {}
+        carried = [t for t in earlier.get("tests", []) if earlier.get("commit") == commit]
+        evidence = results + carried
         coverage = {}
         for rid, req in requirements.items():
             method = req["verification"]
             if method == "test":
-                ran = [t for t in results if rid in t["requirement_ids"]]
+                ran = [t for t in evidence if rid in t["requirement_ids"]]
                 ok = bool(ran) and all(t["exit_code"] == 0 for t in ran)
             elif method == "oracle" or method.startswith("oracle:"):
                 oracle = [c for c in checks.values() if c["oracle"] and method in ("oracle", "oracle:" + str(c["oracle"]))]
@@ -1027,7 +1043,7 @@ class Gates:
             coverage[rid] = "PASS" if ok else "FAIL"
         # A requirement QA was to test but wrote no test for is QA's gap, not a product defect: QA runs again.
         untested = sorted(rid for rid, req in requirements.items()
-                          if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in results))
+                          if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in evidence))
         problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
                      if not any(rid in str(d) for d in defects)]
         if report.get("status") == "BLOCKED":
@@ -1037,12 +1053,22 @@ class Gates:
         else:
             status = "PASS" if all(v in ("PASS", "PENDING") for v in coverage.values()) and not defects else "FAIL"
         result = {"round": number, "commit": commit, "status": status, "coverage": coverage, "tests": results,
+                  "carried_tests": [{"id": t["id"], "round": t["round"], "requirement_ids": t["requirement_ids"]} for t in carried],
                   "defects": defects, "problems": problems, "stray": stray, "observations": report.get("observations", []),
                   "blocked_reason": report.get("blocked_reason")}
         self.save("rounds/" + str(number) + "/qa.json", result)
-        state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")})
+        state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
+                     qa_passed={"commit": commit, "tests": carried + [
+                         {"id": t["id"], "round": number, "requirement_ids": t["requirement_ids"], "exit_code": 0}
+                         for t in results if t["exit_code"] == 0]})
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    def inside_qa(self, path: str) -> bool:
+        """The path, with every symlink resolved, stays in QA_DIR."""
+        root = (self.cwd / QA_DIR).resolve()
+        target = (self.cwd / path).resolve()
+        return target == root or root in target.parents
 
     def clean_qa(self) -> None:
         qa = self.cwd / QA_DIR
@@ -1200,13 +1226,21 @@ class Gates:
         blocked = qa is not None and qa["status"] == "BLOCKED"
         qa_retry = (qa is not None and qa["status"] == "QA_DEFECT" and not failing and not point["leaks"]
                     and not point["markers"] and point["fixtures_unchanged"])
-        exhausted = number >= self.policy().get("max_rounds", 4)
+        retries = state.get("qa_retries", 0)
+        if qa_retry:
+            exhausted = retries >= self.policy().get("max_qa_retries", 2)
+        else:
+            exhausted = number - retries >= self.policy().get("max_rounds", 4)
+        untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
+                    if str(p).startswith("no test for ")]
+        only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
         stop = ready or blocked or repeated or exhausted
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
                   "No progress since the previous round" if repeated else
-                  "Round limit exhausted" if exhausted else
+                  ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
+                  "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
                   "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else "Repair needed")
         result = {"round": number, "commit": self.head(), "ready": ready, "stop": stop, "reason": reason,
                   "radio_pending": ready and radio_needed,
@@ -1245,6 +1279,16 @@ class Gates:
         base = ref.removeprefix("refs/remotes/" + remote + "/").removeprefix("refs/heads/")
         if branch in ("HEAD", base, policy.get("target_branch", "main")):
             raise ValueError("Refusing to publish from " + branch)
+        if mode == "pull-request" and not self.on_remote(remote, base):
+            # The run built on a local branch that was never published (target_ref of an earlier, unpublished run).
+            # The PR then goes to the target branch and carries that branch's commits too; all of them are scanned.
+            fallback = policy.get("target_branch", "main")
+            if not self.on_remote(remote, fallback):
+                raise ValueError("Neither " + base + " nor " + fallback + " is on " + remote + "; nothing was pushed")
+            fetched = execute(["git", "fetch", "--no-tags", remote, fallback], self.cwd, timeout=120)
+            if fetched["exit_code"] != 0:
+                raise ValueError("Fetching " + fallback + " failed: " + fetched["stderr"][:300])
+            base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
@@ -1272,6 +1316,10 @@ class Gates:
         self.save("publication.json", result)
         self.update(stage="PUBLISHED", publication={k: result[k] for k in ("status", "branch", "base", "commit", "pr_url")})
         return result
+
+    def on_remote(self, remote: str, branch: str) -> bool:
+        listed = execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
+        return listed["exit_code"] == 0
 
     def pr_body(self, spec: dict[str, Any], verdict: dict[str, Any], base: str) -> str:
         context = self.context()
