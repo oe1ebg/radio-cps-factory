@@ -90,6 +90,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 - **Operator session.** After the rounds the run pauses with an attention item: the candidate, the setup and the steps. The operator approves when the radio is connected and they are present; the run can wait as long as needed. Rejecting ends the radio stage without touching the radio.
 - **One port.** Each radio command runs under a sandbox that opens only the radio's port (from the machine variable named by `port_env`, both its `cu.` and `tty.` names); every other device stays denied. One run at a time per radio, machine-wide.
 - **One session per run.** The checks run in order and stop at the first failure. A failure escalates to the owner with its log; a fix is a new run from the run's branch, with its own session.
+- **Several radios.** A project with more than one radio lists them under `radios`, each with its own port variable, setup and checks. One session covers every radio the order needs: the operator sees each radio's setup and steps, and each radio's checks run with only that radio's port open, under that radio's own lock. A missing radio blocks the session before any check runs.
 - **Radio data stays local.** Outputs go to the run's local artifacts (`{out}`); the PR shows only pass or fail.
 
 ```json
@@ -152,7 +153,8 @@ Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automatio
 | `stack` | Default `true`: stack on the newest open `rcf-deliver` PR. |
 | `target_remote`, `target_branch` | Default `origin`, `main`. |
 | `allow_device_access` | Default `false`: no command gets device access. Leave it `false` and use `radio` instead. |
-| `radio` | Radio session: `{port_env, setup, checks: [{id, argv with {port} and optionally {out}, timeout_seconds, writes, operator}], lock_wait_seconds}`. See [Physical radio](#physical-radio). Needs oracle checks. |
+| `radio` | One radio: `{port_env, setup, checks: [{id, argv with {port} and optionally {out}, timeout_seconds, writes, operator}], lock_wait_seconds}`. See [Physical radio](#physical-radio). Needs oracle checks. |
+| `radios` | Several radios on several ports: a list of the same objects, each with an `id`. Replaces `radio`. |
 | `min_free_gb`, `max_worktrees` | Default 20 and 30. |
 | `required_tools` | Executables preflight must find. |
 

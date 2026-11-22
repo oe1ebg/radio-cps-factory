@@ -726,3 +726,89 @@ class RadioTests(Repo):
         self.assertFalse(start["radio"])
         self.assertFalse(self.gates.radio_plan({})["ready"])
         self.assertEqual(self.gates.radio({"decision": self.APPROVE})["status"], "SKIPPED")
+
+
+SECOND_PORT = "/dev/cu.Bluetooth-Incoming-Port"
+PORT_CHECK = (
+    "import os, sys\n"
+    "port, other, out = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "os.close(os.open(port, os.O_RDWR | os.O_NONBLOCK))\n"
+    "try:\n"
+    "    os.close(os.open(other, os.O_RDWR | os.O_NONBLOCK))\n"
+    "    sys.exit('the other radio port was open: ' + other)\n"
+    "except PermissionError:\n"
+    "    pass\n"
+    "open(os.path.join(out, 'ok'), 'w').write(port)\n")
+
+
+@unittest.skipUnless(DARWIN and Path(RADIO_PORT).exists() and Path(SECOND_PORT).exists(), "needs two stand-in devices")
+class SeveralRadiosTests(Repo):
+    """One project, two radios on two ports: one session, each radio's checks see only that radio's port."""
+    def setUp(self):
+        super().setUp()
+        self.write("port_check.py", PORT_CHECK)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "port check")
+        env = patch.dict(os.environ, {"RCF_PORT_A": RADIO_PORT, "RCF_PORT_B": SECOND_PORT,
+                                      "ARCHON_HOME": str(self.root / "archon-home")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def radios(self):
+        return [
+            {"id": "alpha", "port_env": "RCF_PORT_A", "setup": "Connect alpha by USB.", "lock_wait_seconds": 0,
+             "checks": [{"id": "alpha-read", "argv": [PY, "port_check.py", "{port}", SECOND_PORT, "{out}"],
+                         "operator": "Nothing to press."}]},
+            {"id": "beta", "port_env": "RCF_PORT_B", "setup": "Connect beta by its cable.", "lock_wait_seconds": 0,
+             "checks": [{"id": "beta-read", "argv": [PY, "port_check.py", "{port}", RADIO_PORT, "{out}"],
+                         "operator": "Put beta into clone mode; press send when the tool waits."}]}]
+
+    def test_policy_forms(self):
+        rcf.validate_policy(policy(radios=self.radios()))
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radios=self.radios(), radio=self.radios()[0]))
+        dup = self.radios()
+        dup[1]["id"] = "alpha"
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radios=dup))
+        clash = self.radios()
+        clash[1]["checks"][0]["id"] = "alpha-read"
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(radios=clash))
+
+    def run_both(self, env=None):
+        self.start(radios=self.radios())
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:alpha-read"},
+                {"id": "REQ-3", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:beta-read"}]
+        check = self.spec(requirements=reqs)
+        self.assertTrue(check["approval_required"])
+        self.assertIn("Radio `beta`. Setup: Connect beta", " ".join(check["reasons"]))
+        self.gates.approve({"check": check, "decision": {"decision": "approve"}})
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return 8\n")
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/t.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\nassert width() == 8\n")
+        self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+            {"id": "t", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]}]}})
+        self.assertTrue(self.gates.verdict({"start": start})["ready"])
+        plan = self.gates.radio_plan({})
+        self.assertIn("Put beta into clone mode", plan["session"])
+        with patch.dict(os.environ, env or {}):
+            radio = self.gates.radio({"decision": {"decision": "approve"}})
+        return radio, self.gates.result({})
+
+    def test_each_radio_sees_only_its_own_port(self):
+        radio, result = self.run_both()
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertTrue(result["ready"], result)
+        record = json.loads((self.gates.artifacts / "rounds/1/radio.json").read_text())
+        self.assertEqual([(c["radio"], c["id"], c["exit_code"]) for c in record["checks"]],
+                         [("alpha", "alpha-read", 0), ("beta", "beta-read", 0)])
+
+    def test_a_missing_second_radio_blocks_before_anything_runs(self):
+        radio, result = self.run_both({"RCF_PORT_B": "/dev/cu.not-attached"})
+        self.assertEqual(radio["status"], "BLOCKED")
+        self.assertIn("`beta` is not attached", radio["reason"])
+        self.assertFalse((self.gates.artifacts / "rounds/1/radio/alpha-read/ok").exists())

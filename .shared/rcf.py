@@ -222,15 +222,23 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
             if check["id"] in seen:
                 raise ValueError("Check ids must be unique across checks and oracle checks: " + check["id"])
             seen.add(check["id"])
-    radio = policy.get("radio")
-    if radio is not None:
-        if not isinstance(radio, dict) or set(radio) - {"port_env", "setup", "checks", "lock_wait_seconds"}:
-            raise ValueError("Policy radio is {port_env, setup, checks, lock_wait_seconds}")
-        if not isinstance(radio.get("setup", ""), str) or not radio.get("setup", "").strip():
-            raise ValueError("Policy radio needs setup: how the operator connects and prepares the radio")
+    if "radio" in policy and "radios" in policy:
+        raise ValueError("Use either radio (one radio) or radios (a list), not both")
+    if not isinstance(policy.get("radios", []), list):
+        raise ValueError("Policy radios must be a list")
+    radio_ids: set[str] = set()
+    for radio in radios(policy):
+        name = "radio " + radio["id"]
+        if set(radio) - {"id", "port_env", "setup", "checks", "lock_wait_seconds"}:
+            raise ValueError("Each radio is {id, port_env, setup, checks, lock_wait_seconds}")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", radio["id"]) or radio["id"] in radio_ids:
+            raise ValueError("Radio ids must be unique lowercase words: " + radio["id"])
+        radio_ids.add(radio["id"])
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(radio.get("port_env", ""))):
-            raise ValueError("Policy radio needs port_env: the variable that holds the radio's serial device path")
-        validate_commands(radio.get("checks"), "radio checks", required=True)
+            raise ValueError(name + " needs port_env: the variable that holds its serial device path")
+        if not isinstance(radio.get("setup", ""), str) or not radio.get("setup", "").strip():
+            raise ValueError(name + " needs setup: how the operator connects and prepares it")
+        validate_commands(radio.get("checks"), name + " checks", required=True)
         for check in radio["checks"]:
             if set(check) - {"id", "argv", "timeout_seconds", "writes", "operator"} or not isinstance(check.get("writes", False), bool):
                 raise ValueError("Radio checks are {id, argv, timeout_seconds, writes, operator}")
@@ -241,10 +249,10 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
             if check["id"] in seen:
                 raise ValueError("Check ids must be unique across all checks: " + check["id"])
             seen.add(check["id"])
-        if not any(e["checks"] for e in oracles(policy)):
-            raise ValueError("Radio checks need oracle checks: a candidate is validated against the oracle before it reaches the radio")
         if not isinstance(radio.get("lock_wait_seconds", 1800), int) or not 0 <= radio.get("lock_wait_seconds", 1800) <= 14400:
             raise ValueError("lock_wait_seconds must be 0..14400")
+    if radios(policy) and not any(e["checks"] for e in oracles(policy)):
+        raise ValueError("Radio checks need oracle checks: a candidate is validated against the oracle before it reaches the radio")
     if desk_ids(policy) and not deny_envs(policy):
         raise ValueError("An oracle desk needs deny_list_env, so its answers can be filtered")
     try:
@@ -271,10 +279,17 @@ def sibling_branches(current: str) -> "re.Pattern[str] | None":
     return re.compile(re.escape(own.group(1)) + r"-\d{6,}") if own else None
 
 
+def radios(policy: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every radio of a policy. The single form (radio) is one radio with the id "default"."""
+    if "radios" in policy:
+        return [r for r in policy["radios"] if isinstance(r, dict) and "id" in r] if isinstance(policy["radios"], list) else []
+    return [{"id": "default", **policy["radio"]}] if isinstance(policy.get("radio"), dict) else []
+
+
 def radio_checks_for(requirements: list[dict[str, Any]], policy: dict[str, Any]) -> list[dict[str, Any]]:
-    """The policy's radio checks that the specification's requirements verify with (radio:<id>)."""
+    """The radio checks the specification's requirements verify with (radio:<id>), each with its radio, in policy order."""
     wanted = {str(r.get("verification", ""))[6:] for r in requirements if str(r.get("verification", "")).startswith("radio:")}
-    return [c for c in (policy.get("radio") or {}).get("checks", []) if c["id"] in wanted]
+    return [{**c, "radio": r["id"]} for r in radios(policy) for c in r["checks"] if c["id"] in wanted]
 
 
 def coverage_after_radio(status: str, requirement: dict[str, Any], verdict: dict[str, Any]) -> str:
@@ -285,13 +300,19 @@ def coverage_after_radio(status: str, requirement: dict[str, Any], verdict: dict
 
 
 def radio_session_text(policy: dict[str, Any], used: list[dict[str, Any]]) -> str:
-    """What the operator must prepare and do, check by check, in the order the checks run."""
-    radio = policy.get("radio") or {}
-    lines = ["Setup: " + radio.get("setup", "").strip(), "Radio checks, in this order:"]
-    for number, check in enumerate(used, 1):
-        lines.append(str(number) + ". `" + check["id"] + "`" + (" (writes to the radio)" if check.get("writes") else " (read only)")
-                     + ", up to " + str(check.get("timeout_seconds", 600) // 60) + " min"
-                     + (": " + check["operator"].strip() if check.get("operator", "").strip() else ""))
+    """What the operator must prepare and do, radio by radio and check by check, in the order the checks run."""
+    lines, number = [], 0
+    for radio in radios(policy):
+        checks = [c for c in used if c["radio"] == radio["id"]]
+        if not checks:
+            continue
+        lines.append(("Radio `" + radio["id"] + "`. " if radio["id"] != "default" else "") + "Setup: " + radio["setup"].strip())
+        lines.append("Radio checks, in this order:")
+        for check in checks:
+            number += 1
+            lines.append(str(number) + ". `" + check["id"] + "`" + (" (writes to the radio)" if check.get("writes") else " (read only)")
+                         + ", up to " + str(check.get("timeout_seconds", 600) // 60) + " min"
+                         + (": " + check["operator"].strip() if check.get("operator", "").strip() else ""))
     return "\n".join(lines)
 
 
@@ -640,7 +661,7 @@ class Gates:
                 problems.append(str(rid) + " has no acceptance criteria")
             method = str(r.get("verification", ""))
             with_checks = [e["id"] for e in oracles(policy) if e["checks"]]
-            radio_ids = [c["id"] for c in (policy.get("radio") or {}).get("checks", [])]
+            radio_ids = [c["id"] for r in radios(policy) for c in r["checks"]]
             if method not in ("test", "oracle") and not (method.startswith("check:") and method[6:] in check_ids) \
                     and not (method.startswith("oracle:") and method[7:] in with_checks) \
                     and not (method.startswith("radio:") and method[6:] in radio_ids):
@@ -1005,8 +1026,7 @@ class Gates:
             return {k: result[k] for k in ("round", "status", "reason")}
         refused, point = self.radio_preconditions()
         decision = data.get("decision")
-        radio_policy = policy.get("radio") or {}
-        used = [c for c in radio_policy.get("checks", []) if c["id"] in spec.get("radio_checks", [])]
+        used = radio_checks_for(spec["requirements"], policy)
         result: dict[str, Any] = {"round": number, "commit": self.head(), "checks": []}
         if not used:
             result.update(status="SKIPPED", reason="The specification uses no radio check")
@@ -1017,19 +1037,32 @@ class Gates:
         elif state.get("radio_session"):
             result.update(status="BLOCKED", reason="This run already had its radio session; start a new run from its branch")
         else:
-            port = os.environ.get(radio_policy["port_env"], "")
-            if not re.fullmatch(r"/dev/(cu|tty)\.[A-Za-z0-9._-]+", port):
-                result.update(status="BLOCKED", reason=radio_policy["port_env"] + " is not set to a /dev/cu.* or /dev/tty.* device")
-            elif not Path(port).exists():
-                result.update(status="BLOCKED", reason="The radio is not attached (" + port + " is missing)")
+            ports, problem = {}, ""
+            for radio in radios(policy):
+                if not any(c["radio"] == radio["id"] for c in used):
+                    continue
+                port = os.environ.get(radio["port_env"], "")
+                if not re.fullmatch(r"/dev/(cu|tty)\.[A-Za-z0-9._-]+", port):
+                    problem = radio["port_env"] + " is not set to a /dev/cu.* or /dev/tty.* device"
+                elif not Path(port).exists():
+                    problem = "The radio " + ("`" + radio["id"] + "` " if radio["id"] != "default" else "") + "is not attached (" + port + " is missing)"
+                if problem:
+                    break
+                ports[radio["id"]] = (port, radio.get("lock_wait_seconds", 1800))
+            if len({p for p, _ in ports.values()}) != len(ports):
+                problem = "Two radios share one port"
+            if problem:
+                result.update(status="BLOCKED", reason=problem)
             else:
                 state.update(radio_session=True)
                 self.state.put(revision, state)
-                with radio_lock(port, radio_policy.get("lock_wait_seconds", 1800)) as acquired:
-                    if not acquired:
-                        result.update(status="BLOCKED", reason="Another run holds the radio")
-                    else:
-                        for check in used:
+                result.update(status="PASS", reason="Radio checks passed")
+                for radio_id, (port, wait) in ports.items():
+                    with radio_lock(port, wait) as acquired:
+                        if not acquired:
+                            result.update(status="BLOCKED", reason="Another run holds the radio" + ("" if radio_id == "default" else " `" + radio_id + "`"))
+                            break
+                        for check in [c for c in used if c["radio"] == radio_id]:
                             out = self.artifacts / "rounds" / str(number) / "radio" / check["id"]
                             out.mkdir(parents=True, exist_ok=True)
                             argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
@@ -1039,14 +1072,14 @@ class Gates:
                             log = out / "log.txt"
                             log.write_text("$ " + " ".join(check["argv"]) + "\n" + run["stdout"] + "\n--- stderr\n" + run["stderr"],
                                            encoding="utf-8")
-                            result["checks"].append({"id": check["id"], "exit_code": run["exit_code"], "timed_out": run["timed_out"],
-                                                     "writes": bool(check.get("writes")), "log": str(log),
+                            result["checks"].append({"id": check["id"], "radio": radio_id, "exit_code": run["exit_code"],
+                                                     "timed_out": run["timed_out"], "writes": bool(check.get("writes")), "log": str(log),
                                                      "digest": digest_lines(run["stdout"] + "\n" + run["stderr"]) if run["exit_code"] else []})
                             if run["exit_code"] != 0:
+                                result.update(status="FAIL", reason="Radio check failed: " + check["id"])
                                 break  # never continue on a radio after a failure
-                        failed = [c for c in result["checks"] if c["exit_code"] != 0]
-                        result.update(status="FAIL" if failed else "PASS",
-                                      reason=("Radio check failed: " + failed[0]["id"]) if failed else "Radio checks passed")
+                    if result["status"] != "PASS":
+                        break
                 if changed(self.cwd):
                     self.clean_qa()
                     result.update(status="FAIL", reason=result["reason"] + "; a radio check changed the checkout")
