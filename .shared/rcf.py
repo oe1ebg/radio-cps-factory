@@ -299,6 +299,11 @@ def radio_checks_for(requirements: list[dict[str, Any]], policy: dict[str, Any])
     return [{**c, "radio": r["id"]} for r in radios(policy) for c in r["checks"] if c["id"] in wanted]
 
 
+def validated_by(policy: dict[str, Any]) -> str:
+    """What a validated round passed, naming oracle checks only when the project has them."""
+    return "checks, oracle checks and independent QA" if any(e["checks"] for e in oracles(policy)) else "checks and independent QA"
+
+
 def coverage_after_radio(status: str, requirement: dict[str, Any], verdict: dict[str, Any]) -> str:
     if status != "PENDING":
         return status
@@ -1117,7 +1122,7 @@ class Gates:
         ok = result["status"] == "PASS" and all(r["verification"][6:] in passed for r in radio_reqs)
         verdict.update(ready=bool(verdict.get("ready")) and ok and result["commit"] == verdict.get("commit"), radio_pending=False,
                        radio={"status": result["status"], "checks": {c["id"]: c["exit_code"] for c in result["checks"]}},
-                       reason=("Ready: checks, oracle checks, independent QA and the radio session passed at " + self.head()[:12])
+                       reason=("Ready: " + validated_by(policy) + " and the radio session passed at " + self.head()[:12])
                        if ok else "Radio stage " + result["status"].lower() + ": " + result["reason"],
                        failing_radio=[{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]}
                                       for c in result["checks"] if c["exit_code"] != 0])
@@ -1152,7 +1157,7 @@ class Gates:
                     and not point["markers"] and point["fixtures_unchanged"])
         exhausted = number >= self.policy().get("max_rounds", 4)
         stop = ready or blocked or repeated or exhausted
-        reason = (("Validated: checks, oracle checks and independent QA passed at " + self.head()[:12]
+        reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
                   "No progress since the previous round" if repeated else
@@ -1234,7 +1239,9 @@ class Gates:
             c["id"] + (" (oracle " + str(c["oracle"]) + ")" if c["oracle"] else "") + " ✓" for c in point["checks"]),
             "**Independent QA:** " + str(len(qa["tests"])) + (" test" if len(qa["tests"]) == 1 else " tests")
             + " written from the specification, all passed.",
-            "**Oracle fixtures:** " + ("unchanged" if point["fixtures_unchanged"] else "CHANGED"),
+            *(["**Oracle checks:** " + ", ".join(c["id"] for c in point["checks"] if c["oracle"]) + " passed"]
+              if any(c["oracle"] for c in point["checks"]) else []),
+            *(["**Oracle fixtures:** " + ("unchanged" if point["fixtures_unchanged"] else "CHANGED")] if fixture_globs(self.policy()) else []),
             "**Device access during checks:** " + ("allowed by policy" if self.policy().get("allow_device_access") else "blocked"),
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),

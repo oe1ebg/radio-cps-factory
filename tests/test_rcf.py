@@ -240,6 +240,23 @@ class RoundTests(Repo):
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
 
+    def test_project_without_oracle_is_not_told_about_oracle_checks(self):
+        self.start(oracle_checks=[], oracle_fixtures=[], protected_paths=["src/gate.py"])
+        self.gates.approve({"check": self.spec()})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(verdict["reason"][:42], "Validated: checks and independent QA passe")
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
+        self.assertNotIn("Oracle", body)
+
+    def test_project_with_oracle_names_its_oracle_checks(self):
+        self.approved()
+        _, _, verdict = self.round()
+        self.assertIn("oracle checks", verdict["reason"])
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
+        self.assertIn("**Oracle checks:** conformance passed", body)
+        self.assertIn("**Oracle fixtures:** unchanged", body)
+
     def test_failing_qa_repairs_then_stops_without_progress(self):
         self.approved()
         _, _, first = self.round(width=7)
