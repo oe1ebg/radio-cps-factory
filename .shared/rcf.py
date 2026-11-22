@@ -1279,6 +1279,16 @@ class Gates:
         base = ref.removeprefix("refs/remotes/" + remote + "/").removeprefix("refs/heads/")
         if branch in ("HEAD", base, policy.get("target_branch", "main")):
             raise ValueError("Refusing to publish from " + branch)
+        if mode == "pull-request" and not self.on_remote(remote, base):
+            # The run built on a local branch that was never published (target_ref of an earlier, unpublished run).
+            # The PR then goes to the target branch and carries that branch's commits too; all of them are scanned.
+            fallback = policy.get("target_branch", "main")
+            if not self.on_remote(remote, fallback):
+                raise ValueError("Neither " + base + " nor " + fallback + " is on " + remote + "; nothing was pushed")
+            fetched = execute(["git", "fetch", "--no-tags", remote, fallback], self.cwd, timeout=120)
+            if fetched["exit_code"] != 0:
+                raise ValueError("Fetching " + fallback + " failed: " + fetched["stderr"][:300])
+            base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
@@ -1306,6 +1316,10 @@ class Gates:
         self.save("publication.json", result)
         self.update(stage="PUBLISHED", publication={k: result[k] for k in ("status", "branch", "base", "commit", "pr_url")})
         return result
+
+    def on_remote(self, remote: str, branch: str) -> bool:
+        listed = execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
+        return listed["exit_code"] == 0
 
     def pr_body(self, spec: dict[str, Any], verdict: dict[str, Any], base: str) -> str:
         context = self.context()

@@ -306,6 +306,25 @@ class RoundTests(Repo):
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
 
+    def test_pr_base_that_is_not_on_the_remote_falls_back_to_the_target_branch(self):
+        self.start(publication="pull-request")
+        self.gates.approve({"check": self.spec()})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        _, main_sha = self.gates.target()
+        opened, real = [], rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                opened.append(argv)
+                return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(self.gates, "target", return_value=("refs/heads/never-pushed", main_sha)), \
+                patch.object(rcf, "execute", fake):
+            published = self.gates.publish({})
+        self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
+        self.assertEqual(opened[0][opened[0].index("--base") + 1], "main")
+
     def test_project_without_oracle_is_not_told_about_oracle_checks(self):
         self.start(oracle_checks=[], oracle_fixtures=[], protected_paths=["src/gate.py"])
         self.gates.approve({"check": self.spec()})
