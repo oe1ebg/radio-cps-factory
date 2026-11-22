@@ -1,0 +1,47 @@
+"""Every $node.output.field a prompt or a with: value uses must be declared in that node's output_format.
+
+Archon fails such a node at run time ("references field ... which is not declared"), and `archon validate`
+does not catch it, so this test does.
+"""
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1] / ".archon/workflows/radio-cps-factory"
+REF = re.compile(r"\$([a-z][a-z0-9-]*)\.output\.([a-z_][a-z0-9_]*)")
+
+
+def load(path):
+    import json
+    import subprocess
+    # PyYAML is not a dependency; ask Bun (present wherever Archon runs) to parse YAML.
+    out = subprocess.run(["bun", "-e", "const y=require('yaml');console.log(JSON.stringify(y.parse(require('fs').readFileSync(process.argv[1],'utf8'))))", str(path)],
+                         capture_output=True, text=True, cwd=ROOT)
+    if out.returncode != 0:
+        raise unittest.SkipTest("bun with the yaml package is needed: " + out.stderr[:200])
+    return json.loads(out.stdout)
+
+
+def nodes(items):
+    for node in items:
+        yield node
+        yield from nodes((node.get("loop_group") or {}).get("nodes", []))
+
+
+class PromptReferenceTests(unittest.TestCase):
+    def test_references_are_declared(self):
+        for workflow in sorted(ROOT.glob("*/*.yaml")):
+            doc = load(workflow)
+            declared = {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys())
+                        for n in nodes(doc["nodes"])}
+            texts = [(workflow.name, workflow.read_text())]
+            texts += [(p.name, p.read_text()) for p in (workflow.parent / "commands").glob("*.md")]
+            for name, text in texts:
+                for node, field in REF.findall(text):
+                    if node not in declared:
+                        continue  # $INPUTS and other workflows' nodes
+                    self.assertIn(field, declared[node], name + " uses $" + node + ".output." + field)
+
+
+if __name__ == "__main__":
+    unittest.main()

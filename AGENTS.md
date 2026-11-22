@@ -1,0 +1,42 @@
+# Agent instructions: radio-cps-factory
+
+This repository holds one Archon 0.14 workflow pack: a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
+
+## Keep project, machine and oracle details out
+
+- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. Those belong to the target project (its policy file and instructions) or to the local installation (`~/.archon/`).
+- Radio manufacturers may be named. Oracle content may not: vendor tool names, captures, personal data from radio memories, or how something was found. Not in code, tests, fixtures, docs or commit messages. Test data for the leak filter uses invented names.
+- Do not assume a language, layout or test framework. Project checks come from the target's policy as argv arrays.
+- Run evidence (run IDs, artifacts, reports) stays on the machine that produced it.
+
+## Layout
+
+- `.archon/workflows/radio-cps-factory/` is the plugin root with `archon-plugin.json`. Workflows live in `<name>/<name>.yaml` with their `commands/` and `scripts/`.
+- `.shared/rcf.py` holds every gate, `.shared/leakguard.py` the leak filter, `.shared/bridge.ts` runs a gate action from a script node.
+- `tools/` holds helpers that run outside workflows.
+
+## Rules for changes
+
+- Gates decide; agents propose. Never let a stage pass on an agent's claim alone. Bind evidence to the approved specification and the exact commit, and fail closed.
+- Never add a step that merges a PR, rebases, force-pushes, rewrites history or uses a human signing key. Commits and merge commits use the automation identity. Publishing happens only after the gates pass, never with force, never to the target branch.
+- Nothing from an oracle leaves the machine unfiltered. The leak filter withholds; it never redacts. Its findings carry reason codes, never the matched text.
+- Commands the gates run never get device access unless the project policy allows it.
+- Do not create worktrees in a gate. Anything a run creates, the run removes, including after a failure.
+- Keep authoritative state in native `archon state` documents and reports in run artifacts. Do not add a second database or scheduler.
+- Prefer Archon features over custom code. Check behavior against the installed Archon version and its documentation, not examples from memory.
+- Role prompts (`commands/*.md`) must match what the gates accept. Every `$node.output.field` a prompt uses must be declared in that node's `output_format` (`tests/test_rcf_contracts.py` checks this).
+- Write prompts and docs in plain technical English: short, active sentences, one term per thing.
+
+## Before you commit
+
+```sh
+python3 -m unittest discover -s tests
+archon --cwd . validate workflows
+```
+
+Add a test for every new gate rule, including the failure case. A change to a workflow's wiring also needs a live run on a disposable fixture.
+
+## Git
+
+- Work on a branch, never directly on `main`. Use Conventional Commits.
+- Commits are signed. Ask the owner before you commit, push or open a PR. Never merge.

@@ -1,0 +1,539 @@
+name: rcf-deliver
+description: "Deliver one change to a radio CPS project: oracle questions through the leak-filtered oracle desk, a specification traced to the project spec, one implementer with a sandboxed shell (opus for radio-safety code), signed commits, project and oracle checks, independent QA, then a signed branch and a PR. Never merges, never force-pushes, never touches a radio."
+provider: claude
+worktree:
+  enabled: true
+sandbox:
+  enabled: true
+  autoAllowBashIfSandboxed: true
+  allowUnsandboxedCommands: false
+  filesystem:
+    denyRead: ["/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing"]
+    denyWrite: ["/dev/cu.*", "/dev/tty.*"]
+  network:
+    allowedDomains:
+      - crates.io
+      - index.crates.io
+      - static.crates.io
+      - registry.npmjs.org
+      - pypi.org
+      - files.pythonhosted.org
+      - github.com
+      - objects.githubusercontent.com
+inputs:
+  target_ref:
+    default: ""
+    description: "Optional full local branch ref to build on and integrate with. Empty: stack on the newest open rcf-deliver PR, or use the policy target."
+nodes:
+  - id: preflight
+    script: preflight
+    runtime: bun
+    timeout: 300000
+    output_format:
+      type: object
+      properties:
+        ready:
+          type: boolean
+      required: [ready]
+      additionalProperties: true
+
+  - id: init
+    depends_on: [preflight]
+    script: init
+    runtime: bun
+    timeout: 300000
+    with:
+      preflight: $preflight.output
+      target_ref: $INPUTS.target_ref
+    output_format:
+      type: object
+      properties:
+        order_id:
+          type: string
+        oracle:
+          type: boolean
+        oracles:
+          type: array
+          items:
+            type: string
+      required: [order_id, oracle, oracles]
+      additionalProperties: true
+
+  # ---------------------------------------------------------------- oracle desk
+  - id: oracle-questions
+    depends_on: [init]
+    when: "$init.output.oracle == true"
+    command: oracle-questions
+    model: sonnet
+    context: fresh
+    allowed_tools: [Read, Grep, Glob]
+    idle_timeout: 300000
+    maxBudgetUsd: 2
+    output_format:
+      type: object
+      properties:
+        questions:
+          type: array
+          maxItems: 12
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                pattern: "^Q[0-9]{1,2}$"
+              question:
+                type: string
+                maxLength: 400
+              oracle:
+                type: string
+            required: [id, question, oracle]
+            additionalProperties: false
+      required: [questions]
+      additionalProperties: false
+
+  - id: questions
+    depends_on: [oracle-questions]
+    script: oracle-questions
+    runtime: bun
+    timeout: 60000
+    with:
+      report: $oracle-questions.output
+    output_format:
+      type: object
+      properties:
+        ask:
+          type: boolean
+        questions:
+          type: array
+        groups:
+          type: array
+      required: [ask, questions, groups]
+      additionalProperties: true
+
+  - id: oracle
+    depends_on: [questions]
+    when: "$questions.output.ask == true"
+    workflow: rcf-oracle
+    fan_out:
+      items: "$questions.output.groups"
+      as: group
+      max_parallel: 3
+
+  - id: answers
+    depends_on: [init, questions, oracle]
+    trigger_rule: none_failed_min_one_success
+    script: oracle-answers
+    runtime: bun
+    timeout: 60000
+    with:
+      questions:
+        from: $questions.output
+        if_skipped: null
+      answers:
+        from: $oracle.output
+        if_skipped: null
+    output_format:
+      type: object
+      properties:
+        answers:
+          type: array
+        withheld:
+          type: array
+        unanswered:
+          type: array
+      required: [answers, withheld, unanswered]
+      additionalProperties: true
+
+  # ---------------------------------------------------------------- specification
+  - id: specification
+    depends_on: [answers]
+    command: specification
+    model: opus
+    context: fresh
+    allowed_tools: [Read, Grep, Glob]
+    idle_timeout: 600000
+    maxBudgetUsd: 6
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [READY, QUESTIONS]
+        title:
+          type: string
+          maxLength: 120
+        commit_message:
+          type: string
+          maxLength: 100
+        summary:
+          type: string
+          maxLength: 2000
+        requirements:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                pattern: "^REQ-[0-9]{1,3}$"
+              spec_refs:
+                type: array
+                items:
+                  type: string
+              statement:
+                type: string
+              acceptance:
+                type: array
+                items:
+                  type: string
+              verification:
+                type: string
+            required: [id, spec_refs, statement, acceptance, verification]
+            additionalProperties: false
+        affected_paths:
+          type: array
+          items:
+            type: string
+        dependencies:
+          type: array
+          items:
+            type: string
+        decisions:
+          type: array
+          items:
+            type: string
+        questions:
+          type: array
+          items:
+            type: string
+      required: [status, title, commit_message, summary, requirements, affected_paths, dependencies, decisions, questions]
+      additionalProperties: false
+
+  - id: spec-check
+    depends_on: [specification]
+    script: spec
+    runtime: bun
+    timeout: 60000
+    with:
+      report: $specification.output
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+        approval_required:
+          type: boolean
+        review:
+          type: string
+      required: [status, approval_required, review]
+      additionalProperties: true
+
+  - id: clarification
+    depends_on: [spec-check]
+    when: "$spec-check.output.status != 'READY'"
+    wait:
+      attention: "The specification stopped before any code was written. Acknowledge to end this run, then start a new run with the answers in the request.\n\n$spec-check.output.review"
+      form: approval
+
+  - id: clarification-stop
+    depends_on: [clarification]
+    when: "$spec-check.output.status != 'READY'"
+    cancel: "Stopped at the specification: open questions or problems."
+
+  - id: spec-approval
+    depends_on: [spec-check, clarification, clarification-stop]
+    trigger_rule: none_failed_min_one_success
+    when: "$spec-check.output.status == 'READY' && $spec-check.output.approval_required == true"
+    wait:
+      attention: "This specification needs your decision before code is written (reasons at the top). Approve to continue, or reject to stop. Approval does not authorize merging.\n\n$spec-check.output.review"
+      form: approval
+
+  - id: approve
+    depends_on: [spec-check, spec-approval]
+    when: "$spec-check.output.status == 'READY'"
+    trigger_rule: none_failed_min_one_success
+    script: approve
+    runtime: bun
+    timeout: 60000
+    with:
+      check: $spec-check.output
+      decision:
+        from: $spec-approval.output
+        if_skipped: null
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+      required: [status]
+      additionalProperties: true
+
+  - id: spec-rejected
+    depends_on: [approve]
+    when: "$approve.output.status != 'PASS'"
+    cancel: "Specification rejected by the owner."
+
+  # ---------------------------------------------------------------- rounds
+  - id: rounds
+    depends_on: [approve]
+    when: "$approve.output.status == 'PASS'"
+    loop_group:
+      max_iterations: 8
+      on_exhausted: complete
+      fresh_context: true
+      until_bash: "stop=$verdict.output.stop; test \"$stop\" = \"true\""
+      nodes:
+        - id: start
+          script: round-start
+          runtime: bun
+          timeout: 1800000
+          output_format:
+            type: object
+            properties:
+              allowed:
+                type: boolean
+              round:
+                type: integer
+              model:
+                type: string
+              implement:
+                type: boolean
+              brief:
+                type: string
+            required: [allowed, round, implement]
+            additionalProperties: true
+
+        - id: implement
+          depends_on: [start]
+          when: "$start.output.allowed == true && $start.output.implement == true && $start.output.model != 'opus'"
+          command: implement
+          model: sonnet
+          context: fresh
+          allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
+          agents:
+            explorer:
+              description: "Read-only research in this repository: where something is defined, used or tested. Use several in parallel for independent questions."
+              prompt: "Answer the question from the repository only. Read, search and run read-only commands. Do not edit files. Report file:line references and a short answer."
+              model: haiku
+              tools: [Read, Grep, Glob, Bash]
+          idle_timeout: 900000
+          maxBudgetUsd: 15
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [DONE, BLOCKED]
+              summary:
+                type: string
+                maxLength: 2000
+              notes:
+                type: array
+                items:
+                  type: string
+            required: [status, summary]
+            additionalProperties: false
+
+        - id: implement-opus
+          depends_on: [start]
+          when: "$start.output.allowed == true && $start.output.implement == true && $start.output.model == 'opus'"
+          command: implement
+          model: opus
+          context: fresh
+          allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
+          agents:
+            explorer:
+              description: "Read-only research in this repository: where something is defined, used or tested. Use several in parallel for independent questions."
+              prompt: "Answer the question from the repository only. Read, search and run read-only commands. Do not edit files. Report file:line references and a short answer."
+              model: haiku
+              tools: [Read, Grep, Glob, Bash]
+          idle_timeout: 900000
+          maxBudgetUsd: 25
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [DONE, BLOCKED]
+              summary:
+                type: string
+                maxLength: 2000
+              notes:
+                type: array
+                items:
+                  type: string
+            required: [status, summary]
+            additionalProperties: false
+
+        - id: checkpoint
+          depends_on: [start, implement, implement-opus]
+          when: "$start.output.allowed == true"
+          trigger_rule: none_failed_min_one_success
+          script: checkpoint
+          runtime: bun
+          timeout: 7200000
+          with:
+            report:
+              from: $implement.output
+              if_skipped: null
+            report_opus:
+              from: $implement-opus.output
+              if_skipped: null
+          output_format:
+            type: object
+            properties:
+              qa:
+                type: boolean
+              failing:
+                type: array
+            required: [qa, failing]
+            additionalProperties: true
+
+        - id: qa-prepare
+          depends_on: [checkpoint]
+          when: "$checkpoint.output.qa == true"
+          script: qa-prepare
+          runtime: bun
+          timeout: 3600000
+          output_format:
+            type: object
+            properties:
+              commit:
+                type: string
+              executables:
+                type: array
+                items:
+                  type: string
+            required: [commit, executables]
+            additionalProperties: true
+
+        - id: qa
+          depends_on: [qa-prepare]
+          command: qa
+          model: sonnet
+          context: fresh
+          allowed_tools: [Read, Grep, Glob, Write, Edit, Bash]
+          idle_timeout: 900000
+          maxBudgetUsd: 8
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [PASS, FAIL, BLOCKED]
+              tests:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    argv:
+                      type: array
+                      items:
+                        type: string
+                    requirement_ids:
+                      type: array
+                      items:
+                        type: string
+                    timeout_seconds:
+                      type: integer
+                  required: [id, argv, requirement_ids]
+                  additionalProperties: false
+              defects:
+                type: array
+                items:
+                  type: string
+              observations:
+                type: array
+                items:
+                  type: string
+              blocked_reason:
+                type: string
+            required: [status, tests, defects]
+            additionalProperties: false
+
+        - id: qa-run
+          depends_on: [qa]
+          script: qa
+          runtime: bun
+          timeout: 7200000
+          with:
+            report: $qa.output
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+            required: [status]
+            additionalProperties: true
+
+        - id: verdict
+          depends_on: [start, checkpoint, qa-run]
+          trigger_rule: none_failed_min_one_success
+          script: verdict
+          runtime: bun
+          timeout: 120000
+          with:
+            start: $start.output
+          output_format:
+            type: object
+            properties:
+              ready:
+                type: boolean
+              stop:
+                type: boolean
+              reason:
+                type: string
+            required: [ready, stop, reason]
+            additionalProperties: true
+
+  # ---------------------------------------------------------------- end
+  - id: finish
+    depends_on: [rounds]
+    trigger_rule: all_done
+    script: finish
+    runtime: bun
+    timeout: 120000
+
+  - id: result
+    depends_on: [finish]
+    trigger_rule: all_done
+    script: result
+    runtime: bun
+    timeout: 60000
+    output_format:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        detail:
+          type: string
+      required: [ready, detail]
+      additionalProperties: true
+
+  - id: publish
+    depends_on: [result]
+    when: "$result.output.ready == true"
+    script: publish
+    runtime: bun
+    timeout: 900000
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+      required: [status]
+      additionalProperties: true
+
+  - id: escalation
+    depends_on: [result]
+    when: "$result.output.ready != true"
+    wait:
+      attention: "The run stopped without a ready candidate. Nothing was pushed. Acknowledge to end the run. To continue, start a new run from this run's branch with the fix or decision in the request.\n\n$result.output.detail"
+      form: approval
+
+  - id: escalated-stop
+    depends_on: [escalation]
+    cancel: "Escalated: no ready candidate."

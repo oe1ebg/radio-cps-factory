@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "kind": "workflow-pack",
+  "name": "radio-cps-factory",
+  "description": "Gated delivery for radio CPS projects built from a reverse-engineering oracle.",
+  "compatibility": {
+    "archon": ">=0.14.0"
+  },
+  "entrypoints": {
+    "deliver": "rcf-deliver/rcf-deliver.yaml",
+    "oracle": "rcf-oracle/rcf-oracle.yaml"
+  }
+}

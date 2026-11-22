@@ -1,0 +1,1169 @@
+#!/usr/bin/env python3
+"""radio-cps-factory gates. Archon owns orchestration; these checks decide every transition.
+
+Agents propose. A stage passes only on evidence this module produced itself, bound to the approved
+specification digest and the exact commit. Every check and test runs without access to serial or USB
+devices unless the project policy allows it. Nothing confidential from an oracle may leave the machine.
+"""
+from __future__ import annotations
+
+import fnmatch
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import leakguard  # noqa: E402
+
+POLICY_FILE = ".archon/radio-cps-factory.json"
+STATE_PREFIX = "rcf/orders/"
+QA_DIR = ".factory-qa"
+SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
+DEVICE_PROFILE = ('(version 1)(allow default)'
+                  '(deny file-read* file-write* file-ioctl (regex #"^/dev/(cu|tty)\\.") (regex #"^/dev/(usb|hid|bpf)"))')
+COMMIT_MESSAGE = re.compile(r"(feat|fix|refactor|test|docs|chore|perf|build|ci)(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+
+
+# ---------------------------------------------------------------- utilities
+
+def canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def sha(value: Any) -> str:
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def isolation_prefix(allow_devices: bool) -> list[str]:
+    """Commands run without serial/USB device access unless the policy allows it. Fails closed elsewhere."""
+    if allow_devices:
+        return []
+    if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
+        return ["/usr/bin/sandbox-exec", "-p", DEVICE_PROFILE]
+    raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
+
+
+def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
+            isolate: bool | None = None) -> dict[str, Any]:
+    """Run argv (never a shell string). isolate=True denies device access; the record keeps the plain argv."""
+    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
+        raise ValueError("Commands require non-empty argv arrays")
+    prefix = isolation_prefix(False) if isolate else []
+    started = now()
+    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True)
+    timed_out = False
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate(timeout=5)
+    return {"argv": argv, "isolated": bool(prefix), "started_at": started,
+            "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
+            "stdout": stdout, "stderr": stderr}
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = execute(["git", *args], cwd)
+    if result["exit_code"] != 0:
+        raise ValueError("git " + args[0] + " failed: " + result["stderr"].strip()[:500])
+    return result["stdout"].strip()
+
+
+def changed(cwd: Path) -> list[str]:
+    """Tracked changes against HEAD plus untracked files, as repository-relative paths."""
+    out = execute(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd)["stdout"]
+    names, entries = [], out.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        if len(entry) > 3:
+            names.append(entry[3:])
+            if entry[0] in "RC":
+                i += 1
+        i += 1
+    return sorted(set(names))
+
+
+def matches(name: str, patterns: list[str]) -> bool:
+    """A path against globs; fnmatch's * also crosses /, so dir/** covers the whole tree."""
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def overlaps(first: str, second: str) -> bool:
+    """Whether two globs (or paths) can name a common file: either matches the other, or one's fixed prefix
+    lies inside the other's."""
+    if fnmatch.fnmatchcase(first, second) or fnmatch.fnmatchcase(second, first):
+        return True
+    a, b = re.split(r"[*?\[]", first)[0], re.split(r"[*?\[]", second)[0]
+    return (a != first and b.startswith(a)) or (b != second and a.startswith(b))
+
+
+def overlaps_any(globs: list[str], patterns: list[str]) -> list[str]:
+    return [g for g in globs if any(overlaps(g, p) for p in patterns)]
+
+
+def tail(text: str, limit: int = 4000) -> str:
+    return text if len(text) <= limit else "…" + text[-limit:]
+
+
+def digest_lines(output: str, limit: int = 60) -> list[str]:
+    """Lines that name an error, with one line of context: what a repair agent needs first."""
+    lines = output.splitlines()
+    marker = re.compile(r"error|fail|panic|assert|expected|traceback|exception|✗|×", re.I)
+    keep: set[int] = set()
+    for i, line in enumerate(lines):
+        if marker.search(line):
+            keep.update(range(max(0, i - 1), min(len(lines), i + 2)))
+    return [lines[i][:300] for i in sorted(keep)][:limit]
+
+
+def archon_supported(version_text: str) -> bool:
+    """Archon 0.14.x; the CLI prints for example "Archon CLI v0.14.0"."""
+    return re.search(r"(?<![\d.])0\.14\.\d+(?![\d])", version_text) is not None
+
+
+# ---------------------------------------------------------------- policy
+
+def validate_policy(policy: Any) -> dict[str, Any]:
+    if not isinstance(policy, dict) or policy.get("schema_version") != 1:
+        raise ValueError(POLICY_FILE + " must be an object with schema_version 1")
+    validate_commands(policy.get("checks"), "checks", required=True)
+    validate_commands(policy.get("oracle_checks", []), "oracle_checks")
+    validate_commands(policy.get("qa_setup", []), "qa_setup")
+    return validate_rest(policy)
+
+
+def validate_commands(value: Any, label: str, required: bool = False) -> None:
+    if not isinstance(value, list) or (required and not value):
+        raise ValueError("Policy " + label + " must be a " + ("non-empty " if required else "") + "list")
+    ids = set()
+    for item in value:
+        if not isinstance(item, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(item.get("id", ""))):
+            raise ValueError("Policy " + label + " entries need an id of lowercase letters, digits, - or _")
+        if item["id"] in ids:
+            raise ValueError("Duplicate id in policy " + label + ": " + item["id"])
+        ids.add(item["id"])
+        safe_argv(item.get("argv"))
+        timeout = item.get("timeout_seconds", 300)
+        if not isinstance(timeout, int) or not 1 <= timeout <= 7200:
+            raise ValueError("timeout_seconds must be 1..7200")
+
+
+def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
+    for key in ("protected_paths", "safety_paths", "oracle_fixtures", "qa_allowed_executables",
+                "safety_requirements", "deny_list_env"):
+        value = policy.get(key, [])
+        if not isinstance(value, list) or any(not isinstance(x, str) or not x for x in value):
+            raise ValueError("Policy " + key + " must be a list of strings")
+    if not policy.get("qa_allowed_executables"):
+        raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
+    if set(policy["qa_allowed_executables"]) & SHELLS:
+        raise ValueError("Shells are not allowed QA executables")
+    if policy.get("publication", "pull-request") not in ("pull-request", "push", "none"):
+        raise ValueError("Policy publication must be pull-request, push or none")
+    if not isinstance(policy.get("max_rounds", 4), int) or not 1 <= policy.get("max_rounds", 4) <= 8:
+        raise ValueError("Policy max_rounds must be 1..8")
+    for key in ("target_remote", "target_branch"):
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", str(policy.get(key, "x"))) or ".." in str(policy.get(key, "")):
+            raise ValueError("Invalid " + key)
+    oracle = policy.get("oracle", {"enabled": False})
+    if not isinstance(oracle, dict) or not isinstance(oracle.get("enabled", False), bool):
+        raise ValueError("Policy oracle must be {enabled, source_env}")
+    if "oracles" in policy and ("oracle" in policy or "oracle_checks" in policy or "oracle_fixtures" in policy):
+        raise ValueError("Use either oracles (a list) or oracle with oracle_checks and oracle_fixtures, not both")
+    entries = policy.get("oracles", [])
+    if not isinstance(entries, list):
+        raise ValueError("Policy oracles must be a list")
+    seen: set[str] = {c["id"] for c in policy["checks"]}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {"id", "source_env", "fixtures", "checks", "deny_list_env"}:
+            raise ValueError("Each oracle is {id, source_env, fixtures, checks, deny_list_env}")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", str(entry.get("id", ""))):
+            raise ValueError("Oracle ids are lowercase words: " + str(entry.get("id")))
+        for key in ("fixtures", "deny_list_env"):
+            if not isinstance(entry.get(key, []), list) or any(not isinstance(x, str) or not x for x in entry.get(key, [])):
+                raise ValueError("Oracle " + entry["id"] + ": " + key + " must be a list of strings")
+        validate_commands(entry.get("checks", []), "oracle " + entry["id"] + " checks")
+    ids = [e["id"] for e in entries]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Oracle ids must be unique")
+    for entry in oracles(policy):
+        if entry["source_env"] is not None and not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(entry["source_env"])):
+            raise ValueError("Oracle " + entry["id"] + " needs source_env: the variable that holds its local path or repository reference")
+        for check in entry["checks"]:
+            if check["id"] in seen:
+                raise ValueError("Check ids must be unique across checks and oracle checks: " + check["id"])
+            seen.add(check["id"])
+    if desk_ids(policy) and not deny_envs(policy):
+        raise ValueError("An oracle desk needs deny_list_env, so its answers can be filtered")
+    try:
+        re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
+    except re.error as exc:
+        raise ValueError("Invalid requirement_pattern: " + str(exc))
+    for pattern in fixture_globs(policy):
+        if not any(fnmatch.fnmatchcase(pattern, p) or pattern == p for p in policy.get("protected_paths", [])):
+            raise ValueError("Oracle fixtures must also be protected paths: " + pattern)
+    return policy
+
+
+def safe_argv(argv: Any) -> None:
+    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
+        raise ValueError("Commands must be non-empty argv arrays")
+    if Path(argv[0]).name.lower() in SHELLS:
+        raise ValueError("Shell commands are not accepted; use direct argv")
+
+
+def oracles(policy: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every oracle of a policy as {id, source_env, fixtures, checks, deny_list_env}. The single-oracle form
+    (oracle + oracle_checks + oracle_fixtures) is one oracle with id "default". source_env is None when the
+    project has fixtures and checks but no oracle desk."""
+    if "oracles" in policy:
+        return [{"id": e["id"], "source_env": e.get("source_env"), "fixtures": e.get("fixtures", []),
+                 "checks": e.get("checks", []), "deny_list_env": e.get("deny_list_env", [])} for e in policy["oracles"]]
+    single = policy.get("oracle") or {}
+    if not (single.get("enabled") or policy.get("oracle_checks") or policy.get("oracle_fixtures")):
+        return []
+    return [{"id": "default", "source_env": single.get("source_env", "") if single.get("enabled") else None,
+             "fixtures": policy.get("oracle_fixtures", []), "checks": policy.get("oracle_checks", []), "deny_list_env": []}]
+
+
+def oracle_checks(policy: dict[str, Any]) -> list[dict[str, Any]]:
+    return [{**check, "oracle": entry["id"]} for entry in oracles(policy) for check in entry["checks"]]
+
+
+def fixture_globs(policy: dict[str, Any]) -> list[str]:
+    return [g for entry in oracles(policy) for g in entry["fixtures"]]
+
+
+def deny_envs(policy: dict[str, Any]) -> list[str]:
+    """Every deny list applies everywhere: a term from one oracle's family is blocked in all output."""
+    return sorted(set(policy.get("deny_list_env", [])) | {v for e in oracles(policy) for v in e["deny_list_env"]})
+
+
+def desk_ids(policy: dict[str, Any]) -> list[str]:
+    return [e["id"] for e in oracles(policy) if e["source_env"] is not None]
+
+
+# ---------------------------------------------------------------- state
+
+class NativeState:
+    """Authoritative run state in Archon's revision-checked state documents (64 KiB each)."""
+    def __init__(self, cwd: Path, order_id: str):
+        configured = os.environ.get("ARCHON_CLI_COMMAND")
+        self.command = json.loads(configured) if configured else ["archon"]
+        if not isinstance(self.command, list) or not all(isinstance(x, str) for x in self.command):
+            raise ValueError("ARCHON_CLI_COMMAND must be a JSON argv array")
+        self.cwd, self.key = cwd, STATE_PREFIX + order_id
+
+    def get(self) -> tuple[int, dict[str, Any]]:
+        result = execute([*self.command, "state", "get", self.key, "--json"], self.cwd)
+        if result["exit_code"] != 0:
+            raise ValueError("State read failed: " + result["stderr"][:300])
+        doc = json.loads(result["stdout"])
+        return doc["revision"], doc.get("value") or {}
+
+    def put(self, revision: int, value: dict[str, Any]) -> None:
+        data = json.dumps(value)
+        if len(data) > 60000:
+            raise ValueError("Run state exceeds the state document limit; large data belongs in artifacts")
+        result = subprocess.run([*self.command, "state", "put", self.key, "--if-revision", str(revision), "--json"],
+            cwd=self.cwd, input=data, text=True, encoding="utf-8", capture_output=True, timeout=30)
+        if result.returncode != 0:
+            raise ValueError("State update failed: " + result.stderr[:300])
+
+
+# ---------------------------------------------------------------- gates
+
+class Gates:
+    def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, order_id: str | None = None,
+                 state: Any = None):
+        self.cwd = Path(git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
+        self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
+        if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
+            raise ValueError("Run artifacts must live outside the checkout")
+        self.artifacts.mkdir(parents=True, exist_ok=True)
+        self.order_id = order_id or os.environ["WORKFLOW_ID"]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.order_id):
+            raise ValueError("Invalid workflow ID")
+        self.state = state or NativeState(self.cwd, self.order_id)
+
+    # -- storage
+    def save(self, name: str, value: Any) -> Path:
+        path = self.artifacts / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return path
+
+    def read(self, name: str) -> Any:
+        return json.loads((self.artifacts / name).read_text(encoding="utf-8"))
+
+    def update(self, **fields: Any) -> dict[str, Any]:
+        revision, value = self.state.get()
+        value.update(fields)
+        self.state.put(revision, value)
+        return value
+
+    def context(self) -> dict[str, Any]:
+        context = self.state.get()[1].get("context")
+        if not isinstance(context, dict):
+            raise ValueError("Run is not initialized")
+        return context
+
+    def policy(self) -> dict[str, Any]:
+        return self.context()["policy"]
+
+    def approved(self) -> dict[str, Any]:
+        spec = self.read("approved-spec.json")
+        if sha(spec) != self.state.get()[1].get("approved_spec_digest"):
+            raise ValueError("Approved specification changed or was never approved")
+        return spec
+
+    def head(self) -> str:
+        return git(self.cwd, "rev-parse", "HEAD")
+
+    def terms(self) -> list[str]:
+        return leakguard.deny_terms(deny_envs(self.policy()))
+
+    def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
+        safe_argv(item["argv"])
+        result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
+                         isolate=not self.policy().get("allow_device_access", False))
+        return {"id": item["id"], **result}
+
+    # -- preflight and init
+    def preflight(self, data: dict[str, Any]) -> dict[str, Any]:
+        problems: list[str] = []
+        version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
+        if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
+            problems.append("Archon 0.14.x is required")
+        policy_path = self.cwd / POLICY_FILE
+        policy: dict[str, Any] = {}
+        try:
+            policy = validate_policy(json.loads(policy_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            problems.append("Project policy: " + str(exc))
+        if changed(self.cwd):
+            problems.append("The run checkout has uncommitted changes")
+        identity = None
+        try:
+            identity = self.identity()
+        except (OSError, ValueError, KeyError) as exc:
+            problems.append("Signing identity: " + str(exc))
+        if policy:
+            try:
+                isolation_prefix(policy.get("allow_device_access", False))
+            except ValueError as exc:
+                problems.append(str(exc))
+            try:
+                leakguard.deny_terms(deny_envs(policy))
+            except ValueError as exc:
+                problems.append(str(exc))
+            for entry in oracles(policy):
+                if entry["source_env"] is not None:
+                    try:
+                        parse_oracle_source(os.environ.get(entry["source_env"], ""))
+                    except ValueError as exc:
+                        problems.append("Oracle " + entry["id"] + " variable " + entry["source_env"] + ": " + str(exc))
+            if policy.get("publication", "pull-request") == "pull-request":
+                if execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
+                    problems.append("gh is not logged in; publication pull-request needs it")
+            for tool in policy.get("required_tools", []):
+                if not shutil.which(tool):
+                    problems.append("Required tool missing: " + tool)
+        problems += self.capacity(policy)
+        ready = not problems
+        result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
+            "policy_digest": sha(policy) if policy else None, "identity_public": identity,
+            "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "checked_at": now()}
+        self.save("preflight.json", result)
+        if not ready:
+            raise ValueError("Preflight failed: " + "; ".join(problems))
+        return result
+
+    def capacity(self, policy: dict[str, Any]) -> list[str]:
+        """Refuse to start on a nearly full disk or a worktree pile-up; both cause failures unrelated to the change."""
+        problems = []
+        free_gb = shutil.disk_usage(self.cwd).free / 1e9
+        if free_gb < policy.get("min_free_gb", 20):
+            problems.append("Only %.0f GB disk free; at least %d GB needed" % (free_gb, policy.get("min_free_gb", 20)))
+        worktrees = git(self.cwd, "worktree", "list", "--porcelain").count("\nworktree ") + 1
+        if worktrees > policy.get("max_worktrees", 30):
+            problems.append(str(worktrees) + " worktrees exist; clean up with tools/rcf_sweep.py before starting more runs")
+        return problems
+
+    def identity(self) -> dict[str, Any]:
+        path = os.environ.get("FACTORY_SIGNING_CONFIG")
+        if not path:
+            raise ValueError("FACTORY_SIGNING_CONFIG is not set")
+        identity = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        key = Path(identity["private_key"]).expanduser()
+        if key.stat().st_mode & 0o777 != 0o600:
+            raise ValueError("The automation key must have mode 0600")
+        for name in ("public_key", "allowed_signers"):
+            if not Path(identity[name]).expanduser().is_file():
+                raise ValueError(name + " is missing")
+        return {"name": identity["name"], "email": identity["email"],
+                "public_key": str(Path(identity["public_key"]).expanduser().resolve()),
+                "allowed_signers": str(Path(identity["allowed_signers"]).expanduser().resolve())}
+
+    def init(self, data: dict[str, Any]) -> dict[str, Any]:
+        preflight = data.get("preflight") or {}
+        if not preflight.get("ready"):
+            raise ValueError("Preflight must pass before agents start")
+        revision, prior = self.state.get()
+        if prior.get("context"):
+            return prior["context"]
+        policy = preflight["policy"]
+        target_ref, parent = None, None
+        if data.get("target_ref"):
+            target_ref = data["target_ref"]
+        else:
+            parent = self.stack_parent(policy)
+            target_ref = parent.get("ref") if parent.get("status") == "STACKED" else None
+        spec_file = self.cwd / policy.get("spec_file", "SPEC.md")
+        ids = sorted(set(re.findall(r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b",
+                                    spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
+        context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
+            "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
+            "identity_public": preflight["identity_public"], "target_ref": target_ref, "stack_parent": parent,
+            "spec_ids": ids, "fixtures": self.fixture_digest(policy)}
+        self.save("context.json", context)
+        self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet"})
+        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent")} | {
+            "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+
+    def fixture_digest(self, policy: dict[str, Any]) -> dict[str, str]:
+        files = git(self.cwd, "ls-files", "-z").split("\0")
+        return {name: hashlib.sha256((self.cwd / name).read_bytes()).hexdigest()
+                for name in files if name and matches(name, fixture_globs(policy))}
+
+    # -- oracle desk (child workflow)
+    def oracle_questions(self, data: dict[str, Any]) -> dict[str, Any]:
+        report = data.get("report") or {}
+        questions = report.get("questions", [])
+        if not isinstance(questions, list) or len(questions) > 12:
+            raise ValueError("At most 12 oracle questions per order")
+        desks = desk_ids(self.policy())
+        if not desks:
+            result = {"schema_version": 1, "ask": False, "questions": [], "groups": []}
+            self.save("oracle/questions.json", result)
+            return result
+        ids, clean = set(), []
+        for q in questions:
+            if (not isinstance(q, dict) or not re.fullmatch(r"Q\d{1,2}", str(q.get("id")))
+                    or not 0 < len(str(q.get("question", ""))) <= 400 or q["id"] in ids):
+                raise ValueError("Oracle questions need unique ids Q1.. and a question of at most 400 characters")
+            oracle = q.get("oracle") or (desks[0] if len(desks) == 1 else None)
+            if oracle not in desks:
+                raise ValueError("Question " + q["id"] + " must name one of the oracles: " + ", ".join(desks))
+            ids.add(q["id"])
+            clean.append({"id": q["id"], "question": q["question"], "oracle": oracle})
+        # One child per oracle: each oracle desk sees only its own questions.
+        groups = [{"oracle": o, "questions": [{"id": q["id"], "question": q["question"]} for q in clean if q["oracle"] == o],
+                   "fixture_ids": self.fixture_ids(o)} for o in desks if any(q["oracle"] == o for q in clean)]
+        result = {"schema_version": 1, "ask": bool(groups), "questions": clean, "groups": groups}
+        self.save("oracle/questions.json", result)
+        return result
+
+    def oracle_answers(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Receives the children's filtered results and filters each again with its own oracle's questions,
+        since nothing unfiltered may enter this run. A failed or missing child leaves its questions unanswered."""
+        groups = (data.get("questions") or {}).get("groups", [])
+        children = data.get("answers") if isinstance(data.get("answers"), list) else []
+        answers, withheld, unanswered = [], [], []
+        for group in groups:
+            oracle = group["oracle"]
+            child = next((c for c in children if isinstance(c, dict) and not c.get("archon_failed")
+                          and c.get("oracle") == oracle), None)
+            if child is None:
+                unanswered += [q["id"] for q in group["questions"]]
+                continue
+            again = leakguard.filter_answers(group["questions"], child.get("answers", []), self.terms(),
+                                             set(self.fixture_ids(oracle)))
+            earlier = [w for w in child.get("withheld", []) if isinstance(w, dict) and set(w) == {"question_id", "reasons"}]
+            answers += [{**a, "oracle": oracle} for a in again["answers"]]
+            withheld += [{**w, "oracle": oracle} for w in again["withheld"] + earlier]
+            unanswered += sorted(set(again["unanswered"]) - {w["question_id"] for w in earlier})
+        result = {"schema_version": 1, "answers": answers, "withheld": withheld, "unanswered": sorted(unanswered)}
+        self.save("oracle/answers.json", result)
+        self.update(oracle={"answered": len(answers), "withheld": len(withheld)})
+        return result
+
+    def fixture_ids(self, oracle: str | None = None) -> list[str]:
+        """Fixture IDs from the manifests among one oracle's fixtures (all oracles when None)."""
+        entries = [e for e in oracles(self.policy()) if oracle in (None, e["id"])]
+        globs = [g for e in entries for g in e["fixtures"]]
+        ids: list[str] = []
+        for name in sorted(self.context()["fixtures"]):
+            if not name.endswith("manifest.json") or not matches(name, globs):
+                continue
+            try:
+                ids += [str(x.get("id")) for x in json.loads((self.cwd / name).read_text(encoding="utf-8")).get("fixtures", [])]
+            except (OSError, ValueError, AttributeError):
+                pass
+        return ids
+
+    # -- specification
+    def spec(self, data: dict[str, Any]) -> dict[str, Any]:
+        report, policy, context = data.get("report") or {}, self.policy(), self.context()
+        problems, reasons = [], []
+        if report.get("status") not in ("READY", "QUESTIONS"):
+            raise ValueError("Specification status must be READY or QUESTIONS")
+        if not COMMIT_MESSAGE.fullmatch(str(report.get("commit_message", ""))):
+            problems.append("commit_message must be a Conventional Commit subject (type(scope): summary)")
+        reqs = report.get("requirements", [])
+        if not isinstance(reqs, list) or not reqs:
+            problems.append("At least one requirement is needed")
+            reqs = []
+        known, ids = set(context["spec_ids"]), set()
+        check_ids = {c["id"] for c in policy["checks"]}
+        for r in reqs:
+            rid = r.get("id")
+            if not re.fullmatch(r"REQ-\d{1,3}", str(rid)) or rid in ids:
+                problems.append("Requirement ids must be unique REQ-n: " + str(rid))
+            ids.add(rid)
+            refs = r.get("spec_refs", [])
+            if not isinstance(refs, list) or not refs:
+                problems.append(str(rid) + " must name the project specification IDs it implements, or [\"new\"]")
+            elif refs != ["new"] and set(refs) - known:
+                problems.append(str(rid) + " names unknown specification IDs: " + ", ".join(sorted(set(refs) - known)))
+            if not r.get("acceptance"):
+                problems.append(str(rid) + " has no acceptance criteria")
+            method = str(r.get("verification", ""))
+            with_checks = [e["id"] for e in oracles(policy) if e["checks"]]
+            if method not in ("test", "oracle") and not (method.startswith("check:") and method[6:] in check_ids) \
+                    and not (method.startswith("oracle:") and method[7:] in with_checks):
+                problems.append(str(rid) + " verification must be test, oracle, oracle:<id> or check:<policy check id>")
+            if method == "oracle" and not with_checks:
+                problems.append(str(rid) + " uses oracle verification but the policy has no oracle checks")
+        affected = [p for p in report.get("affected_paths", []) if isinstance(p, str)]
+        if not affected:
+            problems.append("affected_paths must list the files or globs the change will touch")
+        protected = overlaps_any(affected, policy.get("protected_paths", []))
+        if protected:
+            problems.append("The change needs protected paths, which only the owner may change: " + ", ".join(protected))
+        safety = bool(overlaps_any(affected, policy.get("safety_paths", [])))
+        if safety:
+            covered = {ref for r in reqs for ref in r.get("spec_refs", [])}
+            missing = sorted(set(policy.get("safety_requirements", [])) - covered)
+            if missing:
+                problems.append("The change touches safety paths; add requirements for " + ", ".join(missing))
+            if policy.get("approve_safety_changes", True):
+                reasons.append("The change touches radio-safety paths")
+        if report.get("decisions"):
+            reasons.append("Decisions for the owner: " + "; ".join(str(d) for d in report["decisions"]))
+        if report.get("dependencies"):
+            reasons.append("New dependencies: " + ", ".join(str(d) for d in report["dependencies"]))
+        oracle = self.state.get()[1].get("oracle") or {}
+        status = "READY" if report.get("status") == "READY" and not problems and not report.get("questions") else "STOP"
+        spec = {"schema_version": 1, "title": report.get("title"), "commit_message": report.get("commit_message"),
+                "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
+                "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
+        review = "\n".join(
+            ["# " + str(report.get("title")), "", str(report.get("summary", "")), ""]
+            + (["**Owner approval needed because:**"] + ["- " + r for r in reasons] + [""] if reasons else [])
+            + (["**Stopped:**"] + ["- " + p for p in problems] + ["- Question: " + str(q) for q in report.get("questions", [])] + [""]
+               if status == "STOP" else [])
+            + ["| Requirement | Implements | Verification | Statement |", "|---|---|---|---|"]
+            + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
+               + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
+            + ["", "Affected: " + ", ".join(affected), "Model for implementation: " + ("opus" if safety else "sonnet"),
+               "Oracle answers used: " + str(oracle.get("answered", 0)) + ", withheld by the leak filter: " + str(oracle.get("withheld", 0))])
+        (self.artifacts / "00-specification.md").write_text(review + "\n", encoding="utf-8")
+        self.save("spec.json", spec)
+        self.update(stage="SPECIFIED", spec_digest=sha(spec), model="opus" if safety else "sonnet")
+        return {"status": status, "approval_required": bool(reasons) and status == "READY",
+                "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
+
+    def approve(self, data: dict[str, Any]) -> dict[str, Any]:
+        spec, decision = self.read("spec.json"), data.get("decision")
+        _, state = self.state.get()
+        if sha(spec) != state.get("spec_digest"):
+            raise ValueError("Specification changed after its check")
+        if data.get("check", {}).get("status") != "READY":
+            raise ValueError("Only a READY specification can be approved")
+        if data["check"].get("approval_required"):
+            if not isinstance(decision, dict) or decision.get("decision") != "approve":
+                return {"status": "REJECTED"}
+            provenance = {"by": "owner", "text": decision.get("text", "")[:500]}
+        else:
+            provenance = {"by": "gate", "reason": "No owner decision needed"}
+        self.save("approved-spec.json", spec)
+        self.update(stage="APPROVED", approved_spec_digest=sha(spec), approval=provenance)
+        return {"status": "PASS", "model": state.get("model", "sonnet"), "provenance": provenance["by"]}
+
+    # -- rounds
+    def round_start(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Open the next round: budget, merge of the latest target, and the brief for the implementer."""
+        self.approved()
+        revision, state = self.state.get()
+        number = state.get("round", 0) + 1
+        limit = self.policy().get("max_rounds", 4)
+        if number > limit:
+            return {"allowed": False, "round": number, "reason": "Round limit exhausted", "model": state.get("model")}
+        merge = self.sync()
+        state.update(round=number, stage="IMPLEMENTING", sync=merge)
+        self.state.put(revision, state)
+        last = state.get("verdict") or {}
+        brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
+                 "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
+                              "reverted", "leaks", "qa_defects", "qa_problems")} if last else None}
+        # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
+        implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
+        self.save("rounds/" + str(number) + "/brief.json", brief)
+        return {"allowed": True, "round": number, "model": state.get("model", "sonnet"), "implement": implement,
+                "brief": json.dumps(brief, ensure_ascii=False)[:12000]}
+
+    def target(self) -> tuple[str, str]:
+        context, policy = self.context(), self.policy()
+        ref = context.get("target_ref")
+        remote = policy.get("target_remote", "origin")
+        if ref and ref.startswith("refs/heads/"):
+            return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
+        if ref:
+            branch = ref.removeprefix("refs/remotes/" + remote + "/")
+            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd)
+            if fetched["exit_code"] == 0:
+                return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
+        branch = policy.get("target_branch", "main")
+        tracking = "refs/remotes/" + remote + "/" + branch
+        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + tracking)
+        return tracking, git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
+
+    def sync(self) -> dict[str, Any]:
+        """Merge the latest target into the candidate (never a rebase). Conflicts go to the implementer."""
+        if self.merging():
+            return {"status": "CONFLICT", "conflicts": self.conflicts()}
+        ref, target = self.target()
+        if execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] == 0:
+            return {"status": "CURRENT", "target_ref": ref, "target_sha": target}
+        merged = execute(["git", "-c", "rerere.enabled=true", "merge", "--no-ff", "--no-commit", target], self.cwd)
+        if merged["exit_code"] != 0 and not self.merging():
+            raise ValueError("Merging the target failed: " + merged["stderr"][:300])
+        conflicts = self.conflicts()
+        if not conflicts:
+            self.signed_commit("chore: merge " + ref.split("/")[-1] + " into the candidate")
+        return {"status": "CONFLICT" if conflicts else "MERGED", "target_ref": ref, "target_sha": target,
+                "conflicts": conflicts}
+
+    def merging(self) -> bool:
+        return Path(git(self.cwd, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")).exists()
+
+    def conflicts(self) -> list[str]:
+        return [x for x in git(self.cwd, "diff", "--name-only", "--diff-filter=U").splitlines() if x]
+
+    def signed_commit(self, message: str) -> str:
+        """Commit with the automation identity. A signature proves who committed, not that anyone approved."""
+        identity = json.loads(Path(os.environ["FACTORY_SIGNING_CONFIG"]).expanduser().read_text(encoding="utf-8"))
+        key = Path(identity["private_key"]).expanduser().resolve()
+        public = self.context()["identity_public"]
+        if identity["name"] != public["name"] or identity["email"] != public["email"]:
+            raise ValueError("Automation identity changed after preflight")
+        if key.stat().st_mode & 0o777 != 0o600:
+            raise ValueError("Automation key permissions changed")
+        git(self.cwd, "-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
+            "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
+            "-c", "commit.gpgsign=true", "commit", "-S", "-m", message)
+        commit = self.head()
+        git(self.cwd, "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "verify-commit", commit)
+        return commit
+
+    def checkpoint(self, data: dict[str, Any]) -> dict[str, Any]:
+        """After the implementer: enforce boundaries, commit signed, run every check at that exact commit."""
+        report = data.get("report") or data.get("report_opus") or {}
+        policy, spec = self.policy(), self.approved()
+        revision, state = self.state.get()
+        number = state.get("round", 1)
+        names = changed(self.cwd)
+        reverted = sorted(n for n in names if matches(n, policy.get("protected_paths", [])) or n.startswith(QA_DIR + "/"))
+        for name in reverted:
+            self.restore(name)
+        safety_touched = [n for n in names if matches(n, policy.get("safety_paths", [])) and n not in reverted]
+        escalate_model = bool(safety_touched) and state.get("model") != "opus"
+        if escalate_model:
+            # Safety code is written by opus only: this round's safety edits are undone and the next round uses opus.
+            for name in safety_touched:
+                self.restore(name)
+            reverted += safety_touched
+        leaks = leakguard.scan_diff(self.diff(), self.terms())
+        if leaks:
+            for name in sorted({x["file"] for x in leaks}):
+                self.restore(name)
+        if self.merging() and any(self.has_markers(n) for n in self.conflicts() + names if (self.cwd / n).is_file()):
+            leaks_or_markers = "Conflict markers remain"
+        else:
+            leaks_or_markers = ""
+        git(self.cwd, "add", "-A")
+        commit, committed = self.head(), False
+        if not leaks_or_markers and (git(self.cwd, "diff", "--cached", "--name-only") or self.merging()):
+            commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")), True
+        elif leaks_or_markers:
+            git(self.cwd, "reset", "-q")
+        checks = [self.run(c) for c in policy["checks"]]
+        oracle = [{**self.run(c), "oracle": c["oracle"]} for c in oracle_checks(policy)]
+        fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
+        failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
+        record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
+                  "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
+                  "model_next": "opus" if escalate_model else state.get("model", "sonnet"),
+                  "report": {k: report.get(k) for k in ("status", "summary", "notes")}}
+        stored = []
+        for c in checks + oracle:
+            path = self.artifacts / "rounds" / str(number) / "checks" / (c["id"] + ".log")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("$ " + " ".join(c["argv"]) + "\n" + c["stdout"] + "\n--- stderr\n" + c["stderr"], encoding="utf-8")
+            stored.append({"id": c["id"], "exit_code": c["exit_code"], "timed_out": c["timed_out"], "log": str(path),
+                           "oracle": c.get("oracle"), "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
+        record["checks"] = stored
+        self.save("rounds/" + str(number) + "/checkpoint.json", record)
+        state.update(model=record["model_next"], checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers")}
+                     | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
+        self.state.put(revision, state)
+        return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
+                "leaks": len(leaks), "qa": not failing and not leaks and not escalate_model and not leaks_or_markers and fixtures_ok}
+
+    def restore(self, name: str) -> None:
+        if execute(["git", "cat-file", "-e", "HEAD:" + name], self.cwd)["exit_code"] == 0:
+            git(self.cwd, "checkout", "HEAD", "--", name)
+        else:
+            path = self.cwd / name
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
+            execute(["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
+
+    def diff(self) -> str:
+        execute(["git", "add", "-A", "--intent-to-add"], self.cwd)
+        return execute(["git", "diff", "HEAD", "--no-color", "--no-ext-diff"], self.cwd)["stdout"]
+
+    def has_markers(self, name: str) -> bool:
+        try:
+            text = (self.cwd / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return bool(re.search(r"^(<{7}|={7}|>{7})( |$)", text, re.M))
+
+    # -- independent QA
+    def qa_prepare(self, data: dict[str, Any]) -> dict[str, Any]:
+        self.approved()
+        _, state = self.state.get()
+        qa = self.cwd / QA_DIR
+        if qa.exists():
+            shutil.rmtree(qa)
+        if changed(self.cwd):
+            raise ValueError("The candidate checkout is not clean before QA")
+        setup = [self.run(c) for c in self.policy().get("qa_setup", [])]
+        if changed(self.cwd):
+            raise ValueError("qa_setup changed tracked files; it may only build and install")
+        failed = [s["id"] for s in setup if s["exit_code"] != 0]
+        return {"round": state["round"], "commit": self.head(), "setup_failed": failed,
+                "executables": self.policy()["qa_allowed_executables"]}
+
+    def qa(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Run QA's own tests at the exact commit, then remove them. Requirement coverage is computed here."""
+        report = data.get("report") or {}
+        spec, policy = self.approved(), self.policy()
+        revision, state = self.state.get()
+        number, commit = state["round"], state.get("checkpoint", {}).get("commit")
+        try:
+            if self.head() != commit:
+                raise ValueError("QA must test the checkpoint commit")
+            requirements = {r["id"]: r for r in spec["requirements"]}
+            stray = [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/")]
+            tests, results, defects = report.get("tests", []), [], report.get("defects", [])
+            problems = []
+            for test in tests if isinstance(tests, list) else []:
+                argv = test.get("argv")
+                try:
+                    safe_argv(argv)
+                except ValueError as exc:
+                    problems.append(str(test.get("id")) + ": " + str(exc))
+                    continue
+                if argv[0] not in policy["qa_allowed_executables"] or "-c" in argv or "-e" in argv:
+                    problems.append(str(test.get("id")) + ": executable not allowed, or inline code")
+                    continue
+                files = [a for a in argv[1:] if a.startswith(QA_DIR + "/")]
+                if not files or any(not (self.cwd / f).is_file() or (self.cwd / f).is_symlink() for f in files):
+                    problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
+                    continue
+                refs = [r for r in test.get("requirement_ids", []) if r in requirements]
+                if not refs:
+                    problems.append(str(test.get("id")) + ": names no approved requirement")
+                    continue
+                result = self.run({"id": str(test.get("id")), "argv": argv,
+                                   "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
+                results.append({"id": result["id"], "requirement_ids": refs, "exit_code": result["exit_code"],
+                                "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000)})
+            stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
+            saved = self.artifacts / "rounds" / str(number) / "qa-tests"
+            if (self.cwd / QA_DIR).is_dir():
+                shutil.copytree(self.cwd / QA_DIR, saved, dirs_exist_ok=True)
+        finally:
+            self.clean_qa()
+        checks = {c["id"]: c for c in self.read("rounds/" + str(number) + "/checkpoint.json")["checks"]}
+        coverage = {}
+        for rid, req in requirements.items():
+            method = req["verification"]
+            if method == "test":
+                ran = [t for t in results if rid in t["requirement_ids"]]
+                ok = bool(ran) and all(t["exit_code"] == 0 for t in ran)
+            elif method == "oracle" or method.startswith("oracle:"):
+                oracle = [c for c in checks.values() if c["oracle"] and method in ("oracle", "oracle:" + str(c["oracle"]))]
+                ok = bool(oracle) and all(c["exit_code"] == 0 for c in oracle)
+            else:
+                ok = checks.get(method[6:], {}).get("exit_code") == 0
+            coverage[rid] = "PASS" if ok else "FAIL"
+        if report.get("status") == "BLOCKED":
+            status = "BLOCKED"
+        elif stray or problems:
+            status = "QA_DEFECT"
+        else:
+            status = "PASS" if all(v == "PASS" for v in coverage.values()) and not defects else "FAIL"
+        result = {"round": number, "commit": commit, "status": status, "coverage": coverage, "tests": results,
+                  "defects": defects, "problems": problems, "stray": stray, "observations": report.get("observations", []),
+                  "blocked_reason": report.get("blocked_reason")}
+        self.save("rounds/" + str(number) + "/qa.json", result)
+        state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")})
+        self.state.put(revision, state)
+        return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    def clean_qa(self) -> None:
+        qa = self.cwd / QA_DIR
+        if qa.exists():
+            shutil.rmtree(qa)
+        for name in changed(self.cwd):
+            if not self.merging():
+                self.restore(name)
+
+    def verdict(self, data: dict[str, Any]) -> dict[str, Any]:
+        revision, state = self.state.get()
+        number = state.get("round", 0)
+        start = data.get("start") or {}
+        if not start.get("allowed", True):
+            result = {"round": number, "ready": False, "stop": True, "reason": start.get("reason", "Round limit exhausted")}
+            state.update(stage="ESCALATED", verdict=result)
+            self.state.put(revision, state)
+            return result
+        point = self.read("rounds/" + str(number) + "/checkpoint.json")
+        qa_path = self.artifacts / "rounds" / str(number) / "qa.json"
+        qa = json.loads(qa_path.read_text(encoding="utf-8")) if qa_path.exists() else None
+        failing = [c for c in point["checks"] if c["exit_code"] != 0]
+        ready = (not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
+                 and qa is not None and qa["status"] == "PASS" and qa["commit"] == self.head())
+        signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing),
+                         "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", []))})
+        repeated = not ready and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
+        blocked = qa is not None and qa["status"] == "BLOCKED"
+        qa_retry = (qa is not None and qa["status"] == "QA_DEFECT" and not failing and not point["leaks"]
+                    and not point["markers"] and point["fixtures_unchanged"])
+        exhausted = number >= self.policy().get("max_rounds", 4)
+        stop = ready or blocked or repeated or exhausted
+        reason = ("Ready: checks, oracle checks and independent QA passed at " + self.head()[:12] if ready else
+                  "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
+                  "No progress since the previous round" if repeated else
+                  "Round limit exhausted" if exhausted else
+                  "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else "Repair needed")
+        result = {"round": number, "commit": self.head(), "ready": ready, "stop": stop, "reason": reason,
+                  "failing_checks": [{"id": c["id"], "log": c["log"], "digest": c["digest"]} for c in failing],
+                  "failing_tests": [t["id"] for t in (qa or {}).get("tests", []) if t["exit_code"] != 0],
+                  "uncovered": [k for k, v in (qa or {}).get("coverage", {}).items() if v != "PASS"],
+                  "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
+                  "reverted": point["reverted"], "leaks": point["leaks"],
+                  "fixtures_unchanged": point["fixtures_unchanged"]}
+        self.save("rounds/" + str(number) + "/verdict.json", result)
+        result["qa_retry"] = qa_retry
+        compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
+                                           "reverted", "fixtures_unchanged", "qa_retry")}
+        compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
+        compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
+        compact["leaks"] = [x["file"] for x in point["leaks"]]
+        compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
+        state.update(stage="READY" if ready else "ESCALATED" if stop else "REPAIR", verdict=compact,
+                     last_signature=signature)
+        self.state.put(revision, state)
+        return {k: result[k] for k in ("round", "ready", "stop", "reason")}
+
+    # -- publication
+    def publish(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Push the signed candidate and open a PR. Never force, never the target branch, never a merge."""
+        _, state = self.state.get()
+        verdict, policy, spec = state.get("verdict") or {}, self.policy(), self.approved()
+        if not verdict.get("ready") or verdict.get("commit") != self.head() or changed(self.cwd):
+            raise ValueError("No ready verdict for the current commit")
+        ref, target = self.target()
+        if execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] != 0:
+            raise ValueError("The target advanced after the last round; start a new run from this branch")
+        mode, remote = policy.get("publication", "pull-request"), policy.get("target_remote", "origin")
+        branch = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        base = ref.removeprefix("refs/remotes/" + remote + "/").removeprefix("refs/heads/")
+        if branch in ("HEAD", base, policy.get("target_branch", "main")):
+            raise ValueError("Refusing to publish from " + branch)
+        body = self.pr_body(spec, verdict, base)
+        title = spec["commit_message"]
+        commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
+        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms())
+        result = {"status": "NOT_PUBLISHED", "mode": mode, "branch": branch, "base": base, "commit": self.head(),
+                  "target_sha": target, "pr_url": None, "leaks": leaks}
+        if leaks:
+            self.save("publication.json", result)
+            raise ValueError("Outbound text failed the leak filter (" + ", ".join(
+                x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + "); nothing was pushed")
+        (self.artifacts / "pr-body.md").write_text(body, encoding="utf-8")
+        if mode == "none":
+            result["status"] = "KEPT_LOCAL"
+        else:
+            push = execute(["git", "push", remote, self.head() + ":refs/heads/" + branch], self.cwd, timeout=300)
+            if push["exit_code"] != 0:
+                raise ValueError("Push failed: " + push["stderr"][:300])
+            result["status"] = "PUSHED"
+        if mode == "pull-request":
+            pr = execute(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title,
+                          "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
+            if pr["exit_code"] != 0:
+                raise ValueError("Opening the PR failed: " + pr["stderr"][:300])
+            result.update(status="PR_OPEN", pr_url=pr["stdout"].strip().splitlines()[-1])
+        self.save("publication.json", result)
+        self.update(stage="PUBLISHED", publication={k: result[k] for k in ("status", "branch", "base", "commit", "pr_url")})
+        return result
+
+    def pr_body(self, spec: dict[str, Any], verdict: dict[str, Any], base: str) -> str:
+        context = self.context()
+        qa = self.read("rounds/" + str(verdict["round"]) + "/qa.json")
+        point = self.read("rounds/" + str(verdict["round"]) + "/checkpoint.json")
+        lines = [str(spec.get("summary", "")), "", "| Requirement | Implements | Verified by | Result |", "|---|---|---|---|"]
+        lines += ["| " + r["id"] + " | " + ", ".join(r["spec_refs"]) + " | " + r["verification"] + " | "
+                  + qa["coverage"].get(r["id"], "?") + " |" for r in spec["requirements"]]
+        lines += ["", "**Checks at `" + verdict["commit"][:12] + "`:** " + ", ".join(
+            c["id"] + (" (oracle " + str(c["oracle"]) + ")" if c["oracle"] else "") + " ✓" for c in point["checks"]),
+            "**Independent QA:** " + str(len(qa["tests"])) + (" test" if len(qa["tests"]) == 1 else " tests")
+            + " written from the specification, all passed.",
+            "**Oracle fixtures:** " + ("unchanged" if point["fixtures_unchanged"] else "CHANGED"),
+            "**Device access during checks:** " + ("allowed by policy" if self.policy().get("allow_device_access") else "blocked"),
+            "**Rounds:** " + str(verdict["round"]) + (" · implemented by opus (safety paths)" if self.read("approved-spec.json").get("safety") else "")]
+        parent = context.get("stack_parent") or {}
+        if parent.get("status") == "STACKED" and base == parent.get("branch"):
+            lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
+        lines += ["", "radio-cps-factory run `" + self.order_id + "`. Commits are signed by the automation identity; "
+                  "the signature is not an approval. Merging is the owner's decision."]
+        return "\n".join(lines) + "\n"
+
+    # -- stacking (ported from Factory v1)
+    def stack_parent(self, policy: dict[str, Any]) -> dict[str, Any]:
+        if policy.get("stack", True) is not True or policy.get("publication", "pull-request") != "pull-request":
+            return {"status": "SKIPPED", "reason": "Stacking needs publication pull-request"}
+        if git(self.cwd, "log", "--format=%H", "HEAD", "--not", "--remotes"):
+            return {"status": "SKIPPED", "reason": "The run started from a branch with unpublished commits"}
+        listed = execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
+                          "number,url,headRefName,baseRefName,createdAt,isCrossRepository"], self.cwd)
+        try:
+            prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
+        except ValueError:
+            prs = None
+        if not isinstance(prs, list):
+            return {"status": "SKIPPED", "reason": "Open PRs unavailable"}
+        target = policy.get("target_branch", "main")
+        current = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        run_branch = re.compile(r"(?:archon/task-)?rcf-deliver-\d+")
+        ours = {p["headRefName"]: p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")
+                and run_branch.fullmatch(str(p.get("headRefName", ""))) and p["headRefName"] != current}
+        bases = {p["baseRefName"] for p in ours.values()}
+        def reaches(pr: dict[str, Any]) -> bool:
+            seen = set()
+            while pr["baseRefName"] != target:
+                if pr["baseRefName"] not in ours or pr["baseRefName"] in seen:
+                    return False
+                seen.add(pr["baseRefName"])
+                pr = ours[pr["baseRefName"]]
+            return True
+        tips = [p for name, p in ours.items() if name not in bases and reaches(p)]
+        if not tips:
+            return {"status": "NONE", "reason": "No open radio-cps-factory PR for " + target}
+        tip = max(tips, key=lambda p: str(p.get("createdAt", "")))
+        remote = policy.get("target_remote", "origin")
+        ref = "refs/remotes/" + remote + "/" + tip["headRefName"]
+        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + tip["headRefName"] + ":" + ref)
+        head = git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
+        git(self.cwd, "reset", "-q", "--keep", head)
+        return {"status": "STACKED", "number": tip["number"], "url": tip.get("url"),
+                "branch": tip["headRefName"], "ref": ref, "sha": head}
+
+    def result(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The route after the rounds, from authoritative state, never from an agent."""
+        _, state = self.state.get()
+        verdict = state.get("verdict") or {}
+        ready = bool(verdict.get("ready")) and verdict.get("commit") == self.head() and not changed(self.cwd)
+        failing = ", ".join(c["id"] for c in verdict.get("failing_checks", [])) or "none"
+        detail = ("Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))
+                  + ". Failing checks: " + failing + ". Requirements not verified: " + (", ".join(verdict.get("uncovered", [])) or "none")
+                  + ". Evidence: " + str(self.artifacts / "rounds"))
+        return {"ready": ready, "stage": state.get("stage"), "detail": detail}
+
+    # -- end of run
+    def finish(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Runs after success and failure (trigger_rule all_done): remove scratch so nothing is left behind."""
+        removed = []
+        if (self.cwd / QA_DIR).exists():
+            shutil.rmtree(self.cwd / QA_DIR)
+            removed.append(QA_DIR)
+        try:
+            _, state = self.state.get()
+        except ValueError:
+            state = {}
+        result = {"stage": state.get("stage"), "removed": removed, "clean": not changed(self.cwd),
+                  "publication": state.get("publication")}
+        self.save("finish.json", result)
+        return result
+
+
+def pack_digest() -> str:
+    root = Path(os.environ.get("PACK_DIR") or Path(__file__).resolve().parents[1])
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def project_policy(cwd: Path | None = None) -> dict[str, Any]:
+    root = Path(git(cwd or Path.cwd(), "rev-parse", "--show-toplevel"))
+    return validate_policy(json.loads((root / POLICY_FILE).read_text(encoding="utf-8")))
+
+
+def questions_of(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, str):
+        value = json.loads(value or "{}")
+    if isinstance(value, dict):
+        value = value.get("questions", [])
+    return value if isinstance(value, list) else []
+
+
+ORACLE_REPO = re.compile(r"(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|(?:https|ssh|file)://\S+?\.git|git@[^\s:]+:\S+?\.git)"
+                         r"(?:@(?P<ref>[A-Za-z0-9._/-]+))?")
+
+
+def parse_oracle_source(value: str) -> dict[str, str]:
+    """An oracle source is a local directory, or a repository reference: owner/repo (GitHub, cloned with gh),
+    or a git URL ending in .git (https, ssh, file, git@host:path.git); each optionally followed by @<branch, tag or commit>."""
+    value = value.strip()
+    if not value:
+        raise ValueError("not set")
+    path = Path(value).expanduser()
+    if path.is_absolute() or value.startswith(("~", ".")):
+        if not path.is_dir():
+            raise ValueError("not a directory")
+        return {"kind": "path", "path": str(path.resolve())}
+    match = ORACLE_REPO.fullmatch(value)
+    if not match or ".." in value:
+        raise ValueError("neither a directory nor owner/repo[@ref] nor a git URL[@ref]")
+    return {"kind": "repo", "repo": match.group("repo"), "ref": match.group("ref") or ""}
+
+
+def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:
+    """A private clone per oracle repository under the Archon home, outside every project. Updated in place,
+    checked out detached at the reference; never a worktree of a project repository."""
+    if source["kind"] == "path":
+        path = Path(source["path"])
+        commit = execute(["git", "rev-parse", "HEAD"], path)
+        return path, commit["stdout"].strip() if commit["exit_code"] == 0 else ""
+    repo = source["repo"]
+    url = repo if "://" in repo or repo.startswith("git@") else "https://github.com/" + repo + ".git"
+    home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+    target = (cache or home / "radio-cps-factory" / "oracles") / hashlib.sha256(url.encode()).hexdigest()[:16]
+    if not (target / ".git").is_dir():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(target.name + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        clone = execute(["gh", "repo", "clone", repo, str(partial), "--", "--quiet", "--no-checkout"]
+                        if url.startswith("https://github.com/") and "://" not in repo else
+                        ["git", "clone", "--quiet", "--no-checkout", url, str(partial)], target.parent, timeout=600)
+        if clone["exit_code"] != 0:
+            raise ValueError("Cloning the oracle repository failed: " + clone["stderr"][:300])
+        partial.rename(target)
+    fetched = execute(["git", "fetch", "--quiet", "--tags", "origin"], target, timeout=600)
+    if fetched["exit_code"] != 0:
+        raise ValueError("Fetching the oracle repository failed: " + fetched["stderr"][:300])
+    ref = source["ref"]
+    if not ref:
+        head = execute(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], target)
+        ref = head["stdout"].strip() or "origin/main"
+    elif execute(["git", "rev-parse", "--verify", "--quiet", "origin/" + ref], target)["exit_code"] == 0:
+        ref = "origin/" + ref
+    git(target, "checkout", "--quiet", "--force", "--detach", ref)
+    git(target, "clean", "-qfdx")
+    return target, git(target, "rev-parse", "HEAD")
+
+
+def desk_entry(group: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    if isinstance(group, str):
+        group = json.loads(group or "{}")
+    if not isinstance(group, dict):
+        raise ValueError("The oracle desk needs one group: {oracle, questions, fixture_ids}")
+    policy = project_policy()
+    entry = next((e for e in oracles(policy) if e["id"] == group.get("oracle") and e["source_env"] is not None), None)
+    if entry is None:
+        raise ValueError("The project policy has no oracle desk named " + str(group.get("oracle")))
+    return entry, group
+
+
+def oracle_locate(data: dict[str, Any]) -> dict[str, Any]:
+    """Child workflow only: one oracle's local checkout. Its path and commit stay in the child's local run record."""
+    entry, group = desk_entry(data.get("group"))
+    path, commit = oracle_checkout(parse_oracle_source(os.environ.get(str(entry["source_env"]), "")))
+    return {"oracle": entry["id"], "path": str(path), "commit": commit,
+            "questions": questions_of(group.get("questions")), "fixture_ids": group.get("fixture_ids", [])}
+
+
+def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
+    """Child workflow: filter the oracle agent's answers. Its output is the only thing the parent receives."""
+    located = data.get("located") if isinstance(data.get("located"), dict) else {}
+    answers = (data.get("report") or {}).get("answers", [])
+    terms = leakguard.deny_terms(deny_envs(project_policy()))
+    result = leakguard.filter_answers(located.get("questions", []), answers, terms, set(located.get("fixture_ids") or []))
+    return {**result, "oracle": located.get("oracle")}
+
+
+ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "round_start",
+           "checkpoint", "qa_prepare", "qa", "verdict", "result", "publish", "finish")
+
+
+def main() -> int:
+    action = sys.argv[1] if len(sys.argv) > 1 else ""
+    data = json.loads(os.environ.get("INPUTS_DATA") or "{}")
+    try:
+        if action == "oracle_filter":
+            result = oracle_filter(data)
+        elif action == "oracle_locate":
+            result = oracle_locate(data)
+        elif action in ACTIONS:
+            result = getattr(Gates(), action)(data)
+        else:
+            raise ValueError("Unknown action: " + action)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

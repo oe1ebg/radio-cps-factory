@@ -1,0 +1,179 @@
+"""Deterministic leak filter: confidential oracle knowledge must never reach a project repository.
+
+Confidential: names of vendor tools, raw captures, personal data from radio memories, and how something
+was found. The filter fails closed: one hit withholds the whole item. It never redacts or rewrites.
+Findings carry reason codes and locations only, never the matched text.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+# Raw data: byte dumps and encoded blobs.
+HEX_DUMP = re.compile(r"(?:\b[0-9A-Fa-f]{2}[\s:,.-]?){24,}")
+HEX_RUN = re.compile(r"\b(?:0x)?[0-9A-Fa-f]{48,}\b")
+BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+# Machine and file references.
+HOME_PATH = re.compile(r"(?:/Users/|/home/|/private/|/tmp/|~/|[A-Za-z]:\\)")
+DATA_FILE = re.compile(r"\b[\w.-]+\.(?:pcapng|pcap|bin|dat|img|dmp|log|csv|exe|dll|sys|hex|raw|rdt|icf|cap)\b", re.I)
+# Personal data.
+EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+CALLSIGN = re.compile(r"\b(?:[A-Z]{1,2}|[0-9][A-Z]|[A-Z][0-9])[0-9][A-Z]{1,4}(?:/[A-Z0-9]{1,4})?\b")
+LONG_NUMBER = re.compile(r"(?<![\d.])\d{7,}(?![\d.])")
+MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
+# How something was found.
+METHOD = re.compile(r"\b(?:captur\w*|sniff\w*|wireshark|usbpcap|pcap\w*|decompil\w*|disassembl\w*|ghidra|frida|"
+                    r"debugg\w*|breakpoint\w*|dissect\w*|hook(?:ed|ing)|dump(?:ed|ing|s)?|trac(?:ed|ing)|"
+                    r"reverse[- ]engineer\w*|probe[ds]?|probing|experiment\w*|observ(?:ed|ation)|"
+                    r"we (?:found|saw|noticed|tried)|i (?:found|saw|noticed|tried)|cps|oracle)\b", re.I)
+
+ORACLE_CODES = ("deny_term", "hex_dump", "hex_run", "base64", "path", "data_file", "email", "callsign",
+                "long_number", "mac", "method")
+# Code diffs: test fixtures legitimately hold hex data; the project's own hooks judge raw radio data in code.
+DIFF_CODES = ("deny_term", "path", "email")
+OUTBOUND_CODES = ("deny_term", "hex_dump", "hex_run", "base64", "path", "email", "callsign", "data_file")
+DETECTORS = {"hex_dump": HEX_DUMP, "hex_run": HEX_RUN, "base64": BASE64_RUN, "path": HOME_PATH,
+             "data_file": DATA_FILE, "email": EMAIL, "callsign": CALLSIGN, "long_number": LONG_NUMBER,
+             "mac": MAC, "method": METHOD}
+
+
+def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = None) -> list[str]:
+    """Deny-list patterns from environment variables. A variable holds either the path of a file with one
+    pattern per line (# comments allowed), or the patterns themselves, separated by newlines or |.
+    Patterns are regular expressions, matched case-insensitively; an invalid one is matched literally."""
+    terms: list[str] = list(extra or [])
+    for name in env_names or []:
+        value = os.environ.get(name)
+        if not value or not value.strip():
+            raise ValueError("Deny list environment variable is not set: " + name)
+        path = Path(value.strip()).expanduser()
+        try:
+            is_file = len(value) < 1024 and path.is_file()
+        except OSError:
+            is_file = False
+        if is_file:
+            entries = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.strip().startswith("#")]
+        else:
+            entries = re.split(r"[\n|]", value)
+        terms += [e.strip() for e in entries if e.strip()]
+    patterns = []
+    for term in terms:
+        if len(term) < 3:
+            continue
+        try:
+            re.compile(term)
+            patterns.append(term)
+        except re.error:
+            patterns.append(re.escape(term))
+    return sorted(set(patterns))
+
+
+def scan_text(text: str, terms: list[str], codes: tuple[str, ...]) -> list[str]:
+    """Reason codes for one text. Never returns the matched content."""
+    found = []
+    if "deny_term" in codes and any(re.search(term, text, re.I) for term in terms):
+        found.append("deny_term")
+    for code in codes:
+        if code != "deny_term" and DETECTORS[code].search(text):
+            found.append(code)
+    return found
+
+
+def strings(value: Any, path: str = "") -> list[tuple[str, str]]:
+    if isinstance(value, str):
+        return [(path, value)]
+    if isinstance(value, dict):
+        return [x for k, v in value.items() for x in strings(str(k), path + "/" + str(k) + "#key") + strings(v, path + "/" + str(k))]
+    if isinstance(value, list):
+        return [x for i, v in enumerate(value) for x in strings(v, path + "/" + str(i))]
+    return []
+
+
+ANSWER_KEYS = {"question_id", "status", "facts", "fixture_ids", "note"}
+FACT_KEYS = {"subject", "property", "value", "confidence"}
+PROPERTIES = {"offset", "length", "size", "type", "encoding", "enum_values", "range", "scale", "unit", "default",
+              "condition", "meaning", "bit", "count", "order", "checksum", "alignment"}
+STATUSES = {"ANSWERED", "UNKNOWN", "DECLINED"}
+
+
+def shape_errors(answer: Any, question_ids: set[str], fixture_ids: set[str]) -> list[str]:
+    if not isinstance(answer, dict) or set(answer) - ANSWER_KEYS:
+        return ["shape"]
+    errors = []
+    if answer.get("question_id") not in question_ids:
+        errors.append("unknown_question")
+    if answer.get("status") not in STATUSES:
+        errors.append("shape")
+    note = answer.get("note", "")
+    if not isinstance(note, str) or len(note) > 200:
+        errors.append("note_length")
+    facts = answer.get("facts", [])
+    if not isinstance(facts, list) or len(facts) > 40:
+        errors.append("shape")
+        facts = []
+    for fact in facts:
+        if (not isinstance(fact, dict) or set(fact) - FACT_KEYS or fact.get("property") not in PROPERTIES
+                or fact.get("confidence") not in ("C", "E", "?")
+                or not isinstance(fact.get("subject"), str) or not 0 < len(fact["subject"]) <= 80
+                or not isinstance(fact.get("value"), str) or not 0 < len(fact["value"]) <= 200):
+            errors.append("fact_shape")
+            break
+    fixtures = answer.get("fixture_ids", [])
+    if not isinstance(fixtures, list) or any(not isinstance(x, str) or x not in fixture_ids for x in fixtures):
+        errors.append("unknown_fixture")
+    return errors
+
+
+def filter_answers(questions: list[dict[str, Any]], answers: Any, terms: list[str],
+                   fixture_ids: set[str] | None = None) -> dict[str, Any]:
+    """Pass an answer only when its shape is exact and no detector fires anywhere in it."""
+    question_ids = {str(q.get("id")) for q in questions}
+    accepted, withheld, seen = [], [], set()
+    for answer in answers if isinstance(answers, list) else []:
+        qid = str(answer.get("question_id")) if isinstance(answer, dict) else "?"
+        reasons = shape_errors(answer, question_ids, fixture_ids or set())
+        if qid in seen:
+            reasons.append("duplicate")
+        if not reasons:
+            for _, text in strings(answer):
+                reasons += scan_text(text, terms, ORACLE_CODES)
+        seen.add(qid)
+        if reasons:
+            withheld.append({"question_id": qid if qid in question_ids else "?", "reasons": sorted(set(reasons))})
+        else:
+            accepted.append(answer)
+    answered = {a["question_id"] for a in accepted} | {w["question_id"] for w in withheld}
+    unanswered = sorted(question_ids - answered)
+    return {"schema_version": 1, "answers": accepted, "withheld": withheld, "unanswered": unanswered}
+
+
+def added_lines(diff: str) -> list[tuple[str, str]]:
+    """(file, line) for every added line of a unified diff."""
+    current, out = "", []
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            current = line[6:] if line.startswith("+++ b/") else line[4:]
+        elif line.startswith("+") and not line.startswith("+++"):
+            out.append((current, line[1:]))
+    return out
+
+
+def scan_diff(diff: str, terms: list[str], exempt: list[str] | None = None) -> list[dict[str, Any]]:
+    """Findings for added lines: file, line number within the added set and codes, never the text."""
+    import fnmatch
+    findings: dict[str, set[str]] = {}
+    for name, line in added_lines(diff):
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in exempt or []):
+            continue
+        codes = scan_text(line, terms, DIFF_CODES)
+        if codes:
+            findings.setdefault(name, set()).update(codes)
+    return [{"file": name, "reasons": sorted(codes)} for name, codes in sorted(findings.items())]
+
+
+def scan_outbound(fields: dict[str, str], terms: list[str]) -> list[dict[str, Any]]:
+    """Findings for text that leaves the machine: commit messages, PR title and body."""
+    return [{"field": name, "reasons": found} for name, text in fields.items()
+            if (found := scan_text(text, terms, OUTBOUND_CODES))]

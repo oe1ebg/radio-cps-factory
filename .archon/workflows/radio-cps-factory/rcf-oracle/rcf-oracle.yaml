@@ -1,0 +1,128 @@
+name: rcf-oracle
+description: "Oracle desk: answer a delivery run's protocol questions from one local reverse-engineering oracle. Read-only, no shell, no network. Only answers that pass the deterministic leak filter leave this run; everything else is withheld with a reason code."
+provider: claude
+mutates_checkout: false
+inputs:
+  group:
+    default: "{}"
+    description: "{oracle, questions: [{id: Q1, question}], fixture_ids} for one oracle, from the delivery run."
+returns: filter
+nodes:
+  - id: locate
+    script: locate
+    runtime: bun
+    timeout: 60000
+    with:
+      group: $INPUTS.group
+    output_format:
+      type: object
+      properties:
+        oracle:
+          type: string
+        path:
+          type: string
+        commit:
+          type: string
+        questions:
+          type: array
+        fixture_ids:
+          type: array
+      required:
+        - oracle
+        - path
+        - questions
+        - fixture_ids
+      additionalProperties: false
+  - id: answer
+    depends_on:
+      - locate
+    command: oracle
+    model: opus
+    context: fresh
+    settingSources: []
+    allowed_tools:
+      - Read
+      - Grep
+      - Glob
+    sandbox:
+      enabled: true
+      allowUnsandboxedCommands: false
+      network:
+        allowedDomains: []
+    idle_timeout: 600000
+    maxBudgetUsd: 4
+    output_format:
+      type: object
+      properties:
+        answers:
+          type: array
+          maxItems: 12
+          items:
+            type: object
+            properties:
+              question_id:
+                type: string
+              status:
+                type: string
+                enum: [ANSWERED, UNKNOWN, DECLINED]
+              facts:
+                type: array
+                maxItems: 40
+                items:
+                  type: object
+                  properties:
+                    subject:
+                      type: string
+                      maxLength: 80
+                    property:
+                      type: string
+                      enum: [offset, length, size, type, encoding, enum_values, range, scale, unit, default, condition, meaning, bit, count, order, checksum, alignment]
+                    value:
+                      type: string
+                      maxLength: 200
+                    confidence:
+                      type: string
+                      enum: [C, E, "?"]
+                  required: [subject, property, value, confidence]
+                  additionalProperties: false
+              fixture_ids:
+                type: array
+                items:
+                  type: string
+              note:
+                type: string
+                maxLength: 200
+            required: [question_id, status, facts, fixture_ids, note]
+            additionalProperties: false
+      required:
+        - answers
+      additionalProperties: false
+  - id: filter
+    depends_on:
+      - locate
+      - answer
+    script: filter
+    runtime: bun
+    timeout: 60000
+    with:
+      located: $locate.output
+      report: $answer.output
+    output_format:
+      type: object
+      properties:
+        schema_version:
+          type: integer
+        oracle:
+          type: string
+        answers:
+          type: array
+        withheld:
+          type: array
+        unanswered:
+          type: array
+      required:
+        - oracle
+        - answers
+        - withheld
+        - unanswered
+      additionalProperties: false

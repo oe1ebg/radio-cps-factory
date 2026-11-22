@@ -1,0 +1,553 @@
+"""radio-cps-factory gates, run against a real temporary repository with a real automation signing key."""
+from copy import deepcopy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SHARED = Path(__file__).resolve().parents[1] / ".archon/workflows/radio-cps-factory/.shared"
+sys.path.insert(0, str(SHARED))
+spec = importlib.util.spec_from_file_location("rcf", SHARED / "rcf.py")
+rcf = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rcf)
+
+DARWIN = platform.system() == "Darwin"
+PY = sys.executable
+
+
+class MemoryState:
+    def __init__(self):
+        self.revision, self.value = 0, {}
+
+    def get(self):
+        return self.revision, deepcopy(self.value)
+
+    def put(self, revision, value):
+        if revision != self.revision:
+            raise ValueError("CAS conflict")
+        self.revision += 1
+        self.value = deepcopy(value)
+
+
+def policy(**overrides):
+    base = {"schema_version": 1, "publication": "push", "stack": False,
+            "checks": [{"id": "unit", "argv": [PY, "-m", "unittest", "discover", "-s", "tests"], "timeout_seconds": 120}],
+            "oracle_checks": [{"id": "conformance", "argv": [PY, "conformance/check.py"], "timeout_seconds": 60}],
+            "oracle_fixtures": ["conformance/oracle/**"],
+            "protected_paths": ["src/gate.py", "conformance/oracle/**"],
+            "safety_paths": ["src/write/**"], "safety_requirements": ["R10"],
+            "qa_allowed_executables": [PY], "deny_list_env": ["RCF_TEST_DENY"],
+            "allow_device_access": not DARWIN, "min_free_gb": 0, "max_rounds": 3}
+    base.update(overrides)
+    return base
+
+
+class Repo(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="rcf-test-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name).resolve()
+        self.root, self.repo = root, root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Fixture owner")
+        self.git("config", "user.email", "owner@localhost")
+        self.git("config", "commit.gpgsign", "false")
+        key = root / "automation"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        allowed = root / "allowed_signers"
+        allowed.write_text("auto@localhost " + key.with_suffix(".pub").read_text(), encoding="utf-8")
+        signing = root / "identity.json"
+        signing.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
+            "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(allowed)}), encoding="utf-8")
+        deny = root / "deny.txt"
+        deny.write_text("SecretVendorTool\n", encoding="utf-8")
+        env = patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(signing), "RCF_TEST_DENY": str(deny)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.write("SPEC.md", "# Spec\n\nR1 Read channels. R10 Never write without a backup.\n")
+        self.write("src/__init__.py", "")
+        self.write("src/channels.py", "def width():\n    return 4\n")
+        self.write("src/gate.py", "ALLOWED = []\n")
+        self.write("src/write/__init__.py", "")
+        self.write("tests/__init__.py", "")
+        self.write("tests/test_channels.py", "import unittest\nfrom src.channels import width\n\n"
+                   "class T(unittest.TestCase):\n    def test_width(self):\n        self.assertGreater(width(), 0)\n")
+        self.write("conformance/oracle/manifest.json", json.dumps({"fixtures": [{"id": "F1"}]}))
+        self.write("conformance/check.py", "import json\nassert json.load(open('conformance/oracle/manifest.json'))['fixtures']\n")
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy()))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fixture")
+        origin = root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        self.git("remote", "add", "origin", str(origin))
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "-c", "rcf-deliver-1")
+        self.gates = rcf.Gates(self.repo, root / "artifacts", "run1", MemoryState())
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def start(self, **overrides):
+        pol = policy(**overrides)
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        return self.gates.init({"preflight": pre})
+
+    def spec(self, **overrides):
+        report = {"status": "READY", "title": "Wider channels", "commit_message": "feat(channels): widen the field",
+                  "summary": "Make the width 8.", "affected_paths": ["src/channels.py"], "dependencies": [],
+                  "decisions": [], "questions": [],
+                  "requirements": [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "width is 8",
+                                    "acceptance": ["width() == 8"], "verification": "test"}]}
+        report.update(overrides)
+        return self.gates.spec({"report": report})
+
+    def approved(self):
+        self.start()
+        check = self.spec()
+        self.assertEqual(check["status"], "READY", check)
+        self.assertEqual(self.gates.approve({"check": check})["status"], "PASS")
+
+
+class PolicyTests(unittest.TestCase):
+    def test_valid_policy(self):
+        rcf.validate_policy(policy())
+
+    def test_shell_checks_and_shell_executables_are_refused(self):
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(checks=[{"id": "x", "argv": ["bash", "-c", "true"]}]))
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(qa_allowed_executables=["sh"]))
+
+    def test_oracle_needs_source_env_and_deny_list(self):
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(oracle={"enabled": True}))
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(oracle={"enabled": True, "source_env": "ORACLE_DIR"}, deny_list_env=[]))
+        rcf.validate_policy(policy(oracle={"enabled": True, "source_env": "ORACLE_DIR"}))
+
+    def test_oracle_fixtures_must_be_protected(self):
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(policy(protected_paths=["src/gate.py"]))
+
+    def test_archon_version(self):
+        self.assertTrue(rcf.archon_supported("Archon CLI v0.14.0"))
+        self.assertTrue(rcf.archon_supported("0.14.12"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.15.0"))
+        self.assertFalse(rcf.archon_supported("v10.14.0"))
+
+    def test_glob_overlap(self):
+        self.assertTrue(rcf.overlaps("src/write/**", "src/write/backup.py"))
+        self.assertTrue(rcf.overlaps("src/**", "src/write/**"))
+        self.assertFalse(rcf.overlaps("src/channels.py", "src/write/**"))
+
+
+@unittest.skipUnless(DARWIN, "device isolation uses macOS sandbox-exec")
+class IsolationTests(unittest.TestCase):
+    def test_devices_are_blocked_and_tools_still_run(self):
+        devices = sorted(Path("/dev").glob("cu.*"))
+        if devices:
+            probe = rcf.execute([PY, "-c", "import os,sys; os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)", str(devices[0])],
+                                Path.cwd(), isolate=True)
+            self.assertNotEqual(probe["exit_code"], 0)
+            self.assertIn("Operation not permitted", probe["stderr"])
+        self.assertEqual(rcf.execute([PY, "-c", "print(1)"], Path.cwd(), isolate=True)["exit_code"], 0)
+
+
+class SpecificationTests(Repo):
+    def test_routine_spec_needs_no_owner(self):
+        self.start()
+        check = self.spec()
+        self.assertEqual((check["status"], check["approval_required"]), ("READY", False))
+
+    def test_unknown_spec_ids_stop(self):
+        self.start()
+        req = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+        self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
+
+    def test_protected_paths_stop(self):
+        self.start()
+        self.assertEqual(self.spec(affected_paths=["src/gate.py"])["status"], "STOP")
+
+    def test_safety_change_needs_safety_requirements_owner_and_opus(self):
+        self.start()
+        self.assertEqual(self.spec(affected_paths=["src/write/backup.py"])["status"], "STOP")
+        reqs = [{"id": "REQ-1", "spec_refs": ["R10"], "statement": "s", "acceptance": ["a"], "verification": "test"}]
+        check = self.spec(affected_paths=["src/write/backup.py"], requirements=reqs)
+        self.assertEqual((check["status"], check["approval_required"], check["safety"]), ("READY", True, True))
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "reject"}})["status"], "REJECTED")
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["model"], "opus")
+
+    def test_bad_commit_message_and_verification_stop(self):
+        self.start()
+        self.assertEqual(self.spec(commit_message="did stuff")["status"], "STOP")
+        req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:nope"}
+        self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
+
+
+class RoundTests(Repo):
+    def implement(self, width=8):
+        self.write("src/channels.py", "def width():\n    return %d\n" % width)
+
+    def qa_report(self, expected=8):
+        self.write(".factory-qa/test_req1.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\n"
+                   "assert width() == %d, width()\n" % expected)
+        return {"status": "PASS", "tests": [{"id": "t1", "argv": [PY, ".factory-qa/test_req1.py"], "requirement_ids": ["REQ-1"]}],
+                "defects": []}
+
+    def round(self, width=8, expected=8):
+        start = self.gates.round_start({})
+        self.implement(width)
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        if point["qa"]:
+            self.gates.qa_prepare({})
+            self.gates.qa({"report": self.qa_report(expected)})
+        return start, point, self.gates.verdict({"start": start})
+
+    def test_ready_round_is_signed_and_published(self):
+        self.approved()
+        _, point, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertIn("G", self.git("log", "-1", "--format=%G?", "--", ) + self.git(
+            "-c", "gpg.ssh.allowedSignersFile=" + str(self.root / "allowed_signers"), "log", "-1", "--format=%G?"))
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "feat(channels): widen the field")
+        self.assertFalse((self.repo / ".factory-qa").exists())
+        self.assertTrue(self.gates.result({})["ready"])
+        published = self.gates.publish({})
+        self.assertEqual(published["status"], "PUSHED")
+        self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
+                                                      capture_output=True, text=True).stdout)
+
+    def test_failing_qa_repairs_then_stops_without_progress(self):
+        self.approved()
+        _, _, first = self.round(width=7)
+        self.assertEqual((first["ready"], first["stop"]), (False, False))
+        _, _, second = self.round(width=7)
+        self.assertTrue(second["stop"])
+        self.assertFalse(self.gates.result({})["ready"])
+
+    def test_round_limit(self):
+        self.approved()
+        for width in (5, 6, 7):
+            _, _, verdict = self.round(width=width)
+        self.assertTrue(verdict["stop"])
+        self.assertFalse(self.gates.round_start({})["allowed"])
+
+    def test_protected_and_qa_paths_are_reverted(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.write("src/gate.py", "ALLOWED = ['everything']\n")
+        self.write(".factory-qa/planted.py", "x = 1\n")
+        point = self.gates.checkpoint({"report": {}})
+        self.assertIn("src/gate.py", point["reverted"])
+        self.assertEqual((self.repo / "src/gate.py").read_text(), "ALLOWED = []\n")
+        self.assertNotIn("src/gate.py", self.git("show", "--name-only", "--format=", "HEAD"))
+
+    def test_sonnet_safety_edit_is_undone_and_next_round_is_opus(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.write("src/write/backup.py", "def backup():\n    pass\n")
+        point = self.gates.checkpoint({"report": {}})
+        self.assertIn("src/write/backup.py", point["reverted"])
+        self.assertFalse((self.repo / "src/write/backup.py").exists())
+        self.gates.verdict({"start": {"allowed": True}})
+        self.assertEqual(self.gates.round_start({})["model"], "opus")
+
+    def test_leaking_file_is_not_committed(self):
+        self.approved()
+        self.gates.round_start({})
+        self.write("src/channels.py", "# values from SecretVendorTool\ndef width():\n    return 8\n")
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 1)
+        self.assertNotIn("SecretVendorTool", self.git("show", "HEAD:src/channels.py"))
+        self.assertFalse(point["qa"])
+
+    def test_changed_oracle_fixture_is_never_ready(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {}})
+        self.assertTrue(point["qa"])
+        self.gates.context()["fixtures"]  # recorded at init
+        state = self.gates.state.value
+        state["context"]["fixtures"] = {"conformance/oracle/manifest.json": "0" * 64}
+        point = self.gates.checkpoint({"report": {}})
+        self.assertFalse(point["qa"])
+        self.assertFalse(self.gates.verdict({"start": start})["ready"])
+
+    def test_qa_may_not_run_product_files_or_shells(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+            {"id": "a", "argv": [PY, "-m", "unittest"], "requirement_ids": ["REQ-1"]},
+            {"id": "b", "argv": ["bash", ".factory-qa/x.sh"], "requirement_ids": ["REQ-1"]}]}})
+        self.assertEqual(result["status"], "QA_DEFECT")
+        self.assertEqual(result["coverage"], {"REQ-1": "FAIL"})
+
+    def test_invalid_qa_tests_repeat_qa_without_the_implementer(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.assertTrue(start["implement"])
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+            {"id": "suite", "argv": [PY, "-m", "unittest"], "requirement_ids": ["REQ-1"]}]}})
+        verdict = self.gates.verdict({"start": start})
+        self.assertFalse(verdict["stop"])
+        self.assertIn("QA runs again", verdict["reason"])
+        again = self.gates.round_start({})
+        self.assertFalse(again["implement"])
+        self.assertIn("must run a file QA wrote", json.loads(again["brief"])["previous"]["qa_problems"][0])
+        point = self.gates.checkpoint({"report": {}})
+        self.assertTrue(point["qa"])
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.assertTrue(self.gates.verdict({"start": again})["ready"])
+
+    def test_qa_side_effects_are_cleaned_and_fail_the_round(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/t.py", "open('src/channels.py', 'w').write('broken')\n")
+        result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+            {"id": "t", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]}]}})
+        self.assertEqual(result["status"], "QA_DEFECT")
+        self.assertIn("src/channels.py", result["stray"])
+        self.assertIn("return 8", (self.repo / "src/channels.py").read_text())
+
+    def test_publish_refuses_leaking_pr_text(self):
+        self.approved()
+        self.round()
+        spec_path = self.gates.artifacts / "approved-spec.json"
+        spec = json.loads(spec_path.read_text())
+        spec["summary"] = "Found with SecretVendorTool."
+        spec_path.write_text(json.dumps(spec))
+        self.gates.state.value["approved_spec_digest"] = rcf.sha(spec)
+        with self.assertRaises(ValueError) as caught:
+            self.gates.publish({})
+        self.assertIn("leak filter", str(caught.exception))
+        self.assertNotIn("SecretVendorTool", str(caught.exception))
+        self.assertNotIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
+                                                         capture_output=True, text=True).stdout)
+
+    def test_target_merge_conflict_goes_to_the_implementer(self):
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.git("commit", "-qam", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        start = self.gates.round_start({})
+        self.assertIn("src/channels.py", json.loads(start["brief"])["conflicts"])
+        self.implement(8)  # resolves the conflict
+        point = self.gates.checkpoint({"report": {}})
+        self.assertTrue(point["qa"], point)
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
+    def test_finish_removes_qa_scratch(self):
+        self.approved()
+        self.write(".factory-qa/left.py", "")
+        self.assertEqual(self.gates.finish({})["removed"], [".factory-qa"])
+
+
+class OracleTests(Repo):
+    def test_answers_are_filtered_again_in_the_parent(self):
+        self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"})
+        questions = self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "Width?"}]}})
+        self.assertTrue(questions["ask"])
+        self.assertEqual(questions["groups"], [{"oracle": "default", "questions": [{"id": "Q1", "question": "Width?"}],
+                                                "fixture_ids": ["F1"]}])
+        leaked = {"oracle": "default", "answers": [{"question_id": "Q1", "status": "ANSWERED", "note": "via SecretVendorTool",
+                                                    "facts": [], "fixture_ids": []}], "withheld": [], "unanswered": []}
+        result = self.gates.oracle_answers({"questions": questions, "answers": [leaked]})
+        self.assertEqual(result["answers"], [])
+        self.assertEqual(result["withheld"][0]["question_id"], "Q1")
+
+    def test_failed_child_leaves_its_questions_unanswered(self):
+        self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"})
+        questions = self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "Width?"}]}})
+        result = self.gates.oracle_answers({"questions": questions,
+                                            "answers": [{"archon_failed": True, "error": "x", "status": "failed"}]})
+        self.assertEqual((result["answers"], result["unanswered"]), ([], ["Q1"]))
+
+
+class MultiOracleTests(Repo):
+    """A shared kit is checked against several oracles; each oracle desk sees only its own questions."""
+    def setUp(self):
+        super().setUp()
+        self.write("conformance/oracle/beta/manifest.json", json.dumps({"fixtures": [{"id": "B1"}]}))
+        self.write("conformance/beta.py", "import json\nassert json.load(open('conformance/oracle/beta/manifest.json'))\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "second oracle fixtures")
+
+    def two(self, **overrides):
+        base = policy(protected_paths=["src/gate.py", "conformance/oracle/**"], safety_paths=[], safety_requirements=[])
+        for key in ("oracle_checks", "oracle_fixtures"):
+            base.pop(key)
+        base["oracles"] = [
+            {"id": "alpha", "source_env": "RCF_ALPHA", "fixtures": ["conformance/oracle/manifest.json"],
+             "checks": [{"id": "conformance-alpha", "argv": [PY, "conformance/check.py"]}]},
+            {"id": "beta", "source_env": "RCF_BETA", "fixtures": ["conformance/oracle/beta/**"],
+             "checks": [{"id": "conformance-beta", "argv": [PY, "conformance/beta.py"]}], "deny_list_env": ["RCF_BETA_DENY"]}]
+        base.update(overrides)
+        return base
+
+    def start_two(self):
+        beta_deny = self.root / "beta-deny.txt"
+        beta_deny.write_text("BetaOnlyTool\n", encoding="utf-8")
+        env = patch.dict(os.environ, {"RCF_BETA_DENY": str(beta_deny)})
+        env.start()
+        self.addCleanup(env.stop)
+        pol = self.two()
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "-am", "two oracles")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        return self.gates.init({"preflight": pre})
+
+    def test_policy_rules(self):
+        rcf.validate_policy(self.two())
+        with self.assertRaises(ValueError):  # both forms at once
+            rcf.validate_policy({**self.two(), "oracle_checks": []})
+        dup = self.two()
+        dup["oracles"][1]["id"] = "alpha"
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(dup)
+        clash = self.two()
+        clash["oracles"][1]["checks"][0]["id"] = "unit"
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(clash)
+        unprotected = self.two(protected_paths=["src/gate.py"])
+        with self.assertRaises(ValueError):
+            rcf.validate_policy(unprotected)
+
+    def test_questions_are_split_per_oracle_and_need_an_oracle(self):
+        self.assertEqual(self.start_two()["oracles"], ["alpha", "beta"])
+        with self.assertRaises(ValueError):
+            self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "Width?"}]}})
+        result = self.gates.oracle_questions({"report": {"questions": [
+            {"id": "Q1", "question": "Alpha width?", "oracle": "alpha"},
+            {"id": "Q2", "question": "Beta width?", "oracle": "beta"},
+            {"id": "Q3", "question": "Beta order?", "oracle": "beta"}]}})
+        groups = {g["oracle"]: g for g in result["groups"]}
+        self.assertEqual([q["id"] for q in groups["alpha"]["questions"]], ["Q1"])
+        self.assertEqual([q["id"] for q in groups["beta"]["questions"]], ["Q2", "Q3"])
+        self.assertEqual((groups["alpha"]["fixture_ids"], groups["beta"]["fixture_ids"]), (["F1"], ["B1"]))
+
+    def test_each_deny_list_applies_to_every_oracle(self):
+        self.start_two()
+        questions = self.gates.oracle_questions({"report": {"questions": [
+            {"id": "Q1", "question": "Alpha width?", "oracle": "alpha"}, {"id": "Q2", "question": "Beta?", "oracle": "beta"}]}})
+        def child(oracle, qid, note):
+            return {"oracle": oracle, "answers": [{"question_id": qid, "status": "ANSWERED", "note": note,
+                                                   "facts": [], "fixture_ids": []}], "withheld": [], "unanswered": []}
+        # alpha's answer names a term only beta's deny list knows; it is withheld all the same
+        result = self.gates.oracle_answers({"questions": questions, "answers": [
+            child("alpha", "Q1", "like BetaOnlyTool"), child("beta", "Q2", "four bits")]})
+        self.assertEqual([(a["question_id"], a["oracle"]) for a in result["answers"]], [("Q2", "beta")])
+        self.assertEqual(result["withheld"][0]["oracle"], "alpha")
+
+    def test_answer_from_the_wrong_oracle_is_not_accepted(self):
+        self.start_two()
+        questions = self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "Alpha?", "oracle": "alpha"}]}})
+        impostor = {"oracle": "beta", "answers": [{"question_id": "Q1", "status": "ANSWERED", "note": "",
+                                                   "facts": [], "fixture_ids": []}], "withheld": [], "unanswered": []}
+        result = self.gates.oracle_answers({"questions": questions, "answers": [impostor]})
+        self.assertEqual((result["answers"], result["unanswered"]), ([], ["Q1"]))
+
+    def test_every_round_runs_every_oracles_checks_and_verification_can_name_one(self):
+        self.start_two()
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "oracle:beta"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "oracle"}]
+        check = self.spec(requirements=reqs)
+        self.assertEqual(check["status"], "READY", check)
+        self.assertEqual(self.spec(requirements=[{**reqs[0], "verification": "oracle:gamma"}])["status"], "STOP")
+        check = self.spec(requirements=reqs)
+        self.gates.approve({"check": check})
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return 8\n")
+        point = self.gates.checkpoint({"report": {}})
+        self.assertTrue(point["qa"], point)
+        stored = self.gates.read("rounds/1/checkpoint.json")["checks"]
+        self.assertEqual({c["id"]: c["oracle"] for c in stored if c["oracle"]},
+                         {"conformance-alpha": "alpha", "conformance-beta": "beta"})
+        self.gates.qa_prepare({})
+        self.assertEqual(self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})["coverage"],
+                         {"REQ-1": "PASS", "REQ-2": "PASS"})
+        self.assertTrue(self.gates.verdict({"start": start})["ready"])
+
+    def test_broken_beta_conformance_blocks_a_kit_change(self):
+        self.start_two()
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "oracle:alpha"}]
+        self.gates.approve({"check": self.spec(requirements=reqs)})
+        start = self.gates.round_start({})
+        self.write("conformance/beta.py", "raise SystemExit(1)\n")  # not protected: a kit change breaks beta
+        point = self.gates.checkpoint({"report": {}})
+        self.assertIn("conformance-beta", point["failing"])
+        self.assertFalse(self.gates.verdict({"start": start})["ready"])
+
+
+class OracleSourceTests(Repo):
+    def test_oracle_sources(self):
+        self.assertEqual(rcf.parse_oracle_source("owner/oracle@v2"), {"kind": "repo", "repo": "owner/oracle", "ref": "v2"})
+        self.assertEqual(rcf.parse_oracle_source("git@host:team/oracle.git@feature/x")["ref"], "feature/x")
+        self.assertEqual(rcf.parse_oracle_source("ssh://git@host/team/oracle.git")["ref"], "")
+        self.assertEqual(rcf.parse_oracle_source(str(self.root))["kind"], "path")
+        for bad in ("", "just-a-word", "/no/such/dir", "owner/repo@../x"):
+            with self.assertRaises(ValueError):
+                rcf.parse_oracle_source(bad)
+
+    def test_oracle_repository_is_cloned_outside_the_project_and_pinned(self):
+        upstream = self.root / "oracle-src"
+        upstream.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "t"), ("config", "user.email", "t@localhost"),
+                     ("config", "commit.gpgsign", "false")):
+            subprocess.run(["git", *args], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v1\n")
+        subprocess.run(["git", "add", "-A"], cwd=upstream, check=True)
+        subprocess.run(["git", "commit", "-qm", "one"], cwd=upstream, check=True)
+        subprocess.run(["git", "tag", "v1"], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v2\n")
+        subprocess.run(["git", "commit", "-qam", "two"], cwd=upstream, check=True)
+        bare = self.root / "oracle.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(bare)], check=True)
+        cache = self.root / "cache"
+        path, commit = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(bare) + "@v1"), cache)
+        self.assertEqual((path / "notes.md").read_text(), "v1\n")
+        self.assertTrue(cache in path.parents and self.repo not in path.parents)
+        path, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(bare)), cache)
+        self.assertEqual((path / "notes.md").read_text(), "v2\n")
+        self.assertEqual(len(list(cache.iterdir())), 1)
+        self.assertNotIn(str(path), self.git("worktree", "list"))
+
+    def test_disabled_oracle_asks_nothing(self):
+        self.start()
+        self.assertFalse(self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "x"}]}})["ask"])
+
+
+if __name__ == "__main__":
+    unittest.main()

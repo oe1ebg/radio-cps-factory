@@ -1,0 +1,150 @@
+# Architecture
+
+`radio-cps-factory` is an Archon 0.14 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle. It delivers one change per run as a signed branch and a PR. It never merges, never force-pushes and never talks to a radio.
+
+It replaces the earlier generic Factory pack for these projects. That pack stays in its own repository until a side-by-side comparison on real orders is done.
+
+## What a run does
+
+`rcf-deliver` takes one request:
+
+1. **Preflight.** Archon 0.14, the project policy, the automation signing identity, the deny lists, device isolation, `gh` when the policy publishes PRs, the oracle path, at least `min_free_gb` of free disk and at most `max_worktrees` worktrees. Any problem stops the run before an agent starts.
+2. **Init.** Records the policy and the oracle fixture digests, and stacks on the newest open `rcf-deliver` PR (policy `stack`).
+3. **Oracle desk** (only with `oracle.enabled`). An agent lists the protocol facts the change needs. The `rcf-oracle` child workflow answers them from the oracle, and only filtered answers come back (see below).
+4. **Specification** (opus). Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, with acceptance criteria and a verification method: `test`, `oracle` or `check:<id>`. The gate stops the run on open questions, unknown spec IDs, a protected path or missing safety requirements. The owner is asked only when the specification has decisions, new dependencies or safety paths.
+5. **Rounds** (at most `max_rounds`):
+   - The gate merges the latest target into the candidate (a signed merge commit, never a rebase). Conflicts go to the implementer.
+   - **One implementer** with a sandboxed shell. It can start parallel read-only `explorer` subagents. It runs on sonnet, or on opus when the change touches `safety_paths`.
+   - **Checkpoint gate.** Reverts edits to protected paths and `.factory-qa/`. Undoes safety edits from a sonnet round and switches the next round to opus. Discards files whose diff fails the leak filter. Commits with the automation identity. Runs `checks` and `oracle_checks` without device access. Verifies that the oracle fixtures are unchanged.
+   - **Independent QA** writes tests under `.factory-qa/` from the specification. The gate runs them at the exact commit, computes coverage for every requirement, then deletes them.
+   - **Verdict**: ready, repair, or stop (blocked, no progress or round limit).
+6. **Finish** (runs after success and failure) removes QA scratch.
+7. **Publish**: leak filter on the PR title, body and commit messages, then a push without force and a PR. Otherwise the owner gets an escalation with the reason and the evidence path.
+
+## Why one implementer
+
+The earlier Factory pack split each order into up to three parallel workers in separate worktrees, then merged their patches. That cost file ownership rules, plan interfaces, an integration-repair agent, an integration lock and trial merges. About a third of its fixes were in that machinery. The orders are small (median about 400 lines), and their parts share files: spec notes, dictionaries, fixtures. The split saved little and failed often.
+
+v2 has one implementer per run. Parallelism is still available in two places:
+
+- **Inside a run**: the implementer starts several `explorer` subagents in the same checkout. Nothing has to be merged.
+- **Across runs**: different projects run at the same time. Keep one run per repository, and about three runs per machine: heavy parallel builds made timing-sensitive tests fail.
+
+## Oracle desk and confidentiality
+
+Confidential knowledge from an oracle must never reach a project repository. Confidential means:
+
+- names of vendor tools,
+- raw captures and data dumps,
+- personal data from radio memories (callsigns, names, channel names, IDs),
+- how something was found.
+
+Archon may keep its local records of oracle runs. They stay on the machine.
+
+How the pack keeps it out:
+
+| Layer | Mechanism |
+| --- | --- |
+| Separate run | `rcf-oracle` is a child workflow with its own run record and artifacts. Its `returns:` node is the filter, so the parent receives only the filter's output. |
+| Narrow agent | Read, Grep and Glob only. No shell, no network, no user settings. |
+| Typed answers | Facts with a fixed property list and length limits, fixture IDs from the exported manifest, a note of at most 200 characters. No free text beyond that. |
+| Deterministic filter | `leakguard.py` checks every string against the deny lists and detectors for byte dumps, hex and base64 runs, paths, data file names, emails, callsigns, numbers of seven or more digits, MAC addresses and method words (capture, sniff, trace, decompile, …). One hit withholds the whole answer. It never redacts, and its findings carry reason codes only. |
+| Second filter | The parent filters the child's result again before it uses it. |
+| Outbound | Every round's diff is scanned for deny terms, home paths and emails. A file that fails is restored. The PR title, body and commit messages get the full detector set; one hit stops publication and nothing is pushed. |
+| Project hooks | The target's own pre-commit hooks (deny list, no radio data) run on every automation commit. |
+
+Limit: the Claude sandbox restricts the shell, not the Read tool. A delivery agent could read an oracle directory by absolute path if it knew it. The prompts never name the path, and the outbound filter blocks deny-listed content in anything that would leave the machine. Keep vendor tool names and other identifying terms in the deny list.
+
+## Several oracles
+
+A shared kit must stay correct for every radio family that uses it, so its policy lists one oracle per family under `oracles`:
+
+```json
+"oracles": [
+  {"id": "family-a", "source_env": "KIT_ORACLE_A", "fixtures": ["conformance/oracle/family-a/**"],
+   "checks": [{"id": "conformance-a", "argv": ["..."]}]},
+  {"id": "family-b", "source_env": "KIT_ORACLE_B", "fixtures": ["conformance/oracle/family-b/**"],
+   "checks": [{"id": "conformance-b", "argv": ["..."]}], "deny_list_env": ["KIT_DENY_B"]}
+]
+```
+
+- The question agent tags each question with its oracle. One `rcf-oracle` child runs per oracle with questions, in parallel, and sees only that oracle and its own questions.
+- Every deny list applies everywhere: one family's terms are blocked in the other family's answers, in diffs and in PR text.
+- The parent accepts an answer only from the child of the oracle that was asked. A failed child leaves its questions unanswered.
+- Every round runs every oracle's checks. Shared code that breaks one family never becomes ready.
+- A requirement verifies with `oracle` (all oracles' checks) or `oracle:<id>` (one oracle's checks).
+- Each oracle's fixtures must be protected paths; their digests are checked together.
+- An oracle without `source_env` has fixtures and checks but no oracle desk.
+
+The single-oracle form (`oracle`, `oracle_checks`, `oracle_fixtures`) is the same as one oracle with the id `default`.
+
+## Devices
+
+- **Gate commands** (checks, oracle checks, QA tests, `qa_setup`) run under macOS `sandbox-exec` with a profile that denies `/dev/cu.*`, `/dev/tty.*`, `/dev/usb*`, `/dev/hid*` and `/dev/bpf*`. Other platforms have no isolation yet: preflight refuses to run unless the policy sets `allow_device_access: true`.
+- **Agent shells** run in the Claude sandbox with the same device paths denied, and network access limited to package registries and GitHub. A live probe confirmed that `cat` and Python `open` on `/dev/cu.*` fail with "Operation not permitted".
+
+## No leftover worktrees
+
+- v2 creates no worktrees of its own. QA works in the run's checkout under `.factory-qa/`, and the gate deletes that directory after each QA run and again in `finish`.
+- One implementer means no child worktrees. The run's worktree becomes the PR branch. After the merge, `archon isolation cleanup --merged` (or the bundled `archon-worktree-cleanup`) removes it.
+- A cancelled run skips `finish`. Abandon it with `archon workflow abandon <run>`, which removes its worktree and keeps its branch.
+- Preflight refuses to start above `max_worktrees` or below `min_free_gb`.
+- `tools/rcf_sweep.py <project>` lists the leftovers of runs that are no longer live, and with `--apply` saves unpushed commits in a bundle and changes in a diff before it removes them. It acts on that one project only. `archon isolation cleanup` and `archon complete` act on every registered project.
+
+## Install
+
+```sh
+ln -s "$PWD/.archon/workflows/radio-cps-factory" ~/.archon/workflows/radio-cps-factory   # development
+python3 tools/rcf_release.py v2.0.0                                                       # pin a signed release
+python3 tools/rcf_release.py --dev | --show
+```
+
+A run freezes the pack it starts with. `archon plugin add` is not used: it cannot install a private repository, and an installed pack cannot include Archon's bundled workflows.
+
+Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automation identity, see [Install](../README.md#install)), each deny list variable the policies name, and each oracle source variable. For a repository reference, the oracle desk keeps one clone per oracle under `~/.archon/radio-cps-factory/oracles/`, fetches it before each run and checks out the reference detached. That clone is outside every project repository and is reused, so it leaves nothing behind. Set them there, not only in your shell: after an approval the run continues in the Archon server, which does not see your shell's variables. Neither the oracle path nor its repository reference appears in a project repository.
+
+## Project policy: `.archon/radio-cps-factory.json`
+
+| Key | Meaning |
+| --- | --- |
+| `schema_version` | `1` |
+| `checks` | `[{id, argv, timeout_seconds}]`, run at every round. Required. |
+| `oracle_checks` | Checks that compare the product against the exported oracle fixtures. Requirements with `verification: oracle` need them. |
+| `oracle_fixtures` | Globs of the exported fixtures. They must also be in `protected_paths`. Their digests must not change during a run. |
+| `protected_paths` | Globs only the owner may change. Agents' edits there are reverted. |
+| `safety_paths` | Radio-safety code: write paths, session machine, refusal tests. Only opus edits them, and the owner approves such a specification (`approve_safety_changes`, default `true`). |
+| `safety_requirements` | Spec IDs every safety change must cite, for example the backup-before-write rule. |
+| `qa_allowed_executables` | The only `argv[0]` values QA tests may use. No shells. |
+| `qa_setup` | Commands that prepare QA (builds). They may not change tracked files. |
+| `deny_list_env` | Environment variables that hold a deny list: either the path of a file with one pattern per line, or the patterns themselves separated by `|` or newlines. Patterns are case-insensitive regular expressions. Required with an oracle. |
+| `oracles` | Several oracles, for shared code such as a kit used by more than one radio family: `[{id, source_env, fixtures, checks, deny_list_env}]`. Replaces `oracle`, `oracle_checks` and `oracle_fixtures`; see [Several oracles](#several-oracles). |
+| `oracle` | `{enabled, source_env}`. `source_env` names the variable that holds the oracle source: a local directory, or a repository reference (`owner/repo[@ref]` on GitHub, or a git URL ending in `.git`, optionally `@ref`). The policy names only the variable; the value lives in `~/.archon/.env`. |
+| `spec_file`, `requirement_pattern` | Default `SPEC.md` and `R\d+[a-z]?`. |
+| `max_rounds` | 1–8, default 4. |
+| `publication` | `pull-request` (default), `push` or `none`. |
+| `stack` | Default `true`: stack on the newest open `rcf-deliver` PR. |
+| `target_remote`, `target_branch` | Default `origin`, `main`. |
+| `allow_device_access` | Default `false`. |
+| `min_free_gb`, `max_worktrees` | Default 20 and 30. |
+| `required_tools` | Executables preflight must find. |
+
+## Run
+
+```sh
+archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"
+archon workflow approve RUN_ID "decision"   # specification gate, when asked
+archon workflow abandon RUN_ID              # after an escalation, to remove the worktree
+```
+
+Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, verdict), `pr-body.md`, `publication.json`.
+
+## Reuse of Archon's bundled workflows
+
+| Bundled | Use in v2 | Reason |
+| --- | --- | --- |
+| Engine: DAG, loops, waits, child runs, state, artifacts, sandbox, subagents | Used directly | |
+| `archon-implement` | Not used | It commits, installs dependencies and runs without a sandbox, and none of that can be switched off by input. v2's implementer adds the device sandbox, protected paths and the opus rule. |
+| `archon-validate` | Not used | An agent discovers its checks. v2 runs the policy's checks deterministically, without device access. |
+| `archon-review-block` | Not yet | It reviews a PR or a working diff, and after a commit there is no working diff. A candidate for a later round. |
+| `archon-pr`, `archon-deliver` | Not used | They publish before review; v2 publishes only after its gates pass. |
+| `archon-worktree-cleanup`, `isolation cleanup --merged` | Used after merges | |
