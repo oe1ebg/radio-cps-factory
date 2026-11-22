@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Pin the installed radio-cps-factory pack to a release, or point it back at this checkout.
+"""Point the global radio-cps-factory pack at this checkout, at a signed release, or show where it points.
 
-    python3 tools/rcf_release.py v2.0.0     # extract tag v2.0.0 and point ~/.archon/workflows/radio-cps-factory at it
-    python3 tools/rcf_release.py --dev      # point it at this checkout (development; edits apply to new runs)
-    python3 tools/rcf_release.py --show     # print where it points
+    python3 tools/rcf_release.py --dev      # ~/.archon/workflows/radio-cps-factory -> this checkout
+    python3 tools/rcf_release.py v1.0.0     # -> tag v1.0.0, extracted with git archive (no worktree)
+    python3 tools/rcf_release.py --show
 
-Runs freeze the pack they start with, so a release only changes new runs. Releases are extracted with
-`git archive` into ~/.archon/radio-cps-factory/releases/<tag>/; no worktree is created. The tag must be
-signed and verify against the repository's allowed signers. `archon plugin add` is not used because it
-cannot install a private repository, and an installed pack cannot include Archon's bundled workflows.
+The repository root is the plugin root. A public repository installs the normal way instead:
+`archon plugin add oe1ebg/radio-cps-factory@v1.0.0`. Use this tool for development, or while the
+repository is private (`archon plugin add` cannot read a private repository). Runs freeze the pack
+they start with, so a change here affects only new runs. The tag must be signed and verify.
 """
 from __future__ import annotations
 
@@ -19,8 +19,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
-
-PACK = ".archon/workflows/radio-cps-factory"
 
 
 def main() -> int:
@@ -33,23 +31,21 @@ def main() -> int:
     home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
     link = home / "workflows" / "radio-cps-factory"
     if args.show:
-        print(link, "->", os.readlink(link) if link.is_symlink() else "not installed")
+        print(link, "->", os.readlink(link) if link.is_symlink() else "not linked")
         return 0
     if args.dev:
-        target = repo / PACK
+        target = repo
     elif args.tag:
         verify = subprocess.run(["git", "verify-tag", args.tag], cwd=repo, capture_output=True, text=True)
         if verify.returncode != 0:
             raise SystemExit("Tag " + args.tag + " is missing or its signature does not verify: " + verify.stderr.strip())
         target = home / "radio-cps-factory" / "releases" / args.tag
         if not target.exists():
-            archive = subprocess.run(["git", "archive", "--format=tar", args.tag, PACK], cwd=repo, capture_output=True, check=True)
+            archive = subprocess.run(["git", "archive", "--format=tar", args.tag], cwd=repo, capture_output=True, check=True)
             staging = target.with_name(args.tag + ".partial")
             with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-                members = [m for m in tar.getmembers() if m.name.startswith(PACK + "/") and ".." not in m.name.split("/")]
-                for member in members:
-                    member.name = member.name[len(PACK) + 1:]
-                tar.extractall(staging, members=[m for m in members if m.name])
+                members = [m for m in tar.getmembers() if ".." not in m.name.split("/") and not m.name.startswith("/")]
+                tar.extractall(staging, members=members)
             staging.rename(target)
     else:
         parser.error("name a tag, --dev or --show")

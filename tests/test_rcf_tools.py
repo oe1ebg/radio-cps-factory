@@ -75,7 +75,7 @@ class ReleaseTests(unittest.TestCase):
             out = run(sys.executable, str(ROOT / "tools/rcf_release.py"), "--dev", env=env).stdout
             link = Path(tmp) / "workflows" / "radio-cps-factory"
             self.assertTrue(link.is_symlink())
-            self.assertEqual(Path(os.readlink(link)), ROOT / ".archon/workflows/radio-cps-factory")
+            self.assertEqual(Path(os.readlink(link)), ROOT)
             self.assertIn("->", run(sys.executable, str(ROOT / "tools/rcf_release.py"), "--show", env=env).stdout)
             self.assertIn("radio-cps-factory", out)
 
