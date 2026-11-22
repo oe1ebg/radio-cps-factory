@@ -998,8 +998,12 @@ class Gates:
                 if argv[0] not in policy["qa_allowed_executables"] or "-c" in argv or "-e" in argv:
                     problems.append(str(test.get("id")) + ": executable not allowed, or inline code")
                     continue
-                files = [a for a in argv[1:] if a.startswith(QA_DIR + "/")]
-                if not files or any(not (self.cwd / f).is_file() or (self.cwd / f).is_symlink() for f in files):
+                # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory,
+                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR.
+                paths = [a.split("=", 1)[1] if a.startswith("--") and "=" in a else a for a in argv[1:]]
+                paths = [a for a in paths if a.startswith(QA_DIR + "/")]
+                files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
+                if not files or any(not self.inside_qa(a) for a in paths):
                     problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
                     continue
                 refs = [r for r in test.get("requirement_ids", []) if r in requirements]
@@ -1059,6 +1063,12 @@ class Gates:
                          for t in results if t["exit_code"] == 0]})
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    def inside_qa(self, path: str) -> bool:
+        """The path, with every symlink resolved, stays in QA_DIR."""
+        root = (self.cwd / QA_DIR).resolve()
+        target = (self.cwd / path).resolve()
+        return target == root or root in target.parents
 
     def clean_qa(self) -> None:
         qa = self.cwd / QA_DIR

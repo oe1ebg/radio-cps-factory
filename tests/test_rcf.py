@@ -512,6 +512,23 @@ class RoundTests(Repo):
         report["tests"] += self.qa_for("REQ-2")["tests"]
         self.assertEqual(self.gates.qa({"report": report})["coverage"]["REQ-1"], "FAIL")
 
+    def test_qa_may_name_build_directories_but_not_leave_its_folder(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/t.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\nassert width() == 8\n")
+        (self.repo / ".factory-qa/outside").symlink_to(self.repo / "src")
+        tests = [{"id": "build-dir", "argv": [PY, ".factory-qa/t.py", "--target-dir", ".factory-qa/target"], "requirement_ids": ["REQ-1"]},
+                 {"id": "eq-form", "argv": [PY, ".factory-qa/t.py", "--out=.factory-qa/out.txt"], "requirement_ids": ["REQ-1"]},
+                 {"id": "dotdot", "argv": [PY, ".factory-qa/t.py", ".factory-qa/../src/channels.py"], "requirement_ids": ["REQ-1"]},
+                 {"id": "symlink", "argv": [PY, ".factory-qa/t.py", ".factory-qa/outside/channels.py"], "requirement_ids": ["REQ-1"]},
+                 {"id": "no-file", "argv": [PY, "-m", "unittest", ".factory-qa/target"], "requirement_ids": ["REQ-1"]}]
+        result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": tests}})
+        rejected = sorted(p.split(":")[0] for p in result["problems"])
+        self.assertEqual(rejected, ["dotdot", "no-file", "symlink"])
+
     def test_qa_side_effects_are_cleaned_and_fail_the_round(self):
         self.approved()
         self.gates.round_start({})
