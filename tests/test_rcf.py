@@ -271,6 +271,10 @@ class SpecificationTests(Repo):
         check = self.spec()
         self.assertEqual((check["status"], check["approval_required"]), ("READY", False))
 
+    def test_a_question_stops_even_a_ready_specification(self):
+        self.start()
+        self.assertEqual(self.spec(questions=["Should the cache step go too?"])["status"], "STOP")
+
     def test_unknown_spec_ids_stop(self):
         self.start()
         req = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
