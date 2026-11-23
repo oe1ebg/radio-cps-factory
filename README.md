@@ -24,7 +24,7 @@ archon-plugin.json      manifest: entrypoints deliver and oracle
 rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
-tools/rcf_sweep.py      remove one project's leftover worktrees, after saving their work
+tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tests/                  gate, filter, contract and tool tests
 ```
 

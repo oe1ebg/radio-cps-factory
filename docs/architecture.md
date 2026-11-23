@@ -119,7 +119,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 - One implementer means no child worktrees. The run's worktree becomes the PR branch. After the merge, `archon isolation cleanup --merged` (or the bundled `archon-worktree-cleanup`) removes it.
 - A cancelled run skips `finish`. Abandon it with `archon workflow abandon <run>`, which removes its worktree and keeps its branch.
 - Preflight refuses to start above `max_worktrees` or below `min_free_gb`.
-- `tools/rcf_sweep.py <project>` lists the leftovers of runs that are no longer live, and with `--apply` saves unpushed commits in a bundle and changes in a diff before it removes them. It acts on that one project only. `archon isolation cleanup` and `archon complete` act on every registered project.
+- `tools/rcf_sweep.py <project>` lists the worktrees that Archon created for runs that are no longer live. With `--apply` it saves unpushed commits in a bundle, changes in a diff, and untracked and ignored files in archives, then removes those worktrees. It keeps every worktree that Archon does not list or that is outside Archon's workspaces directory, so a worktree you made by hand stays. `--apply` refuses when Archon cannot report its worktrees or its live runs. The tool acts on that one project only. `archon isolation cleanup` and `archon complete` act on every registered project.
 
 ## Install
 
