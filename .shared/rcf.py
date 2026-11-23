@@ -33,6 +33,7 @@ QA_DIR = ".factory-qa"
 QA_ARCHIVE_SKIP = {"target", "node_modules", "__pycache__", ".pytest_cache", ".venv", "build", "dist", ".gradle"}
 QA_ARCHIVE_MAX_BYTES = 256 * 1024
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
+OWNER_TEXT_MAX = 2000  # characters of the owner's approval text kept in the approved specification
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
 # limit (workflows.autoResumeOnQuotaReset, on by default). These are its node error texts for those two classes.
 PROVIDER_LIMIT_ERRORS = ("the provider's usage or credit limit is used up", "provider reported rate_limited")
@@ -963,7 +964,17 @@ class Gates:
         if data["check"].get("approval_required"):
             if not isinstance(decision, dict) or decision.get("decision") != "approve":
                 return {"status": "REJECTED"}
-            provenance = {"by": "owner", "text": decision.get("text", "")[:500]}
+            text = str(decision.get("text") or "").strip()[:OWNER_TEXT_MAX]
+            # The owner's text settles the specification's decisions, so it becomes part of the approved
+            # specification (and its digest), where the implementer and QA read it. The leak filter withholds it
+            # like any other text; a withheld decision would leave the implementer guessing, so the run stops.
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            if leaks:
+                raise ValueError("The approval text fails the leak filter (" + ", ".join(leaks) + "), so it was not "
+                                 "recorded and nothing was approved. Start a new run, and approve with text without it")
+            if text:
+                spec = {**spec, "owner_decision": text}
+            provenance = {"by": "owner", "text": text}
         else:
             provenance = {"by": "gate", "reason": "No owner decision needed"}
         self.save("approved-spec.json", spec)
