@@ -643,9 +643,6 @@ class Gates:
             raise ValueError("Approved specification changed or was never approved")
         return spec
 
-    def approved_requirement(self, rid: str) -> dict[str, Any]:
-        return next((r for r in self.approved()["requirements"] if r["id"] == rid), {})
-
     def head(self) -> str:
         return git(self.cwd, "rev-parse", "HEAD")
 
