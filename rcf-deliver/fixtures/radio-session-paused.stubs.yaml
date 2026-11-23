@@ -1,0 +1,34 @@
+# Radio session: the rounds pass and the run waits for the operator. `radio` and `publish` have no stub.
+fixture:
+  expect: paused
+  reached: [verdict, radio-plan]
+  resolved-text-contains:
+    radio-session: SESSION-TEXT
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, review: REVIEW-TEXT}
+approve: {status: PASS}
+start: {allowed: true, round: 1, implement: true, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field.}
+checkpoint: {qa: true, failing: []}
+qa-prepare: {commit: COMMIT-ID, executables: [python3]}
+qa:
+  status: PASS
+  tests:
+    - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
+  defects: []
+qa-run: {status: PASS}
+verdict: {ready: true, stop: true, reason: ready}
+radio-plan: {ready: true, reason: radio requirement, session: SESSION-TEXT}

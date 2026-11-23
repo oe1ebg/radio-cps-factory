@@ -1,0 +1,31 @@
+# Oracle desk, one oracle: locate the oracle, answer one question, filter the answer.
+# The prompt must carry the located path, the questions and the fixture IDs.
+# All names and values here are invented.
+fixture:
+  expect: completed
+  reached: [locate, answer, filter]
+  inputs:
+    group: '{"oracle": "family-a", "questions": [{"id": "Q1", "question": "QUESTION-TEXT"}], "fixture_ids": ["FIXTURE-ID"]}'
+  resolved-text-contains:
+    answer: ORACLE-DIR
+locate:
+  oracle: family-a
+  path: ORACLE-DIR
+  questions:
+    - {id: Q1, question: QUESTION-TEXT}
+  fixture_ids: [FIXTURE-ID]
+answer:
+  answers:
+    - question_id: Q1
+      status: ANSWERED
+      facts:
+        - {subject: tone field, property: length, value: "2", confidence: C}
+      fixture_ids: [FIXTURE-ID]
+      note: ""
+filter:
+  schema_version: 1
+  oracle: family-a
+  answers:
+    - {question_id: Q1, status: ANSWERED}
+  withheld: []
+  unanswered: []

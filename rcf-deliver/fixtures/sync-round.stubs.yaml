@@ -1,0 +1,35 @@
+# Sync round: the gate merges the target and no implementer runs. The checkpoint, QA and the verdict still run.
+# Neither implementer node has a stub.
+fixture:
+  expect: completed
+  reached: [start, checkpoint, qa, qa-run, verdict, publish]
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, review: REVIEW-TEXT}
+approve: {status: PASS}
+start: {allowed: true, round: 2, implement: false, model: sonnet, brief: BRIEF-TEXT}
+checkpoint: {qa: true, failing: []}
+qa-prepare: {commit: COMMIT-ID, executables: [python3]}
+qa:
+  status: PASS
+  tests:
+    - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
+  defects: []
+qa-run: {status: PASS}
+verdict: {ready: true, stop: true, reason: ready}
+radio-plan: {ready: false, reason: no radio requirement, session: ""}
+finish: {}
+result: {ready: true, detail: ready}
+publish: {status: PR_OPEN}

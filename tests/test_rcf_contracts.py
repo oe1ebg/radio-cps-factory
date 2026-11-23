@@ -1,25 +1,186 @@
 """Every $node.output.field a prompt or a with: value uses must be declared in that node's output_format.
 
 Archon fails such a node at run time ("references field ... which is not declared"), and `archon validate`
-does not catch it, so this test does.
+does not catch it, so this test does. `archon workflow test` catches it only in prompts a fixture reaches.
+
+The workflow files are read with the small parser below, so these tests need nothing but Python. The parser
+accepts only the YAML these files use and refuses everything else, so it cannot misread a file silently.
 """
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REF = re.compile(r"\$([a-z][a-z0-9-]*)\.output\.([a-z_][a-z0-9_]*)")
+KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?")
+NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
+WORDS = {"true": True, "false": False, "null": None, "~": None}
+# Plain scalars that YAML versions or parsers read differently. Quote them instead.
+AMBIGUOUS = re.compile(r"(?i)(true|false|null|yes|no|on|off|y|n|[-+.]?[0-9].*|[-+]?\.(inf|nan))")
+
+
+class UnsupportedYaml(ValueError):
+    pass
+
+
+def strip_comment(line):
+    quote, i = "", 0
+    while i < len(line):
+        char = line[i]
+        if quote == '"' and char == "\\":
+            i += 1
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+        i += 1
+    return line
+
+
+def split_flow(text, number):
+    """Top-level items of a flow sequence body: commas inside quotes or brackets do not split."""
+    items, depth, quote, start, i = [], 0, "", 0, 0
+    while i < len(text):
+        char = text[i]
+        if quote == '"' and char == "\\":
+            i += 1
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "\"'":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            items.append(text[start:i])
+            start = i + 1
+        i += 1
+    if quote or depth:
+        raise UnsupportedYaml("line %d: unbalanced flow sequence" % number)
+    items.append(text[start:])
+    return [] if not text.strip() else [item.strip() for item in items]
+
+
+def scalar(text, number):
+    if text[0] == '"':
+        try:
+            value = json.loads(text)
+        except ValueError:
+            raise UnsupportedYaml("line %d: unsupported double-quoted scalar" % number) from None
+        if not isinstance(value, str):
+            raise UnsupportedYaml("line %d: unsupported double-quoted scalar" % number)
+        return value
+    if text[0] == "'":
+        body = text[1:-1]
+        if len(text) < 2 or text[-1] != "'" or "'" in body.replace("''", ""):
+            raise UnsupportedYaml("line %d: unsupported single-quoted scalar" % number)
+        return body.replace("''", "'")
+    if text[0] == "[":
+        if text[-1] != "]":
+            raise UnsupportedYaml("line %d: a flow sequence must end on its line" % number)
+        items = split_flow(text[1:-1], number)
+        if any(not item for item in items):
+            raise UnsupportedYaml("line %d: empty item in a flow sequence" % number)
+        return [scalar(item, number) for item in items]
+    if text == "{}":
+        return {}
+    if text[0] in "{|>&*!%@`?" or ": " in text or text.endswith(":") or text in ("-", "---", "..."):
+        raise UnsupportedYaml("line %d: unsupported YAML: %s" % (number, text[:40]))
+    if text in WORDS:
+        return WORDS[text]
+    if NUMBER.fullmatch(text):
+        return float(text) if "." in text else int(text)
+    if AMBIGUOUS.fullmatch(text):
+        raise UnsupportedYaml("line %d: quote this scalar: %s" % (number, text[:40]))
+    return text
+
+
+def is_item(content):
+    return content == "-" or content.startswith("- ")
+
+
+def block(lines, i, indent):
+    return (sequence if is_item(lines[i][1]) else mapping)(lines, i, indent)
+
+
+def nested(lines, i, indent):
+    """The block that belongs to the key or the dash on line i - 1."""
+    if i >= len(lines) or lines[i][0] <= indent:
+        return None, i
+    return block(lines, i, lines[i][0])
+
+
+def sequence(lines, i, indent):
+    items = []
+    while i < len(lines) and lines[i][0] == indent and is_item(lines[i][1]):
+        _, content, number = lines[i]
+        rest = content[1:].lstrip()
+        inner = indent + len(content) - len(rest)
+        if not rest:
+            value, i = nested(lines, i + 1, indent)
+        elif KEY.fullmatch(rest):
+            lines[i] = (inner, rest, number)  # "- key: value" opens a mapping at the key's column
+            value, i = mapping(lines, i, inner)
+        else:
+            value, i = scalar(rest, number), i + 1
+        items.append(value)
+    if i < len(lines) and lines[i][0] > indent:
+        raise UnsupportedYaml("line %d: unexpected indentation" % lines[i][2])
+    return items, i
+
+
+def mapping(lines, i, indent):
+    result = {}
+    while i < len(lines) and lines[i][0] == indent:
+        _, content, number = lines[i]
+        match = KEY.fullmatch(content)
+        if not match:
+            raise UnsupportedYaml("line %d: expected `key: value`: %s" % (number, content[:40]))
+        key, rest = match.group(1), (match.group(2) or "").strip()
+        if key in result:
+            raise UnsupportedYaml("line %d: duplicate key %s" % (number, key))
+        if rest:
+            value, i = scalar(rest, number), i + 1
+        elif i + 1 < len(lines) and lines[i + 1][0] == indent and is_item(lines[i + 1][1]):
+            value, i = sequence(lines, i + 1, indent)  # a sequence may sit at its key's indentation
+        else:
+            value, i = nested(lines, i + 1, indent)
+        result[key] = value
+    if i < len(lines) and lines[i][0] > indent:
+        raise UnsupportedYaml("line %d: unexpected indentation" % lines[i][2])
+    return result, i
+
+
+def parse_yaml(text):
+    lines = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        content = strip_comment(raw).rstrip()
+        if not content.strip():
+            continue
+        indent = len(content) - len(content.lstrip(" "))
+        if content[indent] == "\t":
+            raise UnsupportedYaml("line %d: tab in indentation" % number)
+        lines.append((indent, content.strip(), number))
+    if not lines:
+        return None
+    value, i = block(lines, 0, lines[0][0])
+    if i != len(lines):
+        raise UnsupportedYaml("line %d: unexpected indentation" % lines[i][2])
+    return value
 
 
 def load(path):
-    import json
-    import subprocess
-    # PyYAML is not a dependency; ask Bun (present wherever Archon runs) to parse YAML.
-    out = subprocess.run(["bun", "-e", "const y=require('yaml');console.log(JSON.stringify(y.parse(require('fs').readFileSync(process.argv[1],'utf8'))))", str(path)],
-                         capture_output=True, text=True, cwd=ROOT)
-    if out.returncode != 0:
-        raise unittest.SkipTest("bun with the yaml package is needed: " + out.stderr[:200])
-    return json.loads(out.stdout)
+    return parse_yaml(Path(path).read_text(encoding="utf-8"))
+
+
+def workflows():
+    return sorted(ROOT.glob("*/*.yaml"))
 
 
 def nodes(items):
@@ -28,23 +189,117 @@ def nodes(items):
         yield from nodes((node.get("loop_group") or {}).get("nodes", []))
 
 
+def declared_fields(doc):
+    return {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys()) for n in nodes(doc["nodes"])}
+
+
+def references(declared, text):
+    """(node, field, is declared) for every $node.output.field in text that names a node of this workflow."""
+    return [(node, field, field in declared[node]) for node, field in REF.findall(text) if node in declared]
+
+
+class ParserTests(unittest.TestCase):
+    """The parser reads the YAML the workflows use and refuses the rest."""
+    def test_supported_yaml(self):
+        text = (
+            "name: demo  # trailing comment\n"
+            "description: \"quoted: with # and \\\"escapes\\\"\"\n"
+            "single: 'it''s'\n"
+            "flags: {}\n"
+            "limits:\n"
+            "  count: 12\n"
+            "  ratio: 0.5\n"
+            "  on_exhausted: complete\n"
+            "  enabled: true\n"
+            "  nothing: null\n"
+            "empty:\n"
+            "paths: [\"/dev/a.*\", '~/b, c', plain]\n"
+            "nodes:\n"
+            "  - id: first\n"
+            "    when: \"$first.output.ok == true\"\n"
+            "    with:\n"
+            "      report: $first.output\n"
+            "    required:\n"
+            "    - ok\n"
+            "    - reason\n"
+            "  # a comment line\n"
+            "  - id: second\n"
+            "    depends_on: [first]\n"
+            "  - plain item\n")
+        self.assertEqual(parse_yaml(text), {
+            "name": "demo", "description": 'quoted: with # and "escapes"', "single": "it's", "flags": {},
+            "limits": {"count": 12, "ratio": 0.5, "on_exhausted": "complete", "enabled": True, "nothing": None},
+            "empty": None, "paths": ["/dev/a.*", "~/b, c", "plain"],
+            "nodes": [{"id": "first", "when": "$first.output.ok == true", "with": {"report": "$first.output"},
+                       "required": ["ok", "reason"]},
+                      {"id": "second", "depends_on": ["first"]}, "plain item"]})
+
+    def test_unsupported_yaml_is_refused(self):
+        for text in ("text: |\n  block scalar\n", "text: >\n  folded\n", "base: &anchor 1\n", "copy: *anchor\n",
+                     "tagged: !!str 1\n", "flow: {a: 1}\n", "list: [a, [b\n", "a: 1\na: 2\n", "a:\n\tb: 1\n",
+                     "a: 1\n   b: 2\n", "a:\n    b: 1\n  c: 2\n", "- a\nb: 1\n", "a: yes\n", "a: True\n", "a: 0x10\n",
+                     "a: 1e3\n", "a: \"bad \\q escape\"\n", "a: 'it's'\n", "a: b: c\n", "just text\n", "---\na: 1\n",
+                     "a: plain\n  continued\n"):
+            with self.subTest(text), self.assertRaises(UnsupportedYaml):
+                parse_yaml(text)
+
+    def test_workflows_parse_to_nodes(self):
+        self.assertLessEqual({"rcf-deliver.yaml", "rcf-oracle.yaml"}, {w.name for w in workflows()})
+        for workflow in workflows():
+            doc = load(workflow)
+            self.assertEqual(doc["name"], workflow.stem)
+            ids = [n["id"] for n in nodes(doc["nodes"])]
+            self.assertEqual(len(ids), len(set(ids)), workflow.name)
+        deliver = declared_fields(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml"))
+        self.assertEqual(deliver["verdict"], {"ready", "stop", "reason"})  # a node inside the loop group
+        self.assertEqual(deliver["finish"], set())
+
+    def test_parser_agrees_with_bun(self):
+        """Optional cross-check against a full YAML parser. The other tests do not depend on it."""
+        script = ("const fs=require('fs');const text=fs.readFileSync(process.argv[1],'utf8');"
+                  "const parse=(typeof Bun!=='undefined'&&Bun.YAML)?Bun.YAML.parse:require('yaml').parse;"
+                  "console.log(JSON.stringify(parse(text)))")
+        if not shutil.which("bun"):
+            self.skipTest("optional cross-check: bun is not installed")
+        for workflow in workflows():
+            out = subprocess.run(["bun", "-e", script, str(workflow)], capture_output=True, text=True, cwd=ROOT)
+            if out.returncode != 0:
+                self.skipTest("optional cross-check: bun has no YAML parser")
+            self.assertEqual(load(workflow), json.loads(out.stdout), workflow.name)
+
+
 class PromptReferenceTests(unittest.TestCase):
     def test_references_are_declared(self):
-        for workflow in sorted(ROOT.glob("*/*.yaml")):
-            doc = load(workflow)
-            declared = {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys())
-                        for n in nodes(doc["nodes"])}
-            texts = [(workflow.name, workflow.read_text())]
-            texts += [(p.name, p.read_text()) for p in (workflow.parent / "commands").glob("*.md")]
-            for name, text in texts:
-                for node, field in REF.findall(text):
-                    if node not in declared:
-                        continue  # $INPUTS and other workflows' nodes
-                    self.assertIn(field, declared[node], name + " uses $" + node + ".output." + field)
+        for workflow in workflows():
+            declared = declared_fields(load(workflow))
+            texts = [(workflow.name, workflow.read_text(encoding="utf-8"))]
+            texts += [(p.name, p.read_text(encoding="utf-8")) for p in sorted((workflow.parent / "commands").glob("*.md"))]
+            found = [(name, *ref) for name, text in texts for ref in references(declared, text)]
+            self.assertTrue(found, workflow.name + ": no reference was checked")
+            for name, node, field, ok in found:
+                self.assertTrue(ok, name + " uses $" + node + ".output." + field)
+
+    def test_an_undeclared_reference_is_found(self):
+        declared = declared_fields(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml"))
+        text = "Round $start.output.round, then $start.output.bogus and $elsewhere.output.anything."
+        self.assertEqual(references(declared, text), [("start", "round", True), ("start", "bogus", False)])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class LayoutTests(unittest.TestCase):
+    """A folder with exactly one direct YAML file is a workflow, so fixtures live in fixtures/ and nowhere else."""
+    def test_each_workflow_has_dry_run_fixtures_in_its_fixtures_folder(self):
+        for workflow in workflows():
+            folder = workflow.parent
+            self.assertEqual([p.name for p in folder.glob("*.y*ml")], [folder.name + ".yaml"])
+            fixtures = sorted((folder / "fixtures").glob("*"))
+            self.assertTrue(fixtures, folder.name + " has no dry-run fixture")
+            for fixture in fixtures:
+                self.assertTrue(fixture.name.endswith(".stubs.yaml"), fixture.name)
+                self.assertRegex(fixture.read_text(encoding="utf-8"), r"(?m)^fixture:$", fixture.name)
+
+    def test_no_yaml_outside_the_workflow_folders(self):
+        for folder in ("tests", "docs", "tools", ".shared"):
+            self.assertEqual([str(p) for p in (ROOT / folder).rglob("*.y*ml")], [], folder)
 
 
 class SandboxTests(unittest.TestCase):
@@ -64,3 +319,7 @@ class SandboxTests(unittest.TestCase):
             self.assertTrue(path.startswith("~/") and len(path.strip("/")) > 2, path)  # inside home, never home itself
             self.assertNotIn(".archon", path)
             self.assertNotIn("..", path)
+
+
+if __name__ == "__main__":
+    unittest.main()
