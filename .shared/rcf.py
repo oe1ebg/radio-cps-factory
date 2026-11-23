@@ -34,6 +34,7 @@ QA_ARCHIVE_SKIP = {"target", "node_modules", "__pycache__", ".pytest_cache", ".v
 QA_ARCHIVE_MAX_BYTES = 256 * 1024
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 OWNER_TEXT_MAX = 2000  # characters of the owner's approval text kept in the approved specification
+SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
 # limit (workflows.autoResumeOnQuotaReset, on by default). These are its node error texts for those two classes.
 PROVIDER_LIMIT_ERRORS = ("the provider's usage or credit limit is used up", "provider reported rate_limited")
@@ -951,27 +952,93 @@ class Gates:
         (self.artifacts / "00-specification.md").write_text(review + "\n", encoding="utf-8")
         self.save("spec.json", spec)
         self.update(stage="SPECIFIED", spec_digest=sha(spec), model="opus" if safety else "sonnet")
-        return {"status": status, "approval_required": bool(reasons) and status == "READY",
-                "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
+        questions = [str(q) for q in report.get("questions", [])]
+        approval = bool(reasons) and status == "READY"
+        # The owner is asked to approve, or to answer questions. Gate problems alone go back to the specification
+        # agent without the owner while reworks are left; the last stop is shown to the owner.
+        last = self.state.get()[1].get("spec_round", 1) > SPEC_REWORKS
+        owner = approval or (status == "STOP" and (bool(questions) or last))
+        check = {"status": status, "approval_required": approval, "owner": owner, "questions": questions,
+                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
+        self.update(spec_check={**{k: check[k] for k in ("status", "approval_required", "questions", "problems")},
+                                "round": self.state.get()[1].get("spec_round", 1), "digest": sha(spec)})
+        return check
 
     def approve(self, data: dict[str, Any]) -> dict[str, Any]:
-        spec, decision = self.read("spec.json"), data.get("decision")
+        """The first node of each specification iteration. Without a checked specification it opens round 1.
+        Otherwise it decides about the previous round from its check (in state) and the owner's answer at the wait
+        (data["decision"], empty when the owner was not asked): PASS, REJECTED or STOPPED end the loop, REWORK opens
+        the next round with a brief. Running it again for the same specification (a resume) returns the same result."""
         _, state = self.state.get()
+        check = state.get("spec_check")
+        if not check:
+            self.update(spec_round=1)
+            return {"status": "SPECIFY", "specify": True, "round": 1, "brief": "none: this is the first specification",
+                    "reason": ""}
+        earlier = state.get("spec_decision") or {}
+        key = [check.get("round"), check.get("digest")]
+        if earlier.get("for") == key:
+            return earlier["result"]  # a resume decides the same round again: same result
+        decided = self.decide_spec(check, data.get("decision"))
+        number = self.state.get()[1].get("spec_round", 1)
+        result = {"status": decided["status"], "specify": decided["status"] == "REWORK", "round": number,
+                  "reason": decided.get("reason", ""), "brief": "" if decided["status"] != "REWORK" else json.dumps(
+                      {"round": number, "of": SPEC_REWORKS + 1, "previous_specification": str(self.artifacts / "spec.json"),
+                       **(self.state.get()[1].get("spec_rework") or {})}, ensure_ascii=False)}
+        self.update(spec_decision={"for": key, "result": result})
+        return result
+
+    def spec_result(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The decision of the last specification round, from state: the route after the specification loop."""
+        result = (self.state.get()[1].get("spec_decision") or {}).get("result") or {}
+        if result.get("status") == "PASS":
+            self.approved()  # the approved specification still matches its digest
+        status = result.get("status") if result.get("status") in ("PASS", "REJECTED", "STOPPED") else "STOPPED"
+        return {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
+
+    def decide_spec(self, check: dict[str, Any], decision: Any) -> dict[str, Any]:
+        """Decides after a specification round: PASS (approved), REWORK (another specification round), REJECTED or
+        STOPPED. A rework gets the gate's problems, the owner's answers or the owner's feedback."""
+        spec = self.read("spec.json")
+        _, state = self.state.get()
+        if isinstance(decision, str):
+            try:
+                decision = json.loads(decision) if decision.strip() else None
+            except ValueError:
+                decision = None
         if sha(spec) != state.get("spec_digest"):
             raise ValueError("Specification changed after its check")
-        if data.get("check", {}).get("status") != "READY":
-            raise ValueError("Only a READY specification can be approved")
-        if data["check"].get("approval_required"):
-            if not isinstance(decision, dict) or decision.get("decision") != "approve":
-                return {"status": "REJECTED"}
-            text = str(decision.get("text") or "").strip()[:OWNER_TEXT_MAX]
+        answer = decision if isinstance(decision, dict) else {}
+        text = str(answer.get("text") or "").strip()[:OWNER_TEXT_MAX]
+        approved_by_owner = answer.get("decision") == "approve"
+        problems, questions = check.get("problems", []), check.get("questions", [])
+
+        def rework(feedback: dict[str, Any], why: str) -> dict[str, Any]:
+            if state.get("spec_round", 1) > SPEC_REWORKS:
+                return {"status": "STOPPED", "reason": "Rework limit reached: " + why}
+            self.update(spec_round=state.get("spec_round", 1) + 1, spec_rework=feedback)
+            return {"status": "REWORK", "reason": why}
+
+        if check.get("status") != "READY":
+            if questions and not text:
+                return {"status": "STOPPED", "reason": "The specification has open questions and the owner gave no answers"}
+            if questions or not answer:
+                return rework({"problems": problems, "questions": questions, "owner_answers": text},
+                              "the owner answered the questions" if questions else "the gate found problems")
+            return {"status": "STOPPED", "reason": "Stopped at the specification: " + "; ".join(problems)[:600]}
+        if check.get("approval_required"):
+            if not approved_by_owner:
+                if text:
+                    return rework({"owner_feedback": text}, "the owner asked for changes")
+                return {"status": "REJECTED", "reason": "Specification rejected by the owner"}
             # The owner's text settles the specification's decisions, so it becomes part of the approved
-            # specification (and its digest), where the implementer and QA read it. The leak filter withholds it
-            # like any other text; a withheld decision would leave the implementer guessing, so the run stops.
+            # specification (and its digest), where the implementer and QA read it. The leak filter withholds it like
+            # any other text; then the owner is asked again, with the reason codes.
             leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
             if leaks:
-                raise ValueError("The approval text fails the leak filter (" + ", ".join(leaks) + "), so it was not "
-                                 "recorded and nothing was approved. Start a new run, and approve with text without it")
+                return rework({"withheld_owner_text": leaks, "keep": "Return the same specification unchanged: the "
+                               "owner's approval text failed the leak filter and the owner is asked again"},
+                              "the approval text failed the leak filter (" + ", ".join(leaks) + ")")
             if text:
                 spec = {**spec, "owner_decision": text}
             provenance = {"by": "owner", "text": text}
@@ -979,7 +1046,7 @@ class Gates:
             provenance = {"by": "gate", "reason": "No owner decision needed"}
         self.save("approved-spec.json", spec)
         self.update(stage="APPROVED", approved_spec_digest=sha(spec), approval=provenance)
-        return {"status": "PASS", "model": state.get("model", "sonnet"), "provenance": provenance["by"]}
+        return {"status": "PASS", "reason": "Approved by " + provenance["by"]}
 
     # -- rounds
     def round_start(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1806,7 +1873,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
-ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "round_start",
+ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 
