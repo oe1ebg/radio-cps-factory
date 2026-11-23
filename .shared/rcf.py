@@ -1479,7 +1479,8 @@ class Gates:
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
-        compact["leaks"] = [x["file"] for x in point["leaks"]]
+        # File and reason codes, never the matched text: the next round needs to know what to remove.
+        compact["leaks"] = [{"file": x["file"], "reasons": x["reasons"]} for x in point["leaks"]]
         compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
         state.update(stage="READY" if ready else "ESCALATED" if stop else "REPAIR", verdict=compact,
                      last_signature=signature)

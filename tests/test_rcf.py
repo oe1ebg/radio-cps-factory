@@ -493,6 +493,16 @@ class RoundTests(Repo):
         self.assertNotIn("SecretVendorTool", self.git("show", "HEAD:src/channels.py"))
         self.assertFalse(point["qa"])
 
+    def test_next_round_learns_the_reason_a_file_was_withheld(self):
+        self.approved()
+        self.gates.round_start({})
+        self.write("src/channels.py", "# owner: jane@mailbox.org\ndef width():\n    return 8\n")
+        self.gates.checkpoint({"report": {}})
+        self.gates.verdict({"start": {"allowed": True}})
+        brief = self.gates.round_start({})["brief"]
+        self.assertEqual(json.loads(brief)["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["email"]}])
+        self.assertNotIn("mailbox", brief)
+
     def test_changed_oracle_fixture_is_never_ready(self):
         self.approved()
         start = self.gates.round_start({})

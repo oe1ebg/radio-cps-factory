@@ -94,6 +94,15 @@ class OutboundTests(unittest.TestCase):
         self.assertEqual([x["field"] for x in found], ["body"])
         self.assertIn("hex_run", found[0]["reasons"])
 
+    def test_email_at_a_reserved_domain_passes_and_a_real_one_withholds(self):
+        for address in ("t@example.invalid", "ci@example.com", "a@build.test", "x@sub.example.org", "u@localhost.localhost"):
+            self.assertEqual(leakguard.scan_outbound({"body": "git config user.email " + address}, []), [], address)
+        for address in ("jane@mailbox.org", "ci@example.community", "x@testing.net", "a@invalid.co"):
+            found = leakguard.scan_outbound({"body": "contact " + address}, [])
+            self.assertEqual(found, [{"field": "body", "reasons": ["email"]}], address)
+        mixed = leakguard.scan_outbound({"body": "t@example.invalid and jane@mailbox.org"}, [])
+        self.assertEqual(mixed, [{"field": "body", "reasons": ["email"]}])
+
     def test_requirement_ids_are_not_callsigns(self):
         self.assertEqual(leakguard.scan_outbound({"body": "Implements R10, R22 and REQ-3 for FT3185 and FTX1"}, []), [])
 

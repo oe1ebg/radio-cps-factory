@@ -19,7 +19,20 @@ BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 HOME_PATH = re.compile(r"(?:/Users/|/home/|/private/|/tmp/|~/|[A-Za-z]:\\)")
 DATA_FILE = re.compile(r"\b[\w.-]+\.(?:pcapng|pcap|bin|dat|img|dmp|log|csv|exe|dll|sys|hex|raw|rdt|icf|cap)\b", re.I)
 # Personal data.
-EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+EMAIL_ADDRESS = re.compile(r"\b[\w.+-]+@([\w-]+\.[\w.-]+)\b")
+# Reserved names (RFC 2606, RFC 6761) belong to no one, so tests may use them for an invented identity.
+RESERVED_DOMAIN = re.compile(r"(?:^|\.)(?:example\.(?:com|net|org)|example|invalid|test|localhost)\.?$", re.I)
+
+
+class _Email:
+    """Finds an email address, except one at a reserved domain."""
+
+    @staticmethod
+    def search(text: str) -> bool:
+        return any(not RESERVED_DOMAIN.search(m.group(1)) for m in EMAIL_ADDRESS.finditer(text))
+
+
+EMAIL = _Email()
 CALLSIGN = re.compile(r"\b(?:[A-Z]{1,2}|[0-9][A-Z]|[A-Z][0-9])[0-9][A-Z]{1,4}(?:/[A-Z0-9]{1,4})?\b")
 LONG_NUMBER = re.compile(r"(?<![\d.])\d{7,}(?![\d.])")
 MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")

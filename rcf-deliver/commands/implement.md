@@ -10,6 +10,7 @@ $start.output.brief
 
 - Read `AGENTS.md` and follow the project's rules. Use `explorer` subagents in parallel for independent research questions; edit files yourself.
 - When the brief lists merge conflicts, resolve them first: remove every conflict marker, keep both sides' intent.
+- When the brief lists `leaks`, the gate withheld those files: they are not in the commit. Each one names reason codes, never the text. `deny_term` is a term from the project's deny list, `path` is a home or temporary directory path, `email` is an email address. Write the file again without it. For an invented email address in a test, use a reserved domain such as `example.com` or `example.invalid`.
 - Run the project's `checks` from the policy yourself before you finish, and fix what fails. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.
 - Install missing dependencies only with the project's package manager in locked mode. A new dependency must be in the specification.
 
