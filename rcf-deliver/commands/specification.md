@@ -15,6 +15,7 @@ Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.arc
 ## Output rules (the gate enforces them)
 
 - `status`: `READY`, or `QUESTIONS` with `questions` when the request leaves a material decision open. A stopped run costs less than a wrong one.
+- `questions` is only for an open decision that blocks the specification. Any question stops the run before code is written, also with `READY`. Put a note for the owner that does not block this change, such as a follow-up in a protected path or later work, in `summary`.
 - `title`: short. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 100 characters. It becomes the commit subject and the PR title.
 - `requirements`: ids `REQ-1`, `REQ-2`, … Each one:
   - `spec_refs`: the project specification IDs it implements (they must exist in the spec file), or `["new"]` for behavior the spec does not cover yet.
