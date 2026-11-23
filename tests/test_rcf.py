@@ -19,6 +19,35 @@ spec.loader.exec_module(rcf)
 
 DARWIN = platform.system() == "Darwin"
 PY = sys.executable
+_formats = None
+
+
+def output_format(node_id):
+    """The output_format of a node of rcf-deliver.yaml, so gate return values can be checked against it."""
+    global _formats
+    if _formats is None:
+        contracts = importlib.util.spec_from_file_location("contracts", Path(__file__).with_name("test_rcf_contracts.py"))
+        module = importlib.util.module_from_spec(contracts)
+        contracts.loader.exec_module(module)
+        doc = module.load(SHARED.parent / "rcf-deliver" / "rcf-deliver.yaml")
+        _formats = {n["id"]: n.get("output_format") for n in module.nodes(doc["nodes"])}
+    return _formats[node_id]
+
+
+TYPES = {"boolean": bool, "integer": int, "string": str, "object": dict, "array": list}
+
+
+def conforms(node_id, value):
+    """Problems of a gate's return value against its node's output_format: required fields and declared types."""
+    schema = output_format(node_id)
+    problems = ["missing " + k for k in schema.get("required", []) if k not in value]
+    for key, prop in (schema.get("properties") or {}).items():
+        kind = TYPES.get(prop.get("type"))
+        if key in value and kind and not (isinstance(value[key], kind) and not (kind is int and isinstance(value[key], bool))):
+            problems.append(key + " is not " + prop["type"])
+    if schema.get("additionalProperties") is False:
+        problems += ["undeclared " + k for k in value if k not in (schema.get("properties") or {})]
+    return problems
 
 
 def _isolated() -> bool:
@@ -460,7 +489,20 @@ class RoundTests(Repo):
         for width in (5, 6, 7):
             _, _, verdict = self.round(width=width)
         self.assertTrue(verdict["stop"])
-        self.assertFalse(self.gates.round_start({})["allowed"])
+        refused = self.gates.round_start({})
+        self.assertFalse(refused["allowed"])
+        self.assertEqual(conforms("start", refused), [])
+
+    def test_gate_outputs_satisfy_their_nodes_output_format(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.assertEqual(conforms("start", start), [])
+        self.implement()
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(conforms("checkpoint", point), [])
+        self.assertEqual(conforms("verdict", self.gates.verdict({"start": start})), [])
+        self.assertEqual(conforms("result", self.gates.result({})), [])
+        self.assertEqual(conforms("start", {"allowed": False, "round": 2}), ["missing implement"])  # the check bites
 
     def test_protected_and_qa_paths_are_reverted(self):
         self.approved()
@@ -850,7 +892,9 @@ class RoundTests(Repo):
         """Archon's node outcomes for this invocation: rounds failed with each error, finish already failed."""
         nodes = [{"node_id": "rounds" if i == 0 else "radio-" + str(i), "state": "failed", "error": e}
                  for i, e in enumerate(errors)]
-        nodes += [{"node_id": "finish", "state": "failed", "error": "stopped at the provider's limit"},
+        nodes += [{"node_id": "preflight", "state": "completed"},
+                  {"node_id": "rounds.implement", "state": "failed", "error": "a node inside the loop"},
+                  {"node_id": "finish", "state": "failed", "error": "stopped at the provider's limit"},
                   {"node_id": "radio-plan", "state": "skipped"}, {"node_id": "result", "state": "pending"}]
         path = self.repo.parent / "outcomes.json"
         path.write_text(json.dumps({"run_id": "run1", "nodes": nodes}), encoding="utf-8")
@@ -869,7 +913,7 @@ class RoundTests(Repo):
             with self.assertRaises(ValueError) as result:
                 self.gates.result({})
         self.assertFalse((self.repo / ".factory-qa").exists())
-        self.assertEqual(json.loads((self.gates.artifacts / "finish.json").read_text())["provider_limit"], "rounds")
+        self.assertEqual(json.loads((self.gates.artifacts / "finish.json").read_text())["failed_nodes"], ["rounds"])
         for caught in (finish, result):
             self.assertIn("Round 1 stopped at the agent provider's usage limit (rounds)", str(caught.exception))
             self.assertIn("archon workflow resume run1", str(caught.exception))
@@ -877,16 +921,45 @@ class RoundTests(Repo):
             with self.assertRaises(ValueError):
                 self.gates.result({})
 
-    def test_any_other_failure_still_escalates(self):
+    def test_any_other_failed_node_fails_the_run_and_names_the_node(self):
         self.approved()
         self.gates.round_start({})
-        with self.outcomes("Node 'checkpoint' failed: exit code 1"):
-            self.assertIsNone(self.gates.finish({})["provider_limit"])
-            self.assertIn("Round 1 did not reach a verdict", self.gates.result({})["detail"])
-        with self.outcomes(self.LIMIT, "Node 'radio' failed: exit code 1"):
-            self.assertFalse(self.gates.result({})["ready"])
+        for errors in (["Loop-group node 'rounds' failed at iteration 1: 'checkpoint': exit code 1"],
+                       [self.LIMIT, "Node 'radio' failed: exit code 1"]):
+            with self.outcomes(*errors):
+                for gate in (self.gates.finish, self.gates.result):
+                    with self.assertRaises(ValueError) as caught:
+                        gate({})
+                    text = str(caught.exception)
+                    self.assertTrue(text.startswith("Node rounds failed: Loop-group node 'rounds'"), text)
+                    self.assertIn("archon workflow resume run1", text)
+                    self.assertIn("archon workflow abandon run1", text)
+                    self.assertNotIn("usage limit (rounds)", text)
+
+    def test_a_run_whose_first_node_failed_must_start_again(self):
+        self.approved()
+        path = self.repo.parent / "outcomes.json"
+        path.write_text(json.dumps({"nodes": [
+            {"node_id": "preflight", "state": "failed", "error": "Preflight failed: Signing identity: not set"},
+            {"node_id": "init", "state": "skipped"}, {"node_id": "finish", "state": "running"}]}), encoding="utf-8")
+        with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path)}):
+            with self.assertRaises(ValueError) as caught:
+                self.gates.result({})
+        self.assertIn("Node preflight failed: Preflight failed: Signing identity", str(caught.exception))
+        self.assertIn("start the run again. Nothing completed, so it cannot be resumed", str(caught.exception))
+        self.assertNotIn("workflow resume", str(caught.exception))
+
+    def test_without_a_failed_node_result_routes_to_the_escalation(self):
+        self.approved()
+        self.gates.round_start({})
         with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(self.repo.parent / "missing.json")}):
-            self.assertFalse(self.gates.result({})["ready"])
+            self.assertIsNone(self.gates.result({}).get("error"))
+            self.assertEqual(self.gates.finish({})["failed_nodes"], [])
+        _, _, verdict = self.round(width=3)
+        with self.outcomes():
+            result = self.gates.result({})
+        self.assertFalse(result["ready"])
+        self.assertIn("Repair needed", result["detail"])
 
     def test_a_resumed_round_keeps_its_number_and_budget(self):
         self.approved()
