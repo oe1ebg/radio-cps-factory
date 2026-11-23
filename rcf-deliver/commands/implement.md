@@ -9,6 +9,9 @@ $start.output.brief
 ## How to work
 
 - Read `AGENTS.md` and follow the project's rules. Use `explorer` subagents in parallel for independent research questions; edit files yourself.
+- Read files with the Read tool, and read a large file in ranges. Do not print files through the shell (`cat`, `sed`, `head`). Search with the Grep and Glob tools, not with shell `grep` or `find`.
+- For a survey of code you do not know, ask an `explorer` subagent and keep only its conclusion.
+- Start no background commands: no `run_in_background`, no `&`, no `nohup`. End every process you started before you return the result; a process that still runs blocks the round until it times out.
 - When the brief lists merge conflicts, resolve them first: remove every conflict marker, keep both sides' intent.
 - When the brief lists `leaks`, the gate withheld those files: they are not in the commit. Each one names reason codes, never the text. `deny_term` is a term from the project's deny list, `path` is a home or temporary directory path, `email` is an email address. Write the file again without it. For an invented email address in a test, use a reserved domain such as `example.com` or `example.invalid`.
 - Run the project's `checks` from the policy yourself before you finish, and fix what fails. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.
@@ -24,3 +27,5 @@ $start.output.brief
 - Do not read anything outside this repository. Never write vendor tool names, raw captures, personal data or how something was found into code, comments, tests or notes. The gate scans the diff.
 
 Return `DONE` with a short summary, or `BLOCKED` with the reason when the specification cannot be met without an owner decision.
+
+`summary`: at most 1200 characters; put further detail in `notes`, one string per item. Return only the fields `status`, `summary` and `notes`.

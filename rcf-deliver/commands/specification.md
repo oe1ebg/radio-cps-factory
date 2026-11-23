@@ -16,8 +16,8 @@ Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.arc
 
 - `status`: `READY`, or `QUESTIONS` with `questions` when the request leaves a material decision open. A stopped run costs less than a wrong one.
 - `questions` is only for an open decision that blocks the specification. Any question stops the run before code is written, also with `READY`. Put a note for the owner that does not block this change, such as a follow-up in a protected path or later work, in `summary`.
-- `title`: short. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 100 characters. It becomes the commit subject and the PR title.
-- `requirements`: ids `REQ-1`, `REQ-2`, … Each one:
+- `title`: short, at most 100 characters. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 90 characters. It becomes the commit subject and the PR title.
+- `requirements`: at most 20, ids `REQ-1`, `REQ-2`, … Each one:
   - `spec_refs`: the project specification IDs it implements (they must exist in the spec file), or `["new"]` for behavior the spec does not cover yet.
   - `statement` and testable `acceptance` criteria.
   - `verification`: `test` (independent QA writes and runs a test), `oracle` (every oracle's checks against its exported fixtures prove it), `oracle:<id>` (one oracle's checks prove it), `radio:<id>` (a fixed radio check from the policy proves it on the physical radio), or `check:<id>` (a policy check proves it, for example coverage). Every round runs every oracle's checks anyway, so shared code that breaks one radio family never becomes ready.
@@ -25,4 +25,5 @@ Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.arc
 - When the change touches safety paths, add requirements that cite every ID in the policy's `safety_requirements`.
 - `dependencies`: new third-party packages, if any. `decisions`: choices the owner should make; leave empty when the request settles them.
 - Use `radio:<id>` only when the behavior cannot be proven without the real radio. Radio checks run only after every project check, oracle check and independent QA passed; a radio check that writes needs the owner's approval.
+- `summary`: at most 1500 characters. Return only the fields named in these rules; a requirement has only `id`, `spec_refs`, `statement`, `acceptance` and `verification`.
 - Use oracle facts as facts. Never copy an oracle answer's wording into the specification, and never mention the oracle, captures or tools.
