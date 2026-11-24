@@ -61,9 +61,9 @@ archon workflow abandon RUN_ID                # after an escalation; removes the
 
 ```sh
 python3 tools/rcf_release.py --dev      # once: link this checkout
-python3 -m unittest discover -s tests
-archon validate workflows rcf-deliver && archon validate workflows rcf-oracle
 ```
+
+Run the checks in [AGENTS.md](AGENTS.md#before-you-commit) before each commit.
 
 ## License
 
