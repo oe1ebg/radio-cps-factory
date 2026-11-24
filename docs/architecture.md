@@ -61,7 +61,7 @@ How the pack keeps it out:
 | Deterministic filter | `leakguard.py` checks every string against the deny lists and detectors for byte dumps, hex and base64 runs, paths, data file names, emails, callsigns, numbers of seven or more digits, MAC addresses and method words (capture, sniff, trace, decompile, …). One hit withholds the whole answer. It never redacts, and its findings carry reason codes only. |
 | Second filter | The parent filters the child's result again before it uses it. |
 | Outbound | Every round's diff is scanned for deny terms, home paths and emails. A file that fails is restored. The PR title, body and commit messages get the full detector set; one hit stops publication and nothing is pushed. |
-| Project hooks | The target's own pre-commit hooks (deny list, no radio data) run on every automation commit. A rejection goes back to the implementer like a failed check. |
+| Project hooks | The target's own pre-commit hooks (deny list, no radio data) run on every automation commit, without device access unless the policy allows it, like the checks. A rejection goes back to the implementer like a failed check. No other git command of the gate (checkout, merge, push) runs project hooks. |
 
 Limit: the Claude sandbox restricts the shell, not the Read tool. A delivery agent could read an oracle directory by absolute path if it knew it. The prompts never name the path, and the outbound filter blocks deny-listed content in anything that would leave the machine. Keep vendor tool names and other identifying terms in the deny list.
 
