@@ -744,6 +744,73 @@ class RoundTests(Repo):
         self.assertEqual(json.loads(brief)["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["email"]}])
         self.assertNotIn("mailbox", brief)
 
+    def failing_then(self, edit):
+        """Round 1 fails the unit check. Then two rounds whose only change is `edit`; returns their verdicts."""
+        self.start(max_rounds=6)
+        self.gates.approve({"check": self.spec()})
+        _, point, first = self.round(width=0)
+        self.assertEqual((point["failing"], first["stop"]), (["unit"], False))
+        verdicts = []
+        for _ in range(2):
+            start = self.gates.round_start({})
+            edit()
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+            verdicts.append(self.gates.verdict({"start": start}))
+        return verdicts
+
+    def test_withheld_fix_gets_another_round_and_the_same_withheld_file_twice_stops(self):
+        """Issue #26: the leak filter withholds the fix, so the commit and the failing check are unchanged."""
+        second, third = self.failing_then(
+            lambda: self.write("src/channels.py", "# values from SecretVendorTool\ndef width():\n    return 8\n"))
+        self.assertEqual((second["stop"], second["reason"]), (False, "Repair needed"))
+        brief = json.loads((self.gates.artifacts / "rounds/3/brief.json").read_text())
+        self.assertEqual(brief["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["deny_term"]}])
+        self.assertTrue(third["stop"])
+        self.assertEqual(third["reason"], "No progress since the previous round. The leak filter withheld the same "
+                         "files again: src/channels.py (deny_term)")
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Withheld by the leak filter: src/channels.py (deny_term)", detail)
+        self.assertIn("Failing checks: unit", detail)
+        self.assertNotIn("SecretVendorTool", detail + json.dumps(self.gates.state.value))
+
+    def test_reverted_fix_gets_another_round_and_the_same_reverted_file_twice_stops(self):
+        second, third = self.failing_then(lambda: self.write("src/gate.py", "ALLOWED = ['width']\n"))
+        self.assertFalse(second["stop"])
+        self.assertTrue(third["stop"])
+        self.assertEqual(third["reason"], "No progress since the previous round. The gate reverted the same files again: src/gate.py")
+        self.assertIn("Reverted by the gate: src/gate.py", self.gates.result({})["detail"])
+
+    def test_another_withheld_file_is_not_no_progress(self):
+        files = iter(["src/channels.py", "src/other.py"])
+        second, third = self.failing_then(lambda: self.write(next(files), "# values from SecretVendorTool\n"))
+        self.assertEqual((second["stop"], third["stop"]), (False, False))
+
+    def test_round_without_a_change_after_a_withheld_file_is_no_progress(self):
+        edits = iter([lambda: self.write("src/channels.py", "# values from SecretVendorTool\n"), lambda: None])
+        second, third = self.failing_then(lambda: next(edits)())
+        self.assertEqual((second["stop"], third["stop"], third["reason"]), (False, True, "No progress since the previous round"))
+
+    def test_result_names_what_the_gate_withheld_and_reverted(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "# owner: jane@mailbox.org\ndef width():\n    return 8\n")
+        self.write("src/gate.py", "ALLOWED = ['width']\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Withheld by the leak filter: src/channels.py (email). Reverted by the gate: src/gate.py.", detail)
+        self.assertNotIn("Failing checks: none", detail)
+        self.assertNotIn("Requirements not verified: none", detail)
+        self.assertNotIn("mailbox", detail)
+
+    def test_result_names_conflict_markers(self):
+        start = self.conflicting_round()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Conflict markers remain", detail)
+        self.assertNotIn("Failing checks: none", detail)
+
     def test_changed_oracle_fixture_is_never_ready(self):
         self.approved()
         start = self.gates.round_start({})

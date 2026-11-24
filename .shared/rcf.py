@@ -470,6 +470,11 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
     return policy
 
 
+def withheld_text(leaks: list[dict[str, Any]]) -> str:
+    """Files the leak filter withheld, each with its reason codes. Never the matched text."""
+    return "; ".join(x["file"] + " (" + "/".join(x["reasons"]) + ")" for x in leaks[:10])
+
+
 def key_fingerprint(path: str) -> str:
     """The SHA256 fingerprint of an SSH key file, private or public."""
     listed = execute(["ssh-keygen", "-lf", path], Path(path).parent, 30)
@@ -1531,7 +1536,14 @@ class Gates:
         rejected = point.get("commit_rejected")
         signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing), "commit_rejected": rejected,
                          "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", []))})
-        repeated = not ready and not moved and not blocked_now and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
+        # What the checkpoint kept out of the commit: files the leak filter withheld (with reason codes) and files the
+        # gate reverted. A round that loses something the previous round did not lose is not "no progress": the
+        # implementer has not seen that reason yet.
+        withheld = sorted([["withheld", x["file"], "/".join(x["reasons"])] for x in point["leaks"]]
+                          + [["reverted", name, ""] for name in point["reverted"]])
+        withheld_new = [w for w in withheld if w not in (state.get("last_withheld") or [])]
+        repeated = (not ready and not moved and not blocked_now and signature == state.get("last_signature")
+                    and point["commit"] == (state.get("verdict") or {}).get("commit") and not withheld_new)
         blocked = qa is not None and qa["status"] == "BLOCKED"
         qa_retry = (qa is not None and qa["status"] == "QA_DEFECT" and not failing and not point["leaks"]
                     and not point["markers"] and point["fixtures_unchanged"])
@@ -1559,7 +1571,10 @@ class Gates:
                   "The implementer was blocked twice and changed nothing: " + why if blocked_again else
                   "The implementer was blocked and changed nothing: " + why + ". The next round gets this reason" if blocked_now and not exhausted else
                   "No progress since the previous round" + (": " + REJECTED[0].lower() + REJECTED[1:] + " again, for the same reason"
-                                                            if rejected else "") if repeated else
+                                                            if rejected else "")
+                  + (". The leak filter withheld the same files again: " + withheld_text(point["leaks"]) if point["leaks"] else "")
+                  + (". The gate reverted the same files again: " + ", ".join(point["reverted"][:10]) if point["reverted"] else "")
+                  if repeated else
                   ("The target kept advancing after " + str(syncs) + " sync rounds; start a new run from this branch"
                    if exhausted else "Validated at " + self.head()[:12] + ", but the target advanced; the next round "
                    "merges it and validates again") if moved else
@@ -1584,11 +1599,12 @@ class Gates:
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
+        compact["markers"] = point["markers"]
         # File and reason codes, never the matched text: the next round needs to know what to remove.
         compact["leaks"] = [{"file": x["file"], "reasons": x["reasons"]} for x in point["leaks"]]
         compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
         state.update(stage="READY" if ready else "ESCALATED" if stop else "REPAIR", verdict=compact,
-                     last_signature=signature)
+                     last_signature=signature, last_withheld=withheld)
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")}
 
@@ -1756,12 +1772,21 @@ class Gates:
                 "Round " + str(state["round"]) + " did not reach a verdict: a node failed (" + str(state.get("stage"))
                 + "), for example the agent provider's usage limit. The error is in the transcript: archon workflow logs "
                 + self.order_id + ". Evidence: " + str(self.artifacts / "rounds"))}
-        detail = ("Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))
-                  + ((". " + REJECTED + "; no check ran") if verdict.get("commit_rejected") else ". Failing checks: " + failing)
-                  + (". Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])
-                     if verdict.get("failing_radio") else "")
-                  + ". Requirements not verified: " + (", ".join(verdict.get("uncovered", [])) or "none")
-                  + ". Evidence: " + str(self.artifacts / "rounds"))
+        # What the gate itself kept out of the candidate. With such a finding, "none" for checks or requirements
+        # would mislead: QA did not run.
+        kept_out = ([REJECTED + "; no check ran"] if verdict.get("commit_rejected") else []) \
+            + (["Withheld by the leak filter: " + withheld_text(verdict["leaks"])] if verdict.get("leaks") else []) \
+            + (["Reverted by the gate: " + ", ".join(verdict["reverted"][:10])] if verdict.get("reverted") else []) \
+            + ([str(verdict["markers"])] if verdict.get("markers") else [])
+        uncovered = ", ".join(verdict.get("uncovered", []))
+        detail = ". ".join(
+            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))]
+            + kept_out
+            + (["Failing checks: " + failing] if failing != "none" or not kept_out else [])
+            + (["Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])]
+               if verdict.get("failing_radio") else [])
+            + (["Requirements not verified: " + (uncovered or "none")] if uncovered or not kept_out else [])
+            + ["Evidence: " + str(self.artifacts / "rounds")])
         return {"ready": ready, "stage": state.get("stage"), "detail": detail}
 
     # -- end of run
