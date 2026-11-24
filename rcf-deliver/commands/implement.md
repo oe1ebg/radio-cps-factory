@@ -12,6 +12,7 @@ $start.output.brief
 - Read files with the Read tool, and read a large file in ranges. Do not print files through the shell (`cat`, `sed`, `head`). Search with the Grep and Glob tools, not with shell `grep` or `find`.
 - For a survey of code you do not know, ask an `explorer` subagent and keep only its conclusion.
 - Start no background commands: no `run_in_background`, no `&`, no `nohup`. End every process you started before you return the result; a process that still runs blocks the round until it times out.
+- When the approved specification has `owner_decision`, that is the owner's text at approval. It settles the specification's `decisions` and takes precedence over them. Follow it.
 - When the brief lists merge conflicts, resolve them first: remove every conflict marker, keep both sides' intent.
 - When the brief lists `leaks`, the gate withheld those files: they are not in the commit. Each one names reason codes, never the text. `deny_term` is a term from the project's deny list, `path` is a home or temporary directory path, `email` is an email address. Write the file again without it. For an invented email address in a test, use a reserved domain such as `example.com` or `example.invalid`.
 - Run the project's `checks` from the policy yourself before you finish, and fix what fails. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.

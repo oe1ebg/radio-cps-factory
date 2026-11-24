@@ -321,6 +321,28 @@ class SpecificationTests(Repo):
         self.start()
         self.assertEqual(self.spec(affected_paths=["src/gate.py"])["status"], "STOP")
 
+    def test_owner_text_at_approval_becomes_part_of_the_approved_specification(self):
+        self.start()
+        check = self.spec(decisions=["Width 8 or 16?"])
+        self.assertTrue(check["approval_required"])
+        with self.assertRaises(ValueError) as caught:  # the leak filter withholds, so nothing is approved
+            self.gates.approve({"check": check, "decision": {"decision": "approve", "text": "16, see /Users/x/notes"}})
+        self.assertIn("leak filter (path)", str(caught.exception))
+        self.assertFalse((self.gates.artifacts / "approved-spec.json").exists())
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve", "text": " Use 16. "}})["status"], "PASS")
+        approved = self.gates.approved()  # the digest covers the owner's text
+        self.assertEqual(approved["owner_decision"], "Use 16.")
+        self.assertEqual(approved["decisions"], ["Width 8 or 16?"])
+
+    def test_approval_without_text_adds_no_owner_decision(self):
+        self.start()
+        check = self.spec(decisions=["Width 8 or 16?"])
+        self.gates.approve({"check": check, "decision": {"decision": "approve", "text": ""}})
+        self.assertNotIn("owner_decision", self.gates.approved())
+        self.start()
+        self.gates.approve({"check": self.spec(), "decision": None})
+        self.assertNotIn("owner_decision", self.gates.approved())
+
     def test_safety_change_needs_safety_requirements_owner_and_opus(self):
         self.start()
         self.assertEqual(self.spec(affected_paths=["src/write/backup.py"])["status"], "STOP")
