@@ -301,6 +301,40 @@ class SpecificationTests(Repo):
         self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "reject"}})["status"], "REJECTED")
         self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["model"], "opus")
 
+    def sized(self, requirements=1, paths=1):
+        reqs = [{"id": "REQ-%d" % i, "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+                for i in range(1, requirements + 1)]
+        return self.spec(requirements=reqs, affected_paths=["src/part%d.py" % i for i in range(paths)])
+
+    def test_large_order_needs_the_owner_and_says_its_size(self):
+        """Issue #33: more than 8 requirements or more than 15 affected paths."""
+        self.start()
+        for requirements, paths, reason in ((8, 15, None), (9, 15, "9 requirements (more than 8)"),
+                                            (8, 16, "16 affected paths (more than 15)")):
+            check = self.sized(requirements, paths)
+            self.assertEqual((check["status"], check["approval_required"]), ("READY", reason is not None), (requirements, paths))
+            self.assertEqual(check["reasons"], ["The order is large: " + reason] if reason else [])
+            if reason:
+                self.assertIn("The order is large: " + reason, check["review"])
+        check = self.sized(9, 16)
+        self.assertEqual(check["reasons"], ["The order is large: 9 requirements (more than 8), 16 affected paths (more than 15)"])
+        self.assertEqual(self.gates.approve({"check": check})["status"], "REJECTED")  # no owner decision
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["status"], "PASS")
+
+    def test_order_size_thresholds_come_from_the_policy(self):
+        self.start(approve_over_requirements=2, approve_over_affected_paths=3)
+        self.assertFalse(self.sized(2, 3)["approval_required"])
+        self.assertEqual(self.sized(3, 3)["reasons"], ["The order is large: 3 requirements (more than 2)"])
+        self.assertEqual(self.sized(2, 4)["reasons"], ["The order is large: 4 affected paths (more than 3)"])
+
+    def test_order_size_thresholds_are_validated(self):
+        for key, top in (("approve_over_requirements", 20), ("approve_over_affected_paths", 200)):
+            for bad in (-1, top + 1, "8", 1.5, True):
+                with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, key):
+                    rcf.validate_policy(policy(**{key: bad}))
+            for good in (0, 1, top):
+                rcf.validate_policy(policy(**{key: good}))
+
     def test_bad_commit_message_and_verification_stop(self):
         self.start()
         self.assertEqual(self.spec(commit_message="did stuff")["status"], "STOP")

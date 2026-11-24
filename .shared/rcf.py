@@ -33,6 +33,8 @@ QA_DIR = ".factory-qa"
 # The run keeps QA's test sources as evidence, not build output: these directories, symlinks and large files stay out.
 QA_ARCHIVE_SKIP = {"target", "node_modules", "__pycache__", ".pytest_cache", ".venv", "build", "dist", ".gradle"}
 QA_ARCHIVE_MAX_BYTES = 256 * 1024
+# An order above one of these sizes needs the owner's approval; policy keys of the same name, in lower case.
+APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
@@ -381,6 +383,10 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Policy max_rounds must be 1..8")
     if not isinstance(policy.get("max_qa_retries", 2), int) or not 0 <= policy.get("max_qa_retries", 2) <= 4:
         raise ValueError("Policy max_qa_retries must be 0..4")
+    for key, default, top in (("approve_over_requirements", APPROVE_OVER_REQUIREMENTS, 20),
+                              ("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS, 200)):
+        if type(policy.get(key, default)) is not int or not 0 <= policy.get(key, default) <= top:
+            raise ValueError("Policy " + key + " must be 0.." + str(top))
     for key in ("target_remote", "target_branch"):
         if not re.fullmatch(r"[A-Za-z0-9._/-]+", str(policy.get(key, "x"))) or ".." in str(policy.get(key, "")):
             raise ValueError("Invalid " + key)
@@ -969,6 +975,13 @@ class Gates:
         if carried:
             reasons.append("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
                            + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
+        # A large order is hard to review and to repair in the round budget: the owner decides whether to split it.
+        sizes = [str(count) + " " + label + " (more than " + str(limit) + ")" for count, label, limit in (
+            (len(reqs), "requirements", policy.get("approve_over_requirements", APPROVE_OVER_REQUIREMENTS)),
+            (len(affected), "affected paths", policy.get("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS)))
+            if count > limit]
+        if sizes:
+            reasons.append("The order is large: " + ", ".join(sizes))
         if report.get("decisions"):
             reasons.append("Decisions for the owner: " + "; ".join(str(d) for d in report["decisions"]))
         if report.get("dependencies"):

@@ -11,7 +11,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 1. **Preflight.** Archon 0.14.x, the project policy, the automation signing identity (a test signature made with its key must verify against its allowed signers), the deny lists, device isolation, `gh` when the policy publishes PRs, the oracle path, at least `min_free_gb` of free disk and at most `max_worktrees` worktrees. Any problem stops the run before an agent starts.
 2. **Init.** Records the policy and the oracle fixture digests, and stacks on the newest open `rcf-deliver` PR (policy `stack`).
 3. **Oracle desk** (only with `oracle.enabled`). An agent lists the protocol facts the change needs. The `rcf-oracle` child workflow answers them from the oracle, and only filtered answers come back (see below).
-4. **Specification** (opus). Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, with acceptance criteria and a verification method: `test`, `oracle` or `check:<id>`. The gate stops the run on open questions, unknown spec IDs, a protected path or missing safety requirements. The owner is asked only when the specification has decisions, new dependencies or safety paths.
+4. **Specification** (opus). Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, with acceptance criteria and a verification method: `test`, `oracle` or `check:<id>`. The gate stops the run on open questions, unknown spec IDs, a protected path or missing safety requirements. The owner is asked only when the specification has decisions, new dependencies or safety paths, or when the order is large (more than `approve_over_requirements` requirements or `approve_over_affected_paths` affected paths).
 5. **Rounds** (at most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-only retries and two sync rounds):
    - The gate merges the latest target into the candidate (a signed merge commit, never a rebase). Conflicts go to the implementer. While conflict markers remain, the checkpoint commits nothing and keeps the merge open, so the next round can resolve it.
    - **One implementer** with a sandboxed shell. It can start parallel read-only `explorer` subagents. It runs on sonnet, or on opus when the change touches `safety_paths`.
@@ -159,6 +159,7 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | `spec_file`, `requirement_pattern` | Default `SPEC.md` and `R\d+[a-z]?`. |
 | `max_rounds` | 1–8, default 4. |
 | `max_qa_retries` | 0–4, default 2. QA-only retries (QA left requirements untested, the candidate is unchanged). They do not use up `max_rounds`. |
+| `approve_over_requirements`, `approve_over_affected_paths` | Default 8 and 15 (0–20 and 0–200). A specification with more requirements, or with more entries in `affected_paths`, needs the owner's approval; the review states the size. |
 | `publication` | `pull-request` (default), `push` or `none`. |
 | `stack` | Default `true`: stack on the newest open `rcf-deliver` PR. |
 | `target_remote`, `target_branch` | Default `origin`, `main`. |
