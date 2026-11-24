@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1094,6 +1096,8 @@ RADIO_SCRIPT = (
     "        sys.exit('another device was open: ' + other)\n"
     "    except (PermissionError, FileNotFoundError):\n"
     "        pass\n"
+    "import time\n"
+    "time.sleep(float(os.environ.get('RCF_FAKE_RADIO_SLEEP', '0')))\n"
     "open(os.path.join(out, 'image.bin'), 'wb').write(b'x')\n"
     "sys.exit(int(os.environ.get('RCF_FAKE_RADIO_EXIT', '0')))\n")
 
@@ -1183,6 +1187,75 @@ class RadioTests(Repo):
         body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
         self.assertIn("PASS (radio)", body)
         self.assertIn("Physical radio", body)
+
+    def test_the_radio_port_variable_is_checked_before_the_session(self):
+        self.approve_radio()
+        self.validated_round()
+        with patch.dict(os.environ, {"RCF_TEST_PORT": "not-a-device"}):
+            self.assertEqual(len(rcf.radio_port_problems(self.gates.policy())), 1)
+            plan = self.gates.radio_plan({})
+        self.assertFalse(plan["ready"])
+        self.assertIn("RCF_TEST_PORT is not set to a serial device", plan["reason"])
+        self.assertEqual(rcf.radio_port_problems(self.gates.policy()), [])  # preflight uses the same rule
+        self.assertTrue(self.gates.radio_plan({})["ready"])
+
+    def test_no_session_when_the_target_advanced(self):
+        self.approve_radio()
+        self.validated_round()
+        RoundTests.advance_target(self)
+        plan = self.gates.radio_plan({})
+        self.assertFalse(plan["ready"])
+        self.assertIn("the target advanced since the last round", plan["reason"])
+
+    def test_a_held_lock_records_no_session(self):
+        self.approve_radio()
+        self.validated_round()
+        with rcf.radio_lock(RADIO_PORT, 0) as held:
+            self.assertTrue(held)
+            _, radio, _ = self.session()
+        self.assertEqual(radio["status"], "BLOCKED")
+        self.assertFalse(self.gates.state.get()[1].get("radio_session"))  # the operator may try again
+
+    def test_a_cancel_during_a_transfer_lets_it_finish_with_the_lock_held(self):
+        import threading
+        self.start(radio=self.radio_policy(), allow_device_access=False)
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:radio-read"},
+                {"id": "REQ-3", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:radio-write"}]
+        self.gates.approve({"check": self.spec(requirements=reqs), "decision": self.APPROVE})
+        self.validated_round()
+        seen = {}
+
+        def cancel():
+            time.sleep(0.5)  # the first check is running
+            probe = rcf.radio_lock(RADIO_PORT, 0)
+            seen["locked_during_transfer"] = not probe.__enter__()
+            probe.__exit__()
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=cancel).start()
+        with patch.dict(os.environ, {"RCF_FAKE_RADIO_SLEEP": "1.5"}):
+            plan = self.gates.radio_plan({})
+            with self.assertRaises(ValueError) as caught:
+                self.gates.radio({"decision": self.APPROVE if plan["ready"] else None})
+        self.assertIn("cancelled during the radio session", str(caught.exception))
+        self.assertTrue(seen["locked_during_transfer"])
+        self.assertTrue((self.gates.artifacts / "rounds/1/radio/radio-read/image.bin").exists())  # it finished
+        self.assertFalse((self.gates.artifacts / "rounds/1/radio/radio-write").exists())  # nothing after the cancel
+        saved = json.loads((self.gates.artifacts / "rounds/1/radio.json").read_text())
+        self.assertEqual((saved["status"], [c["id"] for c in saved["checks"]]), ("CANCELLED", ["radio-read"]))
+        self.assertFalse(self.gates.result({})["ready"])
+
+    def test_the_radio_command_holds_the_lock_descriptor(self):
+        with rcf.radio_lock(RADIO_PORT, 0) as held:
+            self.assertTrue(held)
+            lock = rcf.radio_lock(RADIO_PORT, 0)
+            lock.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock.path, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            run = rcf.run_radio_command([PY, "-c", "import os, sys; os.fstat(int(sys.argv[1]))", str(fd)], self.repo, 30,
+                                        RADIO_PORT, (fd,))
+        self.assertEqual(run["exit_code"], 0, run["stderr"])
 
     def test_no_session_before_validation(self):
         self.approve_radio()

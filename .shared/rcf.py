@@ -7,6 +7,7 @@ devices unless the project policy allows it. Nothing confidential from an oracle
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 from datetime import datetime, timezone
@@ -482,6 +483,59 @@ def radios(policy: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"id": "default", **policy["radio"]}] if isinstance(policy.get("radio"), dict) else []
 
 
+def radio_port_problems(policy: dict[str, Any], ids: set[str] | None = None) -> list[str]:
+    """Radios whose port variable does not hold a serial device path. Only the variable: the operator connects the
+    radio at the session, so the device itself may be missing until then."""
+    return [r["port_env"] + " is not set to a serial device (/dev/cu.* or /dev/tty.* on macOS; /dev/ttyUSB*, "
+            "/dev/ttyACM* or /dev/serial/by-id/* on Linux); set it in ~/.archon/.env"
+            for r in radios(policy) if (ids is None or r["id"] in ids)
+            and not PORT_PATTERN.fullmatch(os.environ.get(r["port_env"], ""))]
+
+
+class deferred_signals:
+    """While a radio transfer runs, a cancel (SIGTERM, SIGINT, SIGHUP) is noted, not acted on: the transfer
+    finishes first, with the lock held; then the gate stops."""
+    SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def __enter__(self) -> "deferred_signals":
+        self.received: int | None = None
+        self.previous = {s: signal.signal(s, self.note) for s in self.SIGNALS}
+        return self
+
+    def note(self, signum: int, frame: Any) -> None:
+        self.received = signum
+
+    def __exit__(self, *exc: Any) -> None:
+        for s, handler in self.previous.items():
+            signal.signal(s, handler)
+
+
+def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, keep_fds: tuple[int, ...]) -> dict[str, Any]:
+    """One radio check: only the radio's port open, as execute(isolate=True). Unlike execute(), nothing but its own
+    timeout stops it. It runs in its own session, so a signal to the node's process group does not reach it, and it
+    holds the radio locks too (keep_fds): the lock stays held while it runs, even when the gate is killed."""
+    safe_argv(argv)
+    prefix = isolation_prefix(False, device)
+    started = now()
+    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        errors="replace", start_new_session=True, pass_fds=keep_fds)
+    timed_out = False
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate(timeout=5)
+    return {"argv": argv, "isolated": bool(prefix), "started_at": started,
+            "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
+            "stdout": stdout, "stderr": stderr}
+
+
 def radio_checks_for(requirements: list[dict[str, Any]], policy: dict[str, Any]) -> list[dict[str, Any]]:
     """The radio checks the specification's requirements verify with (radio:<id>), each with its radio, in policy order."""
     wanted = {str(r.get("verification", ""))[6:] for r in requirements if str(r.get("verification", "")).startswith("radio:")}
@@ -701,6 +755,7 @@ class Gates:
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
+            problems += radio_port_problems(policy)
         problems += self.capacity(policy)
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
@@ -1299,12 +1354,23 @@ class Gates:
                 "the candidate is not the tested commit" if qa.get("commit") != self.head() or point["commit"] != self.head() else
                 "the checkout is not clean" if changed(self.cwd) else ""), point
 
+    def ahead_of_target(self) -> bool:
+        """The candidate contains the current target, as publish requires."""
+        _, target = self.target()
+        return execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] == 0
+
     def radio_plan(self, data: dict[str, Any]) -> dict[str, Any]:
         """The radio session the operator is asked for: only for a candidate already validated against the oracle."""
         spec, policy = self.approved(), self.policy()
         _, state = self.state.get()
         used = radio_checks_for(spec["requirements"], policy)
         refused, _ = self.radio_preconditions() if used else ("", {})
+        if used and not refused:
+            # The radio session can wait for hours. When the target already moved, publish would refuse afterwards,
+            # and the operator's session would be lost; a continuation run from this branch syncs and validates first.
+            refused = (("the target advanced since the last round; continue with a new run from this run's branch"
+                        if not self.ahead_of_target() else "")
+                       or "; ".join(radio_port_problems(policy, {c["radio"] for c in used})))
         ready = bool(used) and not refused
         session = ("Round " + str(state.get("round")) + ": candidate `" + self.head()[:12] + "` passed every project check, "
                    "every oracle check and independent QA. It is ready for the physical radio.\n\n"
@@ -1338,50 +1404,59 @@ class Gates:
         elif state.get("radio_session"):
             result.update(status="BLOCKED", reason="This run already had its radio session; start a new run from its branch")
         else:
-            ports, problem = {}, ""
+            ports, problem = {}, "; ".join(radio_port_problems(policy, {c["radio"] for c in used}))
             for radio in radios(policy):
-                if not any(c["radio"] == radio["id"] for c in used):
+                if problem or not any(c["radio"] == radio["id"] for c in used):
                     continue
-                port = os.environ.get(radio["port_env"], "")
-                if not PORT_PATTERN.fullmatch(port):
-                    problem = (radio["port_env"] + " is not set to a serial device (/dev/cu.* or /dev/tty.* on macOS;"
-                               " /dev/ttyUSB*, /dev/ttyACM* or /dev/serial/by-id/* on Linux)")
-                elif not Path(port).exists():
+                port = os.environ[radio["port_env"]]
+                if not Path(port).exists():
                     problem = "The radio " + ("`" + radio["id"] + "` " if radio["id"] != "default" else "") + "is not attached (" + port + " is missing)"
-                if problem:
                     break
                 ports[radio["id"]] = (port, radio.get("lock_wait_seconds", 1800))
-            if len({port_key(p) for p, _ in ports.values()}) != len(ports):
+            if not problem and len({port_key(p) for p, _ in ports.values()}) != len(ports):
                 problem = "Two radios share one port"
             if problem:
                 result.update(status="BLOCKED", reason=problem)
             else:
-                state.update(radio_session=True)
-                self.state.put(revision, state)
-                result.update(status="PASS", reason="Radio checks passed")
-                for radio_id, (port, wait) in ports.items():
-                    with radio_lock(port, wait) as acquired:
-                        if not acquired:
+                with contextlib.ExitStack() as stack:
+                    # Every lock first; only then is the session recorded, so a resume after a failed lock may retry.
+                    locks = {}
+                    for radio_id, (port, wait) in ports.items():
+                        lock = radio_lock(port, wait)
+                        if not stack.enter_context(lock):
                             result.update(status="BLOCKED", reason="Another run holds the radio" + ("" if radio_id == "default" else " `" + radio_id + "`"))
                             break
-                        for check in [c for c in used if c["radio"] == radio_id]:
-                            out = self.artifacts / "rounds" / str(number) / "radio" / check["id"]
-                            out.mkdir(parents=True, exist_ok=True)
-                            argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
-                                    for a in check["argv"]]
-                            safe_argv(argv)
-                            run = execute(argv, self.cwd, check.get("timeout_seconds", 600), isolate=True, device=port)
-                            log = out / "log.txt"
-                            log.write_text("$ " + " ".join(check["argv"]) + "\n" + run["stdout"] + "\n--- stderr\n" + run["stderr"],
-                                           encoding="utf-8")
-                            result["checks"].append({"id": check["id"], "radio": radio_id, "exit_code": run["exit_code"],
-                                                     "timed_out": run["timed_out"], "writes": bool(check.get("writes")), "log": str(log),
-                                                     "digest": digest_lines(run["stdout"] + "\n" + run["stderr"]) if run["exit_code"] else []})
-                            if run["exit_code"] != 0:
-                                result.update(status="FAIL", reason="Radio check failed: " + check["id"])
-                                break  # never continue on a radio after a failure
-                    if result["status"] != "PASS":
-                        break
+                        locks[radio_id] = lock
+                    if result.get("status") != "BLOCKED":
+                        revision, state = self.state.get()
+                        state.update(radio_session=True)
+                        self.state.put(revision, state)
+                        result.update(status="PASS", reason="Radio checks passed")
+                        keep = tuple(lock.handle.fileno() for lock in locks.values())
+                        with deferred_signals() as cancel:
+                            for radio_id, (port, _) in ports.items():
+                                for check in [c for c in used if c["radio"] == radio_id]:
+                                    if cancel.received:
+                                        break
+                                    out = self.artifacts / "rounds" / str(number) / "radio" / check["id"]
+                                    out.mkdir(parents=True, exist_ok=True)
+                                    argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
+                                            for a in check["argv"]]
+                                    run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep)
+                                    log = out / "log.txt"
+                                    log.write_text("$ " + " ".join(check["argv"]) + "\n" + run["stdout"] + "\n--- stderr\n" + run["stderr"],
+                                                   encoding="utf-8")
+                                    result["checks"].append({"id": check["id"], "radio": radio_id, "exit_code": run["exit_code"],
+                                                             "timed_out": run["timed_out"], "writes": bool(check.get("writes")), "log": str(log),
+                                                             "digest": digest_lines(run["stdout"] + "\n" + run["stderr"]) if run["exit_code"] else []})
+                                    if run["exit_code"] != 0:
+                                        result.update(status="FAIL", reason="Radio check failed: " + check["id"])
+                                        break  # never continue on a radio after a failure
+                                if result["status"] != "PASS" or cancel.received:
+                                    break
+                            if cancel.received:
+                                result.update(status="CANCELLED", reason="The run was cancelled during the radio session; "
+                                              "the running radio check finished first, with the radio locked")
                 if changed(self.cwd):
                     self.clean_qa()
                     result.update(status="FAIL", reason=result["reason"] + "; a radio check changed the checkout")
@@ -1400,6 +1475,8 @@ class Gates:
                                       for c in result["checks"] if c["exit_code"] != 0])
         state.update(verdict=verdict, stage="READY" if verdict["ready"] else "ESCALATED")
         self.state.put(revision, state)
+        if result["status"] == "CANCELLED":
+            raise ValueError(result["reason"])
         return {k: result[k] for k in ("round", "status", "reason")}
 
     def verdict(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1500,7 +1577,7 @@ class Gates:
         if not verdict.get("ready") or verdict.get("commit") != self.head() or changed(self.cwd):
             raise ValueError("No ready verdict for the current commit")
         ref, target = self.target()
-        if execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] != 0:
+        if not self.ahead_of_target():
             raise ValueError("The target advanced after the last round; start a new run from this branch")
         mode, remote = policy.get("publication", "pull-request"), policy.get("target_remote", "origin")
         branch = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
