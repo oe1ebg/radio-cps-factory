@@ -1,10 +1,11 @@
-# Safety order: the owner approves the specification, and the round runs on the opus branch.
-# `implement` (sonnet) has no stub, so reaching it fails the fixture.
+# Safety order: the owner approves the specification. In each round sonnet works first and leaves the
+# safety paths alone; the handoff gate undoes its edits there; then opus changes only the safety-path files.
 fixture:
   expect: completed
-  reached: [spec-approval, approve, implement-opus, checkpoint, qa-run, publish]
+  reached: [spec-review, spec-result, implement, safety-handoff, implement-opus, checkpoint, qa-run, publish]
   resolved-text-contains:
-    spec-approval: REVIEW-TEXT
+    spec-review: REVIEW-TEXT
+    implement: BRIEF-TEXT
     implement-opus: BRIEF-TEXT
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
@@ -20,11 +21,14 @@ specification:
   dependencies: []
   decisions: []
   questions: []
-spec-check: {status: READY, approval_required: true, review: REVIEW-TEXT}
-spec-approval: {decision: approve, text: ""}
-approve: {status: PASS}
-start: {allowed: true, round: 1, implement: true, model: opus, brief: BRIEF-TEXT}
-implement-opus: {status: DONE, summary: Added the field.}
+spec-check: {status: READY, approval_required: true, owner: true, review: REVIEW-TEXT}
+spec-review: {decision: approve, text: ""}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: true, safety: true, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field outside the safety paths., notes: [The guard needs the new field.]}
+safety-handoff: {round: 1, reverted: [], files: [src/channel.txt]}
+implement-opus: {status: DONE, summary: Added the guard.}
 checkpoint: {qa: true, failing: []}
 qa-prepare: {commit: COMMIT-ID, executables: [python3]}
 qa:

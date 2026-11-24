@@ -1,12 +1,13 @@
 # Green path: no oracle, no owner decision, one sonnet round, QA passes, PR opened.
 # A reached node without a stub fails the fixture (Archon tolerates only an unstubbed `all_done` join).
-# So this fixture also proves what stays unreached: the oracle desk, both owner waits, implement-opus,
+# So this fixture also proves what stays unreached: the oracle desk, the specification wait (spec-review),
+# the safety handoff and implement-opus,
 # the radio session and the escalation.
 # The oracle fan-out (node `oracle`, a `workflow:` node) is not covered by any fixture:
 # a reachable `workflow:` node fails a dry run by design. A live run covers it.
 fixture:
   expect: completed
-  reached: [approve, implement, checkpoint, qa, qa-run, verdict, radio-plan, finish, publish]
+  reached: [spec-decide, spec-result, implement, checkpoint, qa, qa-run, verdict, radio-plan, finish, publish]
   resolved-text-contains:
     implement: BRIEF-TEXT
     qa: COMMIT-ID
@@ -24,9 +25,10 @@ specification:
   dependencies: []
   decisions: []
   questions: []
-spec-check: {status: READY, approval_required: false, review: REVIEW-TEXT}
-approve: {status: PASS}
-start: {allowed: true, round: 1, implement: true, model: sonnet, brief: BRIEF-TEXT}
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, brief: BRIEF-TEXT}
 implement: {status: DONE, summary: Added the field.}
 checkpoint: {qa: true, failing: []}
 qa-prepare: {commit: COMMIT-ID, executables: [python3]}

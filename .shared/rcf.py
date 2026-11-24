@@ -147,7 +147,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
         signal.signal(number, signal.SIG_DFL)
         os.kill(os.getpid(), number)
 
-    # A radio command keeps running when the gate is signalled: what to do with a radio in mid-transfer is the owner's decision.
+    # Radio commands do not come here: run_radio_command() lets a transfer finish, with the lock held, before the gate stops.
     forward = device is None and threading.current_thread() is threading.main_thread()
     previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False

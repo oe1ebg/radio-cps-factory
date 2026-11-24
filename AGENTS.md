@@ -44,7 +44,7 @@ Add a test for every new gate rule, including the failure case.
 
 A change to a workflow's wiring needs a dry-run fixture that reaches the changed path. Give no stub to a node the path must not reach: Archon fails a fixture that reaches a node without a stub. Break the wiring once and check that the fixture fails.
 
-A dry run does not reach the oracle fan-out (a `workflow:` node fails a dry run by design). It does not run the scripts and does not check their `with:` values. A wiring change there also needs a live run on a disposable test project.
+A dry run does not reach the oracle fan-out (a `workflow:` node fails a dry run by design). It does not run the scripts and does not check their `with:` values. It cannot show a failed node ending the run: there, `finish` and `result` fail only when they really run. A wiring change there also needs a live run on a disposable test project.
 
 ## Git
 
