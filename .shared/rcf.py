@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -35,6 +36,11 @@ QA_ARCHIVE_SKIP = {"target", "node_modules", "__pycache__", ".pytest_cache", ".v
 QA_ARCHIVE_MAX_BYTES = 256 * 1024
 # An order above one of these sizes needs the owner's approval; policy keys of the same name, in lower case.
 APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
+# Timeouts of the gate nodes that run policy commands, as in rcf-deliver.yaml (tests/test_rcf_contracts.py ties
+# them to the workflow). The commands of one node must end before Archon ends the node; the margin covers the
+# gate's own work.
+NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600}
+GATE_MARGIN_SECONDS = 300
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
@@ -120,20 +126,42 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
         raise ValueError("Commands require non-empty argv arrays")
     prefix = isolation_prefix(False, device) if isolate else []
     started = now()
-    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", start_new_session=True)
+    process: subprocess.Popen[str] | None = None
+
+    def end_with_the_gate(number: int, frame: Any) -> None:
+        """Archon signals the gate's process group (cancel, abandon, node timeout). The command runs in its own
+        session and does not get that signal, so the gate ends the command's group, reaps it, then dies of the signal."""
+        if process is not None:
+            for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(process.pid, sent)  # the whole group, also after the command itself has ended
+                    process.wait(timeout=wait)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+
+    # A radio command keeps running when the gate is signalled: what to do with a radio in mid-transfer is the owner's decision.
+    forward = device is None and threading.current_thread() is threading.main_thread()
+    previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        os.killpg(process.pid, signal.SIGTERM)
+        process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
-            stdout, stderr = process.communicate(timeout=2)
+            stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate(timeout=5)
+            timed_out = True
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                stdout, stderr = process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate(timeout=5)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
             "stdout": stdout, "stderr": stderr}
@@ -348,7 +376,24 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     validate_commands(policy.get("checks"), "checks", required=True)
     validate_commands(policy.get("oracle_checks", []), "oracle_checks")
     validate_commands(policy.get("qa_setup", []), "qa_setup")
-    return validate_rest(policy)
+    validate_rest(policy)
+    validate_node_timeouts(policy)
+    return policy
+
+
+def validate_node_timeouts(policy: dict[str, Any]) -> None:
+    """The commands one gate node runs, each for its full timeout, must end before Archon ends the node."""
+    def total(items: list[dict[str, Any]], default: int = 300) -> int:
+        return sum(item.get("timeout_seconds", default) for item in items)
+    used = {"checkpoint": ("checks and oracle checks", total(policy["checks"]) + total(oracle_checks(policy))),
+            "qa-prepare": ("qa_setup", total(policy.get("qa_setup", []))),
+            "radio": ("radio checks and lock_wait_seconds", sum(
+                total(radio["checks"], 600) + radio.get("lock_wait_seconds", 1800) for radio in radios(policy)))}
+    for node, (label, seconds) in used.items():
+        limit = NODE_TIMEOUT_SECONDS[node] - GATE_MARGIN_SECONDS
+        if seconds > limit:
+            raise ValueError("Policy " + label + " can take " + str(seconds) + " s together; the " + node + " node allows "
+                             + str(limit) + " s. Lower timeout_seconds")
 
 
 def validate_commands(value: Any, label: str, required: bool = False) -> None:

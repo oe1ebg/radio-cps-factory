@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -201,6 +203,113 @@ class PolicyTests(unittest.TestCase):
         for key in ("protected_paths", "safety_paths"):
             with self.assertRaisesRegex(ValueError, r"\.github/\*\*"):
                 rcf.validate_policy(policy(**{key: [".github/*", "conformance/oracle/**"]}))
+
+
+class NodeTimeoutTests(unittest.TestCase):
+    """Issue #23: the commands one gate node runs must end before Archon ends the node."""
+    def plain(self, **overrides):
+        return policy(oracle_checks=[], oracle_fixtures=[], protected_paths=["src/gate.py"], **overrides)
+
+    def checks(self, *seconds):
+        return [{"id": "c%d" % i, "argv": [PY, "-V"], "timeout_seconds": s} for i, s in enumerate(seconds)]
+
+    def test_checks_of_the_checkpoint_node(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
+        rcf.validate_policy(self.plain(checks=self.checks(limit - 300, 300)))
+        with self.assertRaisesRegex(ValueError, "checkpoint node.*%d s" % limit):
+            rcf.validate_policy(self.plain(checks=self.checks(limit - 300, 301)))
+        with self.assertRaisesRegex(ValueError, "checkpoint node"):  # a check without timeout_seconds runs for 300 s
+            rcf.validate_policy(self.plain(checks=[*self.checks(limit - 299), {"id": "plain", "argv": [PY, "-V"]}]))
+
+    def test_oracle_checks_count_with_the_checks(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
+        oracle = [{"id": "conformance", "argv": [PY, "-V"], "timeout_seconds": 600}]
+        rcf.validate_policy(policy(checks=self.checks(limit - 600), oracle_checks=oracle))
+        with self.assertRaisesRegex(ValueError, "checkpoint node"):
+            rcf.validate_policy(policy(checks=self.checks(limit - 599), oracle_checks=oracle))
+
+    def test_qa_setup_of_the_qa_prepare_node(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-prepare"] - rcf.GATE_MARGIN_SECONDS
+        rcf.validate_policy(self.plain(qa_setup=self.checks(limit)))
+        with self.assertRaisesRegex(ValueError, "qa-prepare node"):
+            rcf.validate_policy(self.plain(qa_setup=self.checks(limit, 1)))
+
+    def test_radio_checks_and_lock_waits_of_the_radio_node(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["radio"] - rcf.GATE_MARGIN_SECONDS
+
+        def radio(seconds, wait):
+            return policy(radio={"port_env": "RCF_TEST_PORT", "setup": "Connect it.", "lock_wait_seconds": wait, "checks": [
+                {"id": "radio-read", "argv": ["tool", "{port}"], "timeout_seconds": seconds}]})
+        rcf.validate_policy(radio(limit - 14400, 14400))
+        with self.assertRaisesRegex(ValueError, "radio node"):
+            rcf.validate_policy(radio(limit - 14399, 14400))
+
+
+class GateSignalTests(unittest.TestCase):
+    """Issue #23: Archon signals the gate's process group. The command runs in its own session, so the gate
+    must end it before the gate exits."""
+    GATE = ("import importlib.util, sys\nfrom pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('rcf', sys.argv[1])\nrcf = importlib.util.module_from_spec(spec)\n"
+            "sys.path.insert(0, str(Path(sys.argv[1]).parent))\nspec.loader.exec_module(rcf)\n"
+            "rcf.execute([sys.executable, '-c', sys.argv[3], sys.argv[2]], Path(sys.argv[2]).parent, 60, "
+            "isolate=sys.argv[4] == 'isolate', device=sys.argv[5] or None)\n")
+    CHILD = "import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    STUBBORN = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + CHILD
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def gate_with_child(self, child, isolate=False, device=""):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-signal-")
+        self.addCleanup(temp.cleanup)
+        pid_file = Path(temp.name).resolve() / "child.pid"
+        gate = subprocess.Popen([PY, "-c", self.GATE, str(SHARED / "rcf.py"), str(pid_file), child,
+                                 "isolate" if isolate else "plain", device], stderr=subprocess.DEVNULL)
+        self.addCleanup(gate.wait)
+        self.addCleanup(lambda: gate.poll() is None and gate.kill())
+        deadline = time.monotonic() + 20
+        while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists() and pid_file.read_text(), "the command did not start")
+        pid = int(pid_file.read_text())
+        self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))  # a failing test leaves nothing behind
+        return gate, pid
+
+    def gone(self, pid, seconds=10):
+        deadline = time.monotonic() + seconds
+        while self.alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return not self.alive(pid)
+
+    def test_signalled_gate_leaves_no_command_running(self):
+        for name, child, isolate in (("plain", self.CHILD, False), ("ignores SIGTERM", self.STUBBORN, False),
+                                     ("isolated", self.CHILD, ISOLATED)):
+            for number in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(command=name, signal=number.name):
+                    gate, pid = self.gate_with_child(child, isolate)
+                    os.kill(gate.pid, number)  # the gate alone: the command's session does not get Archon's signal
+                    self.assertEqual(gate.wait(timeout=20), -number)
+                    self.assertTrue(self.gone(pid), "the command is still running")
+
+    def test_radio_command_is_not_ended_by_the_gate_yet(self):
+        """Unchanged on purpose: what a signal does to a running radio command is the owner's decision."""
+        gate, pid = self.gate_with_child(self.CHILD, device="/dev/null")
+        os.kill(gate.pid, signal.SIGTERM)
+        self.assertEqual(gate.wait(timeout=20), -signal.SIGTERM)
+        self.assertTrue(self.alive(pid))
+
+    def test_timeout_still_ends_the_command(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-signal-") as temp:
+            pid_file = Path(temp).resolve() / "child.pid"
+            handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+            result = rcf.execute([PY, "-c", self.STUBBORN, str(pid_file)], Path(temp), 1)
+            self.assertEqual((result["timed_out"], result["exit_code"]), (True, None))
+            self.assertTrue(self.gone(int(pid_file.read_text())))
+            self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)), handlers)  # put back
 
 
 @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")

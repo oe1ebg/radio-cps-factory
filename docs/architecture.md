@@ -113,7 +113,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 
 ## Devices
 
-- **Gate commands** (checks, oracle checks, QA tests, `qa_setup`) run without device access. On macOS, `sandbox-exec` with a profile that denies `/dev/cu.*`, `/dev/tty.*`, `/dev/usb*`, `/dev/hid*` and `/dev/bpf*`. On Linux, bubblewrap mounts the host filesystem without device nodes and gives the command an empty `/dev` (`null`, `zero`, `random`, `tty`, `pts`, `shm`), so no serial, USB or HID device exists for it. Where neither works (another platform, no `bwrap`, user namespaces disabled), preflight refuses to run unless the policy sets `allow_device_access: true`.
+- **Gate commands** (checks, oracle checks, QA tests, `qa_setup`) run without device access. Each runs in its own session. When Archon ends a gate (cancel, abandon, node timeout), the gate first ends the running command and its process group. A radio command is the exception: it keeps running. On macOS, `sandbox-exec` with a profile that denies `/dev/cu.*`, `/dev/tty.*`, `/dev/usb*`, `/dev/hid*` and `/dev/bpf*`. On Linux, bubblewrap mounts the host filesystem without device nodes and gives the command an empty `/dev` (`null`, `zero`, `random`, `tty`, `pts`, `shm`), so no serial, USB or HID device exists for it. Where neither works (another platform, no `bwrap`, user namespaces disabled), preflight refuses to run unless the policy sets `allow_device_access: true`.
 - **Agent shells** run in the Claude sandbox with the same device paths denied, and network access limited to package registries and GitHub. A live probe confirmed that `cat` and Python `open` on `/dev/cu.*` fail with "Operation not permitted". On Linux the Claude sandbox always gives agents an empty `/dev`. Tool caches are writable at their macOS and Linux locations; a cache folder that does not exist when the run starts is not writable on Linux, so create it once outside the run (for example by one local build).
 
 ## No leftover worktrees
@@ -145,14 +145,14 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | Key | Meaning |
 | --- | --- |
 | `schema_version` | `1` |
-| `checks` | `[{id, argv, timeout_seconds}]`, run at every round. Required. |
+| `checks` | `[{id, argv, timeout_seconds}]`, run at every round. Required. `timeout_seconds` is 1–7200, default 300. The timeouts of `checks` and of all oracle checks together may be at most 6900 seconds: one gate node runs them, and Archon ends that node after 7200 seconds. |
 | `oracle_checks` | Checks that compare the product with the oracle. A check may name `{oracle}` in its argv: the gate replaces it with the path of the oracle's pinned clone, so the check can run the oracle's own decoder on the project's synthetic files. Records keep the placeholder and mask the path. Requirements with `verification: oracle` need them. |
 | `oracle_fixtures` | Globs of the exported fixtures. They must also be in `protected_paths`. Their digests must not change during a run. |
 | `protected_paths` | Globs only the owner may change. Agents' edits there are reverted. `dir/*` is refused here and in `safety_paths`: write `dir/**` for the whole tree, or name the files. |
 | `safety_paths` | Radio-safety code: write paths, session machine, refusal tests. Only opus edits them, and the owner approves such a specification (`approve_safety_changes`, default `true`). |
 | `safety_requirements` | Spec IDs every safety change must cite, for example the backup-before-write rule. |
 | `qa_allowed_executables` | The only `argv[0]` values QA tests may use. No shells. |
-| `qa_setup` | Commands that prepare QA (builds). They may not change tracked files. |
+| `qa_setup` | Commands that prepare QA (builds). They may not change tracked files. Their timeouts together may be at most 3300 seconds. |
 | `deny_list_env` | Environment variables that hold a deny list: either the path of a file with one pattern per line, or the patterns themselves separated by `|` or newlines. Patterns are case-insensitive regular expressions. A value that contains `/` or starts with `~` or `.` is a path and must name a readable file; preflight stops when it does not. Put a pattern with `/` or a leading `.` in a file. Required with an oracle. |
 | `oracles` | Several oracles, for shared code such as a kit used by more than one radio family: `[{id, source_env, fixtures, checks, deny_list_env}]`. Replaces `oracle`, `oracle_checks` and `oracle_fixtures`; see [Several oracles](#several-oracles). |
 | `oracle` | `{enabled, source_env}`. `source_env` names the variable that holds the oracle source: a local directory, or a repository reference (`owner/repo[@ref]` on GitHub, or a git URL ending in `.git`, optionally `@ref`). The policy names only the variable; the value lives in `~/.archon/.env`. |
@@ -164,7 +164,7 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | `stack` | Default `true`: stack on the newest open `rcf-deliver` PR. |
 | `target_remote`, `target_branch` | Default `origin`, `main`. |
 | `allow_device_access` | Default `false`: no command gets device access. Leave it `false` and use `radio` instead. |
-| `radio` | One radio: `{port_env, setup, checks: [{id, argv with {port} and optionally {out}, timeout_seconds, writes, operator}], lock_wait_seconds}`. See [Physical radio](#physical-radio). Needs oracle checks. |
+| `radio` | One radio: `{port_env, setup, checks: [{id, argv with {port} and optionally {out}, timeout_seconds, writes, operator}], lock_wait_seconds}`. See [Physical radio](#physical-radio). Needs oracle checks. The timeouts of all radio checks (default 600 each) and every `lock_wait_seconds` (default 1800) together may be at most 21300 seconds. |
 | `radios` | Several radios on several ports: a list of the same objects, each with an `id`. Replaces `radio`. |
 | `min_free_gb`, `max_worktrees` | Default 20 and 30. |
 | `required_tools` | Executables preflight must find. |
