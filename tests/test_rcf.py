@@ -738,6 +738,37 @@ class RoundTests(Repo):
         hook.write_text("#!/bin/sh\nif git diff --cached | grep -q '^+.*%s'; then echo '%s' >&2; exit 1; fi\n" % (word, says))
         hook.chmod(0o755)
 
+    def hook(self, name, body):
+        hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks")) / name
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\n" + body)
+        hook.chmod(0o755)
+
+    @unittest.skipUnless(ISOLATED and Path(RADIO_PORT).exists(), "needs device isolation and a stand-in device")
+    def test_a_commit_hook_has_no_device_access(self):
+        """Issue #47: project hooks run in the gate's commit under the same device isolation as the checks."""
+        self.approved()
+        probe = self.root / "probe.txt"
+        code = ("import errno,os,sys\ntry:\n    os.close(os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)); r = 'open'\n"
+                "except OSError as e:\n    r = errno.errorcode.get(e.errno, str(e.errno))\nopen(sys.argv[2], 'w').write(r)\n")
+        self.hook("pre-commit", "'%s' -c \"%s\" '%s' '%s'\n" % (PY, code, RADIO_PORT, probe))
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertFalse(point["commit_rejected"])
+        self.assertIn(probe.read_text(), ("EPERM", "ENOENT"))  # macOS denies the device, Linux hides it
+
+    def test_gate_git_commands_run_no_project_hooks(self):
+        """Issue #47: only the gate's commit runs the project's hooks; a checkout, merge or push does not."""
+        self.approved()
+        marker = self.root / "hook-ran"
+        self.hook("post-checkout", "touch '%s'\n" % marker)
+        self.write("src/channels.py", "def width():\n    return 1\n")
+        self.gates.restore("src/channels.py")  # a file checkout
+        self.assertFalse(marker.exists())
+        self.assertEqual(rcf.execute(["git", "checkout", "HEAD", "--", "src/channels.py"], self.repo, hooks=True)["exit_code"], 0)
+        self.assertTrue(marker.exists())  # the hook itself works
+
     def rejected_round(self):
         start = self.gates.round_start({})
         self.write("src/channels.py", "# FORBIDDEN\ndef width():\n    return 8\n")

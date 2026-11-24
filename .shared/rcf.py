@@ -125,12 +125,14 @@ def isolation_prefix(allow_devices: bool, device: str | None = None) -> list[str
 
 
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
-            isolate: bool | None = None, device: str | None = None) -> dict[str, Any]:
+            isolate: bool | None = None, device: str | None = None, hooks: bool = False) -> dict[str, Any]:
     """Run argv (never a shell string). isolate=True denies device access except the one device given;
-    the record keeps the plain argv."""
+    the record keeps the plain argv. A git command runs no project hooks unless hooks=True: hooks are code from
+    the checkout, and only the gate's commit runs them, isolated like the checks."""
     if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
         raise ValueError("Commands require non-empty argv arrays")
     prefix = isolation_prefix(False, device) if isolate else []
+    run = ["git", "-c", "core.hooksPath=" + os.devnull, *argv[1:]] if argv[0] == "git" and not hooks else argv
     started = now()
     process: subprocess.Popen[str] | None = None
 
@@ -152,7 +154,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False
     try:
-        process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
@@ -1323,7 +1325,8 @@ class Gates:
         before = self.head()
         made = execute(["git", "-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
                         "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
-                        "-c", "commit.gpgsign=true", "commit", "-S", "-m", message], self.cwd)
+                        "-c", "commit.gpgsign=true", "commit", "-S", "-m", message], self.cwd,
+                       isolate=not self.policy().get("allow_device_access", False), hooks=True)
         commit = self.head()
         if made["exit_code"] != 0:
             output = made["stdout"] + made["stderr"]
@@ -1338,7 +1341,8 @@ class Gates:
         return commit
 
     def commit_hooks(self) -> list[str]:
-        hooks = Path(git(self.cwd, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+        found = execute(["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"], self.cwd, hooks=True)
+        hooks = Path(found["stdout"].strip())  # with hooks enabled: the project's hooks path, not the gate's
         return [name for name in HOOK_NAMES if os.access(hooks / name, os.X_OK)]
 
     def hook_message(self, output: str) -> dict[str, Any]:
