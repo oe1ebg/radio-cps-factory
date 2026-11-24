@@ -341,6 +341,18 @@ class SpecificationTests(Repo):
         self.assertEqual((stopped["status"], stopped["specify"]), ("STOPPED", False))
         self.assertEqual(self.gates.spec_result({})["status"], "STOPPED")
 
+    def test_an_older_answer_does_not_count_for_a_round_without_the_owner(self):
+        self.start()
+        self.spec(status="QUESTIONS", questions=["8 or 16 bits?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "16 bits"}})["status"], "REWORK")
+        bad = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+        self.assertFalse(self.spec(requirements=[bad])["owner"])
+        # the wait was skipped; even if the iteration-1 answer came through again, the gate problems are reworked
+        stale = self.gates.approve({"decision": {"decision": "approve", "text": "16 bits"}})
+        self.assertEqual(stale["status"], "REWORK")
+        self.assertEqual(json.loads(stale["brief"])["owner_answers"], "")
+        self.assertIn("unknown specification IDs: R99", " ".join(json.loads(stale["brief"])["problems"]))
+
     def test_the_owner_answers_questions_and_the_specification_is_reworked(self):
         self.start()
         check = self.spec(status="QUESTIONS", questions=["8 or 16 bits?"])

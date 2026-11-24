@@ -960,7 +960,7 @@ class Gates:
         owner = approval or (status == "STOP" and (bool(questions) or last))
         check = {"status": status, "approval_required": approval, "owner": owner, "questions": questions,
                  "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
-        self.update(spec_check={**{k: check[k] for k in ("status", "approval_required", "questions", "problems")},
+        self.update(spec_check={**{k: check[k] for k in ("status", "approval_required", "owner", "questions", "problems")},
                                 "round": self.state.get()[1].get("spec_round", 1), "digest": sha(spec)})
         return check
 
@@ -979,7 +979,9 @@ class Gates:
         key = [check.get("round"), check.get("digest")]
         if earlier.get("for") == key:
             return earlier["result"]  # a resume decides the same round again: same result
-        decided = self.decide_spec(check, data.get("decision"))
+        # The owner's answer counts only when this round's check asked the owner. A wait skipped in the previous
+        # iteration must not pass on an older answer.
+        decided = self.decide_spec(check, data.get("decision") if check.get("owner") else None)
         number = self.state.get()[1].get("spec_round", 1)
         result = {"status": decided["status"], "specify": decided["status"] == "REWORK", "round": number,
                   "reason": decided.get("reason", ""), "brief": "" if decided["status"] != "REWORK" else json.dumps(
