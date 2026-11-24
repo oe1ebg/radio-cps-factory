@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -67,9 +69,10 @@ RADIO_PORT, SECOND_PORT = (("/dev/cu.debug-console", "/dev/cu.Bluetooth-Incoming
 
 class MemoryState:
     def __init__(self):
-        self.revision, self.value = 0, {}
+        self.revision, self.value, self.reads = 0, {}, 0
 
     def get(self):
+        self.reads += 1
         return self.revision, deepcopy(self.value)
 
     def put(self, revision, value):
@@ -230,6 +233,113 @@ class PolicyTests(unittest.TestCase):
         for key in ("protected_paths", "safety_paths"):
             with self.assertRaisesRegex(ValueError, r"\.github/\*\*"):
                 rcf.validate_policy(policy(**{key: [".github/*", "conformance/oracle/**"]}))
+
+
+class NodeTimeoutTests(unittest.TestCase):
+    """Issue #23: the commands one gate node runs must end before Archon ends the node."""
+    def plain(self, **overrides):
+        return policy(oracle_checks=[], oracle_fixtures=[], protected_paths=["src/gate.py"], **overrides)
+
+    def checks(self, *seconds):
+        return [{"id": "c%d" % i, "argv": [PY, "-V"], "timeout_seconds": s} for i, s in enumerate(seconds)]
+
+    def test_checks_of_the_checkpoint_node(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
+        rcf.validate_policy(self.plain(checks=self.checks(limit - 300, 300)))
+        with self.assertRaisesRegex(ValueError, "checkpoint node.*%d s" % limit):
+            rcf.validate_policy(self.plain(checks=self.checks(limit - 300, 301)))
+        with self.assertRaisesRegex(ValueError, "checkpoint node"):  # a check without timeout_seconds runs for 300 s
+            rcf.validate_policy(self.plain(checks=[*self.checks(limit - 299), {"id": "plain", "argv": [PY, "-V"]}]))
+
+    def test_oracle_checks_count_with_the_checks(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
+        oracle = [{"id": "conformance", "argv": [PY, "-V"], "timeout_seconds": 600}]
+        rcf.validate_policy(policy(checks=self.checks(limit - 600), oracle_checks=oracle))
+        with self.assertRaisesRegex(ValueError, "checkpoint node"):
+            rcf.validate_policy(policy(checks=self.checks(limit - 599), oracle_checks=oracle))
+
+    def test_qa_setup_of_the_qa_prepare_node(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-prepare"] - rcf.GATE_MARGIN_SECONDS
+        rcf.validate_policy(self.plain(qa_setup=self.checks(limit)))
+        with self.assertRaisesRegex(ValueError, "qa-prepare node"):
+            rcf.validate_policy(self.plain(qa_setup=self.checks(limit, 1)))
+
+    def test_radio_checks_and_lock_waits_of_the_radio_node(self):
+        limit = rcf.NODE_TIMEOUT_SECONDS["radio"] - rcf.GATE_MARGIN_SECONDS
+
+        def radio(seconds, wait):
+            return policy(radio={"port_env": "RCF_TEST_PORT", "setup": "Connect it.", "lock_wait_seconds": wait, "checks": [
+                {"id": "radio-read", "argv": ["tool", "{port}"], "timeout_seconds": seconds}]})
+        rcf.validate_policy(radio(limit - 14400, 14400))
+        with self.assertRaisesRegex(ValueError, "radio node"):
+            rcf.validate_policy(radio(limit - 14399, 14400))
+
+
+class GateSignalTests(unittest.TestCase):
+    """Issue #23: Archon signals the gate's process group. The command runs in its own session, so the gate
+    must end it before the gate exits."""
+    GATE = ("import importlib.util, sys\nfrom pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('rcf', sys.argv[1])\nrcf = importlib.util.module_from_spec(spec)\n"
+            "sys.path.insert(0, str(Path(sys.argv[1]).parent))\nspec.loader.exec_module(rcf)\n"
+            "rcf.execute([sys.executable, '-c', sys.argv[3], sys.argv[2]], Path(sys.argv[2]).parent, 60, "
+            "isolate=sys.argv[4] == 'isolate', device=sys.argv[5] or None)\n")
+    CHILD = "import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    STUBBORN = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + CHILD
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def gate_with_child(self, child, isolate=False, device=""):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-signal-")
+        self.addCleanup(temp.cleanup)
+        pid_file = Path(temp.name).resolve() / "child.pid"
+        gate = subprocess.Popen([PY, "-c", self.GATE, str(SHARED / "rcf.py"), str(pid_file), child,
+                                 "isolate" if isolate else "plain", device], stderr=subprocess.DEVNULL)
+        self.addCleanup(gate.wait)
+        self.addCleanup(lambda: gate.poll() is None and gate.kill())
+        deadline = time.monotonic() + 20
+        while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists() and pid_file.read_text(), "the command did not start")
+        pid = int(pid_file.read_text())
+        self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))  # a failing test leaves nothing behind
+        return gate, pid
+
+    def gone(self, pid, seconds=10):
+        deadline = time.monotonic() + seconds
+        while self.alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return not self.alive(pid)
+
+    def test_signalled_gate_leaves_no_command_running(self):
+        for name, child, isolate in (("plain", self.CHILD, False), ("ignores SIGTERM", self.STUBBORN, False),
+                                     ("isolated", self.CHILD, ISOLATED)):
+            for number in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(command=name, signal=number.name):
+                    gate, pid = self.gate_with_child(child, isolate)
+                    os.kill(gate.pid, number)  # the gate alone: the command's session does not get Archon's signal
+                    self.assertEqual(gate.wait(timeout=20), -number)
+                    self.assertTrue(self.gone(pid), "the command is still running")
+
+    def test_radio_command_is_not_ended_by_the_gate_yet(self):
+        """Unchanged on purpose: what a signal does to a running radio command is the owner's decision."""
+        gate, pid = self.gate_with_child(self.CHILD, device="/dev/null")
+        os.kill(gate.pid, signal.SIGTERM)
+        self.assertEqual(gate.wait(timeout=20), -signal.SIGTERM)
+        self.assertTrue(self.alive(pid))
+
+    def test_timeout_still_ends_the_command(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-signal-") as temp:
+            pid_file = Path(temp).resolve() / "child.pid"
+            handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+            result = rcf.execute([PY, "-c", self.STUBBORN, str(pid_file)], Path(temp), 1)
+            self.assertEqual((result["timed_out"], result["exit_code"]), (True, None))
+            self.assertTrue(self.gone(int(pid_file.read_text())))
+            self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)), handlers)  # put back
 
 
 @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
@@ -430,6 +540,40 @@ class SpecificationTests(Repo):
         self.assertEqual(self.gates.approve({"decision": {"decision": "approve"}})["status"], "PASS")
         self.assertEqual(self.gates.state.get()[1]["model"], "opus")
 
+    def sized(self, requirements=1, paths=1):
+        reqs = [{"id": "REQ-%d" % i, "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+                for i in range(1, requirements + 1)]
+        return self.spec(requirements=reqs, affected_paths=["src/part%d.py" % i for i in range(paths)])
+
+    def test_large_order_needs_the_owner_and_says_its_size(self):
+        """Issue #33: more than 8 requirements or more than 15 affected paths."""
+        self.start()
+        for requirements, paths, reason in ((8, 15, None), (9, 15, "9 requirements (more than 8)"),
+                                            (8, 16, "16 affected paths (more than 15)")):
+            check = self.sized(requirements, paths)
+            self.assertEqual((check["status"], check["approval_required"]), ("READY", reason is not None), (requirements, paths))
+            self.assertEqual(check["reasons"], ["The order is large: " + reason] if reason else [])
+            if reason:
+                self.assertIn("The order is large: " + reason, check["review"])
+        check = self.sized(9, 16)
+        self.assertEqual(check["reasons"], ["The order is large: 9 requirements (more than 8), 16 affected paths (more than 15)"])
+        self.assertEqual(self.gates.approve({"check": check})["status"], "REJECTED")  # no owner decision
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["status"], "PASS")
+
+    def test_order_size_thresholds_come_from_the_policy(self):
+        self.start(approve_over_requirements=2, approve_over_affected_paths=3)
+        self.assertFalse(self.sized(2, 3)["approval_required"])
+        self.assertEqual(self.sized(3, 3)["reasons"], ["The order is large: 3 requirements (more than 2)"])
+        self.assertEqual(self.sized(2, 4)["reasons"], ["The order is large: 4 affected paths (more than 3)"])
+
+    def test_order_size_thresholds_are_validated(self):
+        for key, top in (("approve_over_requirements", 20), ("approve_over_affected_paths", 200)):
+            for bad in (-1, top + 1, "8", 1.5, True):
+                with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, key):
+                    rcf.validate_policy(policy(**{key: bad}))
+            for good in (0, 1, top):
+                rcf.validate_policy(policy(**{key: good}))
+
     def test_bad_commit_message_and_verification_stop(self):
         self.start()
         self.assertEqual(self.spec(commit_message="did stuff")["status"], "STOP")
@@ -469,6 +613,234 @@ class RoundTests(Repo):
         self.assertEqual(published["status"], "PUSHED")
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
+
+    def remote_refs(self):
+        return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",
+                              capture_output=True, text=True, check=True).stdout
+
+    def unchanged_round(self, advance=False):
+        """Issue #31: every requirement is verified by a check that already passes, so the implementer changes nothing."""
+        self.start()
+        req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:unit"}
+        self.gates.approve({"check": self.spec(requirements=[req])})
+        self.git("push", "-q", "origin", "HEAD:main")  # the fixture's policy commit is on the target, as in a real project
+        if advance:
+            self.advance_target()
+        start = self.gates.round_start({})
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "Nothing to change."}})
+        self.assertTrue(point["qa"], point)
+        self.gates.qa_prepare({})
+        self.assertEqual(self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})["status"], "PASS")
+        return self.gates.verdict({"start": start})
+
+    def test_candidate_without_a_commit_of_its_own_is_not_ready(self):
+        verdict = self.unchanged_round()
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("no commit of its own", verdict["reason"])
+        result = self.gates.result({})
+        self.assertFalse(result["ready"])
+        self.assertIn("no commit of its own", result["detail"])
+
+    def test_merges_of_the_target_alone_do_not_make_a_candidate(self):
+        verdict = self.unchanged_round(advance=True)  # round_start merges the target: one merge commit, nothing of the run's own
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("no commit of its own", verdict["reason"])
+
+    def test_publish_refuses_an_unchanged_candidate_before_any_push(self):
+        self.unchanged_round()
+        before = self.remote_refs()
+        for mode in ("push", "pull-request", "none"):
+            state = self.gates.state.value
+            state["context"]["policy"]["publication"] = mode
+            state["verdict"] = {"ready": True, "commit": self.gates.head(), "round": 1}  # as if a verdict had passed it
+            with self.assertRaisesRegex(ValueError, "no commit of its own.*nothing was pushed"):
+                self.gates.publish({})
+        self.assertEqual(self.remote_refs(), before)
+        self.assertFalse((self.gates.artifacts / "publication.json").exists())
+
+    def other_key(self, name="other"):
+        key = self.root / name
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        return key
+
+    def force_ready(self):
+        """As if a verdict had passed the current commit: publish must still refuse on its own evidence."""
+        self.gates.state.value["verdict"] = {"ready": True, "commit": self.gates.head(), "round": self.gates.state.value["round"]}
+
+    def test_unverifiable_commit_is_never_ready_or_published_even_after_a_second_checkpoint(self):
+        """Issue #24: the allowed signers stop accepting the automation key after preflight."""
+        self.approved()
+        (self.root / "allowed_signers").write_text("auto@localhost " + self.other_key().with_suffix(".pub").read_text())
+        start = self.gates.round_start({})
+        before = self.gates.head()
+        self.implement()
+        with self.assertRaisesRegex(ValueError, "does not verify against the allowed signers"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertNotEqual(self.gates.head(), before)  # the commit exists, but nothing can verify it
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})  # nothing left to commit
+        self.assertTrue(point["qa"], point)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("no valid signature of the automation identity: " + self.gates.head()[:12], verdict["reason"])
+        self.assertFalse(self.gates.result({})["ready"])
+        before = self.remote_refs()
+        with self.assertRaisesRegex(ValueError, "No ready verdict"):
+            self.gates.publish({})
+        self.force_ready()
+        with self.assertRaisesRegex(ValueError, "no valid signature of the automation identity.*nothing was pushed"):
+            self.gates.publish({})
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_commit_that_the_automation_did_not_sign_is_never_ready_or_published(self):
+        for signed_by_another_key in (False, True):
+            with self.subTest(signed_by_another_key=signed_by_another_key):
+                self.setUp()
+                self.approved()
+                start = self.gates.round_start({})
+                self.implement()
+                if signed_by_another_key:  # a key the allowed signers accept, but not the automation key
+                    key = self.other_key()
+                    with open(self.root / "allowed_signers", "a") as handle:
+                        handle.write("owner@localhost " + key.with_suffix(".pub").read_text())
+                    self.git("-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), "commit", "-q", "-S", "-am", "feat: own commit")
+                else:
+                    self.git("commit", "-qam", "feat: own commit")  # the implementer committed, against its boundaries
+                self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+                self.gates.qa_prepare({})
+                self.gates.qa({"report": self.qa_report()})
+                verdict = self.gates.verdict({"start": start})
+                self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+                self.assertIn("no valid signature of the automation identity", verdict["reason"])
+                self.force_ready()
+                with self.assertRaisesRegex(ValueError, "no valid signature of the automation identity"):
+                    self.gates.publish({})
+
+    def test_signed_merge_of_an_unsigned_target_commit_is_ready(self):
+        """Commits that come from the target are the target's own: only the run's commits need the automation signature."""
+        self.approved()
+        self.advance_target()  # an unsigned commit on the target
+        _, _, verdict = self.round()
+        self.assertEqual(len(self.git("log", "-1", "--format=%P", "HEAD~1").split()), 2)
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(self.gates.publish({})["status"], "PUSHED")
+
+    def install_hook(self, word="FORBIDDEN", says="hook: a forbidden word is in the change"):
+        """A project pre-commit hook that rejects a commit whose added lines contain the word."""
+        hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks")) / "pre-commit"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\nif git diff --cached | grep -q '^+.*%s'; then echo '%s' >&2; exit 1; fi\n" % (word, says))
+        hook.chmod(0o755)
+
+    def rejected_round(self):
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "# FORBIDDEN\ndef width():\n    return 8\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        return start, point, self.gates.verdict({"start": start})
+
+    def test_commit_rejected_by_a_project_hook_goes_back_to_the_implementer(self):
+        """Issue #25: a rejection by a project hook is a failed check, not a gate error."""
+        self.approved()
+        self.install_hook()
+        head = self.gates.head()
+        _, point, verdict = self.rejected_round()
+        self.assertEqual((point["commit_rejected"], point["qa"], point["commit"], self.gates.head()), (True, False, head, head))
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["commit_rejected"], {"message": "hook: a forbidden word is in the change", "withheld": []})
+        self.assertEqual((saved["committed"], saved["checks"], saved["blocked"]), (False, [], False))
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertIn("commit hook rejected the commit", verdict["reason"])
+        result = self.gates.result({})
+        self.assertFalse(result["ready"])
+        self.assertIn("commit hook rejected the commit", result["detail"])
+        self.assertNotIn("Failing checks: none", result["detail"])
+        self.assertFalse(self.gates.finish({})["clean"])  # the rejected work is still in the checkout
+        again = self.gates.round_start({})
+        self.assertTrue(again["implement"])
+        self.assertEqual(json.loads(again["brief"])["commit_rejected"]["message"], "hook: a forbidden word is in the change")
+        self.assertIn("FORBIDDEN", (self.repo / "src/channels.py").read_text())  # the next round works on from here
+        self.implement()  # the fix
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertNotEqual(self.gates.head(), head)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.assertTrue(self.gates.verdict({"start": again})["ready"])
+
+    def test_same_rejection_twice_stops_and_says_why(self):
+        self.approved()
+        self.install_hook()
+        self.assertFalse(self.rejected_round()[2]["stop"])
+        verdict = self.rejected_round()[2]
+        self.assertTrue(verdict["stop"])
+        self.assertIn("No progress", verdict["reason"])
+        self.assertIn("commit hook rejected the commit again", verdict["reason"])
+
+    def test_rejection_after_a_failing_round_is_not_no_progress(self):
+        self.approved()
+        self.install_hook()
+        self.assertFalse(self.round(width=7)[2]["stop"])
+        self.assertFalse(self.rejected_round()[2]["stop"])  # same commit as before, but a new reason
+
+    def test_hook_message_that_fails_the_leak_filter_is_withheld(self):
+        self.approved()
+        self.install_hook(says="hook: found SecretVendorTool")
+        _, _, verdict = self.rejected_round()
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["commit_rejected"], {"message": "", "withheld": ["deny_term"]})
+        brief = self.gates.round_start({})["brief"]
+        self.assertEqual(json.loads(brief)["commit_rejected"], {"message": "", "withheld": ["deny_term"]})
+        self.assertNotIn("SecretVendorTool", brief + json.dumps(self.gates.state.value) + self.gates.result({})["detail"])
+
+    def test_long_hook_message_is_cut(self):
+        self.approved()
+        self.install_hook(says="x" * 5000)
+        self.rejected_round()
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertLessEqual(len(saved["commit_rejected"]["message"]), 2001)
+
+    def test_blocked_report_with_a_rejected_commit_is_a_rejection(self):
+        self.approved()
+        self.install_hook()
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "# FORBIDDEN\ndef width():\n    return 8\n")
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "partly done"}})
+        self.assertIn("commit hook rejected the commit", self.gates.verdict({"start": start})["reason"])
+
+    def test_commit_that_fails_without_a_hook_is_still_a_gate_error(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        (self.root / "automation").write_text("not a key\n")
+        os.chmod(self.root / "automation", 0o600)
+        with self.assertRaisesRegex(ValueError, "git commit failed"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+
+    def test_rejected_work_waits_for_its_commit_before_the_target_is_merged(self):
+        self.approved()
+        self.install_hook()
+        self.rejected_round()
+        self.advance_target("src/channels.py", "def width():\n    return 6\n")  # would not merge into the uncommitted work
+        again = self.gates.round_start({})
+        self.assertEqual((again["allowed"], again["implement"]), (True, True))
+        self.assertEqual(self.gates.state.value["sync"]["status"], "DEFERRED")
+        self.assertIn("FORBIDDEN", (self.repo / "src/channels.py").read_text())
+
+    def test_hook_that_rejects_the_merge_of_the_target_goes_to_the_implementer(self):
+        self.approved()
+        self.install_hook()
+        self.advance_target("docs/upstream.md", "FORBIDDEN\n")
+        start = self.gates.round_start({})
+        self.assertEqual((start["allowed"], start["implement"]), (True, True))
+        self.assertEqual(json.loads(start["brief"])["commit_rejected"]["message"], "hook: a forbidden word is in the change")
+        self.assertTrue(self.gates.merging())
+        self.implement()
+        self.write("docs/upstream.md", "allowed\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
 
     def test_pr_base_that_is_not_on_the_remote_falls_back_to_the_target_branch(self):
         self.start(publication="pull-request")
@@ -531,6 +903,19 @@ class RoundTests(Repo):
         published, base, body = self.publish_with_fake_gh()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
         self.assertIn("**Earlier work included:** 1 commits of the unpublished branch `archon/task-earlier`", body)
+
+    def test_run_that_only_carries_an_earlier_runs_commits_is_a_candidate(self):
+        """The earlier run's commits are ahead of the PR base, so a run that adds nothing can still publish them."""
+        self.start_on("refs/heads/archon/task-earlier")
+        req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:unit"}
+        self.gates.approve({"check": self.spec(requirements=[req]), "decision": {"decision": "approve"}})
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "Nothing to change."}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
+        verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(self.publish_with_fake_gh()[0]["status"], "PR_OPEN")
 
     def test_published_target_ref_is_the_pr_base(self):
         context = self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
@@ -645,6 +1030,73 @@ class RoundTests(Repo):
         self.assertEqual(json.loads(brief)["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["email"]}])
         self.assertNotIn("mailbox", brief)
 
+    def failing_then(self, edit):
+        """Round 1 fails the unit check. Then two rounds whose only change is `edit`; returns their verdicts."""
+        self.start(max_rounds=6)
+        self.gates.approve({"check": self.spec()})
+        _, point, first = self.round(width=0)
+        self.assertEqual((point["failing"], first["stop"]), (["unit"], False))
+        verdicts = []
+        for _ in range(2):
+            start = self.gates.round_start({})
+            edit()
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+            verdicts.append(self.gates.verdict({"start": start}))
+        return verdicts
+
+    def test_withheld_fix_gets_another_round_and_the_same_withheld_file_twice_stops(self):
+        """Issue #26: the leak filter withholds the fix, so the commit and the failing check are unchanged."""
+        second, third = self.failing_then(
+            lambda: self.write("src/channels.py", "# values from SecretVendorTool\ndef width():\n    return 8\n"))
+        self.assertEqual((second["stop"], second["reason"]), (False, "Repair needed"))
+        brief = json.loads((self.gates.artifacts / "rounds/3/brief.json").read_text())
+        self.assertEqual(brief["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["deny_term"]}])
+        self.assertTrue(third["stop"])
+        self.assertEqual(third["reason"], "No progress since the previous round. The leak filter withheld the same "
+                         "files again: src/channels.py (deny_term)")
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Withheld by the leak filter: src/channels.py (deny_term)", detail)
+        self.assertIn("Failing checks: unit", detail)
+        self.assertNotIn("SecretVendorTool", detail + json.dumps(self.gates.state.value))
+
+    def test_reverted_fix_gets_another_round_and_the_same_reverted_file_twice_stops(self):
+        second, third = self.failing_then(lambda: self.write("src/gate.py", "ALLOWED = ['width']\n"))
+        self.assertFalse(second["stop"])
+        self.assertTrue(third["stop"])
+        self.assertEqual(third["reason"], "No progress since the previous round. The gate reverted the same files again: src/gate.py")
+        self.assertIn("Reverted by the gate: src/gate.py", self.gates.result({})["detail"])
+
+    def test_another_withheld_file_is_not_no_progress(self):
+        files = iter(["src/channels.py", "src/other.py"])
+        second, third = self.failing_then(lambda: self.write(next(files), "# values from SecretVendorTool\n"))
+        self.assertEqual((second["stop"], third["stop"]), (False, False))
+
+    def test_round_without_a_change_after_a_withheld_file_is_no_progress(self):
+        edits = iter([lambda: self.write("src/channels.py", "# values from SecretVendorTool\n"), lambda: None])
+        second, third = self.failing_then(lambda: next(edits)())
+        self.assertEqual((second["stop"], third["stop"], third["reason"]), (False, True, "No progress since the previous round"))
+
+    def test_result_names_what_the_gate_withheld_and_reverted(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "# owner: jane@mailbox.org\ndef width():\n    return 8\n")
+        self.write("src/gate.py", "ALLOWED = ['width']\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Withheld by the leak filter: src/channels.py (email). Reverted by the gate: src/gate.py.", detail)
+        self.assertNotIn("Failing checks: none", detail)
+        self.assertNotIn("Requirements not verified: none", detail)
+        self.assertNotIn("mailbox", detail)
+
+    def test_result_names_conflict_markers(self):
+        start = self.conflicting_round()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        detail = self.gates.result({})["detail"]
+        self.assertIn("Conflict markers remain", detail)
+        self.assertNotIn("Failing checks: none", detail)
+
     def test_changed_oracle_fixture_is_never_ready(self):
         self.approved()
         start = self.gates.round_start({})
@@ -657,6 +1109,27 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {}})
         self.assertFalse(point["qa"])
         self.assertFalse(self.gates.verdict({"start": start})["ready"])
+
+    def test_check_commands_do_not_read_state_again(self):
+        """One gate action is one process, and only init writes the policy: the action reads it once."""
+        self.start(checks=[{"id": "c%d" % n, "argv": [PY, "-c", "pass"]} for n in range(4)])
+        self.gates.approve({"check": self.spec()})
+        self.gates.round_start({})
+        self.implement()
+        state = self.gates.state
+        gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", state)  # a new process for this action
+        seen, execute = [], rcf.execute
+
+        def counting(argv, *args, **kwargs):
+            if argv[0] == PY:  # a check command, not git
+                seen.append(state.reads)
+            return execute(argv, *args, **kwargs)
+
+        with patch.object(rcf, "execute", counting):
+            point = gates.checkpoint({"report": {}})
+        self.assertEqual(point["failing"], [])
+        self.assertEqual(len(seen), 5, seen)  # four checks and one oracle check
+        self.assertEqual(len(set(seen)), 1, "a check command read the state again: " + str(seen))
 
     def test_qa_may_not_run_product_files_or_shells(self):
         self.approved()
@@ -966,7 +1439,6 @@ class RoundTests(Repo):
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
         self.assertFalse(self.gates.verdict({"start": start})["ready"])
 
-    @unittest.expectedFailure  # gate bug: the checkpoint's `git reset` drops the merge state, so the next round_start raises "Merging the target failed"
     def test_conflict_left_unresolved_can_be_resolved_in_the_next_round(self):
         start = self.conflicting_round()
         self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
@@ -978,6 +1450,16 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         self.assertTrue(point["qa"], point)
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)  # still a merge commit
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_markers_in_a_file_the_implementer_staged_are_named_in_the_next_brief(self):
+        start = self.conflicting_round()
+        self.git("add", "src/channels.py")  # staged with its markers: git no longer lists it as unmerged
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        again = self.gates.round_start({})
+        self.assertTrue(self.gates.merging())
+        self.assertEqual(json.loads(again["brief"])["conflicts"], ["src/channels.py"])
 
     def test_qa_archive_keeps_sources_but_not_build_output(self):
         self.approved()
@@ -1759,6 +2241,27 @@ class PreflightTests(Repo):
         self.identity_file(private_key=str(key), email=None)
         self.one_problem("Signing identity: ")
 
+    def test_allowed_signers_must_accept_the_automation_key(self):
+        """Issue #24: the files exist, but a signature made with the key does not verify against the allowed signers."""
+        other = self.root / "other"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+        allowed = self.root / "allowed_signers"
+        good = allowed.read_text()
+        objects = self.git("count-objects", "-v")
+        allowed.write_text("auto@localhost " + other.with_suffix(".pub").read_text())
+        self.one_problem("Signing identity: allowed_signers does not accept the automation key")
+        allowed.write_text("")
+        self.one_problem("Signing identity: allowed_signers does not accept the automation key")
+        allowed.write_text(good)
+        self.identity_file(public_key=str(other.with_suffix(".pub")))
+        self.one_problem("Signing identity: public_key does not belong to the automation key")
+        self.identity_file(public_key=str(self.root / "automation.pub"))
+        self.assertTrue(self.preflight()["ready"])
+        (self.root / "automation").write_text("not a key\n")
+        os.chmod(self.root / "automation", 0o600)
+        self.one_problem("Signing identity: The automation key cannot be read")
+        self.assertEqual((self.git("count-objects", "-v"), self.git("status", "--porcelain")), (objects, ""))  # nothing left behind
+
     def test_device_isolation(self):
         with patch.object(rcf.platform, "system", return_value="Windows"):
             self.one_problem("No device isolation on this platform", allow_device_access=False)
@@ -1775,10 +2278,11 @@ class PreflightTests(Repo):
         with patch.dict(os.environ, {"RCF_TEST_DENY": "InventedTool|OtherInventedTool"}):  # patterns instead of a file
             self.assertTrue(self.preflight()["ready"])
 
-    @unittest.expectedFailure  # gate bug: a deny list variable that names a missing file passes; the path becomes the only pattern
     def test_missing_deny_list_file(self):
         with patch.dict(os.environ, {"RCF_TEST_DENY": str(self.root / "moved" / "deny.txt")}):
             self.assertTrue(self.problems())
+            self.assertEqual(self.problems(), ["Deny list environment variable RCF_TEST_DENY names a file that "
+                                               "does not exist or cannot be read"])  # the variable, never its value
 
     def test_oracle_source(self):
         oracle = {"enabled": True, "source_env": "RCF_TEST_ORACLE"}
