@@ -255,14 +255,27 @@ class NodeTimeoutTests(unittest.TestCase):
         limit = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
         oracle = [{"id": "conformance", "argv": [PY, "-V"], "timeout_seconds": 600}]
         rcf.validate_policy(policy(checks=self.checks(limit - 600), oracle_checks=oracle))
-        with self.assertRaisesRegex(ValueError, "checkpoint node"):
+        with self.assertRaises(ValueError) as caught:
             rcf.validate_policy(policy(checks=self.checks(limit - 599), oracle_checks=oracle))
+        # Every command that counts is named, with what must go: an oracle check is easy to miss.
+        self.assertIn("(c0 %d, conformance 600); the checkpoint node allows %d s" % (limit - 599, limit), str(caught.exception))
+        self.assertIn("Lower timeout_seconds by 1 s in total", str(caught.exception))
 
     def test_qa_setup_of_the_qa_prepare_node(self):
         limit = rcf.NODE_TIMEOUT_SECONDS["qa-prepare"] - rcf.GATE_MARGIN_SECONDS
         rcf.validate_policy(self.plain(qa_setup=self.checks(limit)))
         with self.assertRaisesRegex(ValueError, "qa-prepare node"):
             rcf.validate_policy(self.plain(qa_setup=self.checks(limit, 1)))
+
+    def test_every_node_over_its_limit_is_named_at_once(self):
+        """A project fixed one limit, ran again and met the next one. One message names them all."""
+        checkpoint = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
+        qa = rcf.NODE_TIMEOUT_SECONDS["qa-prepare"] - rcf.GATE_MARGIN_SECONDS
+        with self.assertRaises(ValueError) as caught:
+            rcf.validate_policy(self.plain(checks=self.checks(checkpoint + 1), qa_setup=self.checks(qa + 2)))
+        message = str(caught.exception)
+        self.assertIn("checkpoint node allows %d s. Lower timeout_seconds by 1 s in total" % checkpoint, message)
+        self.assertIn("qa-prepare node allows %d s. Lower timeout_seconds by 2 s in total" % qa, message)
 
     def test_radio_checks_and_lock_waits_of_the_radio_node(self):
         limit = rcf.NODE_TIMEOUT_SECONDS["radio"] - rcf.GATE_MARGIN_SECONDS

@@ -391,17 +391,22 @@ def validate_policy(policy: Any) -> dict[str, Any]:
 
 def validate_node_timeouts(policy: dict[str, Any]) -> None:
     """The commands one gate node runs, each for its full timeout, must end before Archon ends the node."""
-    def total(items: list[dict[str, Any]], default: int = 300) -> int:
-        return sum(item.get("timeout_seconds", default) for item in items)
-    used = {"checkpoint": ("checks and oracle checks", total(policy["checks"]) + total(oracle_checks(policy))),
-            "qa-prepare": ("qa_setup", total(policy.get("qa_setup", []))),
-            "radio": ("radio checks and lock_wait_seconds", sum(
-                total(radio["checks"], 600) + radio.get("lock_wait_seconds", 1800) for radio in radios(policy)))}
-    for node, (label, seconds) in used.items():
-        limit = NODE_TIMEOUT_SECONDS[node] - GATE_MARGIN_SECONDS
+    def parts(items: list[dict[str, Any]], default: int = 300) -> list[tuple[str, int]]:
+        return [(str(item.get("id")), item.get("timeout_seconds", default)) for item in items]
+    used = {"checkpoint": ("checks and oracle checks", parts(policy["checks"]) + parts(oracle_checks(policy))),
+            "qa-prepare": ("qa_setup", parts(policy.get("qa_setup", []))),
+            "radio": ("radio checks and lock_wait_seconds", [p for radio in radios(policy) for p in (
+                parts(radio["checks"], 600) + [("lock wait", radio.get("lock_wait_seconds", 1800))])])}
+    over = []
+    for node, (label, items) in used.items():
+        seconds, limit = sum(s for _, s in items), NODE_TIMEOUT_SECONDS[node] - GATE_MARGIN_SECONDS
         if seconds > limit:
-            raise ValueError("Policy " + label + " can take " + str(seconds) + " s together; the " + node + " node allows "
-                             + str(limit) + " s. Lower timeout_seconds")
+            # Name every command that counts: an oracle check counts with the project checks and is easy to miss.
+            over.append("Policy " + label + " can take " + str(seconds) + " s together ("
+                        + ", ".join(name + " " + str(s) for name, s in items) + "); the " + node + " node allows "
+                        + str(limit) + " s. Lower timeout_seconds by " + str(seconds - limit) + " s in total")
+    if over:  # every node at once, so one policy change fixes them all
+        raise ValueError(". ".join(over))
 
 
 def validate_commands(value: Any, label: str, required: bool = False) -> None:
