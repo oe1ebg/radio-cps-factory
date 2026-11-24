@@ -1132,7 +1132,6 @@ class RoundTests(Repo):
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
         self.assertFalse(self.gates.verdict({"start": start})["ready"])
 
-    @unittest.expectedFailure  # gate bug: the checkpoint's `git reset` drops the merge state, so the next round_start raises "Merging the target failed"
     def test_conflict_left_unresolved_can_be_resolved_in_the_next_round(self):
         start = self.conflicting_round()
         self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
@@ -1144,6 +1143,16 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         self.assertTrue(point["qa"], point)
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)  # still a merge commit
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_markers_in_a_file_the_implementer_staged_are_named_in_the_next_brief(self):
+        start = self.conflicting_round()
+        self.git("add", "src/channels.py")  # staged with its markers: git no longer lists it as unmerged
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        again = self.gates.round_start({})
+        self.assertTrue(self.gates.merging())
+        self.assertEqual(json.loads(again["brief"])["conflicts"], ["src/channels.py"])
 
     def test_qa_archive_keeps_sources_but_not_build_output(self):
         self.approved()

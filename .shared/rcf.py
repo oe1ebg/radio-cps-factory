@@ -1072,7 +1072,10 @@ class Gates:
     def sync(self) -> dict[str, Any]:
         """Merge the latest target into the candidate (never a rebase). Conflicts go to the implementer."""
         if self.merging():
-            return {"status": "CONFLICT", "conflicts": self.conflicts()}
+            # An open merge from an earlier round. A file staged with its markers is no longer unmerged for git,
+            # so name every file that still has markers.
+            marked = [n for n in changed(self.cwd) if (self.cwd / n).is_file() and self.has_markers(n)]
+            return {"status": "CONFLICT", "conflicts": sorted(set(self.conflicts()) | set(marked))}
         if changed(self.cwd):
             # Work of a round whose commit a project hook rejected. The target is merged after that work is
             # committed: a ready round with a target that advanced gets a sync round.
@@ -1172,7 +1175,10 @@ class Gates:
             leaks_or_markers = "Conflict markers remain"
         else:
             leaks_or_markers = ""
-        git(self.cwd, "add", "-A")
+        if not leaks_or_markers:
+            git(self.cwd, "add", "-A")
+        # With conflict markers nothing is staged and nothing is reset: the merge stays open with its unmerged
+        # paths, and the next round hands the conflict back to the implementer.
         commit, committed, rejected = self.head(), False, None
         if not leaks_or_markers and (git(self.cwd, "diff", "--cached", "--name-only") or self.merging()):
             try:
@@ -1181,8 +1187,6 @@ class Gates:
                 # Like a failed check. The work stays in the checkout, staged, and an open merge stays open: the next
                 # round continues from it. No check runs, since there is no commit to bind its result to.
                 rejected = self.hook_message(exc.output)
-        elif leaks_or_markers:
-            git(self.cwd, "reset", "-q")
         # The implementer stopped and nothing was committed: the candidate is unchanged, so checks and QA would only
         # repeat. The verdict passes the implementer's reason to the next round.
         blocked = report.get("status") == "BLOCKED" and not committed and not rejected
