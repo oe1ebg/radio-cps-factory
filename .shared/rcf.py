@@ -42,6 +42,9 @@ APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
 NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600}
 GATE_MARGIN_SECONDS = 300
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
+# Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
+# limit (workflows.autoResumeOnQuotaReset, on by default). These are its node error texts for those two classes.
+PROVIDER_LIMIT_ERRORS = ("the provider's usage or credit limit is used up", "provider reported rate_limited")
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
                   '(deny file-read* file-write* file-ioctl (regex #"^/dev/(cu|tty)\\.") (regex #"^/dev/(usb|hid|bpf)"))')
@@ -1084,8 +1087,10 @@ class Gates:
         """Open the next round: budget, merge of the latest target, and the brief for the implementer."""
         self.approved()
         revision, state = self.state.get()
-        number = state.get("round", 0) + 1
         last = state.get("verdict") or {}
+        # A round that failed before its verdict (a provider limit, then Archon resumed the run from the loop) is
+        # opened again under its own number: it was never judged, so it uses no round budget.
+        number = state.get("round", 0) + (0 if state.get("round", 0) > last.get("round", 0) else 1)
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
         if not last.get("target_moved") and (
@@ -1828,6 +1833,7 @@ class Gates:
     def result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The route after the rounds, from authoritative state, never from an agent."""
         _, state = self.state.get()
+        self.fail_for_provider_limit(state)
         verdict = state.get("verdict") or {}
         ready = (bool(verdict.get("ready")) and not verdict.get("radio_pending") and verdict.get("commit") == self.head()
                  and not changed(self.cwd))
@@ -1868,9 +1874,35 @@ class Gates:
         except ValueError:
             state = {}
         result = {"stage": state.get("stage"), "removed": removed, "clean": not changed(self.cwd),
-                  "publication": state.get("publication")}
+                  "publication": state.get("publication"), "provider_limit": provider_limit()}
         self.save("finish.json", result)
+        self.fail_for_provider_limit(state)
         return result
+
+    def fail_for_provider_limit(self, state: dict[str, Any]) -> None:
+        """finish and result fail when a provider limit stopped the run. The run then ends failed on that limit
+        alone, and Archon resumes it when the limit resets: from the failed node, with finish and result again.
+        An escalation would wait for the owner instead."""
+        node = provider_limit()
+        if node:
+            raise ValueError("Round " + str(state.get("round", 0)) + " stopped at the agent provider's usage limit ("
+                             + node + "). Archon resumes this run when the limit resets. If it does not, resume it: "
+                             "archon workflow resume " + self.order_id)
+
+
+def provider_limit() -> str | None:
+    """The failed node, when every failed node of this run failed on a provider usage or rate limit. Read from
+    Archon's node outcomes of this invocation; finish and result themselves are left out."""
+    path = os.environ.get("NODE_OUTCOMES_FILE")
+    try:
+        nodes = json.loads(Path(path).read_text(encoding="utf-8"))["nodes"] if path else []
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    failed = [n for n in nodes if isinstance(n, dict) and n.get("state") == "failed"
+              and n.get("node_id") not in ("finish", "result")]
+    if failed and all(any(text in str(n.get("error", "")) for text in PROVIDER_LIMIT_ERRORS) for n in failed):
+        return str(failed[0].get("node_id"))
+    return None
 
 
 def pack_digest() -> str:

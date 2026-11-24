@@ -26,6 +26,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
    - **Sync round**: when a round passes but the target advanced meanwhile (for example the stacked parent PR was merged), the candidate is not ready yet. The next round merges the target and runs the checks and QA again at the merge commit. The implementer works only on merge conflicts. After two sync rounds the run stops.
 6. **Radio session** (only when a requirement verifies with `radio:<id>`): the run pauses and asks the operator to connect and prepare the radio, with the steps for each radio check. On approval, the gate runs the policy's fixed radio checks with only the radio's port open. See [Physical radio](#physical-radio).
 7. **Finish** (runs after success and failure) removes QA scratch.
+   - **Provider limit**: when a node of the rounds failed only because the agent provider's usage or rate limit is used up, `finish` and `result` fail too, so no escalation waits for the owner. The run ends failed on the limit alone, and Archon resumes it when the limit resets (`workflows.autoResumeOnQuotaReset`, on by default). The loop starts the round again under its own number; a round without a verdict uses no round budget. If Archon does not resume it, `archon workflow resume <run>` does.
 8. **Publish**: leak filter on the PR title, body and commit messages, then a push without force and a PR. Otherwise the owner gets an escalation with the reason and the evidence path.
 
 ## Why one implementer

@@ -1397,13 +1397,66 @@ class RoundTests(Repo):
         self.assertIn("Round 1 did not reach a verdict: a node failed (IMPLEMENTING)", detail)
         self.assertIn("archon workflow logs run1", detail)
         self.assertNotIn("Failing checks: none", detail)
-        _, _, verdict = self.round(width=3)  # round 2 finishes: repair needed
-        self.assertEqual(verdict["reason"], "Repair needed")
-        self.gates.round_start({})  # round 3 fails before its verdict
+        _, _, verdict = self.round(width=3)  # the run resumes: round 1 is opened again and finishes
+        self.assertEqual((verdict["round"], verdict["reason"]), (1, "Repair needed"))
+        self.gates.round_start({})  # round 2 fails before its verdict
         result = self.gates.result({})
         self.assertFalse(result["ready"])
-        self.assertIn("Round 3 did not reach a verdict", result["detail"])
+        self.assertIn("Round 2 did not reach a verdict", result["detail"])
         self.assertNotIn("Repair needed", result["detail"])
+
+    def outcomes(self, *errors):
+        """Archon's node outcomes for this invocation: rounds failed with each error, finish already failed."""
+        nodes = [{"node_id": "rounds" if i == 0 else "radio-" + str(i), "state": "failed", "error": e}
+                 for i, e in enumerate(errors)]
+        nodes += [{"node_id": "finish", "state": "failed", "error": "stopped at the provider's limit"},
+                  {"node_id": "radio-plan", "state": "skipped"}, {"node_id": "result", "state": "pending"}]
+        path = self.repo.parent / "outcomes.json"
+        path.write_text(json.dumps({"run_id": "run1", "nodes": nodes}), encoding="utf-8")
+        return patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path)})
+
+    LIMIT = ("Loop-group node 'rounds' failed at iteration 2: 'implement': Node 'implement' failed: the provider's "
+             "usage or credit limit is used up until 2030-01-01T00:00:00.000Z: You've hit your limit")
+
+    def test_a_provider_limit_fails_finish_and_result_so_archon_resumes_the_run(self):
+        self.approved()
+        self.gates.round_start({})
+        self.write(".factory-qa/left.py", "")
+        with self.outcomes(self.LIMIT):
+            with self.assertRaises(ValueError) as finish:
+                self.gates.finish({})
+            with self.assertRaises(ValueError) as result:
+                self.gates.result({})
+        self.assertFalse((self.repo / ".factory-qa").exists())
+        self.assertEqual(json.loads((self.gates.artifacts / "finish.json").read_text())["provider_limit"], "rounds")
+        for caught in (finish, result):
+            self.assertIn("Round 1 stopped at the agent provider's usage limit (rounds)", str(caught.exception))
+            self.assertIn("archon workflow resume run1", str(caught.exception))
+        with self.outcomes("Node 'qa' failed: provider reported rate_limited: slow down"):
+            with self.assertRaises(ValueError):
+                self.gates.result({})
+
+    def test_any_other_failure_still_escalates(self):
+        self.approved()
+        self.gates.round_start({})
+        with self.outcomes("Node 'checkpoint' failed: exit code 1"):
+            self.assertIsNone(self.gates.finish({})["provider_limit"])
+            self.assertIn("Round 1 did not reach a verdict", self.gates.result({})["detail"])
+        with self.outcomes(self.LIMIT, "Node 'radio' failed: exit code 1"):
+            self.assertFalse(self.gates.result({})["ready"])
+        with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(self.repo.parent / "missing.json")}):
+            self.assertFalse(self.gates.result({})["ready"])
+
+    def test_a_resumed_round_keeps_its_number_and_budget(self):
+        self.approved()
+        self.assertEqual(self.gates.round_start({})["round"], 1)  # fails at the provider limit, no verdict
+        again = self.gates.round_start({})  # Archon resumes the run from the start of the loop
+        self.assertEqual((again["allowed"], again["round"]), (True, 1))
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.assertNotIn("(round", self.git("log", "-1", "--format=%s"))
+        self.gates.verdict({"start": again})
+        self.assertEqual(self.gates.round_start({})["round"], 2)
 
     def test_finish_removes_qa_scratch(self):
         self.approved()
