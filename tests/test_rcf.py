@@ -540,10 +540,10 @@ class SpecificationTests(Repo):
         self.assertEqual(self.gates.approve({"decision": {"decision": "approve"}})["status"], "PASS")
         self.assertEqual(self.gates.state.get()[1]["model"], "opus")
 
-    def sized(self, requirements=1, paths=1):
+    def sized(self, requirements=1, paths=1, **overrides):
         reqs = [{"id": "REQ-%d" % i, "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"}
                 for i in range(1, requirements + 1)]
-        return self.spec(requirements=reqs, affected_paths=["src/part%d.py" % i for i in range(paths)])
+        return self.spec(requirements=reqs, affected_paths=["src/part%d.py" % i for i in range(paths)], **overrides)
 
     def test_large_order_needs_the_owner_and_says_its_size(self):
         """Issue #33: more than 8 requirements or more than 15 affected paths."""
@@ -558,7 +558,10 @@ class SpecificationTests(Repo):
         check = self.sized(9, 16)
         self.assertEqual(check["reasons"], ["The order is large: 9 requirements (more than 8), 16 affected paths (more than 15)"])
         self.assertEqual(self.gates.approve({"check": check})["status"], "REJECTED")  # no owner decision
-        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["status"], "PASS")
+        # A decided specification round keeps its decision (resume cache): approve another specification.
+        self.start()
+        self.sized(9, 16, title="Large order, approved")
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve"}})["status"], "PASS")
 
     def test_order_size_thresholds_come_from_the_policy(self):
         self.start(approve_over_requirements=2, approve_over_affected_paths=3)
