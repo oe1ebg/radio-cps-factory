@@ -1369,9 +1369,13 @@ class Gates:
         revision, state = self.state.get()
         number = state.get("round", 1)
         names = changed(self.cwd)
-        reverted = sorted(n for n in names if matches(n, policy.get("protected_paths", [])) or n.startswith(QA_DIR + "/"))
+        # Undo edits to protected paths and QA files: back to the round base, which is the merge result while a merge
+        # of the target is open, so the target's own changes to these files stay in the candidate.
+        base = self.base_files()
+        reverted = sorted(n for n in names if (matches(n, policy.get("protected_paths", [])) or n.startswith(QA_DIR + "/"))
+                          and self.blob(n, write=False) != self.base_version(n, base))
         for name in reverted:
-            self.restore(name)
+            self.undo(name, base)
         # In a safety order opus works after sonnet and only in safety paths: every other file goes back to the
         # version sonnet left at the handoff. A sonnet edit in safety paths in an order without them is out of scope,
         # like any other, and the verdict stops the run.
@@ -1454,6 +1458,14 @@ class Gates:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
                                         check=True).stdout)
+
+    def undo(self, name: str, base: dict[str, Any]) -> None:
+        """Put a file back to its version before the implementers worked. A file without one is removed from the
+        checkout and the index."""
+        version = self.base_version(name, base)
+        self.put_version(name, version)
+        if version is None:
+            execute(["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
     def handoff(self, data: dict[str, Any]) -> dict[str, Any]:
         """Between the two implementers of a safety order: undo sonnet's edits in safety paths (opus does that part)

@@ -1004,6 +1004,43 @@ class RoundTests(Repo):
         self.assertEqual((self.repo / "src/gate.py").read_text(), "ALLOWED = []\n")
         self.assertNotIn("src/gate.py", self.git("show", "--name-only", "--format=", "HEAD"))
 
+    def open_merge(self, *changes, **overrides):
+        """Round 1 needs a repair; then the target changes src/channels.py (a conflict) and the given files cleanly.
+        Round 2 opens with the merge still open and the conflict resolved by the implementer."""
+        if overrides:
+            self.start(**overrides)
+            self.assertEqual(self.gates.approve({"check": self.spec()})["status"], "PASS")
+        else:
+            self.approved()
+        self.assertFalse(self.round(width=3)[2]["stop"])
+        RoundTests.advance_target(self, "src/channels.py", "def width():\n    return 5\n")
+        for name, text in changes:
+            RoundTests.advance_target(self, name, text)
+        start = self.gates.round_start({})
+        self.assertIn("src/channels.py", json.loads(start["brief"])["conflicts"])
+        self.implement(8)
+
+    def test_an_open_merge_keeps_the_targets_change_to_a_protected_file(self):
+        """Issue #51: the target's clean change to a protected file reaches the commit and is not reported."""
+        self.open_merge(("src/gate.py", "ALLOWED = ['target']\n"))
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertIn("'target'", self.git("show", "HEAD:src/gate.py"))
+        self.assertNotIn("src/gate.py", point["reverted"])
+
+    def test_an_open_merge_keeps_a_protected_file_the_target_added(self):
+        self.open_merge(("config/limits.txt", "max=4\n"),
+                        protected_paths=["src/gate.py", "config/**", "conformance/oracle/**"])
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(self.git("show", "HEAD:config/limits.txt"), "max=4")
+        self.assertNotIn("config/limits.txt", point["reverted"])
+
+    def test_an_edit_to_a_protected_file_goes_back_to_the_targets_version(self):
+        self.open_merge(("src/gate.py", "ALLOWED = ['target']\n"))
+        self.write("src/gate.py", "ALLOWED = ['everything']\n")  # the implementer edits a protected file
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertIn("src/gate.py", point["reverted"])
+        self.assertEqual(self.git("show", "HEAD:src/gate.py"), "ALLOWED = ['target']")
+
     def test_a_safety_edit_in_an_order_without_safety_paths_is_out_of_scope(self):
         self.approved()
         start = self.gates.round_start({})
