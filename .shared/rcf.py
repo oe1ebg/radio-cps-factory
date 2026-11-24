@@ -36,6 +36,7 @@ SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round,
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
                   '(deny file-read* file-write* file-ioctl (regex #"^/dev/(cu|tty)\\.") (regex #"^/dev/(usb|hid|bpf)"))')
+UNCHANGED = "The candidate has no commit of its own ahead of its base"
 COMMIT_MESSAGE = re.compile(r"(feat|fix|refactor|test|docs|chore|perf|build|ci)(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
 
 
@@ -1422,7 +1423,10 @@ class Gates:
         own = git(self.cwd, "log", "--no-merges", "--name-only", "--format=", "HEAD", "^" + self.context()["base_sha"],
                   "^" + target) if ready and not moved else ""
         outside = sorted({n for n in own.splitlines() if n and not matches(n, self.approved().get("affected_paths", []))})
-        ready = ready and not moved and not outside
+        # A candidate needs a commit of its own. When every requirement already passes at the base, there is
+        # nothing to publish: a PR without commits cannot be opened.
+        unchanged = ready and not moved and not self.ahead(self.publication_base(target))
+        ready = ready and not moved and not outside and not unchanged
         blocked_now = bool(point.get("blocked"))
         blocked_again = blocked_now and bool((state.get("verdict") or {}).get("blocked"))
         why = str((point.get("report") or {}).get("summary") or "no reason given")[:600]
@@ -1443,7 +1447,7 @@ class Gates:
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
-        stop = ready or blocked or repeated or exhausted or bool(outside) or blocked_again
+        stop = ready or blocked or repeated or exhausted or bool(outside) or blocked_again or unchanged
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
@@ -1451,6 +1455,7 @@ class Gates:
                    + (" and " + str(len(outside) - 10) + " more" if len(outside) > 10 else "")
                    + ". The owner decides: continue with a new run from this branch whose specification lists them")
                   if outside else
+                  UNCHANGED + ". The requirements already pass there. Change the request, or close the order" if unchanged else
                   "The implementer was blocked twice and changed nothing: " + why if blocked_again else
                   "The implementer was blocked and changed nothing: " + why + ". The next round gets this reason" if blocked_now and not exhausted else
                   "No progress since the previous round" if repeated else
@@ -1467,7 +1472,8 @@ class Gates:
                   "uncovered": [k for k, v in (qa or {}).get("coverage", {}).items() if v != "PASS"],
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
-                  "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now}
+                  "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now,
+                  "unchanged": unchanged}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
@@ -1509,6 +1515,8 @@ class Gates:
             if fetched["exit_code"] != 0:
                 raise ValueError("Fetching " + fallback + " failed: " + fetched["stderr"][:300])
             base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
+        if not self.ahead(target if mode == "pull-request" else self.publication_base(target)):
+            raise ValueError(UNCHANGED + "; nothing was pushed")
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
@@ -1536,6 +1544,20 @@ class Gates:
         self.save("publication.json", result)
         self.update(stage="PUBLISHED", publication={k: result[k] for k in ("status", "branch", "base", "commit", "pr_url")})
         return result
+
+    def ahead(self, base: str) -> int:
+        """The candidate's commits that the base does not have. Merge commits do not count: a merge of the
+        target brings nothing of the run's own."""
+        return int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+
+    def publication_base(self, target: str) -> str:
+        """The commit a publication compares the candidate with: the target, or the freshly fetched target branch
+        when the run builds on a branch that exists only here and the PR carries that branch's commits."""
+        policy = self.policy()
+        if not (self.context().get("pr_base") or {}).get("carried"):
+            return target
+        return self.resolve_ref(policy, "refs/remotes/" + policy.get("target_remote", "origin") + "/"
+                                + policy.get("target_branch", "main"))
 
     def on_remote(self, remote: str, branch: str) -> bool:
         listed = execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)

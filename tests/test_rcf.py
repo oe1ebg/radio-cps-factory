@@ -341,6 +341,51 @@ class RoundTests(Repo):
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
 
+    def remote_refs(self):
+        return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",
+                              capture_output=True, text=True, check=True).stdout
+
+    def unchanged_round(self, advance=False):
+        """Issue #31: every requirement is verified by a check that already passes, so the implementer changes nothing."""
+        self.start()
+        req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:unit"}
+        self.gates.approve({"check": self.spec(requirements=[req])})
+        self.git("push", "-q", "origin", "HEAD:main")  # the fixture's policy commit is on the target, as in a real project
+        if advance:
+            self.advance_target()
+        start = self.gates.round_start({})
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "Nothing to change."}})
+        self.assertTrue(point["qa"], point)
+        self.gates.qa_prepare({})
+        self.assertEqual(self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})["status"], "PASS")
+        return self.gates.verdict({"start": start})
+
+    def test_candidate_without_a_commit_of_its_own_is_not_ready(self):
+        verdict = self.unchanged_round()
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("no commit of its own", verdict["reason"])
+        result = self.gates.result({})
+        self.assertFalse(result["ready"])
+        self.assertIn("no commit of its own", result["detail"])
+
+    def test_merges_of_the_target_alone_do_not_make_a_candidate(self):
+        verdict = self.unchanged_round(advance=True)  # round_start merges the target: one merge commit, nothing of the run's own
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("no commit of its own", verdict["reason"])
+
+    def test_publish_refuses_an_unchanged_candidate_before_any_push(self):
+        self.unchanged_round()
+        before = self.remote_refs()
+        for mode in ("push", "pull-request", "none"):
+            state = self.gates.state.value
+            state["context"]["policy"]["publication"] = mode
+            state["verdict"] = {"ready": True, "commit": self.gates.head(), "round": 1}  # as if a verdict had passed it
+            with self.assertRaisesRegex(ValueError, "no commit of its own.*nothing was pushed"):
+                self.gates.publish({})
+        self.assertEqual(self.remote_refs(), before)
+        self.assertFalse((self.gates.artifacts / "publication.json").exists())
+
     def test_pr_base_that_is_not_on_the_remote_falls_back_to_the_target_branch(self):
         self.start(publication="pull-request")
         self.gates.approve({"check": self.spec()})
@@ -402,6 +447,19 @@ class RoundTests(Repo):
         published, base, body = self.publish_with_fake_gh()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
         self.assertIn("**Earlier work included:** 1 commits of the unpublished branch `archon/task-earlier`", body)
+
+    def test_run_that_only_carries_an_earlier_runs_commits_is_a_candidate(self):
+        """The earlier run's commits are ahead of the PR base, so a run that adds nothing can still publish them."""
+        self.start_on("refs/heads/archon/task-earlier")
+        req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:unit"}
+        self.gates.approve({"check": self.spec(requirements=[req]), "decision": {"decision": "approve"}})
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "Nothing to change."}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
+        verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(self.publish_with_fake_gh()[0]["status"], "PR_OPEN")
 
     def test_published_target_ref_is_the_pr_base(self):
         context = self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
