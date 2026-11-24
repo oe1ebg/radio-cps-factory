@@ -35,6 +35,10 @@ QA_DIR = ".factory-qa"
 # The run keeps QA's test sources as evidence, not build output: these directories, symlinks and large files stay out.
 QA_ARCHIVE_SKIP = {"target", "node_modules", "__pycache__", ".pytest_cache", ".venv", "build", "dist", ".gradle"}
 QA_ARCHIVE_MAX_BYTES = 256 * 1024
+# Read-only seed sources (run inputs seed and seed_paths): files of another registered project at one commit, in
+# the run's artifacts, outside the checkout. The sandbox lets agents write only in the checkout and tool caches.
+SEED_DIR = "seed"
+SEED_MAX_FILES, SEED_MAX_BYTES, SEED_MAX_PATTERNS = 2000, 20 * 1024 * 1024, 200
 # An order above one of these sizes needs the owner's approval; policy keys of the same name, in lower case.
 APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
 # Timeouts of the gate nodes that run policy commands, as in rcf-deliver.yaml (tests/test_rcf_contracts.py ties
@@ -427,7 +431,7 @@ def validate_commands(value: Any, label: str, required: bool = False) -> None:
 
 def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
     for key in ("protected_paths", "safety_paths", "oracle_fixtures", "qa_allowed_executables",
-                "safety_requirements", "deny_list_env"):
+                "safety_requirements", "deny_list_env", "seed_sources"):
         value = policy.get(key, [])
         if not isinstance(value, list) or any(not isinstance(x, str) or not x for x in value):
             raise ValueError("Policy " + key + " must be a list of strings")
@@ -576,6 +580,23 @@ def radio_port_problems(policy: dict[str, Any], ids: set[str] | None = None) -> 
             "/dev/ttyACM* or /dev/serial/by-id/* on Linux); set it in ~/.archon/.env"
             for r in radios(policy) if (ids is None or r["id"] in ids)
             and not PORT_PATTERN.fullmatch(os.environ.get(r["port_env"], ""))]
+
+
+def parse_seed(seed: Any, paths: Any) -> tuple[str, str, list[str]]:
+    """The run inputs seed (<project key>@<full commit SHA>) and seed_paths (paths or globs, comma or newline
+    separated) as (key, sha, patterns). Fails closed on anything else."""
+    match = re.fullmatch(r"([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)@([0-9a-f]{40})", str(seed).strip())
+    if not match or ".." in match.group(1):
+        raise ValueError("Input seed must be <registered project key>@<full 40-character commit SHA>")
+    patterns = [p.strip() for p in re.split(r"[,\n]", str(paths or "")) if p.strip()]
+    if not patterns:
+        raise ValueError("Input seed_paths must name at least one path or glob of the seed project")
+    if len(patterns) > SEED_MAX_PATTERNS:
+        raise ValueError("Input seed_paths has more than " + str(SEED_MAX_PATTERNS) + " entries")
+    for p in patterns:
+        if p.startswith("/") or "\\" in p or "\0" in p or any(part in ("", ".", "..") for part in p.split("/")):
+            raise ValueError("Seed path must be relative to the seed project, without . or .. segments: " + p)
+    return match.group(1), match.group(2), patterns
 
 
 class deferred_signals:
@@ -912,8 +933,11 @@ class Gates:
             raise ValueError("Preflight must pass before agents start")
         revision, prior = self.state.get()
         if prior.get("context"):
+            self.restore_seed(prior["context"])  # a resumed run: finish removed the seed files
             return prior["context"]
         policy = preflight["policy"]
+        # Before any agent starts: a seed that is not allowed or cannot be exported stops the run here.
+        seed = self.export_seed(policy, data.get("seed"), data.get("seed_paths")) if data.get("seed") else None
         target_ref, parent = None, None
         if data.get("target_ref"):
             target_ref = data["target_ref"]
@@ -930,11 +954,99 @@ class Gates:
         context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
             "identity_public": preflight["identity_public"], "target_ref": target_ref, "stack_parent": parent,
-            "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base}
+            "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
         self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet"})
-        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base")} | {
+        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+
+    # -- seed sources
+    def project_path(self, key: str) -> Path:
+        """A registered Archon project's checkout, from Archon's own project list."""
+        listed = execute(["archon", "project", "list", "--json"], self.cwd, timeout=60)
+        try:
+            projects = json.loads(listed["stdout"]).get("projects", []) if listed["exit_code"] == 0 else None
+        except (ValueError, AttributeError):
+            projects = None
+        if not isinstance(projects, list):
+            raise ValueError("The Archon project list could not be read")
+        for project in projects:
+            if isinstance(project, dict) and project.get("key") == key and project.get("default_cwd"):
+                return Path(str(project["default_cwd"]))
+        raise ValueError("Seed project " + key + " is not a registered Archon project")
+
+    def export_seed(self, policy: dict[str, Any], seed: Any, paths: Any) -> dict[str, Any]:
+        """Copy the named files of the seed project at one commit into the run's artifacts, from git objects only.
+        Records project, commit, patterns and a sha256 per file in seed.json."""
+        key, commit, patterns = parse_seed(seed, paths)
+        if key not in policy.get("seed_sources", []):
+            raise ValueError("Seed project " + key + " is not in the policy's seed_sources")
+        source = self.project_path(key)
+        kind = execute(["git", "cat-file", "-t", commit], source)
+        if kind["exit_code"] != 0 or kind["stdout"].strip() != "commit":
+            raise ValueError("Seed commit " + commit + " is not a commit of " + key)
+        files = []
+        for entry in git(source, "ls-tree", "-r", "-z", "--full-tree", commit).split("\0"):
+            if not entry:
+                continue
+            meta, name = entry.split("\t", 1)
+            mode, kind, obj = meta.split()
+            # Regular files only: a symlink could point anywhere, and a submodule is another repository.
+            if kind == "blob" and mode in ("100644", "100755") and matches(name, patterns):
+                files.append((name, obj))
+        unmatched = [p for p in patterns if not any(matches(name, [p]) for name, _ in files)]
+        if unmatched:
+            raise ValueError("Seed paths match no file at " + commit[:12] + ": " + ", ".join(unmatched[:10]))
+        if len(files) > SEED_MAX_FILES:
+            raise ValueError("The seed has " + str(len(files)) + " files; at most " + str(SEED_MAX_FILES))
+        target = self.artifacts / SEED_DIR
+        if target.exists():
+            shutil.rmtree(target)
+        recorded, total = [], 0
+        for name, obj in sorted(files):
+            blob = subprocess.run(["git", "-C", str(source), "cat-file", "blob", obj], capture_output=True, check=True,
+                                  timeout=60).stdout
+            total += len(blob)
+            if total > SEED_MAX_BYTES:
+                shutil.rmtree(target, ignore_errors=True)
+                raise ValueError("The seed is larger than " + str(SEED_MAX_BYTES // (1024 * 1024)) + " MB")
+            path = (target / name).resolve()
+            if target.resolve() not in path.parents:
+                shutil.rmtree(target, ignore_errors=True)
+                raise ValueError("Seed path leaves the seed directory: " + name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+            path.chmod(0o444)
+            recorded.append({"path": name, "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob)})
+        manifest = {"project": key, "commit": commit, "patterns": patterns, "files": recorded}
+        self.save("seed.json", manifest)
+        # The run state keeps the digest of the file list: the seed is checked against it, not against seed.json.
+        return {"project": key, "commit": commit, "patterns": patterns, "files": len(recorded),
+                "digest": sha(recorded), "dir": str(target)}
+
+    def restore_seed(self, context: dict[str, Any]) -> None:
+        """The seed as recorded at init: a resumed run (finish removed the files) or a round after an agent changed a
+        file gets the same project, commit and patterns again, and the same files (digest in the run state)."""
+        seed = context.get("seed")
+        if not seed or self.seed_intact(seed):
+            return
+        again = self.export_seed(context["policy"], seed["project"] + "@" + seed["commit"], ",".join(seed["patterns"]))
+        if again["digest"] != seed["digest"]:
+            raise ValueError("The seed changed since the run started")
+
+    def seed_intact(self, seed: dict[str, Any]) -> bool:
+        """seed.json matches the digest in the run state, and every listed file is present with its hash, alone."""
+        target = self.artifacts / SEED_DIR
+        try:
+            recorded = self.read("seed.json")["files"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if not target.is_dir() or sha(recorded) != seed.get("digest"):
+            return False
+        present = {str(p.relative_to(target)) for p in target.rglob("*") if p.is_file() or p.is_symlink()}
+        return present == {f["path"] for f in recorded} and all(
+            not (target / f["path"]).is_symlink()
+            and hashlib.sha256((target / f["path"]).read_bytes()).hexdigest() == f["sha256"] for f in recorded)
 
     def plan_base(self, policy: dict[str, Any], target_ref: str | None) -> dict[str, Any]:
         """Which branch the PR will go to, decided at the start. A target_ref that exists only here (the kept
@@ -1240,6 +1352,7 @@ class Gates:
     def round_start(self, data: dict[str, Any]) -> dict[str, Any]:
         """Open the next round: budget, merge of the latest target, and the brief for the implementer."""
         self.approved()
+        self.restore_seed(self.context())  # every round reads the seed as recorded at init
         revision, state = self.state.get()
         last = state.get("verdict") or {}
         # A round that failed before its verdict (a provider limit, then Archon resumed the run from the loop) is
@@ -2070,6 +2183,11 @@ class Gates:
         parent = context.get("stack_parent") or {}
         if parent.get("status") == "STACKED" and base == parent.get("branch"):
             lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
+        seed = context.get("seed")
+        if seed:
+            # Commit and file count only: the seed project's name may be on a deny list of this project.
+            lines += ["", "**Seed source:** " + str(seed["files"]) + " files at commit `" + seed["commit"][:12]
+                      + "` of a registered project, read-only (recorded in the run's seed.json)."]
         lines += ["", "radio-cps-factory run `" + self.order_id + "`. Commits are signed by the automation identity; "
                   "the signature is not an approval. Merging is the owner's decision."]
         return "\n".join(lines) + "\n"
@@ -2163,6 +2281,10 @@ class Gates:
         if (self.cwd / QA_DIR).exists():
             shutil.rmtree(self.cwd / QA_DIR)
             removed.append(QA_DIR)
+        if (self.artifacts / SEED_DIR).exists():
+            # The seed is a copy of another project's files: seed.json stays as evidence, the files go.
+            shutil.rmtree(self.artifacts / SEED_DIR)
+            removed.append(SEED_DIR)
         try:
             _, state = self.state.get()
         except ValueError:
