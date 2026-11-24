@@ -29,7 +29,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 7. **Finish** (runs after success and failure) removes QA scratch.
    - **Failed node**: when a node fails (preflight, an agent error, a gate error), `finish` still removes the scratch, then `finish` and `result` fail with the failed node and its error. The run ends failed; no escalation waits for the owner. Fix the cause and `archon workflow resume <run>` runs the failed node again, then `finish` and `result`; or `archon workflow abandon <run>`. The escalation is only for rounds that ended with a verdict that is not ready.
    - **Provider limit**: when only the agent provider's usage or rate limit failed, Archon resumes the run itself when the limit resets (`workflows.autoResumeOnQuotaReset`, on by default). The loop starts the round again under its own number; a round without a verdict uses no round budget. If Archon does not resume it, `archon workflow resume <run>` does.
-8. **Publish**: leak filter on the PR title, body and commit messages, then a push without force and a PR. Otherwise the owner gets an escalation with the reason and the evidence path.
+8. **Publish**: leak filter on the PR title, body and commit messages, then a push without force and a PR. When the run's branch already has an open PR to the same base (a run that brings that PR up to date), the push updates it and the PR text becomes a comment on it; an open PR to another base stops before the push. Otherwise the owner gets an escalation with the reason and the evidence path.
 
 ## Why one implementer
 

@@ -1975,6 +1975,11 @@ class Gates:
             raise ValueError("Outbound text failed the leak filter (" + ", ".join(
                 x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + "); nothing was pushed")
         (self.artifacts / "pr-body.md").write_text(body, encoding="utf-8")
+        # A run that continues an open PR's branch (for example to bring it up to date) updates that PR.
+        existing = self.open_pr(branch) if mode == "pull-request" else None
+        if existing and existing.get("baseRefName") != base:
+            raise ValueError("An open PR for " + branch + " goes to " + str(existing.get("baseRefName")) + ", not to "
+                             + base + "; nothing was pushed")
         if mode == "none":
             result["status"] = "KEPT_LOCAL"
         else:
@@ -1982,11 +1987,21 @@ class Gates:
             if push["exit_code"] != 0:
                 raise ValueError("Push failed: " + push["stderr"][:300])
             result["status"] = "PUSHED"
-        if mode == "pull-request":
+        if existing:
+            result["pr_url"] = existing.get("url")
+            note = execute(["gh", "pr", "comment", str(existing["number"]), "--body-file",
+                            str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
+            if note["exit_code"] != 0:
+                self.save("publication.json", result)
+                raise ValueError("Pushed, but commenting on PR #" + str(existing["number"]) + " failed: "
+                                 + note["stderr"][:300])
+            result["status"] = "PR_UPDATED"
+        elif mode == "pull-request":
             pr = execute(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title,
                           "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if pr["exit_code"] != 0:
-                raise ValueError("Opening the PR failed: " + pr["stderr"][:300])
+                self.save("publication.json", result)
+                raise ValueError("Pushed, but opening the PR failed: " + pr["stderr"][:300])
             result.update(status="PR_OPEN", pr_url=pr["stdout"].strip().splitlines()[-1])
         self.save("publication.json", result)
         self.update(stage="PUBLISHED", publication={k: result[k] for k in ("status", "branch", "base", "commit", "pr_url")})
@@ -2005,6 +2020,19 @@ class Gates:
             return target
         return self.resolve_ref(policy, "refs/remotes/" + policy.get("target_remote", "origin") + "/"
                                 + policy.get("target_branch", "main"))
+
+    def open_pr(self, branch: str) -> dict[str, Any] | None:
+        """The open PR whose head is this branch, if any. Fails closed when the PR list cannot be read."""
+        listed = execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
+                          "isCrossRepository"], self.cwd, timeout=120)
+        try:
+            prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
+        except ValueError:
+            prs = None
+        if not isinstance(prs, list):
+            raise ValueError("Open PRs could not be listed; nothing was pushed")
+        own = [p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")]
+        return own[0] if own else None
 
     def on_remote(self, remote: str, branch: str) -> bool:
         listed = execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)

@@ -917,6 +917,8 @@ class RoundTests(Repo):
 
         def fake(argv, *args, **kwargs):
             if argv[0] == "gh":
+                if argv[1:3] == ["pr", "list"]:
+                    return {"argv": argv, "exit_code": 0, "stdout": "[]", "stderr": "", "timed_out": False}
                 opened.append(argv)
                 return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
             return real(argv, *args, **kwargs)
@@ -943,17 +945,55 @@ class RoundTests(Repo):
                "identity_public": self.gates.identity()}
         return self.gates.init({"preflight": pre, "target_ref": ref})
 
-    def publish_with_fake_gh(self):
-        opened, real = [], rcf.execute
+    def publish_with_fake_gh(self, listed="[]", listed_exit=0):
+        self.gh_calls, real = [], rcf.execute
 
         def fake(argv, *args, **kwargs):
             if argv[0] == "gh":
-                opened.append(argv)
+                self.gh_calls.append(argv)
+                if argv[1:3] == ["pr", "list"]:
+                    return {"argv": argv, "exit_code": listed_exit, "stdout": listed, "stderr": "", "timed_out": False}
                 return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
             return real(argv, *args, **kwargs)
         with patch.object(rcf, "execute", fake):
             published = self.gates.publish({})
-        return published, opened[0][opened[0].index("--base") + 1], (self.gates.artifacts / "pr-body.md").read_text()
+        opened = [a for a in self.gh_calls if a[1:3] == ["pr", "create"]]
+        return published, opened[0][opened[0].index("--base") + 1] if opened else None, \
+            (self.gates.artifacts / "pr-body.md").read_text()
+
+    def continue_open_pr(self):
+        """A run on the branch of the earlier run's open PR, for example to bring it up to date."""
+        self.start_on("refs/heads/main", cut_from_main=True)
+        self.gates.approve({"check": self.spec()})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        return self.git("rev-parse", "--abbrev-ref", "HEAD")
+
+    def test_a_run_on_an_open_prs_branch_updates_that_pr(self):
+        branch = self.continue_open_pr()
+        listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
+                              "isCrossRepository": False}])
+        published, created_base, body = self.publish_with_fake_gh(listed=listed)
+        self.assertEqual((published["status"], published["pr_url"], created_base), ("PR_UPDATED", "https://example.invalid/pull/52", None))
+        comment = [a for a in self.gh_calls if a[1:3] == ["pr", "comment"]]
+        self.assertEqual(comment[0][3], "52")
+        self.assertIn(branch, self.remote_refs())  # pushed, without force
+        self.assertEqual(json.loads((self.gates.artifacts / "publication.json").read_text())["status"], "PR_UPDATED")
+
+    def test_an_open_pr_to_another_base_or_an_unreadable_pr_list_stops_before_the_push(self):
+        branch = self.continue_open_pr()
+        other = json.dumps([{"number": 9, "url": "u", "baseRefName": "release", "isCrossRepository": False}])
+        for listed, code, message in ((other, 0, "goes to release, not to main"), ("[]", 1, "could not be listed"),
+                                      ("not json", 0, "could not be listed")):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message + ".*nothing was pushed"):
+                self.publish_with_fake_gh(listed=listed, listed_exit=code)
+            self.assertNotIn(branch, self.remote_refs())
+            self.assertFalse([a for a in self.gh_calls if a[1:3] in (["pr", "create"], ["pr", "comment"])])
+
+    def test_a_fork_pr_with_the_same_branch_name_is_not_ours(self):
+        self.continue_open_pr()
+        fork = json.dumps([{"number": 3, "url": "u", "baseRefName": "main", "isCrossRepository": True}])
+        self.assertEqual(self.publish_with_fake_gh(listed=fork)[0]["status"], "PR_OPEN")
 
     def test_local_only_target_ref_is_planned_at_the_start_and_named_in_the_pr(self):
         """Issue #11: continuing from an unpublished run's branch."""
