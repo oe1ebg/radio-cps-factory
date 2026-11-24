@@ -981,7 +981,8 @@ class Gates:
         if not last.get("target_moved") and (
                 last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
                 or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0) >= limit):
-            return {"allowed": False, "round": number, "reason": "Round limit exhausted", "model": state.get("model")}
+            return {"allowed": False, "round": number, "implement": False, "reason": "Round limit exhausted",
+                    "model": state.get("model")}
         merge = self.sync()
         state.update(round=number, stage="IMPLEMENTING", sync=merge)
         self.state.put(revision, state)
@@ -1623,7 +1624,7 @@ class Gates:
     def result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The route after the rounds, from authoritative state, never from an agent."""
         _, state = self.state.get()
-        self.fail_for_provider_limit(state)
+        self.fail_for_failed_node(state)
         verdict = state.get("verdict") or {}
         ready = (bool(verdict.get("ready")) and not verdict.get("radio_pending") and verdict.get("commit") == self.head()
                  and not changed(self.cwd))
@@ -1655,35 +1656,52 @@ class Gates:
         except ValueError:
             state = {}
         result = {"stage": state.get("stage"), "removed": removed, "clean": not changed(self.cwd),
-                  "publication": state.get("publication"), "provider_limit": provider_limit()}
+                  "publication": state.get("publication"),
+                  "failed_nodes": [str(n.get("node_id")) for n in failed_nodes()]}
         self.save("finish.json", result)
-        self.fail_for_provider_limit(state)
+        self.fail_for_failed_node(state)
         return result
 
-    def fail_for_provider_limit(self, state: dict[str, Any]) -> None:
-        """finish and result fail when a provider limit stopped the run. The run then ends failed on that limit
-        alone, and Archon resumes it when the limit resets: from the failed node, with finish and result again.
-        An escalation would wait for the owner instead."""
-        node = provider_limit()
-        if node:
+    def fail_for_failed_node(self, state: dict[str, Any]) -> None:
+        """finish and result fail when a node of the run failed, so the run ends failed and names that node. An
+        escalation is only for a round that finished with a verdict that is not ready. A resume then runs the failed
+        node again, and finish and result after it. When only provider limits failed, Archon resumes the run itself
+        when the limit resets."""
+        failed = failed_nodes()
+        if not failed:
+            return
+        if all(any(text in str(n.get("error", "")) for text in PROVIDER_LIMIT_ERRORS) for n in failed):
             raise ValueError("Round " + str(state.get("round", 0)) + " stopped at the agent provider's usage limit ("
-                             + node + "). Archon resumes this run when the limit resets. If it does not, resume it: "
-                             "archon workflow resume " + self.order_id)
+                             + str(failed[0].get("node_id")) + "). Archon resumes this run when the limit resets. If it "
+                             "does not, resume it: archon workflow resume " + self.order_id)
+        first = failed[0]
+        # Archon resumes from completed nodes; a run whose first node failed has none and must start again.
+        again = ("resume the run: archon workflow resume " + self.order_id if completed_nodes() else
+                 "start the run again. Nothing completed, so it cannot be resumed")
+        raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
+                         + ". Fix the cause, then " + again + ". Or end it: archon workflow abandon " + self.order_id)
 
 
-def provider_limit() -> str | None:
-    """The failed node, when every failed node of this run failed on a provider usage or rate limit. Read from
-    Archon's node outcomes of this invocation; finish and result themselves are left out."""
+def node_outcomes() -> list[dict[str, Any]]:
+    """Archon's node outcomes of this invocation ($NODE_OUTCOMES_FILE); empty when there is none."""
     path = os.environ.get("NODE_OUTCOMES_FILE")
     try:
         nodes = json.loads(Path(path).read_text(encoding="utf-8"))["nodes"] if path else []
     except (OSError, ValueError, KeyError, TypeError):
-        return None
-    failed = [n for n in nodes if isinstance(n, dict) and n.get("state") == "failed"
-              and n.get("node_id") not in ("finish", "result")]
-    if failed and all(any(text in str(n.get("error", "")) for text in PROVIDER_LIMIT_ERRORS) for n in failed):
-        return str(failed[0].get("node_id"))
-    return None
+        return []
+    return [n for n in nodes if isinstance(n, dict)]
+
+
+def completed_nodes() -> list[str]:
+    return [str(n.get("node_id")) for n in node_outcomes() if n.get("state") == "completed"
+            and n.get("node_id") not in ("finish", "result")]
+
+
+def failed_nodes() -> list[dict[str, Any]]:
+    """The failed top-level nodes of this run, from Archon's node outcomes of this invocation. finish and result
+    themselves and the nodes inside a loop (their loop node fails with them) are left out."""
+    return [n for n in node_outcomes() if n.get("state") == "failed"
+            and n.get("node_id") not in ("finish", "result") and "." not in str(n.get("node_id", ""))]
 
 
 def pack_digest() -> str:
