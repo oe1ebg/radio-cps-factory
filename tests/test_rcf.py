@@ -1921,10 +1921,11 @@ class PreflightTests(Repo):
         with patch.dict(os.environ, {"RCF_TEST_DENY": "InventedTool|OtherInventedTool"}):  # patterns instead of a file
             self.assertTrue(self.preflight()["ready"])
 
-    @unittest.expectedFailure  # gate bug: a deny list variable that names a missing file passes; the path becomes the only pattern
     def test_missing_deny_list_file(self):
         with patch.dict(os.environ, {"RCF_TEST_DENY": str(self.root / "moved" / "deny.txt")}):
             self.assertTrue(self.problems())
+            self.assertEqual(self.problems(), ["Deny list environment variable RCF_TEST_DENY names a file that "
+                                               "does not exist or cannot be read"])  # the variable, never its value
 
     def test_oracle_source(self):
         oracle = {"enabled": True, "source_env": "RCF_TEST_ORACLE"}

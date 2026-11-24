@@ -55,7 +55,9 @@ DETECTORS = {"hex_dump": HEX_DUMP, "hex_run": HEX_RUN, "base64": BASE64_RUN, "pa
 def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = None) -> list[str]:
     """Deny-list patterns from environment variables. A variable holds either the path of a file with one
     pattern per line (# comments allowed), or the patterns themselves, separated by newlines or |.
-    Patterns are regular expressions, matched case-insensitively; an invalid one is matched literally."""
+    Patterns are regular expressions, matched case-insensitively; an invalid one is matched literally.
+    A value that contains / or starts with ~ or . is a path: it must name a readable file. A deny list that
+    moved must stop the run, not become a pattern. Errors name the variable, never its value."""
     terms: list[str] = list(extra or [])
     for name in env_names or []:
         value = os.environ.get(name)
@@ -64,10 +66,16 @@ def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = Non
         path = Path(value.strip()).expanduser()
         try:
             is_file = len(value) < 1024 and path.is_file()
-        except OSError:
+        except (OSError, ValueError):
             is_file = False
         if is_file:
-            entries = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.strip().startswith("#")]
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                raise ValueError("Deny list environment variable " + name + " names a file that cannot be read") from None
+            entries = [line for line in text.splitlines() if not line.strip().startswith("#")]
+        elif "/" in value or value.strip().startswith(("~", ".")):
+            raise ValueError("Deny list environment variable " + name + " names a file that does not exist or cannot be read")
         else:
             entries = re.split(r"[\n|]", value)
         terms += [e.strip() for e in entries if e.strip()]

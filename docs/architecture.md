@@ -153,7 +153,7 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | `safety_requirements` | Spec IDs every safety change must cite, for example the backup-before-write rule. |
 | `qa_allowed_executables` | The only `argv[0]` values QA tests may use. No shells. |
 | `qa_setup` | Commands that prepare QA (builds). They may not change tracked files. |
-| `deny_list_env` | Environment variables that hold a deny list: either the path of a file with one pattern per line, or the patterns themselves separated by `|` or newlines. Patterns are case-insensitive regular expressions. Required with an oracle. |
+| `deny_list_env` | Environment variables that hold a deny list: either the path of a file with one pattern per line, or the patterns themselves separated by `|` or newlines. Patterns are case-insensitive regular expressions. A value that contains `/` or starts with `~` or `.` is a path and must name a readable file; preflight stops when it does not. Put a pattern with `/` or a leading `.` in a file. Required with an oracle. |
 | `oracles` | Several oracles, for shared code such as a kit used by more than one radio family: `[{id, source_env, fixtures, checks, deny_list_env}]`. Replaces `oracle`, `oracle_checks` and `oracle_fixtures`; see [Several oracles](#several-oracles). |
 | `oracle` | `{enabled, source_env}`. `source_env` names the variable that holds the oracle source: a local directory, or a repository reference (`owner/repo[@ref]` on GitHub, or a git URL ending in `.git`, optionally `@ref`). The policy names only the variable; the value lives in `~/.archon/.env`. |
 | `spec_file`, `requirement_pattern` | Default `SPEC.md` and `R\d+[a-z]?`. |
