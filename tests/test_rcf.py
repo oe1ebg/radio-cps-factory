@@ -1716,14 +1716,71 @@ class RoundTests(Repo):
         self.gates.qa({"report": self.qa_report()})
         return self.gates.verdict({"start": start})
 
-    def test_changes_outside_affected_paths_escalate_to_the_owner(self):
+    def test_changes_outside_affected_paths_ask_the_owner_and_stop_without_approval(self):
+        """Issue #56: the owner decides about the paths; without approval the run stops as before."""
         self.approved()  # affected_paths: src/channels.py
         verdict = self.validated_round(extra=["src/extra.py", "docs/new.md"])
-        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
-        self.assertIn("Changes outside the approved affected_paths: docs/new.md, src/extra.py", verdict["reason"])
+        self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True))
+        self.assertIn("approval for files outside the approved affected_paths: docs/new.md, src/extra.py", verdict["reason"])
+        self.assertIn("- docs/new.md\n- src/extra.py", verdict["paths_review"])
         self.assertTrue((self.repo / "src/extra.py").exists())  # the work stays on the branch
         with self.assertRaisesRegex(ValueError, "No ready verdict"):
             self.gates.publish({})
+        for answer in ({"decision": "reject", "text": "no"}, "", None):  # rejected, or no answer at all
+            with self.subTest(answer=answer):
+                state_before = self.gates.state.get()
+                start = self.gates.round_start({"decision": answer})
+                self.assertEqual(start["allowed"], False)
+                self.assertIn("did not approve the paths outside affected_paths: docs/new.md, src/extra.py", start["reason"])
+                stopped = self.gates.verdict({"start": start})
+                self.assertEqual((stopped["stop"], stopped["ready"]), (True, False))
+                self.assertEqual(self.gates.approved()["affected_paths"], ["src/channels.py"])
+                self.gates.state.put(self.gates.state.get()[0], state_before[1])  # the same request again
+
+    def test_approved_paths_widen_the_scope_and_the_same_work_is_validated_again(self):
+        self.approved()
+        self.validated_round(extra=["docs/new.md"])
+        start = self.gates.round_start({"decision": json.dumps({"decision": "approve", "text": "ok"})})
+        self.assertEqual((start["allowed"], start["implement"]), (True, False))  # no new implementation
+        self.assertEqual(json.loads(start["brief"])["paths_approved"], ["docs/new.md"])
+        approved = self.gates.approved()  # the digest in the run state follows the change
+        self.assertEqual(approved["affected_paths"], ["docs/new.md", "src/channels.py"])
+        self.assertEqual(approved["path_approvals"], [{"round": 1, "paths": ["docs/new.md"]}])
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (True, True, False))
+        self.assertEqual(self.gates.state.get()[1]["path_rounds"], 1)  # not counted against max_rounds
+
+    def test_an_approval_in_the_last_round_still_opens_the_validation_round(self):
+        self.start(max_rounds=1)
+        self.assertEqual(self.gates.approve({"check": self.spec()})["status"], "PASS")
+        self.assertTrue(self.validated_round(extra=["docs/new.md"])["ask"])  # round 1 of 1
+        start = self.gates.round_start({"decision": {"decision": "approve"}})
+        self.assertEqual((start["allowed"], start["round"]), (True, 2))
+
+    def test_protected_paths_or_too_many_approvals_are_not_asked(self):
+        self.approved()
+        verdict = self.validated_round(extra=["src/gate.py"])  # protected: the checkpoint undoes it
+        self.assertFalse(verdict.get("ask"))
+        with patch.object(rcf, "PATH_APPROVALS", 0):
+            verdict = self.validated_round(extra=["docs/new.md"])
+        self.assertEqual((verdict["ask"], verdict["stop"]), (False, True))
+        self.assertIn("Changes outside the approved affected_paths: docs/new.md", verdict["reason"])
+
+    def test_a_blocked_implementer_with_needed_paths_asks_in_the_same_round(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The test module must change too.",
+                                          "needed_paths": ["tests/test_channels.py", "src/channels.py"]}})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["stop"], verdict["ask"]), (False, True))  # src/channels.py is already approved
+        self.assertIn("The test module must change too.", verdict["paths_review"])
+        self.assertIn("- tests/test_channels.py", verdict["paths_review"])
+        again = self.gates.round_start({"decision": {"decision": "approve"}})
+        self.assertEqual((again["allowed"], again["implement"]), (True, True))  # now the implementer works
+        self.assertIn("tests/test_channels.py", self.gates.approved()["affected_paths"])
 
     def test_target_changes_do_not_count_against_the_scope(self):
         self.approved()

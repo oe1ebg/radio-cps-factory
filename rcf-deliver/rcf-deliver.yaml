@@ -325,7 +325,7 @@ nodes:
     depends_on: [spec-result]
     when: "$spec-result.output.status == 'PASS'"
     loop_group:
-      max_iterations: 14  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2); the gates enforce all three
+      max_iterations: 16  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2) + path approvals (2); the gates enforce all four
       on_exhausted: complete
       fresh_context: true
       until_bash: "stop=$verdict.output.stop; test \"$stop\" = \"true\""
@@ -334,6 +334,8 @@ nodes:
           script: round-start
           runtime: bun
           timeout: 1800000
+          with:
+            decision: "$LOOP_PREV.path-review.output"
           output_format:
             type: object
             properties:
@@ -379,6 +381,10 @@ nodes:
                 type: string
                 maxLength: 2000
               notes:
+                type: array
+                items:
+                  type: string
+              needed_paths:
                 type: array
                 items:
                   type: string
@@ -430,6 +436,10 @@ nodes:
                 type: string
                 maxLength: 2000
               notes:
+                type: array
+                items:
+                  type: string
+              needed_paths:
                 type: array
                 items:
                   type: string
@@ -556,8 +566,22 @@ nodes:
                 type: boolean
               reason:
                 type: string
+              ask:
+                type: boolean
+              paths_review:
+                type: string
             required: [ready, stop, reason]
             additionalProperties: true
+
+        # Files outside the approved affected_paths (changed by a round that otherwise passed, or needed by a blocked
+        # implementer): the owner may approve them and the run continues. Archon: the wait must end the body; the
+        # next round's start reads the answer.
+        - id: path-review
+          depends_on: [verdict]
+          when: "$verdict.output.ask == true"
+          wait:
+            attention: "$verdict.output.paths_review"
+            form: approval
 
   # ---------------------------------------------------------------- physical radio, with the operator
   - id: radio-plan

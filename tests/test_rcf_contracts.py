@@ -251,7 +251,7 @@ class ParserTests(unittest.TestCase):
             ids = [n["id"] for n in nodes(doc["nodes"])]
             self.assertEqual(len(ids), len(set(ids)), workflow.name)
         deliver = declared_fields(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml"))
-        self.assertEqual(deliver["verdict"], {"ready", "stop", "reason"})  # a node inside the loop group
+        self.assertEqual(deliver["verdict"], {"ready", "stop", "reason", "ask", "paths_review"})  # a node inside the loop group
         self.assertEqual(deliver["finish"], set())
 
     def test_parser_agrees_with_bun(self):
