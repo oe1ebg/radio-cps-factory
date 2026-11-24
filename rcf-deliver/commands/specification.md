@@ -16,10 +16,12 @@ When the brief is not `none`, this is a rework. Read your previous specification
 
 Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.archon/radio-cps-factory.json`, default `SPEC.md`), its notes and the code the request touches.
 
+The implementers must not read anything outside this repository: no other checkout, no remote repository, no other file on the machine. Every fact the change needs from outside this repository must be in the request or the oracle facts. When one is missing, ask for it in `questions`. Never write a requirement or an acceptance criterion that needs anything read outside this repository.
+
 ## Output rules (the gate enforces them)
 
 - `status`: `READY`, or `QUESTIONS` with `questions` when the request leaves a material decision open. A stopped run costs less than a wrong one.
-- `questions` is only for an open decision that blocks the specification. Any question stops the run before code is written, also with `READY`. Put a note for the owner that does not block this change, such as a follow-up in a protected path or later work, in `summary`.
+- `questions` is only for an open decision or missing outside input that blocks the specification. Any question stops the run before code is written, also with `READY`. Put a note for the owner that does not block this change, such as a follow-up in a protected path or later work, in `summary`.
 - `title`: short, at most 100 characters. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 90 characters. It becomes the commit subject and the PR title.
 - `requirements`: at most 20, ids `REQ-1`, `REQ-2`, … Each one:
   - `spec_refs`: the project specification IDs it implements (they must exist in the spec file), or `["new"]` for behavior the spec does not cover yet.
