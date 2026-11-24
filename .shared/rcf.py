@@ -949,7 +949,7 @@ class Gates:
                "Oracle answers used: " + str(oracle.get("answered", 0)) + ", withheld by the leak filter: " + str(oracle.get("withheld", 0))])
         (self.artifacts / "00-specification.md").write_text(review + "\n", encoding="utf-8")
         self.save("spec.json", spec)
-        self.update(stage="SPECIFIED", spec_digest=sha(spec), model="opus" if safety else "sonnet")
+        self.update(stage="SPECIFIED", spec_digest=sha(spec), model="sonnet")
         return {"status": status, "approval_required": bool(reasons) and status == "READY",
                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
 
@@ -990,7 +990,7 @@ class Gates:
         self.state.put(revision, state)
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
-                              "reverted", "leaks", "qa_defects", "qa_problems")} if last else None}
+                              "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes")} if last else None}
         if last.get("target_moved"):
             # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
             # only when the merge has conflicts.
@@ -1004,7 +1004,8 @@ class Gates:
             state.update({counter: state.get(counter, 0) + 1})
             self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
-        return {"allowed": True, "round": number, "model": state.get("model", "sonnet"), "implement": implement,
+        return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
+                "safety": bool(self.approved().get("safety")),
                 "radio": bool(self.approved().get("radio_checks")),
                 "brief": json.dumps(brief, ensure_ascii=False)[:12000]}
 
@@ -1064,7 +1065,11 @@ class Gates:
 
     def checkpoint(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the implementer: enforce boundaries, commit signed, run every check at that exact commit."""
-        report = data.get("report") or data.get("report_opus") or {}
+        reports = [r for r in (data.get("report"), data.get("report_opus")) if isinstance(r, dict) and r]
+        report = {"status": "BLOCKED" if any(r.get("status") == "BLOCKED" for r in reports) else
+                  (reports[-1].get("status") if reports else None),
+                  "summary": " / ".join(str(r.get("summary", "")) for r in reports)[:2000],
+                  "notes": [str(n)[:300] for r in reports for n in (r.get("notes") or [])][:10]}
         policy, spec = self.policy(), self.approved()
         revision, state = self.state.get()
         number = state.get("round", 1)
@@ -1072,13 +1077,12 @@ class Gates:
         reverted = sorted(n for n in names if matches(n, policy.get("protected_paths", [])) or n.startswith(QA_DIR + "/"))
         for name in reverted:
             self.restore(name)
-        safety_touched = [n for n in names if matches(n, policy.get("safety_paths", [])) and n not in reverted]
-        escalate_model = bool(safety_touched) and state.get("model") != "opus"
-        if escalate_model:
-            # Safety code is written by opus only: this round's safety edits are undone and the next round uses opus.
-            for name in safety_touched:
-                self.restore(name)
-            reverted += safety_touched
+        # In a safety order opus works after sonnet and only in safety paths: every other file goes back to the
+        # version sonnet left at the handoff. A sonnet edit in safety paths in an order without them is out of scope,
+        # like any other, and the verdict stops the run.
+        handoff = state.get("handoff") or {}
+        if handoff.get("round") == number:
+            reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
         leaks = leakguard.scan_diff(self.diff(), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
@@ -1102,7 +1106,7 @@ class Gates:
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
-                  "model_next": "opus" if escalate_model else state.get("model", "sonnet"), "blocked": blocked,
+                  "blocked": blocked,
                   "report": {k: report.get(k) for k in ("status", "summary", "notes")}}
         stored = []
         for c in checks + oracle:
@@ -1113,12 +1117,53 @@ class Gates:
                            "oracle": c.get("oracle"), "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
         record["checks"] = stored
         self.save("rounds/" + str(number) + "/checkpoint.json", record)
-        state.update(model=record["model_next"], checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers")}
+        state.update(checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers")}
                      | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
         self.state.put(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
-                "leaks": len(leaks), "qa": not blocked and not failing and not leaks and not escalate_model
-                and not leaks_or_markers and fixtures_ok}
+                "leaks": len(leaks), "qa": not blocked and not failing and not leaks and not leaks_or_markers and fixtures_ok}
+
+    def handoff(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Between the two implementers of a safety order: undo sonnet's edits in safety paths (opus does that part),
+        then record every other changed file as a blob, so the checkpoint can keep opus out of them. Files with
+        merge conflicts stay as they are; opus may need to resolve them."""
+        policy = self.policy()
+        _, state = self.state.get()
+        number = state.get("round", 1)
+        conflicts = set(self.conflicts()) if self.merging() else set()
+        reverted = sorted(n for n in changed(self.cwd) if matches(n, policy.get("safety_paths", [])) and n not in conflicts)
+        for name in reverted:
+            self.restore(name)
+        files = {}
+        for name in changed(self.cwd):
+            path = self.cwd / name
+            files[name] = git(self.cwd, "hash-object", "-w", "--", name) if path.is_file() and not path.is_symlink() else None
+        record = {"round": number, "reverted": reverted, "files": files}
+        self.save("rounds/" + str(number) + "/handoff.json", record)
+        self.update(handoff=record)
+        return {"round": number, "reverted": reverted, "files": sorted(files)}
+
+    def back_to_handoff(self, files: dict[str, Any], safety: list[str], skip: list[str]) -> list[str]:
+        """Restore every file outside safety paths that opus changed after the handoff. Returns those paths."""
+        restored = []
+        for name in sorted(set(changed(self.cwd)) | set(files)):
+            if matches(name, safety) or name in skip:
+                continue
+            path = self.cwd / name
+            now = (git(self.cwd, "hash-object", "--", name) if path.is_file() and not path.is_symlink() else None)
+            if name not in files:
+                self.restore(name)  # opus created or changed a file sonnet left alone
+            elif now != files[name]:
+                if files[name] is None:
+                    self.restore(name)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(subprocess.run(["git", "cat-file", "blob", files[name]], cwd=self.cwd,
+                                                    capture_output=True, check=True).stdout)
+            else:
+                continue
+            restored.append(name)
+        return restored
 
     def run_oracle_check(self, check: dict[str, Any]) -> dict[str, Any]:
         """An oracle check; {oracle} becomes the path of that oracle's pinned clone. The record keeps the
@@ -1487,6 +1532,7 @@ class Gates:
         # File and reason codes, never the matched text: the next round needs to know what to remove.
         compact["leaks"] = [{"file": x["file"], "reasons": x["reasons"]} for x in point["leaks"]]
         compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
+        compact["implementer_notes"] = (point.get("report") or {}).get("notes") or []
         state.update(stage="READY" if ready else "ESCALATED" if stop else "REPAIR", verdict=compact,
                      last_signature=signature)
         self.state.put(revision, state)
@@ -1566,7 +1612,7 @@ class Gates:
             "**Device access during checks:** " + ("allowed by policy" if self.policy().get("allow_device_access") else "blocked"),
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),
-            "**Rounds:** " + str(verdict["round"]) + (" · implemented by opus (safety paths)" if self.read("approved-spec.json").get("safety") else "")]
+            "**Rounds:** " + str(verdict["round"]) + (" · safety paths implemented by opus" if self.read("approved-spec.json").get("safety") else "")]
         carried = (context.get("pr_base") or {}).get("carried")
         if carried and base != carried["branch"]:
             lines += ["", "**Earlier work included:** " + str(carried["commits"]) + " commits of the unpublished branch `"
@@ -1795,7 +1841,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
-ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "round_start",
+ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "round_start", "handoff",
            "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 

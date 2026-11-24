@@ -299,7 +299,8 @@ class SpecificationTests(Repo):
         check = self.spec(affected_paths=["src/write/backup.py"], requirements=reqs)
         self.assertEqual((check["status"], check["approval_required"], check["safety"]), ("READY", True, True))
         self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "reject"}})["status"], "REJECTED")
-        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["model"], "opus")
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["model"], "sonnet")
+        self.assertTrue(self.gates.approved()["safety"])  # only the safety-path part runs on opus
 
     def test_bad_commit_message_and_verification_stop(self):
         self.start()
@@ -473,16 +474,60 @@ class RoundTests(Repo):
         self.assertEqual((self.repo / "src/gate.py").read_text(), "ALLOWED = []\n")
         self.assertNotIn("src/gate.py", self.git("show", "--name-only", "--format=", "HEAD"))
 
-    def test_sonnet_safety_edit_is_undone_and_next_round_is_opus(self):
+    def test_a_safety_edit_in_an_order_without_safety_paths_is_out_of_scope(self):
         self.approved()
-        self.gates.round_start({})
+        start = self.gates.round_start({})
+        self.assertEqual((start["model"], start["safety"]), ("sonnet", False))
         self.implement()
         self.write("src/write/backup.py", "def backup():\n    pass\n")
-        point = self.gates.checkpoint({"report": {}})
-        self.assertIn("src/write/backup.py", point["reverted"])
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertNotIn("src/write/backup.py", point["reverted"])  # no switch to opus: the scope rule decides
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        saved = json.loads((self.gates.artifacts / "rounds/1/verdict.json").read_text())
+        self.assertEqual(saved["outside_scope"], ["src/write/backup.py"])
+        self.assertEqual(self.gates.round_start({}).get("model", "sonnet"), "sonnet")
+
+    def safety_order(self):
+        self.start()
+        reqs = [{"id": "REQ-1", "spec_refs": ["R10"], "statement": "s", "acceptance": ["a"], "verification": "test"}]
+        check = self.spec(affected_paths=["src/channels.py", "src/write/backup.py"], requirements=reqs)
+        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["status"], "PASS")
+
+    def test_in_a_safety_order_opus_works_only_in_safety_paths(self):
+        self.safety_order()
+        start = self.gates.round_start({})
+        self.assertEqual((start["model"], start["safety"]), ("sonnet", True))
+        # sonnet: the plain part, and an edit in a safety path that is opus's part
+        self.implement(8)
+        self.write("src/write/backup.py", "def backup():\n    return 'sonnet'\n")
+        handoff = self.gates.handoff({})
+        self.assertEqual((handoff["reverted"], handoff["files"]), (["src/write/backup.py"], ["src/channels.py"]))
         self.assertFalse((self.repo / "src/write/backup.py").exists())
-        self.gates.verdict({"start": {"allowed": True}})
-        self.assertEqual(self.gates.round_start({})["model"], "opus")
+        # opus: the safety part, but it also changes and adds files outside the safety paths
+        self.write("src/write/backup.py", "def backup():\n    return 'opus'\n")
+        self.implement(3)
+        self.write("src/extra.py", "x = 1\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "plain part", "notes": ["backup needs width()"]},
+                                       "report_opus": {"status": "DONE", "summary": "safety part"}})
+        self.assertEqual(sorted(point["reverted"]), ["src/channels.py", "src/extra.py"])
+        self.assertIn("return 8", self.git("show", "HEAD:src/channels.py"))  # sonnet's version
+        self.assertIn("'opus'", self.git("show", "HEAD:src/write/backup.py"))
+        self.assertNotIn("src/extra.py", self.git("show", "--name-only", "--format=", "HEAD"))
+        record = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(record["report"]["summary"], "plain part / safety part")
+        self.assertEqual(record["report"]["notes"], ["backup needs width()"])
+
+    def test_a_blocked_safety_implementer_blocks_the_round(self):
+        self.safety_order()
+        self.gates.round_start({})
+        self.gates.handoff({})
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "nothing to do"},
+                                       "report_opus": {"status": "BLOCKED", "summary": "needs an owner decision"}})
+        self.assertFalse(point["qa"])
+        self.assertTrue(json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())["blocked"])
 
     def test_leaking_file_is_not_committed(self):
         self.approved()
