@@ -43,7 +43,7 @@ APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
 NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600}
 GATE_MARGIN_SECONDS = 300
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
-OWNER_TEXT_MAX = 2000  # characters of the owner's approval text kept in the approved specification
+OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
 # limit (workflows.autoResumeOnQuotaReset, on by default). These are its node error texts for those two classes.
@@ -1108,8 +1108,10 @@ class Gates:
         spec = {"schema_version": 1, "radio_checks": [c["id"] for c in radio_used], "title": report.get("title"), "commit_message": report.get("commit_message"),
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
+        refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
         review = "\n".join(
-            ["# " + str(report.get("title")), "", str(report.get("summary", "")), ""]
+            (["**" + refused + "**", ""] if refused else [])
+            + ["# " + str(report.get("title")), "", str(report.get("summary", "")), ""]
             + (["**Owner approval needed because:**"] + ["- " + r for r in reasons] + [""] if reasons else [])
             + (["**Stopped:**"] + ["- " + p for p in problems] + ["- Question: " + str(q) for q in report.get("questions", [])] + [""]
                if status == "STOP" else [])
@@ -1180,7 +1182,7 @@ class Gates:
         if sha(spec) != state.get("spec_digest"):
             raise ValueError("Specification changed after its check")
         answer = decision if isinstance(decision, dict) else {}
-        text = str(answer.get("text") or "").strip()[:OWNER_TEXT_MAX]
+        text = str(answer.get("text") or "").strip()
         approved_by_owner = answer.get("decision") == "approve"
         problems, questions = check.get("problems", []), check.get("questions", [])
 
@@ -1189,6 +1191,14 @@ class Gates:
                 return {"status": "STOPPED", "reason": "Rework limit reached: " + why}
             self.update(spec_round=state.get("spec_round", 1) + 1, spec_rework=feedback)
             return {"status": "REWORK", "reason": why}
+
+        if len(text) > OWNER_TEXT_MAX:
+            # A cut answer reads as a complete one: the agent would guess the rest. Ask the owner again.
+            refused = ("Your last text was not used: it has " + str(len(text)) + " characters, at most "
+                       + str(OWNER_TEXT_MAX) + " are accepted. Send a shorter text.")
+            return rework({"owner_text_refused": refused, "keep": "Return the same specification unchanged: the "
+                           "owner's text was too long and the owner is asked again"},
+                          "the owner's text is longer than " + str(OWNER_TEXT_MAX) + " characters")
 
         if check.get("status") != "READY":
             if questions and not text:
@@ -1207,7 +1217,9 @@ class Gates:
             # any other text; then the owner is asked again, with the reason codes.
             leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
             if leaks:
-                return rework({"withheld_owner_text": leaks, "keep": "Return the same specification unchanged: the "
+                return rework({"withheld_owner_text": leaks, "owner_text_refused": "Your last text was not used: the "
+                               "leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content.",
+                               "keep": "Return the same specification unchanged: the "
                                "owner's approval text failed the leak filter and the owner is asked again"},
                               "the approval text failed the leak filter (" + ", ".join(leaks) + ")")
             if text:

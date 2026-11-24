@@ -441,11 +441,41 @@ class SpecificationTests(Repo):
         self.assertIn("unchanged", json.loads(leaked["brief"])["keep"])
         self.assertNotIn("/Users/x", leaked["brief"])
         self.assertFalse((self.gates.artifacts / "approved-spec.json").exists())
-        self.spec(decisions=["Width 8 or 16?"])  # the same specification, checked again in round 2
+        again = self.spec(decisions=["Width 8 or 16?"])  # the same specification, checked again in round 2
+        self.assertIn("Your last text was not used: the leak filter withheld it (path)", again["review"])
+        self.assertNotIn("/Users/x", again["review"])
         self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": " Use 16. "}})["status"], "PASS")
         approved = self.gates.approved()  # the digest covers the owner's text
         self.assertEqual(approved["owner_decision"], "Use 16.")
         self.assertEqual(approved["decisions"], ["Width 8 or 16?"])
+
+    def owner_text_is_never_cut(self, **fields):
+        """A cut answer reads as a complete one. Too long: the owner is asked again, and the review says why."""
+        longest = ("Use width 16. " * rcf.OWNER_TEXT_MAX)[:rcf.OWNER_TEXT_MAX - 4] + "end."
+        self.start()
+        self.spec(**fields)
+        refused = self.gates.approve({"decision": {"decision": "approve", "text": longest + "!"}})
+        self.assertEqual(refused["status"], "REWORK")
+        self.assertIn("longer than " + str(rcf.OWNER_TEXT_MAX), refused["reason"])
+        brief = json.loads(refused["brief"])
+        self.assertIn("unchanged", brief["keep"])
+        self.assertNotIn("Use width 16", refused["brief"])  # nothing of the long text reaches the agent
+        again = self.spec(**fields)
+        self.assertTrue(again["owner"])
+        self.assertIn("Your last text was not used: it has " + str(rcf.OWNER_TEXT_MAX + 1) + " characters",
+                      again["review"])
+        return longest, self.gates.approve({"decision": {"decision": "approve", "text": longest}})
+
+    def test_owner_approval_text_is_never_cut(self):
+        longest, kept = self.owner_text_is_never_cut(decisions=["Width 8 or 16?"])
+        self.assertEqual(kept["status"], "PASS")
+        self.assertEqual(self.gates.approved()["owner_decision"], longest)  # whole, not cut
+
+    def test_owner_answers_are_never_cut(self):
+        longest, kept = self.owner_text_is_never_cut(status="QUESTIONS", questions=["8 or 16 bits?"])
+        self.assertEqual(kept["status"], "REWORK")
+        self.assertEqual(json.loads(kept["brief"])["owner_answers"], longest)
+        self.assertNotIn("not used", self.spec()["review"])  # the notice is gone once an answer was used
 
     def test_approval_without_text_adds_no_owner_decision(self):
         self.start()
