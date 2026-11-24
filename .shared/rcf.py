@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -36,6 +37,7 @@ SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round,
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
                   '(deny file-read* file-write* file-ioctl (regex #"^/dev/(cu|tty)\\.") (regex #"^/dev/(usb|hid|bpf)"))')
+UNSIGNED = "Commits of this run carry no valid signature of the automation identity: "
 UNCHANGED = "The candidate has no commit of its own ahead of its base"
 COMMIT_MESSAGE = re.compile(r"(feat|fix|refactor|test|docs|chore|perf|build|ci)(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
 
@@ -459,6 +461,15 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
     return policy
 
 
+def key_fingerprint(path: str) -> str:
+    """The SHA256 fingerprint of an SSH key file, private or public."""
+    listed = execute(["ssh-keygen", "-lf", path], Path(path).parent, 30)
+    fingerprint = (listed["stdout"].split() + ["", ""])[1] if listed["exit_code"] == 0 else ""
+    if not fingerprint.startswith("SHA256:"):
+        raise ValueError("The automation key cannot be read (it must be an unencrypted SSH key)")
+    return fingerprint
+
+
 def safe_argv(argv: Any) -> None:
     if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
         raise ValueError("Commands must be non-empty argv arrays")
@@ -673,7 +684,8 @@ class Gates:
         identity = None
         try:
             identity = self.identity()
-        except (OSError, ValueError, KeyError) as exc:
+            self.prove_signing()
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             problems.append("Signing identity: " + str(exc))
         if policy:
             try:
@@ -731,6 +743,31 @@ class Gates:
         return {"name": identity["name"], "email": identity["email"],
                 "public_key": str(Path(identity["public_key"]).expanduser().resolve()),
                 "allowed_signers": str(Path(identity["allowed_signers"]).expanduser().resolve())}
+
+    def prove_signing(self) -> None:
+        """Sign a throwaway payload with the automation key and verify it against the allowed signers, the way git
+        verifies a commit. Everything happens in a temporary directory outside the repository."""
+        identity = json.loads(Path(os.environ["FACTORY_SIGNING_CONFIG"]).expanduser().read_text(encoding="utf-8"))
+        key = str(Path(identity["private_key"]).expanduser().resolve())
+        allowed = str(Path(identity["allowed_signers"]).expanduser().resolve())
+        if key_fingerprint(key) != key_fingerprint(str(Path(identity["public_key"]).expanduser().resolve())):
+            raise ValueError("public_key does not belong to the automation key")
+        with tempfile.TemporaryDirectory(prefix="rcf-signing-") as tmp:
+            payload = Path(tmp) / "payload"
+            payload.write_text("radio-cps-factory preflight\n", encoding="utf-8")
+            if execute(["ssh-keygen", "-Y", "sign", "-f", key, "-n", "git", str(payload)], Path(tmp), 30)["exit_code"] != 0:
+                raise ValueError("The automation key cannot sign (it must be an unencrypted SSH private key)")
+            signature = str(payload) + ".sig"
+            found = execute(["ssh-keygen", "-Y", "find-principals", "-f", allowed, "-s", signature], Path(tmp), 30)
+            for principal in found["stdout"].split("\n") if found["exit_code"] == 0 else []:
+                if not principal.strip():
+                    continue
+                with open(payload, "rb") as message:
+                    verified = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", principal.strip(), "-n", "git",
+                                               "-s", signature], stdin=message, capture_output=True, timeout=30)
+                if verified.returncode == 0:
+                    return
+        raise ValueError("allowed_signers does not accept the automation key: a signature made with it does not verify")
 
     def init(self, data: dict[str, Any]) -> dict[str, Any]:
         preflight = data.get("preflight") or {}
@@ -1052,8 +1089,20 @@ class Gates:
             "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
             "-c", "commit.gpgsign=true", "commit", "-S", "-m", message)
         commit = self.head()
-        git(self.cwd, "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "verify-commit", commit)
+        if execute(["git", "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "verify-commit", commit],
+                   self.cwd)["exit_code"] != 0:
+            raise ValueError("The automation commit " + commit[:12] + " does not verify against the allowed signers")
         return commit
+
+    def unverified(self, target: str) -> list[str]:
+        """The run's own commits without a good signature of the automation key. Own means: made after the run's
+        base (base_sha) and not part of the target. That includes the run's merge commits. Commits of the target,
+        of a stack parent or of a carried branch are older than the base or come from the target; they are not judged."""
+        public = self.context()["identity_public"]
+        fingerprint = key_fingerprint(public["public_key"])
+        log = git(self.cwd, "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "log", "--format=%H %G? %GK",
+                  "HEAD", "^" + self.context()["base_sha"], "^" + target)
+        return [line.split()[0] for line in log.splitlines() if line.split()[1:] != ["G", fingerprint]]
 
     def checkpoint(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the implementer: enforce boundaries, commit signed, run every check at that exact commit."""
@@ -1426,7 +1475,10 @@ class Gates:
         # A candidate needs a commit of its own. When every requirement already passes at the base, there is
         # nothing to publish: a PR without commits cannot be opened.
         unchanged = ready and not moved and not self.ahead(self.publication_base(target))
-        ready = ready and not moved and not outside and not unchanged
+        # Every commit this run made must carry the automation signature. A commit without one cannot be repaired:
+        # the gates never rewrite history.
+        unsigned = self.unverified(target) if ready and not moved else []
+        ready = ready and not moved and not outside and not unchanged and not unsigned
         blocked_now = bool(point.get("blocked"))
         blocked_again = blocked_now and bool((state.get("verdict") or {}).get("blocked"))
         why = str((point.get("report") or {}).get("summary") or "no reason given")[:600]
@@ -1447,7 +1499,7 @@ class Gates:
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
-        stop = ready or blocked or repeated or exhausted or bool(outside) or blocked_again or unchanged
+        stop = ready or blocked or repeated or exhausted or bool(outside) or blocked_again or unchanged or bool(unsigned)
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
@@ -1455,6 +1507,8 @@ class Gates:
                    + (" and " + str(len(outside) - 10) + " more" if len(outside) > 10 else "")
                    + ". The owner decides: continue with a new run from this branch whose specification lists them")
                   if outside else
+                  UNSIGNED + ", ".join(c[:12] for c in unsigned[:10]) + ". They are never published. The owner checks "
+                  "the signing identity and decides about this branch" if unsigned else
                   UNCHANGED + ". The requirements already pass there. Change the request, or close the order" if unchanged else
                   "The implementer was blocked twice and changed nothing: " + why if blocked_again else
                   "The implementer was blocked and changed nothing: " + why + ". The next round gets this reason" if blocked_now and not exhausted else
@@ -1473,7 +1527,7 @@ class Gates:
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
                   "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now,
-                  "unchanged": unchanged}
+                  "unchanged": unchanged, "unsigned_commits": unsigned}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
@@ -1517,6 +1571,9 @@ class Gates:
             base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
         if not self.ahead(target if mode == "pull-request" else self.publication_base(target)):
             raise ValueError(UNCHANGED + "; nothing was pushed")
+        unsigned = self.unverified(target)
+        if unsigned:
+            raise ValueError(UNSIGNED + ", ".join(c[:12] for c in unsigned[:10]) + "; nothing was pushed")
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")

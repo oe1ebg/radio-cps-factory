@@ -386,6 +386,74 @@ class RoundTests(Repo):
         self.assertEqual(self.remote_refs(), before)
         self.assertFalse((self.gates.artifacts / "publication.json").exists())
 
+    def other_key(self, name="other"):
+        key = self.root / name
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        return key
+
+    def force_ready(self):
+        """As if a verdict had passed the current commit: publish must still refuse on its own evidence."""
+        self.gates.state.value["verdict"] = {"ready": True, "commit": self.gates.head(), "round": self.gates.state.value["round"]}
+
+    def test_unverifiable_commit_is_never_ready_or_published_even_after_a_second_checkpoint(self):
+        """Issue #24: the allowed signers stop accepting the automation key after preflight."""
+        self.approved()
+        (self.root / "allowed_signers").write_text("auto@localhost " + self.other_key().with_suffix(".pub").read_text())
+        start = self.gates.round_start({})
+        before = self.gates.head()
+        self.implement()
+        with self.assertRaisesRegex(ValueError, "does not verify against the allowed signers"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertNotEqual(self.gates.head(), before)  # the commit exists, but nothing can verify it
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})  # nothing left to commit
+        self.assertTrue(point["qa"], point)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+        self.assertIn("no valid signature of the automation identity: " + self.gates.head()[:12], verdict["reason"])
+        self.assertFalse(self.gates.result({})["ready"])
+        before = self.remote_refs()
+        with self.assertRaisesRegex(ValueError, "No ready verdict"):
+            self.gates.publish({})
+        self.force_ready()
+        with self.assertRaisesRegex(ValueError, "no valid signature of the automation identity.*nothing was pushed"):
+            self.gates.publish({})
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_commit_that_the_automation_did_not_sign_is_never_ready_or_published(self):
+        for signed_by_another_key in (False, True):
+            with self.subTest(signed_by_another_key=signed_by_another_key):
+                self.setUp()
+                self.approved()
+                start = self.gates.round_start({})
+                self.implement()
+                if signed_by_another_key:  # a key the allowed signers accept, but not the automation key
+                    key = self.other_key()
+                    with open(self.root / "allowed_signers", "a") as handle:
+                        handle.write("owner@localhost " + key.with_suffix(".pub").read_text())
+                    self.git("-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), "commit", "-q", "-S", "-am", "feat: own commit")
+                else:
+                    self.git("commit", "-qam", "feat: own commit")  # the implementer committed, against its boundaries
+                self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+                self.gates.qa_prepare({})
+                self.gates.qa({"report": self.qa_report()})
+                verdict = self.gates.verdict({"start": start})
+                self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
+                self.assertIn("no valid signature of the automation identity", verdict["reason"])
+                self.force_ready()
+                with self.assertRaisesRegex(ValueError, "no valid signature of the automation identity"):
+                    self.gates.publish({})
+
+    def test_signed_merge_of_an_unsigned_target_commit_is_ready(self):
+        """Commits that come from the target are the target's own: only the run's commits need the automation signature."""
+        self.approved()
+        self.advance_target()  # an unsigned commit on the target
+        _, _, verdict = self.round()
+        self.assertEqual(len(self.git("log", "-1", "--format=%P", "HEAD~1").split()), 2)
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(self.gates.publish({})["status"], "PUSHED")
+
     def test_pr_base_that_is_not_on_the_remote_falls_back_to_the_target_branch(self):
         self.start(publication="pull-request")
         self.gates.approve({"check": self.spec()})
@@ -1590,6 +1658,27 @@ class PreflightTests(Repo):
         self.one_problem("Signing identity: ")
         self.identity_file(private_key=str(key), email=None)
         self.one_problem("Signing identity: ")
+
+    def test_allowed_signers_must_accept_the_automation_key(self):
+        """Issue #24: the files exist, but a signature made with the key does not verify against the allowed signers."""
+        other = self.root / "other"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+        allowed = self.root / "allowed_signers"
+        good = allowed.read_text()
+        objects = self.git("count-objects", "-v")
+        allowed.write_text("auto@localhost " + other.with_suffix(".pub").read_text())
+        self.one_problem("Signing identity: allowed_signers does not accept the automation key")
+        allowed.write_text("")
+        self.one_problem("Signing identity: allowed_signers does not accept the automation key")
+        allowed.write_text(good)
+        self.identity_file(public_key=str(other.with_suffix(".pub")))
+        self.one_problem("Signing identity: public_key does not belong to the automation key")
+        self.identity_file(public_key=str(self.root / "automation.pub"))
+        self.assertTrue(self.preflight()["ready"])
+        (self.root / "automation").write_text("not a key\n")
+        os.chmod(self.root / "automation", 0o600)
+        self.one_problem("Signing identity: The automation key cannot be read")
+        self.assertEqual((self.git("count-objects", "-v"), self.git("status", "--porcelain")), (objects, ""))  # nothing left behind
 
     def test_device_isolation(self):
         with patch.object(rcf.platform, "system", return_value="Windows"):
