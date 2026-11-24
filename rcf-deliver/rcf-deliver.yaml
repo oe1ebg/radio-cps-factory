@@ -337,6 +337,8 @@ nodes:
                 type: string
               implement:
                 type: boolean
+              safety:
+                type: boolean
               radio:
                 type: boolean
               brief:
@@ -346,7 +348,7 @@ nodes:
 
         - id: implement
           depends_on: [start]
-          when: "$start.output.allowed == true && $start.output.implement == true && $start.output.model != 'opus'"
+          when: "$start.output.allowed == true && $start.output.implement == true"
           command: implement
           model: sonnet
           context: fresh
@@ -375,10 +377,30 @@ nodes:
             required: [status, summary]
             additionalProperties: false
 
+        # A safety order: sonnet did everything outside the safety paths; the gate undoes its safety-path edits and
+        # records the rest; opus then works in the safety paths only.
+        - id: safety-handoff
+          depends_on: [implement]
+          when: "$start.output.allowed == true && $start.output.implement == true && $start.output.safety == true"
+          script: handoff
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              round:
+                type: integer
+              reverted:
+                type: array
+              files:
+                type: array
+            required: [round, reverted, files]
+            additionalProperties: false
+
         - id: implement-opus
-          depends_on: [start]
-          when: "$start.output.allowed == true && $start.output.implement == true && $start.output.model == 'opus'"
-          command: implement
+          depends_on: [safety-handoff]
+          when: "$start.output.allowed == true && $start.output.implement == true && $start.output.safety == true"
+          command: implement-safety
           model: opus
           context: fresh
           allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
@@ -407,7 +429,7 @@ nodes:
             additionalProperties: false
 
         - id: checkpoint
-          depends_on: [start, implement, implement-opus]
+          depends_on: [start, implement, safety-handoff, implement-opus]
           when: "$start.output.allowed == true"
           trigger_rule: none_failed_min_one_success
           script: checkpoint
