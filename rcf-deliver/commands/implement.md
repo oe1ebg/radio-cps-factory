@@ -21,7 +21,7 @@ $start.output.brief
 
 ## Boundaries (the gate enforces them and undoes violations)
 
-- Do not commit, push, rebase or change git configuration. The gate commits with the automation identity.
+- Do not commit, merge, push, rebase or change git configuration. The gate merges the target and commits with the automation identity.
 - Do not change `protected_paths`, or anything under `.factory-qa/`.
 - Change only files inside the specification's `affected_paths`. A change outside them stops the run for the owner's decision. If the change cannot be made inside them, change nothing and return `BLOCKED` with the paths you need.
 - Do not change files in the policy's `safety_paths`. When the specification touches them, a second implementer (opus) does that part after you, and the gate undoes your edits there. Write in `notes` what the safety-path files need from your part: the functions, types and tests they must use or provide.
