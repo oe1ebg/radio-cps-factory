@@ -2,7 +2,7 @@ You implement one approved change in this repository, alone, with a shell. Round
 
 Approved specification: `$ARTIFACTS_DIR/approved-spec.json`. Oracle facts: `$ARTIFACTS_DIR/oracle/answers.json` (filtered; may be empty). Project policy: `.archon/radio-cps-factory.json`.
 
-This round's brief (previous failures, failing check logs, uncovered requirements, reverted files, merge conflicts):
+This round's brief (previous failures, failing check logs, uncovered requirements, reverted files, merge conflicts, a rejected commit):
 
 $start.output.brief
 
@@ -14,6 +14,7 @@ $start.output.brief
 - Start no background commands: no `run_in_background`, no `&`, no `nohup`. End every process you started before you return the result; a process that still runs blocks the round until it times out.
 - When the brief lists merge conflicts, resolve them first: remove every conflict marker, keep both sides' intent.
 - When the brief lists `leaks`, the gate withheld those files: they are not in the commit. Each one names reason codes, never the text. `deny_term` is a term from the project's deny list, `path` is a home or temporary directory path, `email` is an email address. Write the file again without it. For an invented email address in a test, use a reserved domain such as `example.com` or `example.invalid`.
+- When the brief has `commit_rejected`, a commit hook of the project rejected the gate's commit. Your changes of the previous round are still in the checkout, uncommitted. `message` is the hook's output: change the files so that the hook accepts them. When `message` is empty, the gate withheld the output and `withheld` names reason codes, as for `leaks`. Do not change, skip or disable a hook.
 - Run the project's `checks` from the policy yourself before you finish, and fix what fails. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.
 - Install missing dependencies only with the project's package manager in locked mode. A new dependency must be in the specification.
 

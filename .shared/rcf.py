@@ -37,6 +37,8 @@ SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round,
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 DEVICE_PROFILE = ('(version 1)(allow default)'
                   '(deny file-read* file-write* file-ioctl (regex #"^/dev/(cu|tty)\\.") (regex #"^/dev/(usb|hid|bpf)"))')
+REJECTED = "The project's commit hook rejected the commit"
+HOOK_NAMES = ("pre-commit", "prepare-commit-msg", "commit-msg", "pre-merge-commit")  # hooks that can reject a commit
 UNSIGNED = "Commits of this run carry no valid signature of the automation identity: "
 UNCHANGED = "The candidate has no commit of its own ahead of its base"
 COMMIT_MESSAGE = re.compile(r"(feat|fix|refactor|test|docs|chore|perf|build|ci)(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
@@ -327,6 +329,13 @@ def digest_lines(output: str, limit: int = 60) -> list[str]:
 def archon_supported(version_text: str) -> bool:
     """Archon 0.14.x; the CLI prints for example "Archon CLI v0.14.0"."""
     return re.search(r"(?<![\d.])0\.14\.\d+(?![\d])", version_text) is not None
+
+
+class CommitRejected(ValueError):
+    """A project commit hook rejected the automation commit. An expected event, like a failed check."""
+    def __init__(self, output: str):
+        super().__init__("A project commit hook rejected the automation commit")
+        self.output = output
 
 
 # ---------------------------------------------------------------- policy
@@ -1019,12 +1028,13 @@ class Gates:
         state.update(round=number, stage="IMPLEMENTING", sync=merge)
         self.state.put(revision, state)
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
+                 "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "leaks", "qa_defects", "qa_problems")} if last else None}
         if last.get("target_moved"):
             # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
             # only when the merge has conflicts.
-            implement, counter = bool(merge.get("conflicts")), "sync_rounds"
+            implement, counter = bool(merge.get("conflicts")) or merge.get("status") == "REJECTED", "sync_rounds"
         else:
             # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
             implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
@@ -1058,6 +1068,10 @@ class Gates:
         """Merge the latest target into the candidate (never a rebase). Conflicts go to the implementer."""
         if self.merging():
             return {"status": "CONFLICT", "conflicts": self.conflicts()}
+        if changed(self.cwd):
+            # Work of a round whose commit a project hook rejected. The target is merged after that work is
+            # committed: a ready round with a target that advanced gets a sync round.
+            return {"status": "DEFERRED", "conflicts": []}
         ref, target = self.target()
         if execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] == 0:
             return {"status": "CURRENT", "target_ref": ref, "target_sha": target}
@@ -1066,7 +1080,12 @@ class Gates:
             raise ValueError("Merging the target failed: " + merged["stderr"][:300])
         conflicts = self.conflicts()
         if not conflicts:
-            self.signed_commit("chore: merge " + ref.split("/")[-1] + " into the candidate")
+            try:
+                self.signed_commit("chore: merge " + ref.split("/")[-1] + " into the candidate")
+            except CommitRejected as exc:
+                # The merge stays open. The implementer gets the hook's message and the checkpoint commits the merge.
+                return {"status": "REJECTED", "target_ref": ref, "target_sha": target, "conflicts": [],
+                        "commit_rejected": self.hook_message(exc.output)}
         return {"status": "CONFLICT" if conflicts else "MERGED", "target_ref": ref, "target_sha": target,
                 "conflicts": conflicts}
 
@@ -1085,14 +1104,33 @@ class Gates:
             raise ValueError("Automation identity changed after preflight")
         if key.stat().st_mode & 0o777 != 0o600:
             raise ValueError("Automation key permissions changed")
-        git(self.cwd, "-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
-            "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
-            "-c", "commit.gpgsign=true", "commit", "-S", "-m", message)
+        before = self.head()
+        made = execute(["git", "-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
+                        "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
+                        "-c", "commit.gpgsign=true", "commit", "-S", "-m", message], self.cwd)
         commit = self.head()
+        if made["exit_code"] != 0:
+            output = made["stdout"] + made["stderr"]
+            # git runs the hooks before it writes and signs the commit. A failure with a hook installed, no commit
+            # and no signing error is the hook's rejection; anything else is a gate error.
+            if commit == before and self.commit_hooks() and not re.search(r"failed to (sign|write commit object)", output):
+                raise CommitRejected(output)
+            raise ValueError("git commit failed: " + made["stderr"].strip()[:500])
         if execute(["git", "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "verify-commit", commit],
                    self.cwd)["exit_code"] != 0:
             raise ValueError("The automation commit " + commit[:12] + " does not verify against the allowed signers")
         return commit
+
+    def commit_hooks(self) -> list[str]:
+        hooks = Path(git(self.cwd, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+        return [name for name in HOOK_NAMES if os.access(hooks / name, os.X_OK)]
+
+    def hook_message(self, output: str) -> dict[str, Any]:
+        """What the implementer learns from a rejecting hook: its output with the checkout path masked, cut to a
+        sane size. Output that fails the leak filter is withheld as a whole; only the reason codes go on."""
+        text = output.replace(str(self.cwd), ".").strip()
+        codes = leakguard.scan_text(text, self.terms(), leakguard.DIFF_CODES)
+        return {"message": "" if codes else tail(text, 2000), "withheld": codes}
 
     def unverified(self, target: str) -> list[str]:
         """The run's own commits without a good signature of the automation key. Own means: made after the run's
@@ -1130,21 +1168,27 @@ class Gates:
         else:
             leaks_or_markers = ""
         git(self.cwd, "add", "-A")
-        commit, committed = self.head(), False
+        commit, committed, rejected = self.head(), False, None
         if not leaks_or_markers and (git(self.cwd, "diff", "--cached", "--name-only") or self.merging()):
-            commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")), True
+            try:
+                commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")), True
+            except CommitRejected as exc:
+                # Like a failed check. The work stays in the checkout, staged, and an open merge stays open: the next
+                # round continues from it. No check runs, since there is no commit to bind its result to.
+                rejected = self.hook_message(exc.output)
         elif leaks_or_markers:
             git(self.cwd, "reset", "-q")
         # The implementer stopped and nothing was committed: the candidate is unchanged, so checks and QA would only
         # repeat. The verdict passes the implementer's reason to the next round.
-        blocked = report.get("status") == "BLOCKED" and not committed
-        checks = [] if blocked else [self.run(c) for c in policy["checks"]]
-        oracle = [] if blocked else [self.run_oracle_check(c) for c in oracle_checks(policy)]
+        blocked = report.get("status") == "BLOCKED" and not committed and not rejected
+        checks = [] if blocked or rejected else [self.run(c) for c in policy["checks"]]
+        oracle = [] if blocked or rejected else [self.run_oracle_check(c) for c in oracle_checks(policy)]
         fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
                   "model_next": "opus" if escalate_model else state.get("model", "sonnet"), "blocked": blocked,
+                  "commit_rejected": rejected,
                   "report": {k: report.get(k) for k in ("status", "summary", "notes")}}
         stored = []
         for c in checks + oracle:
@@ -1159,7 +1203,8 @@ class Gates:
                      | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
         self.state.put(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
-                "leaks": len(leaks), "qa": not blocked and not failing and not leaks and not escalate_model
+                "leaks": len(leaks), "commit_rejected": bool(rejected),
+                "qa": not blocked and not rejected and not failing and not leaks and not escalate_model
                 and not leaks_or_markers and fixtures_ok}
 
     def run_oracle_check(self, check: dict[str, Any]) -> dict[str, Any]:
@@ -1483,7 +1528,8 @@ class Gates:
         blocked_again = blocked_now and bool((state.get("verdict") or {}).get("blocked"))
         why = str((point.get("report") or {}).get("summary") or "no reason given")[:600]
         syncs = state.get("sync_rounds", 0)
-        signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing),
+        rejected = point.get("commit_rejected")
+        signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing), "commit_rejected": rejected,
                          "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", []))})
         repeated = not ready and not moved and not blocked_now and signature == state.get("last_signature") and point["commit"] == (state.get("verdict") or {}).get("commit")
         blocked = qa is not None and qa["status"] == "BLOCKED"
@@ -1512,13 +1558,15 @@ class Gates:
                   UNCHANGED + ". The requirements already pass there. Change the request, or close the order" if unchanged else
                   "The implementer was blocked twice and changed nothing: " + why if blocked_again else
                   "The implementer was blocked and changed nothing: " + why + ". The next round gets this reason" if blocked_now and not exhausted else
-                  "No progress since the previous round" if repeated else
+                  "No progress since the previous round" + (": " + REJECTED[0].lower() + REJECTED[1:] + " again, for the same reason"
+                                                            if rejected else "") if repeated else
                   ("The target kept advancing after " + str(syncs) + " sync rounds; start a new run from this branch"
                    if exhausted else "Validated at " + self.head()[:12] + ", but the target advanced; the next round "
                    "merges it and validates again") if moved else
                   ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
                   "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
-                  "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else "Repair needed")
+                  "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else
+                  REJECTED + ". The next round gets its message" if rejected else "Repair needed")
         result = {"round": number, "commit": self.head(), "ready": ready, "stop": stop, "reason": reason,
                   "radio_pending": ready and radio_needed,
                   "failing_checks": [{"id": c["id"], "log": c["log"], "digest": c["digest"]} for c in failing],
@@ -1527,12 +1575,12 @@ class Gates:
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
                   "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now,
-                  "unchanged": unchanged, "unsigned_commits": unsigned}
+                  "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
                                            "reverted", "fixtures_unchanged", "qa_retry", "target_moved", "outside_scope",
-                                           "blocked")}
+                                           "blocked", "commit_rejected")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
@@ -1709,7 +1757,7 @@ class Gates:
                 + "), for example the agent provider's usage limit. The error is in the transcript: archon workflow logs "
                 + self.order_id + ". Evidence: " + str(self.artifacts / "rounds"))}
         detail = ("Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))
-                  + ". Failing checks: " + failing
+                  + ((". " + REJECTED + "; no check ran") if verdict.get("commit_rejected") else ". Failing checks: " + failing)
                   + (". Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])
                      if verdict.get("failing_radio") else "")
                   + ". Requirements not verified: " + (", ".join(verdict.get("uncovered", [])) or "none")

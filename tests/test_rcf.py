@@ -454,6 +454,121 @@ class RoundTests(Repo):
         self.assertTrue(verdict["ready"], verdict)
         self.assertEqual(self.gates.publish({})["status"], "PUSHED")
 
+    def install_hook(self, word="FORBIDDEN", says="hook: a forbidden word is in the change"):
+        """A project pre-commit hook that rejects a commit whose added lines contain the word."""
+        hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks")) / "pre-commit"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\nif git diff --cached | grep -q '^+.*%s'; then echo '%s' >&2; exit 1; fi\n" % (word, says))
+        hook.chmod(0o755)
+
+    def rejected_round(self):
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "# FORBIDDEN\ndef width():\n    return 8\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        return start, point, self.gates.verdict({"start": start})
+
+    def test_commit_rejected_by_a_project_hook_goes_back_to_the_implementer(self):
+        """Issue #25: a rejection by a project hook is a failed check, not a gate error."""
+        self.approved()
+        self.install_hook()
+        head = self.gates.head()
+        _, point, verdict = self.rejected_round()
+        self.assertEqual((point["commit_rejected"], point["qa"], point["commit"], self.gates.head()), (True, False, head, head))
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["commit_rejected"], {"message": "hook: a forbidden word is in the change", "withheld": []})
+        self.assertEqual((saved["committed"], saved["checks"], saved["blocked"]), (False, [], False))
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertIn("commit hook rejected the commit", verdict["reason"])
+        result = self.gates.result({})
+        self.assertFalse(result["ready"])
+        self.assertIn("commit hook rejected the commit", result["detail"])
+        self.assertNotIn("Failing checks: none", result["detail"])
+        self.assertFalse(self.gates.finish({})["clean"])  # the rejected work is still in the checkout
+        again = self.gates.round_start({})
+        self.assertTrue(again["implement"])
+        self.assertEqual(json.loads(again["brief"])["commit_rejected"]["message"], "hook: a forbidden word is in the change")
+        self.assertIn("FORBIDDEN", (self.repo / "src/channels.py").read_text())  # the next round works on from here
+        self.implement()  # the fix
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertNotEqual(self.gates.head(), head)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.assertTrue(self.gates.verdict({"start": again})["ready"])
+
+    def test_same_rejection_twice_stops_and_says_why(self):
+        self.approved()
+        self.install_hook()
+        self.assertFalse(self.rejected_round()[2]["stop"])
+        verdict = self.rejected_round()[2]
+        self.assertTrue(verdict["stop"])
+        self.assertIn("No progress", verdict["reason"])
+        self.assertIn("commit hook rejected the commit again", verdict["reason"])
+
+    def test_rejection_after_a_failing_round_is_not_no_progress(self):
+        self.approved()
+        self.install_hook()
+        self.assertFalse(self.round(width=7)[2]["stop"])
+        self.assertFalse(self.rejected_round()[2]["stop"])  # same commit as before, but a new reason
+
+    def test_hook_message_that_fails_the_leak_filter_is_withheld(self):
+        self.approved()
+        self.install_hook(says="hook: found SecretVendorTool")
+        _, _, verdict = self.rejected_round()
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["commit_rejected"], {"message": "", "withheld": ["deny_term"]})
+        brief = self.gates.round_start({})["brief"]
+        self.assertEqual(json.loads(brief)["commit_rejected"], {"message": "", "withheld": ["deny_term"]})
+        self.assertNotIn("SecretVendorTool", brief + json.dumps(self.gates.state.value) + self.gates.result({})["detail"])
+
+    def test_long_hook_message_is_cut(self):
+        self.approved()
+        self.install_hook(says="x" * 5000)
+        self.rejected_round()
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertLessEqual(len(saved["commit_rejected"]["message"]), 2001)
+
+    def test_blocked_report_with_a_rejected_commit_is_a_rejection(self):
+        self.approved()
+        self.install_hook()
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "# FORBIDDEN\ndef width():\n    return 8\n")
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "partly done"}})
+        self.assertIn("commit hook rejected the commit", self.gates.verdict({"start": start})["reason"])
+
+    def test_commit_that_fails_without_a_hook_is_still_a_gate_error(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        (self.root / "automation").write_text("not a key\n")
+        os.chmod(self.root / "automation", 0o600)
+        with self.assertRaisesRegex(ValueError, "git commit failed"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+
+    def test_rejected_work_waits_for_its_commit_before_the_target_is_merged(self):
+        self.approved()
+        self.install_hook()
+        self.rejected_round()
+        self.advance_target("src/channels.py", "def width():\n    return 6\n")  # would not merge into the uncommitted work
+        again = self.gates.round_start({})
+        self.assertEqual((again["allowed"], again["implement"]), (True, True))
+        self.assertEqual(self.gates.state.value["sync"]["status"], "DEFERRED")
+        self.assertIn("FORBIDDEN", (self.repo / "src/channels.py").read_text())
+
+    def test_hook_that_rejects_the_merge_of_the_target_goes_to_the_implementer(self):
+        self.approved()
+        self.install_hook()
+        self.advance_target("docs/upstream.md", "FORBIDDEN\n")
+        start = self.gates.round_start({})
+        self.assertEqual((start["allowed"], start["implement"]), (True, True))
+        self.assertEqual(json.loads(start["brief"])["commit_rejected"]["message"], "hook: a forbidden word is in the change")
+        self.assertTrue(self.gates.merging())
+        self.implement()
+        self.write("docs/upstream.md", "allowed\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
     def test_pr_base_that_is_not_on_the_remote_falls_back_to_the_target_branch(self):
         self.start(publication="pull-request")
         self.gates.approve({"check": self.spec()})
