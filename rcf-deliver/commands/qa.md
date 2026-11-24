@@ -12,6 +12,7 @@ $start.output.brief
 - When the approved specification has `owner_decision`, that is the owner's text at approval. It settles the specification's `decisions`: test the behavior it decides.
 - Run your tests yourself while you write them. Fix your tests, never the product. A test that fails because the product is wrong stays failing: report the defect.
 - The gate already runs the project's own checks and test suites. Do not list them as your tests.
+- A failing test fails every requirement in its `requirement_ids`, and the next round names each of them as failing. Give each requirement its own test where you can; name several requirements in one test only when they must pass or fail together.
 - Return every test as an argv array that runs one of your `.factory-qa/` files with an allowed executable (no shells, no `-c`, no `-e`). The gate runs them again at the exact commit and decides; it ignores your opinion of the result.
 - Tests must not write outside `.factory-qa/` or a temporary directory. A test that changes other files fails this round.
 - Never access serial, USB or other devices.

@@ -57,6 +57,8 @@ archon workflow approve RUN_ID "decision"     # when the specification needs the
 archon workflow abandon RUN_ID                # after an escalation; removes the run's worktree
 ```
 
+Put everything the change needs into the request. The agents cannot open an issue tracker, and they must not read outside the project repository. A reference such as an issue number or another checkout gives them nothing. Paste the issue text, and the facts from other repositories, into the request. When something is missing, the specification stops with a question before code is written.
+
 ## Maintain
 
 ```sh
