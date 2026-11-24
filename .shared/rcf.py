@@ -2063,7 +2063,13 @@ class Gates:
         tips = [p for name, p in ours.items() if name not in bases and reaches(p)]
         if not tips:
             return {"status": "NONE", "reason": "No open radio-cps-factory PR for " + target}
-        tip = max(tips, key=lambda p: str(p.get("createdAt", "")))
+        if len(tips) > 1:
+            # Independent stacks: the newest is not necessarily the one this order builds on. Stop before agents start.
+            names = sorted(tips, key=lambda p: int(p.get("number", 0)))
+            raise ValueError("Several open radio-cps-factory stacks for " + target + " end in "
+                             + ", ".join("PR #" + str(p.get("number")) + " (" + p["headRefName"] + ")" for p in names)
+                             + ". Run again with target_ref set to the branch this order builds on")
+        tip = tips[0]
         remote = policy.get("target_remote", "origin")
         ref = "refs/remotes/" + remote + "/" + tip["headRefName"]
         git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + tip["headRefName"] + ":" + ref)

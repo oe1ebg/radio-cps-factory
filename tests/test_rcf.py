@@ -2601,14 +2601,26 @@ class StackTests(Repo):
         self.assertEqual(self.git("rev-parse", "HEAD"), sha)
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), self.RUN)  # still the run's own branch
 
-    def test_takes_the_tip_of_a_chain_and_the_newest_tip(self):
+    def test_takes_the_tip_of_a_chain(self):
         first, _ = self.published(1700000000001)
         second, second_sha = self.published(1700000000002, base=first)
-        other, _ = self.published(1700000000003)
-        prs = [self.pr(1, first, day=1), self.pr(3, other, day=2), self.pr(2, second, base=first, day=3)]
-        result, _ = self.stack(prs)
+        result, _ = self.stack([self.pr(2, second, base=first, day=3), self.pr(1, first, day=1)])
         self.assertEqual((result["status"], result["number"], result["sha"]), ("STACKED", 2, second_sha))
         self.assertEqual(self.git("rev-parse", "HEAD"), second_sha)
+
+    def test_several_stacks_fail_closed(self):
+        """Two independent stacks: the newest is not necessarily the parent this order needs."""
+        first, _ = self.published(1700000000001)
+        second, _ = self.published(1700000000002, base=first)
+        other, _ = self.published(1700000000003)
+        prs = [self.pr(1, first, day=1), self.pr(3, other, day=2), self.pr(2, second, base=first, day=3)]
+        with self.assertRaises(ValueError) as caught:
+            self.stack(prs)
+        self.assertFalse(self.moved)
+        message = str(caught.exception)
+        self.assertIn("PR #2 (" + second + "), PR #3 (" + other + ")", message)
+        self.assertNotIn("PR #1 ", message)  # inside a chain, not a tip
+        self.assertIn("target_ref", message)
 
     def test_prs_that_are_not_a_parent_are_ignored(self):
         a, b = "archon/task-rcf-deliver-1700000000001", "archon/task-rcf-deliver-1700000000002"
