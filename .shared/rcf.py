@@ -688,6 +688,7 @@ class Gates:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.order_id):
             raise ValueError("Invalid workflow ID")
         self.state = state or NativeState(self.cwd, self.order_id)
+        self._policy: dict[str, Any] | None = None
 
     # -- storage
     def save(self, name: str, value: Any) -> Path:
@@ -712,7 +713,11 @@ class Gates:
         return context
 
     def policy(self) -> dict[str, Any]:
-        return self.context()["policy"]
+        # Only init writes the policy, and one gate action is one process: read it from the state once.
+        # The context and every revision for a put still come from a fresh read.
+        if self._policy is None:
+            self._policy = self.context()["policy"]
+        return self._policy
 
     def approved(self) -> dict[str, Any]:
         spec = self.read("approved-spec.json")

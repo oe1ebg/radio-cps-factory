@@ -40,9 +40,10 @@ RADIO_PORT, SECOND_PORT = (("/dev/cu.debug-console", "/dev/cu.Bluetooth-Incoming
 
 class MemoryState:
     def __init__(self):
-        self.revision, self.value = 0, {}
+        self.revision, self.value, self.reads = 0, {}, 0
 
     def get(self):
+        self.reads += 1
         return self.revision, deepcopy(self.value)
 
     def put(self, revision, value):
@@ -966,6 +967,27 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {}})
         self.assertFalse(point["qa"])
         self.assertFalse(self.gates.verdict({"start": start})["ready"])
+
+    def test_check_commands_do_not_read_state_again(self):
+        """One gate action is one process, and only init writes the policy: the action reads it once."""
+        self.start(checks=[{"id": "c%d" % n, "argv": [PY, "-c", "pass"]} for n in range(4)])
+        self.gates.approve({"check": self.spec()})
+        self.gates.round_start({})
+        self.implement()
+        state = self.gates.state
+        gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", state)  # a new process for this action
+        seen, execute = [], rcf.execute
+
+        def counting(argv, *args, **kwargs):
+            if argv[0] == PY:  # a check command, not git
+                seen.append(state.reads)
+            return execute(argv, *args, **kwargs)
+
+        with patch.object(rcf, "execute", counting):
+            point = gates.checkpoint({"report": {}})
+        self.assertEqual(point["failing"], [])
+        self.assertEqual(len(seen), 5, seen)  # four checks and one oracle check
+        self.assertEqual(len(set(seen)), 1, "a check command read the state again: " + str(seen))
 
     def test_qa_may_not_run_product_files_or_shells(self):
         self.approved()
