@@ -986,7 +986,10 @@ class Gates:
                 or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0) >= limit):
             return {"allowed": False, "round": number, "reason": "Round limit exhausted", "model": state.get("model")}
         merge = self.sync()
-        state.update(round=number, stage="IMPLEMENTING", sync=merge)
+        # The version of each file before the implementers work: with an open merge, that is the merge result, not
+        # HEAD. Gates that undo an implementer's edit restore to it, so the target's changes stay in the candidate.
+        base = {name: self.blob(name) for name in changed(self.cwd)}
+        state.update(round=number, stage="IMPLEMENTING", sync=merge, round_base={"round": number, "files": base})
         self.state.put(revision, state)
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
@@ -1123,21 +1126,49 @@ class Gates:
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
                 "leaks": len(leaks), "qa": not blocked and not failing and not leaks and not leaks_or_markers and fixtures_ok}
 
+    def blob(self, name: str, write: bool = True) -> str | None:
+        """The git blob of a file in the checkout, or None when it is missing."""
+        path = self.cwd / name
+        if not path.is_file() or path.is_symlink():
+            return None
+        return git(self.cwd, "hash-object", *(["-w"] if write else []), "--", name)
+
+    def base_files(self) -> dict[str, Any]:
+        _, state = self.state.get()
+        base = state.get("round_base") or {}
+        return base.get("files", {}) if base.get("round") == state.get("round") else {}
+
+    def base_version(self, name: str, base: dict[str, Any]) -> str | None:
+        """The file's version before the implementers worked: the round base, else HEAD."""
+        if name in base:
+            return base[name]
+        found = execute(["git", "rev-parse", "--verify", "-q", "HEAD:" + name], self.cwd)
+        return found["stdout"].strip() if found["exit_code"] == 0 else None
+
+    def put_version(self, name: str, blob: str | None) -> None:
+        path = self.cwd / name
+        if blob is None:
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
+                                        check=True).stdout)
+
     def handoff(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Between the two implementers of a safety order: undo sonnet's edits in safety paths (opus does that part),
-        then record every other changed file as a blob, so the checkpoint can keep opus out of them. Files with
-        merge conflicts stay as they are; opus may need to resolve them."""
+        """Between the two implementers of a safety order: undo sonnet's edits in safety paths (opus does that part)
+        by restoring them to the round base, so a merge's changes and conflicts stay for opus. Then record every
+        other changed file as a blob, so the checkpoint can keep opus out of them."""
         policy = self.policy()
         _, state = self.state.get()
         number = state.get("round", 1)
-        conflicts = set(self.conflicts()) if self.merging() else set()
-        reverted = sorted(n for n in changed(self.cwd) if matches(n, policy.get("safety_paths", [])) and n not in conflicts)
-        for name in reverted:
-            self.restore(name)
-        files = {}
-        for name in changed(self.cwd):
-            path = self.cwd / name
-            files[name] = git(self.cwd, "hash-object", "-w", "--", name) if path.is_file() and not path.is_symlink() else None
+        base = self.base_files()
+        reverted = []
+        for name in sorted(set(changed(self.cwd)) | set(base)):
+            if matches(name, policy.get("safety_paths", [])) and self.blob(name, write=False) != self.base_version(name, base):
+                self.put_version(name, self.base_version(name, base))
+                reverted.append(name)
+        files = {name: self.blob(name) for name in changed(self.cwd)}
         record = {"round": number, "reverted": reverted, "files": files}
         self.save("rounds/" + str(number) + "/handoff.json", record)
         self.update(handoff=record)
@@ -1145,23 +1176,14 @@ class Gates:
 
     def back_to_handoff(self, files: dict[str, Any], safety: list[str], skip: list[str]) -> list[str]:
         """Restore every file outside safety paths that opus changed after the handoff. Returns those paths."""
-        restored = []
+        restored, base = [], self.base_files()
         for name in sorted(set(changed(self.cwd)) | set(files)):
             if matches(name, safety) or name in skip:
                 continue
-            path = self.cwd / name
-            now = (git(self.cwd, "hash-object", "--", name) if path.is_file() and not path.is_symlink() else None)
-            if name not in files:
-                self.restore(name)  # opus created or changed a file sonnet left alone
-            elif now != files[name]:
-                if files[name] is None:
-                    self.restore(name)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(subprocess.run(["git", "cat-file", "blob", files[name]], cwd=self.cwd,
-                                                    capture_output=True, check=True).stdout)
-            else:
+            want = files[name] if name in files else self.base_version(name, base)
+            if self.blob(name, write=False) == want:
                 continue
+            self.put_version(name, want)
             restored.append(name)
         return restored
 

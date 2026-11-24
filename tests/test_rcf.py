@@ -520,6 +520,37 @@ class RoundTests(Repo):
         self.assertEqual(record["report"]["summary"], "plain part / safety part")
         self.assertEqual(record["report"]["notes"], ["backup needs width()"])
 
+    def test_an_open_merge_keeps_the_targets_change_to_a_safety_file(self):
+        self.safety_order()
+        start, _, verdict = self.round(width=3)  # round 1: committed, QA fails, repair needed
+        self.assertFalse(verdict["stop"])
+        RoundTests.advance_target(self, "src/channels.py", "def width():\n    return 5\n")  # conflicts with round 1
+        RoundTests.advance_target(self, "src/write/backup.py", "def backup():\n    return 'target'\n")  # clean
+        start = self.gates.round_start({})
+        self.assertIn("src/channels.py", json.loads(start["brief"])["conflicts"])
+        self.implement(8)  # sonnet resolves the conflict
+        self.gates.handoff({})
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}, "report_opus": {"status": "DONE", "summary": "s"}})
+        self.assertIn("'target'", self.git("show", "HEAD:src/write/backup.py"))
+
+    def test_a_conflict_in_a_safety_file_goes_back_to_opus(self):
+        self.safety_order()
+        start = self.gates.round_start({})
+        self.implement(3)
+        self.write("src/write/backup.py", "def backup():\n    return 'run'\n")  # round 1 commits a safety file
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.assertFalse(self.gates.verdict({"start": start})["stop"])
+        RoundTests.advance_target(self, "src/write/backup.py", "def backup():\n    return 'target'\n")
+        self.assertIn("src/write/backup.py", json.loads(self.gates.round_start({})["brief"])["conflicts"])
+        self.write("src/write/backup.py", "def backup():\n    return 'sonnet'\n")  # sonnet resolves it anyway
+        handoff = self.gates.handoff({})
+        self.assertIn("src/write/backup.py", handoff["reverted"])
+        text = (self.repo / "src/write/backup.py").read_text()
+        self.assertIn("<<<<<<<", text)  # opus gets the conflict, not sonnet's resolution
+        self.assertIn("'target'", text)
+
     def test_a_blocked_safety_implementer_blocks_the_round(self):
         self.safety_order()
         self.gates.round_start({})
