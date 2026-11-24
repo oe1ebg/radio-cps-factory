@@ -63,10 +63,10 @@ To give the agents source files of another project, for example code the change 
 
 ```sh
 archon --cwd /path/to/project workflow run rcf-deliver "Describe the change" \
-  --input seed=owner/other-project@<full commit SHA> --input seed_paths='src/shell/**,schemas/*.json'
+  --input seed=other-project@<full commit SHA> --input seed_paths='src/shell/**,schemas/*.json'
 ```
 
-The seed project must be a registered Archon project, listed in the policy's `seed_sources`. Before any agent starts, the gate copies exactly the matching regular files at that commit, from git objects and never from a working tree, into the run's artifacts. The agents can read the copy but cannot change it. `seed.json` records the project, the commit and a sha256 per file. The copy is removed when the run ends, and `seed.json` stays. The agents take only radio-neutral code from a seed. The diff leak filter and the deny lists apply as usual.
+The seed project must be a registered Archon project, listed in the policy's `seed_sources`. Both the input and the list may name it by its full key or by its name alone; a name must fit exactly one registered project. Before any agent starts, the gate copies exactly the matching regular files at that commit, from git objects and never from a working tree, into the run's artifacts. The agents can read the copy but cannot change it. `seed.json` records the project, the commit and a sha256 per file. The copy is removed when the run ends, and `seed.json` stays. The agents take only radio-neutral code from a seed. The diff leak filter and the deny lists apply as usual.
 
 ## Maintain
 

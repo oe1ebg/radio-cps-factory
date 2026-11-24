@@ -961,8 +961,8 @@ class Gates:
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
 
     # -- seed sources
-    def project_path(self, key: str) -> Path:
-        """A registered Archon project's checkout, from Archon's own project list."""
+    def registered_projects(self) -> list[dict[str, Any]]:
+        """Archon's own project list."""
         listed = execute(["archon", "project", "list", "--json"], self.cwd, timeout=60)
         try:
             projects = json.loads(listed["stdout"]).get("projects", []) if listed["exit_code"] == 0 else None
@@ -970,18 +970,28 @@ class Gates:
             projects = None
         if not isinstance(projects, list):
             raise ValueError("The Archon project list could not be read")
-        for project in projects:
-            if isinstance(project, dict) and project.get("key") == key and project.get("default_cwd"):
-                return Path(str(project["default_cwd"]))
-        raise ValueError("Seed project " + key + " is not a registered Archon project")
+        return [p for p in projects if isinstance(p, dict) and p.get("key") and p.get("default_cwd")]
+
+    def resolve_project(self, name: str, projects: list[dict[str, Any]]) -> tuple[str, Path]:
+        """A registered project by its full key (owner/name) or by its name alone, the last segment of the key, so
+        that a tracked policy need not name the owner. A name that fits more than one project stops the run."""
+        exact = [p for p in projects if p["key"] == name]
+        found = exact or ([p for p in projects if str(p["key"]).split("/")[-1] == name] if "/" not in name else [])
+        if len(found) != 1:
+            raise ValueError("Seed project " + name + (" is not a registered Archon project" if not found else
+                             " fits more than one registered Archon project; use the full key"))
+        return str(found[0]["key"]), Path(str(found[0]["default_cwd"]))
 
     def export_seed(self, policy: dict[str, Any], seed: Any, paths: Any) -> dict[str, Any]:
         """Copy the named files of the seed project at one commit into the run's artifacts, from git objects only.
         Records project, commit, patterns and a sha256 per file in seed.json."""
-        key, commit, patterns = parse_seed(seed, paths)
-        if key not in policy.get("seed_sources", []):
-            raise ValueError("Seed project " + key + " is not in the policy's seed_sources")
-        source = self.project_path(key)
+        name, commit, patterns = parse_seed(seed, paths)
+        # Both sides resolve to registered projects: an allowlist entry and the seed may each be a key or a name.
+        projects = self.registered_projects()
+        key, source = self.resolve_project(name, projects)
+        allowed = {self.resolve_project(entry, projects)[0] for entry in policy.get("seed_sources", [])}
+        if key not in allowed:
+            raise ValueError("Seed project " + name + " is not in the policy's seed_sources")
         kind = execute(["git", "cat-file", "-t", commit], source)
         if kind["exit_code"] != 0 or kind["stdout"].strip() != "commit":
             raise ValueError("Seed commit " + commit + " is not a commit of " + key)

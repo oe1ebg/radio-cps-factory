@@ -442,8 +442,8 @@ class SeedTests(Repo):
         self.commit = run("rev-parse", "HEAD")
         (self.src / "shell/a.py").write_text("A = 99\n", encoding="utf-8")  # the working tree is never read
         run("commit", "-qam", "later")
-        lookup = patch.object(rcf.Gates, "project_path", lambda gates, key: self.src if key == self.KEY else
-                              (_ for _ in ()).throw(ValueError("Seed project " + key + " is not a registered Archon project")))
+        self.projects = [{"key": self.KEY, "default_cwd": str(self.src)}]
+        lookup = patch.object(rcf.Gates, "registered_projects", lambda gates: self.projects)
         lookup.start()
         self.addCleanup(lookup.stop)
 
@@ -475,7 +475,7 @@ class SeedTests(Repo):
             "not in the policy's seed_sources": dict(seed_sources=[]),
             "full 40-character commit SHA": dict(seed=self.KEY + "@" + self.commit[:12]),
             "is not a commit of": dict(seed=self.KEY + "@" + "0" * 40),
-            "is not a registered Archon project": dict(seed="example/other@" + self.commit, seed_sources=["example/other"]),
+            "is not a registered Archon project": dict(seed="example/other@" + self.commit),
             "match no file at": dict(paths="shell/**,docs/**"),
             "without . or .. segments": dict(paths="shell/../README.md"),
             "at least one path": dict(paths=" , "),
@@ -486,6 +486,23 @@ class SeedTests(Repo):
                 with self.assertRaisesRegex(ValueError, message):
                     self.init(**kwargs)
                 self.assertFalse((self.gates.artifacts / "seed").exists())
+
+    def test_a_policy_may_name_the_project_without_its_owner(self):
+        """A target project's deny list may block the owner's name in tracked files."""
+        context = self.init(seed_sources=["seedsrc"])
+        self.assertEqual((context["seed"]["project"], context["seed"]["files"]), (self.KEY, 3))  # the full key
+
+    def test_the_run_input_may_name_the_project_without_its_owner(self):
+        context = self.init(seed="seedsrc@" + self.commit, seed_sources=["seedsrc"])
+        self.assertEqual(context["seed"]["project"], self.KEY)
+
+    def test_a_name_that_fits_two_projects_or_another_project_stops(self):
+        self.projects.append({"key": "other/seedsrc", "default_cwd": str(self.src)})
+        with self.assertRaisesRegex(ValueError, "fits more than one registered Archon project; use the full key"):
+            self.init(seed_sources=["seedsrc"])
+        self.projects.append({"key": "example/third", "default_cwd": str(self.src)})
+        with self.assertRaisesRegex(ValueError, "is not in the policy's seed_sources"):
+            self.init(seed="example/third@" + self.commit, seed_sources=[self.KEY])
 
     def test_size_limits(self):
         with patch.object(rcf, "SEED_MAX_FILES", 2), self.assertRaisesRegex(ValueError, "at most 2"):
