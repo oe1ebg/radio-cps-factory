@@ -1503,10 +1503,14 @@ class RoundTests(Repo):
                  {"id": "eq-form", "argv": [PY, ".factory-qa/t.py", "--out=.factory-qa/out.txt"], "requirement_ids": ["REQ-1"]},
                  {"id": "dotdot", "argv": [PY, ".factory-qa/t.py", ".factory-qa/../src/channels.py"], "requirement_ids": ["REQ-1"]},
                  {"id": "symlink", "argv": [PY, ".factory-qa/t.py", ".factory-qa/outside/channels.py"], "requirement_ids": ["REQ-1"]},
-                 {"id": "no-file", "argv": [PY, "-m", "unittest", ".factory-qa/target"], "requirement_ids": ["REQ-1"]}]
+                 {"id": "no-file", "argv": [PY, "-m", "unittest", ".factory-qa/target"], "requirement_ids": ["REQ-1"]},
+                 # A selector after the file picks one test inside it; only the file part counts as a path.
+                 {"id": "selector", "argv": [PY, "-m", "pytest", ".factory-qa/t.py::test_width"], "requirement_ids": ["REQ-1"]},
+                 {"id": "selector-dotdot", "argv": [PY, ".factory-qa/../src/channels.py::x"], "requirement_ids": ["REQ-1"]},
+                 {"id": "selector-no-file", "argv": [PY, ".factory-qa/missing.py::x"], "requirement_ids": ["REQ-1"]}]
         result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": tests}})
         rejected = sorted(p.split(":")[0] for p in result["problems"])
-        self.assertEqual(rejected, ["dotdot", "no-file", "symlink"])
+        self.assertEqual(rejected, ["dotdot", "no-file", "selector-dotdot", "selector-no-file", "symlink"])
 
     def test_qa_side_effects_are_cleaned_and_fail_the_round(self):
         self.approved()

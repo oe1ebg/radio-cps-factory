@@ -1600,9 +1600,10 @@ class Gates:
                     problems.append(str(test.get("id")) + ": executable not allowed, or inline code")
                     continue
                 # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory,
-                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR.
+                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR. A test selector
+                # after the file (file::name) selects inside the file; the file part is what is checked.
                 paths = [a.split("=", 1)[1] if a.startswith("--") and "=" in a else a for a in argv[1:]]
-                paths = [a for a in paths if a.startswith(QA_DIR + "/")]
+                paths = [a.split("::", 1)[0] for a in paths if a.startswith(QA_DIR + "/")]
                 files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
                 if not files or any(not self.inside_qa(a) for a in paths):
                     problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
