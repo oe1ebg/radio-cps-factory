@@ -8,7 +8,7 @@ $start.output.brief
 
 ## What to do
 
-- For each requirement with `verification: test`, write at least one test file under `.factory-qa/` that checks its acceptance criteria through the project's public interfaces. Use the project's real test tools.
+- For each requirement with `verification: test`, write at least one test file under `.factory-qa/` that checks its acceptance criteria through the project's public interfaces. Use the project's real test tools. Before you return, check that every such requirement ID is in the `requirement_ids` of at least one of your tests. A missing one costs another QA round.
 - When the approved specification has `owner_decision`, that is the owner's text at approval. It settles the specification's `decisions`: test the behavior it decides.
 - Run your tests yourself while you write them. Fix your tests, never the product. A test that fails because the product is wrong stays failing: report the defect.
 - The gate already runs the project's own checks and test suites. Do not list them as your tests.

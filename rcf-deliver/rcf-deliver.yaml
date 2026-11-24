@@ -40,7 +40,7 @@ sandbox:
 inputs:
   target_ref:
     default: ""
-    description: "Optional full local branch ref to build on and integrate with. Empty: stack on the newest open rcf-deliver PR, or use the policy target."
+    description: "Optional full local branch ref to build on and integrate with. Empty: stack on the last PR of the open rcf-deliver PR stack (several independent stacks stop the run), or use the policy target."
 nodes:
   - id: preflight
     script: preflight
