@@ -691,6 +691,31 @@ class RoundTests(Repo):
         self.assertNotIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                          capture_output=True, text=True).stdout)
 
+    def test_publish_refuses_its_own_base_a_detached_head_and_the_target_branch(self):
+        self.approved()
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+
+        def remote_refs():
+            return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",
+                                  capture_output=True, text=True, check=True).stdout
+        before = remote_refs()
+        _, main_sha = self.gates.target()
+        with patch.object(self.gates, "target", return_value=("refs/heads/rcf-deliver-1", main_sha)), \
+                self.assertRaisesRegex(ValueError, "Refusing to publish from rcf-deliver-1"):
+            self.gates.publish({})  # the run branch is its own base
+        self.git("switch", "-q", "--detach")
+        with self.assertRaisesRegex(ValueError, "Refusing to publish from HEAD"):
+            self.gates.publish({})
+        self.git("switch", "-q", "-C", "main")  # the same ready commit, but on the target branch
+        with self.assertRaisesRegex(ValueError, "Refusing to publish from main"):
+            self.gates.publish({})
+        self.assertEqual(remote_refs(), before)  # nothing was pushed
+        self.assertFalse((self.gates.artifacts / "publication.json").exists())
+        self.assertNotEqual(self.gates.state.value.get("stage"), "PUBLISHED")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.assertEqual(self.gates.publish({})["status"], "PUSHED")  # the same commit publishes from the run branch
+
     def validated_round(self, extra=None):
         start = self.gates.round_start({})
         self.implement()
@@ -759,6 +784,58 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {}})
         self.assertTrue(point["qa"], point)
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
+    def conflicting_round(self):
+        """A round that starts with a merge conflict in src/channels.py; the implementer has not resolved it yet."""
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.git("commit", "-qam", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        start = self.gates.round_start({})
+        self.assertIn("<<<<<<<", (self.repo / "src/channels.py").read_text())
+        return start
+
+    def test_unresolved_conflict_markers_are_not_committed(self):
+        start = self.conflicting_round()
+        head = self.git("rev-parse", "HEAD")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})  # the agent's claim alone
+        self.assertFalse(point["qa"], point)
+        self.assertEqual((point["commit"], self.git("rev-parse", "HEAD")), (head, head))
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual((saved["markers"], saved["committed"]), ("Conflict markers remain", False))
+        self.assertEqual(self.gates.state.value["checkpoint"]["markers"], "Conflict markers remain")
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertFalse(self.gates.result({})["ready"])
+        with self.assertRaisesRegex(ValueError, "No ready verdict"):
+            self.gates.publish({})
+
+    def test_markers_left_in_another_file_block_the_merge_commit_too(self):
+        start = self.conflicting_round()
+        head = self.git("rev-parse", "HEAD")
+        self.implement(8)  # resolves the conflicted file, but leaves a marker block in a new one
+        self.write("src/notes.py", "<<<<<<< ours\nA = 1\n=======\nA = 2\n>>>>>>> theirs\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertFalse(point["qa"], point)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertFalse(self.gates.verdict({"start": start})["ready"])
+
+    @unittest.expectedFailure  # gate bug: the checkpoint's `git reset` drops the merge state, so the next round_start raises "Merging the target failed"
+    def test_conflict_left_unresolved_can_be_resolved_in_the_next_round(self):
+        start = self.conflicting_round()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.verdict({"start": start})
+        again = self.gates.round_start({})
+        self.assertTrue(again["implement"])
+        self.assertIn("src/channels.py", json.loads(again["brief"])["conflicts"])
+        self.implement(8)  # resolves the conflict
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertTrue(point["qa"], point)
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)  # still a merge commit
 
     def test_qa_archive_keeps_sources_but_not_build_output(self):
         self.approved()
@@ -1333,6 +1410,22 @@ class SeveralRadiosTests(Repo):
         self.assertIn("`beta` is not attached", radio["reason"])
         self.assertFalse((self.gates.artifacts / "rounds/1/radio/alpha-read/ok").exists())
 
+    def shared_port(self, second):
+        radio, result = self.run_both({"RCF_PORT_B": second})
+        self.assertEqual((radio["status"], radio["reason"]), ("BLOCKED", "Two radios share one port"))
+        self.assertFalse(result["ready"], result)
+        record = json.loads((self.gates.artifacts / "rounds/1/radio.json").read_text())
+        self.assertEqual(record["checks"], [])  # no command ran on either radio
+        self.assertFalse((self.gates.artifacts / "rounds/1/radio").exists())
+        self.assertFalse(self.gates.state.value.get("radio_session"))  # the run's one session is not used up
+
+    def test_two_radios_on_one_port_block_before_anything_runs(self):
+        self.shared_port(RADIO_PORT)
+
+    @unittest.skipUnless(DARWIN and Path(RADIO_PORT.replace("/dev/cu.", "/dev/tty.")).exists(), "needs the tty. name of the stand-in device")
+    def test_two_names_of_one_port_count_as_one_port(self):
+        self.shared_port(RADIO_PORT.replace("/dev/cu.", "/dev/tty."))
+
 
 class LiveOracleCheckTests(Repo):
     """An oracle check runs against the pinned oracle clone; the clone's path never shows in records."""
@@ -1399,3 +1492,262 @@ class LiveOracleCheckTests(Repo):
         with patch.dict(os.environ, {"RCF_LIVE_ORACLE": "file://" + str(self.root / "missing.git")}):
             point, _ = self.round(8)
         self.assertIn("oracle-live", point["failing"])
+
+
+class PreflightTests(Repo):
+    """Preflight stops a run before any agent starts. Each rule is tested alone: the saved problem list names
+    that rule and nothing else. The Archon CLI is a stand-in command, so no installed Archon is needed."""
+    def preflight(self, version="Archon CLI v0.14.0", exit_code=0, **overrides):
+        if overrides:
+            self.write(".archon/radio-cps-factory.json", json.dumps(policy(**overrides)))
+            self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        cli = [PY, "-c", "import sys; print(%r); sys.exit(%d)" % (version, exit_code)]
+        with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
+            return self.gates.preflight({})
+
+    def problems(self, **kwargs):
+        with self.assertRaisesRegex(ValueError, "^Preflight failed: "):
+            self.preflight(**kwargs)
+        saved = json.loads((self.gates.artifacts / "preflight.json").read_text())
+        self.assertFalse(saved["ready"])
+        return saved["problems"]
+
+    def one_problem(self, start, **kwargs):
+        found = self.problems(**kwargs)
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith(start), found)
+
+    def identity_file(self, **changes):
+        path = self.root / "identity.json"
+        identity = json.loads(path.read_text())
+        identity.update(changes)
+        path.write_text(json.dumps({k: v for k, v in identity.items() if v is not None}))
+
+    def test_clean_project_is_ready_and_init_needs_a_ready_preflight(self):
+        result = self.preflight()
+        self.assertEqual((result["ready"], result["problems"]), (True, []))
+        self.assertEqual(result["identity_public"]["email"], "auto@localhost")
+        self.assertEqual(result["policy_digest"], rcf.sha(result["policy"]))
+        self.assertTrue(json.loads((self.gates.artifacts / "preflight.json").read_text())["ready"])
+        with self.assertRaisesRegex(ValueError, "Preflight must pass"):
+            self.gates.init({"preflight": {**result, "ready": False}})
+        self.assertEqual(self.gates.init({"preflight": result})["order_id"], "run1")
+
+    def test_archon_version_rule(self):
+        self.assertEqual(self.problems(version="Archon CLI v0.15.0"), ["Archon 0.14.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.14.0", exit_code=3), ["Archon 0.14.x is required"])
+        self.assertTrue(self.preflight(version="Archon CLI v0.14.7")["ready"])
+
+    def test_dirty_checkout(self):
+        self.write("notes.txt", "left behind\n")  # untracked
+        self.assertEqual(self.problems(), ["The run checkout has uncommitted changes"])
+        (self.repo / "notes.txt").unlink()
+        self.write("src/channels.py", "def width():\n    return 5\n")  # tracked
+        self.assertEqual(self.problems(), ["The run checkout has uncommitted changes"])
+        self.git("checkout", "--", "src/channels.py")
+        self.assertTrue(self.preflight()["ready"])
+
+    def test_every_problem_is_reported_at_once(self):
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy(required_tools=["rcf-no-such-tool"])))
+        self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
+                         ["Archon 0.14.x is required", "The run checkout has uncommitted changes",
+                          "Required tool missing: rcf-no-such-tool"])
+
+    def test_invalid_or_missing_policy(self):
+        self.write(".archon/radio-cps-factory.json", json.dumps({**policy(), "schema_version": 2}))
+        self.git("commit", "-qam", "policy")
+        self.assertTrue(any(p.startswith("Project policy: ") for p in self.problems()))
+        self.git("rm", "-q", ".archon/radio-cps-factory.json")
+        self.git("commit", "-qm", "no policy")
+        self.assertTrue(any(p.startswith("Project policy: ") for p in self.problems()))
+
+    def test_signing_identity_variable_and_file(self):
+        with patch.dict(os.environ):
+            del os.environ["FACTORY_SIGNING_CONFIG"]
+            self.assertEqual(self.problems(), ["Signing identity: FACTORY_SIGNING_CONFIG is not set"])
+        with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.root / "no-identity.json")}):
+            self.one_problem("Signing identity: ")
+        (self.root / "identity.json").write_text("not json")
+        self.one_problem("Signing identity: ")
+
+    def test_signing_identity_fields_and_files(self):
+        key = self.root / "automation"
+        os.chmod(key, 0o644)
+        self.assertEqual(self.problems(), ["Signing identity: The automation key must have mode 0600"])
+        os.chmod(key, 0o600)
+        self.assertTrue(self.preflight()["ready"])
+        for name in ("public_key", "allowed_signers"):
+            original = json.loads((self.root / "identity.json").read_text())[name]
+            self.identity_file(**{name: str(self.root / "gone")})
+            self.assertEqual(self.problems(), ["Signing identity: " + name + " is missing"])
+            self.identity_file(**{name: original})
+        self.identity_file(private_key=str(self.root / "gone"))
+        self.one_problem("Signing identity: ")
+        self.identity_file(private_key=str(key), email=None)
+        self.one_problem("Signing identity: ")
+
+    def test_device_isolation(self):
+        with patch.object(rcf.platform, "system", return_value="Windows"):
+            self.one_problem("No device isolation on this platform", allow_device_access=False)
+            self.assertTrue(self.preflight(allow_device_access=True)["ready"])  # the policy's explicit choice
+        with patch.object(rcf.platform, "system", return_value="Linux"), patch.object(rcf.shutil, "which", return_value=None):
+            self.one_problem("Device isolation on Linux needs bubblewrap", allow_device_access=False)
+
+    def test_deny_list_variable(self):
+        with patch.dict(os.environ):
+            del os.environ["RCF_TEST_DENY"]
+            self.assertEqual(self.problems(), ["Deny list environment variable is not set: RCF_TEST_DENY"])
+        with patch.dict(os.environ, {"RCF_TEST_DENY": "  "}):
+            self.assertEqual(self.problems(), ["Deny list environment variable is not set: RCF_TEST_DENY"])
+        with patch.dict(os.environ, {"RCF_TEST_DENY": "InventedTool|OtherInventedTool"}):  # patterns instead of a file
+            self.assertTrue(self.preflight()["ready"])
+
+    @unittest.expectedFailure  # gate bug: a deny list variable that names a missing file passes; the path becomes the only pattern
+    def test_missing_deny_list_file(self):
+        with patch.dict(os.environ, {"RCF_TEST_DENY": str(self.root / "moved" / "deny.txt")}):
+            self.assertTrue(self.problems())
+
+    def test_oracle_source(self):
+        oracle = {"enabled": True, "source_env": "RCF_TEST_ORACLE"}
+        prefix = "Oracle default variable RCF_TEST_ORACLE: "
+        with patch.dict(os.environ):
+            os.environ.pop("RCF_TEST_ORACLE", None)
+            self.assertEqual(self.problems(oracle=oracle), [prefix + "not set"])
+        with patch.dict(os.environ, {"RCF_TEST_ORACLE": str(self.root / "no-oracle")}):
+            self.assertEqual(self.problems(oracle=oracle), [prefix + "not a directory"])
+        with patch.dict(os.environ, {"RCF_TEST_ORACLE": "not a source"}):
+            self.assertEqual(self.problems(oracle=oracle), [prefix + "neither a directory nor owner/repo[@ref] nor a git URL[@ref]"])
+        (self.root / "oracle").mkdir()
+        for source in (str(self.root / "oracle"), "someone/some-oracle@v1"):  # a repository reference is not fetched here
+            with patch.dict(os.environ, {"RCF_TEST_ORACLE": source}):
+                self.assertTrue(self.preflight(oracle=oracle)["ready"])
+
+    def with_gh(self, exit_code, **overrides):
+        calls, real = [], rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                calls.append(argv)
+                return {"argv": argv, "exit_code": exit_code, "stdout": "", "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            try:
+                self.preflight(**overrides)
+                found = []
+            except ValueError:
+                found = json.loads((self.gates.artifacts / "preflight.json").read_text())["problems"]
+        return found, calls
+
+    def test_gh_is_needed_only_for_pull_requests(self):
+        found, calls = self.with_gh(1, publication="pull-request")
+        self.assertEqual(found, ["gh is not logged in; publication pull-request needs it"])
+        self.assertEqual(calls, [["gh", "auth", "status"]])
+        self.assertEqual(self.with_gh(0, publication="pull-request"), ([], [["gh", "auth", "status"]]))
+        self.assertEqual(self.with_gh(1, publication="push"), ([], []))
+        self.assertEqual(self.with_gh(1, publication="none"), ([], []))
+
+    def test_required_tools(self):
+        self.assertEqual(self.problems(required_tools=["git", "rcf-no-such-tool"]), ["Required tool missing: rcf-no-such-tool"])
+        self.assertTrue(self.preflight(required_tools=["git"])["ready"])
+
+    def test_capacity(self):
+        found = self.problems(min_free_gb=10 ** 9)
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r"^Only \d+ GB disk free; at least 1000000000 GB needed$")
+        self.assertEqual(self.problems(min_free_gb=0, max_worktrees=0),
+                         ["1 worktrees exist; clean up with tools/rcf_sweep.py before starting more runs"])
+
+
+class StackTests(Repo):
+    """Init stacks a run on the newest open PR of the same workflow, and says why when it does not."""
+    RUN = "archon/task-rcf-deliver-1700000000009"
+
+    def published(self, stamp, base="main"):
+        """A run branch of this workflow on the remote, one commit ahead of base."""
+        name = "archon/task-rcf-deliver-" + str(stamp)
+        self.git("switch", "-q", "-c", name, base)
+        self.write("docs/" + str(stamp) + ".md", "work\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work " + str(stamp))
+        self.git("push", "-q", "origin", name)
+        return name, self.git("rev-parse", "HEAD")
+
+    def stack(self, prs, exit_code=0, branch=RUN, **overrides):
+        if self.git("rev-parse", "--abbrev-ref", "HEAD") != branch:
+            known = self.git("branch", "--list", branch)
+            self.git("switch", "-q", branch) if known else self.git("switch", "-q", "-c", branch, "main")
+        calls, real = [], rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                calls.append(argv)
+                return {"argv": argv, "exit_code": exit_code, "stdout": prs if isinstance(prs, str) else json.dumps(prs),
+                        "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        before = self.git("rev-parse", "HEAD")
+        try:
+            with patch.object(rcf, "execute", fake):
+                result = self.gates.stack_parent(rcf.validate_policy(policy(**{"publication": "pull-request", "stack": True, **overrides})))
+        finally:
+            self.moved = self.git("rev-parse", "HEAD") != before
+        self.assertEqual(self.moved, result["status"] == "STACKED")  # the checkout moves only when it stacks
+        return result, calls
+
+    @staticmethod
+    def pr(number, head, base="main", day=1, **extra):
+        return {"number": number, "url": "https://example.invalid/pull/" + str(number), "headRefName": head,
+                "baseRefName": base, "createdAt": "2026-01-%02dT00:00:00Z" % day, "isCrossRepository": False, **extra}
+
+    def test_stacks_on_an_open_pr_of_this_workflow(self):
+        parent, sha = self.published(1700000000001)
+        result, _ = self.stack([self.pr(7, parent)])
+        self.assertEqual(result, {"status": "STACKED", "number": 7, "url": "https://example.invalid/pull/7", "branch": parent,
+                                  "ref": "refs/remotes/origin/" + parent, "sha": sha})
+        self.assertEqual(self.git("rev-parse", "HEAD"), sha)
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), self.RUN)  # still the run's own branch
+
+    def test_takes_the_tip_of_a_chain_and_the_newest_tip(self):
+        first, _ = self.published(1700000000001)
+        second, second_sha = self.published(1700000000002, base=first)
+        other, _ = self.published(1700000000003)
+        prs = [self.pr(1, first, day=1), self.pr(3, other, day=2), self.pr(2, second, base=first, day=3)]
+        result, _ = self.stack(prs)
+        self.assertEqual((result["status"], result["number"], result["sha"]), ("STACKED", 2, second_sha))
+        self.assertEqual(self.git("rev-parse", "HEAD"), second_sha)
+
+    def test_prs_that_are_not_a_parent_are_ignored(self):
+        a, b = "archon/task-rcf-deliver-1700000000001", "archon/task-rcf-deliver-1700000000002"
+        cases = {
+            "no open PR": [],
+            "another workflow": [self.pr(1, "archon/task-other-flow-1700000000001"), self.pr(2, "feature/tone")],
+            "a fork": [self.pr(1, a, isCrossRepository=True)],
+            "this run's own PR": [self.pr(1, self.RUN)],
+            "a base that is not the target": [self.pr(1, a, base="release")],
+            "a cycle": [self.pr(1, a, base=b), self.pr(2, b, base=a)],
+            "not PR objects": ["text", 3],
+        }
+        for name, prs in cases.items():
+            with self.subTest(name):
+                result, _ = self.stack(prs)
+                self.assertEqual(result, {"status": "NONE", "reason": "No open radio-cps-factory PR for main"})
+
+    def test_reasons_not_to_stack(self):
+        parent, _ = self.published(1700000000001)
+        prs = [self.pr(7, parent)]
+        for overrides in ({"stack": False}, {"publication": "push"}, {"publication": "none"}):
+            result, calls = self.stack(prs, **overrides)
+            self.assertEqual((result, calls), ({"status": "SKIPPED", "reason": "Stacking needs publication pull-request"}, []))
+        for listing, exit_code in ((prs, 1), ("not json", 0), ({"prs": prs}, 0)):
+            result, _ = self.stack(listing, exit_code=exit_code)
+            self.assertEqual(result, {"status": "SKIPPED", "reason": "Open PRs unavailable"})
+        result, _ = self.stack(prs, branch="rcf-deliver-1")
+        self.assertEqual(result, {"status": "SKIPPED", "reason": "The run branch rcf-deliver-1 is not a generated run branch"})
+        self.git("switch", "-q", self.RUN)
+        self.git("commit", "-q", "--allow-empty", "-m", "local only")
+        result, calls = self.stack(prs)
+        self.assertEqual((result, calls), ({"status": "SKIPPED", "reason": "The run started from a branch with unpublished commits"}, []))
+
+    def test_parent_branch_missing_on_the_remote_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "git fetch failed"):
+            self.stack([self.pr(7, "archon/task-rcf-deliver-1700000000001")])
+        self.assertFalse(self.moved)

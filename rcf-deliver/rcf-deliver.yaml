@@ -337,7 +337,7 @@ nodes:
               model: haiku
               tools: [Read, Grep, Glob, Bash]
           idle_timeout: 900000
-          maxBudgetUsd: 15
+          maxBudgetUsd: 8
           output_format:
             type: object
             properties:
@@ -434,7 +434,7 @@ nodes:
           context: fresh
           allowed_tools: [Read, Grep, Glob, Write, Edit, Bash]
           idle_timeout: 900000
-          maxBudgetUsd: 8
+          maxBudgetUsd: 3
           output_format:
             type: object
             properties:

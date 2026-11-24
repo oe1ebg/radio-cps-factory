@@ -1,7 +1,9 @@
-"""rcf_sweep salvages before it removes and stays inside one project; rcf_release only moves its own symlink."""
+"""rcf_sweep removes only run worktrees, after it saves their work; rcf_release only moves its own symlink."""
+import json
 import os
 from pathlib import Path
-import sqlite3
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,31 +11,64 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+STUB = r"""
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["ARCHON_HOME"])
+args = sys.argv[1:]
+with open(home / "calls.log", "a") as log:
+    log.write(" ".join(args) + "\n")
+if args[:2] == ["isolation", "list"] and (home / "isolation.txt").exists():
+    sys.stdout.write((home / "isolation.txt").read_text())
+elif args[:2] == ["workflow", "runs"] and (home / "runs.json").exists():
+    data = json.loads((home / "runs.json").read_text())
+    runs = [r for r in data["runs"] if r["status"] == args[args.index("--status") + 1]]
+    print(json.dumps({"runs": runs, "total": len(runs) + data.get("hidden", 0)}))
+else:
+    sys.exit(1)
+"""
+
 
 def run(*args, cwd=None, env=None, check=True):
     return subprocess.run(list(args), cwd=cwd, env=env, capture_output=True, text=True, check=check)
 
 
 class SweepTests(unittest.TestCase):
+    """The archon command is a stub: it answers from files in a fake ARCHON_HOME and logs every call."""
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="rcf-sweep-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.home = self.root / "archon-home"
-        self.home.mkdir()
-        self.env = {**os.environ, "ARCHON_HOME": str(self.home)}
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (self.root / "stub.py").write_text(STUB)
+        (bin_dir / "archon").write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, self.root / "stub.py"))
+        (bin_dir / "archon").chmod(0o755)
+        self.env = {**os.environ, "ARCHON_HOME": str(self.home),
+                    "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
         self.repo = self.make_repo("project")
         self.other = self.make_repo("other")
-        run("git", "worktree", "add", "-q", "-b", "done", str(self.root / "wt-done"), cwd=self.repo)
-        (self.root / "wt-done" / "new.txt").write_text("unpushed\n")
-        run("git", "add", "new.txt", cwd=self.root / "wt-done")
-        run("git", "commit", "-qm", "unpushed work", cwd=self.root / "wt-done")
-        (self.root / "wt-done" / "a.txt").write_text("dirty\n")
-        run("git", "worktree", "add", "-q", "-b", "live", str(self.root / "wt-live"), cwd=self.repo)
-        run("git", "worktree", "add", "-q", "-b", "elsewhere", str(self.root / "wt-other"), cwd=self.other)
-        with sqlite3.connect(self.home / "archon.db") as conn:
-            conn.execute("create table remote_agent_workflow_runs (working_path text, status text)")
-            conn.execute("insert into remote_agent_workflow_runs values (?, 'paused')", (str(self.root / "wt-live"),))
+        (self.repo / ".gitignore").write_text("*.secret\nbuild/\n")
+        run("git", "add", ".gitignore", cwd=self.repo)
+        run("git", "commit", "-qm", "ignore rules", cwd=self.repo)
+        runs = self.home / "workspaces" / "invented" / "project" / "worktrees"
+        self.done = self.add_worktree(self.repo, runs / "task-done", "task-done")
+        (self.done / "new.txt").write_text("unpushed\n")
+        run("git", "add", "new.txt", cwd=self.done)
+        run("git", "commit", "-qm", "unpushed work", cwd=self.done)
+        (self.done / "a.txt").write_text("dirty\n")
+        (self.done / "note.txt").write_text("untracked\n")
+        (self.done / "local.secret").write_text("ignored\n")
+        (self.done / "build").mkdir()
+        (self.done / "build" / "out.bin").write_bytes(b"\x00\xff")
+        self.live = self.add_worktree(self.repo, runs / "task-live", "task-live")
+        self.hand = self.add_worktree(self.repo, self.root / "wt-hand", "hand")
+        (self.hand / "mine.txt").write_text("by hand\n")
+        self.elsewhere = self.add_worktree(self.other, self.home / "workspaces" / "invented" / "other" / "task-x", "x")
+        self.set_isolation(self.done, self.live, self.elsewhere)
+        self.set_runs((self.done, "completed"), (self.live, "paused"))
 
     def make_repo(self, name):
         repo = self.root / name
@@ -46,26 +81,152 @@ class SweepTests(unittest.TestCase):
         run("git", "commit", "-qm", "init", cwd=repo)
         return repo
 
-    def sweep(self, *extra):
-        return run(sys.executable, str(ROOT / "tools/rcf_sweep.py"), str(self.repo), *extra, env=self.env)
+    def add_worktree(self, repo, path, branch):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        run("git", "worktree", "add", "-q", "-b", branch, str(path), cwd=repo)
+        return path
+
+    def set_isolation(self, *paths):
+        lines = ["invented-remote:"]
+        for path in paths:
+            lines += ["  " + path.name, "    Path: " + str(path), "    Type: task | Platform: cli | Last activity: 0d ago"]
+        text = "\n".join(lines) + "\n\nTotal: %d worktree environment(s)\n" % len(paths)
+        (self.home / "isolation.txt").write_text(text)
+
+    def set_runs(self, *runs, hidden=0):
+        (self.home / "runs.json").write_text(json.dumps(
+            {"runs": [{"working_path": str(path), "status": status} for path, status in runs], "hidden": hidden}))
+
+    def sweep(self, *extra, check=True):
+        return run(sys.executable, str(ROOT / "tools/rcf_sweep.py"), str(self.repo), *extra, env=self.env, check=check)
+
+    def salvage(self):
+        return next((self.home / "factory" / "salvage").iterdir())
+
+    def archived(self, pattern):
+        return sorted(run("tar", "tzf", str(next(self.salvage().glob(pattern)))).stdout.split())
+
+    def assert_nothing_removed(self):
+        for path in (self.done, self.live, self.hand, self.elsewhere):
+            self.assertTrue(path.exists(), path.name)
+        self.assertEqual((self.done / "local.secret").read_text(), "ignored\n")
+        self.assertFalse((self.home / "factory").exists())
 
     def test_dry_run_changes_nothing(self):
         out = self.sweep().stdout
-        self.assertIn("would remove", out)
-        self.assertIn("keep (live run)", out)
-        self.assertTrue((self.root / "wt-done").exists())
+        self.assertRegex(out, r"would remove %s \(\d+ unpushed commits, uncommitted changes, ignored files\)"
+                         % re.escape(str(self.done)))
+        self.assertIn("keep (live run) %s" % self.live, out)
+        self.assertIn("keep (not a run worktree) %s" % self.hand, out)
+        self.assertNotIn(str(self.elsewhere), out)
+        self.assert_nothing_removed()
 
-    def test_apply_salvages_then_removes_only_finished_worktrees_of_this_project(self):
+    def test_apply_removes_only_the_run_worktree_that_is_not_live(self):
         self.sweep("--apply")
-        self.assertFalse((self.root / "wt-done").exists())
-        self.assertTrue((self.root / "wt-live").exists())
-        self.assertTrue((self.root / "wt-other").exists())
-        salvage = next((self.home / "factory" / "salvage").iterdir())
-        self.assertTrue((salvage / "unpushed.bundle").exists())
-        self.assertIn("dirty", next(salvage.glob("*.diff")).read_text())
+        self.assertFalse(self.done.exists())
+        self.assertTrue(self.live.exists())
+        self.assertTrue(self.elsewhere.exists())
+        self.assertEqual((self.hand / "mine.txt").read_text(), "by hand\n")
+        listed = run("git", "worktree", "list", "--porcelain", cwd=self.repo).stdout
+        self.assertNotIn(str(self.done), listed)
+        self.assertIn(str(self.hand), listed)
+        self.assertIn(str(self.live), listed)
+
+    def test_apply_salvages_commits_changes_and_untracked_files(self):
+        self.sweep("--apply")
+        salvage = self.salvage()
         heads = run("git", "bundle", "list-heads", str(salvage / "unpushed.bundle"), cwd=self.repo).stdout
-        branch_head = run("git", "rev-parse", "done", cwd=self.repo).stdout.strip()
-        self.assertIn(branch_head, heads)
+        self.assertIn(run("git", "rev-parse", "task-done", cwd=self.repo).stdout.strip(), heads)
+        self.assertIn("dirty", next(salvage.glob("*.diff")).read_text())
+        self.assertEqual(self.archived("*.untracked.tgz"), ["note.txt"])
+
+    def test_apply_salvages_ignored_files(self):
+        self.sweep("--apply")
+        self.assertEqual(self.archived("*.ignored.tgz"), ["build/out.bin", "local.secret"])
+        out = self.root / "restored"
+        out.mkdir()
+        run("tar", "xzf", str(next(self.salvage().glob("*.ignored.tgz"))), cwd=out)
+        self.assertEqual((out / "local.secret").read_text(), "ignored\n")
+        self.assertEqual((out / "build" / "out.bin").read_bytes(), b"\x00\xff")
+
+    def test_ignored_files_are_salvaged_from_a_worktree_with_no_other_work(self):
+        run("git", "reset", "-q", "--hard", "main", cwd=self.done)
+        (self.done / "note.txt").unlink()
+        self.assertRegex(self.sweep().stdout, r"\(\d+ unpushed commits, ignored files\)")
+        self.sweep("--apply")
+        self.assertFalse(self.done.exists())
+        self.assertEqual(self.archived("*.ignored.tgz"), ["build/out.bin", "local.secret"])
+
+    def test_worktree_under_workspaces_that_archon_does_not_list_is_kept(self):
+        self.set_isolation(self.live)
+        out = self.sweep("--apply").stdout
+        self.assertIn("keep (not a run worktree) %s" % self.done, out)
+        self.assert_nothing_removed()
+
+    def test_listed_worktree_outside_workspaces_is_kept(self):
+        self.set_isolation(self.done, self.live, self.hand)
+        out = self.sweep("--apply").stdout
+        self.assertIn("keep (not a run worktree) %s" % self.hand, out)
+        self.assertTrue(self.hand.exists())
+        self.assertFalse(self.done.exists())
+
+    def test_every_live_status_keeps_the_worktree(self):
+        for status in ("running", "pending", "paused"):
+            self.set_runs((self.done, status), (self.live, status))
+            out = self.sweep("--apply").stdout
+            self.assertIn("keep (live run) %s" % self.done, out)
+            self.assertIn("Removed 0 worktrees", out)
+            self.assertTrue(self.done.exists())
+            self.assertTrue(self.live.exists())
+
+    def test_locked_worktree_is_kept(self):
+        run("git", "worktree", "lock", str(self.done), cwd=self.repo)
+        self.assertIn("keep (locked) %s" % self.done, self.sweep("--apply").stdout)
+        self.assertTrue(self.done.exists())
+
+    def test_apply_refuses_when_live_runs_are_unknown(self):
+        (self.home / "runs.json").unlink()
+        result = self.sweep("--apply", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Live runs are unknown", result.stderr)
+        self.assertIn("Refusing --apply", result.stderr)
+        self.assert_nothing_removed()
+        dry = self.sweep()
+        self.assertIn("Live runs are unknown", dry.stderr)
+        self.assertIn("keep (live runs unknown) %s" % self.done, dry.stdout)
+
+    def test_apply_refuses_when_the_list_of_live_runs_is_cut_short(self):
+        self.set_runs((self.done, "completed"), (self.live, "paused"), hidden=1)
+        self.assertEqual(self.sweep("--apply", check=False).returncode, 2)
+        self.assert_nothing_removed()
+
+    def test_apply_refuses_when_the_runs_answer_is_not_readable(self):
+        (self.home / "runs.json").write_text('{"runs": "none"}')
+        self.assertEqual(self.sweep("--apply", check=False).returncode, 2)
+        self.assert_nothing_removed()
+
+    def test_apply_refuses_when_run_worktrees_are_unknown(self):
+        (self.home / "isolation.txt").unlink()
+        result = self.sweep("--apply", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Run worktrees are unknown", result.stderr)
+        self.assert_nothing_removed()
+
+    def test_apply_refuses_without_the_archon_command(self):
+        self.env["PATH"] = os.pathsep.join([str(Path(shutil.which("git")).parent), "/usr/bin", "/bin"])
+        if shutil.which("archon", path=self.env["PATH"]):
+            self.skipTest("an archon command sits next to git")
+        result = self.sweep("--apply", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not on PATH", result.stderr)
+        self.assert_nothing_removed()
+
+    def test_only_read_only_archon_commands_are_called(self):
+        self.sweep("--apply")
+        calls = (self.home / "calls.log").read_text().splitlines()
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            self.assertRegex(call, r"^(isolation list|workflow runs --all --json --status \w+ --limit \d+)$")
 
 
 class ReleaseTests(unittest.TestCase):

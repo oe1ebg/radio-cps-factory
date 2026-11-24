@@ -23,4 +23,6 @@ Only facts about the radio's data and protocol, in the fields of the output sche
 - How something was found: no captures, sessions, experiments, tools, traces or reasoning. State the fact, not its origin.
 - File names or paths from the oracle.
 
+Limits: `subject` at most 70 characters, `value` and `note` at most 180 characters each, at most 40 facts per answer. Return only the fields of the output schema: `question_id`, `status`, `facts`, `fixture_ids` and `note` in every answer, with an empty list or an empty string when there is nothing to say.
+
 A deterministic filter checks your answer. One violation withholds the whole answer to that question, so leave a detail out when in doubt. Do not explain or apologize. Answer each question once.

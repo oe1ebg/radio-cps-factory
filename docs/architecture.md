@@ -8,7 +8,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 
 `rcf-deliver` takes one request:
 
-1. **Preflight.** Archon 0.14, the project policy, the automation signing identity, the deny lists, device isolation, `gh` when the policy publishes PRs, the oracle path, at least `min_free_gb` of free disk and at most `max_worktrees` worktrees. Any problem stops the run before an agent starts.
+1. **Preflight.** Archon 0.14.x, the project policy, the automation signing identity, the deny lists, device isolation, `gh` when the policy publishes PRs, the oracle path, at least `min_free_gb` of free disk and at most `max_worktrees` worktrees. Any problem stops the run before an agent starts.
 2. **Init.** Records the policy and the oracle fixture digests, and stacks on the newest open `rcf-deliver` PR (policy `stack`).
 3. **Oracle desk** (only with `oracle.enabled`). An agent lists the protocol facts the change needs. The `rcf-oracle` child workflow answers them from the oracle, and only filtered answers come back (see below).
 4. **Specification** (opus). Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, with acceptance criteria and a verification method: `test`, `oracle` or `check:<id>`. The gate stops the run on open questions, unknown spec IDs, a protected path or missing safety requirements. The owner is asked only when the specification has decisions, new dependencies or safety paths.
@@ -28,7 +28,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 
 ## Why one implementer
 
-The earlier Factory pack split each order into up to three parallel workers in separate worktrees, then merged their patches. That cost file ownership rules, plan interfaces, an integration-repair agent, an integration lock and trial merges. About a third of its fixes were in that machinery. The orders are small (median about 400 lines), and their parts share files: spec notes, dictionaries, fixtures. The split saved little and failed often.
+The earlier Factory pack split each order into up to three parallel workers in separate worktrees, then merged their patches. That cost file ownership rules, plan interfaces, an integration-repair agent, an integration lock and trial merges. About a third of its fixes were in that machinery. The design assumes small orders, and their parts share files: spec notes, dictionaries, fixtures. The split saved little and failed often.
 
 v2 has one implementer per run. Parallelism is still available in two places:
 
@@ -120,7 +120,8 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 - One implementer means no child worktrees. The run's worktree becomes the PR branch. After the merge, `archon isolation cleanup --merged` (or the bundled `archon-worktree-cleanup`) removes it.
 - A cancelled run skips `finish`. Abandon it with `archon workflow abandon <run>`, which removes its worktree and keeps its branch.
 - Preflight refuses to start above `max_worktrees` or below `min_free_gb`.
-- `tools/rcf_sweep.py <project>` lists the leftovers of runs that are no longer live, and with `--apply` saves unpushed commits in a bundle and changes in a diff before it removes them. It acts on that one project only. `archon isolation cleanup` and `archon complete` act on every registered project.
+- `tools/rcf_sweep.py <project>` lists the worktrees that Archon created for runs that are no longer live. With `--apply` it saves unpushed commits in a bundle, changes in a diff, and untracked and ignored files in archives, then removes those worktrees. It keeps every worktree that Archon does not list or that is outside Archon's workspaces directory, so a worktree you made by hand stays. `--apply` refuses when Archon cannot report its worktrees or its live runs. The tool acts on that one project only. `archon isolation cleanup` and `archon complete` act on every registered project.
+- The pack keeps two things on purpose. A run's local branch stays, so a later run can continue from it; `archon complete <branch>` removes the worktree and the local branch and keeps the remote branch. No code deletes the `rcf/orders/*` state documents; remove one with `archon state delete <name>`.
 
 ## Install
 
@@ -184,6 +185,7 @@ Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`,
 | Engine: DAG, loops, waits, child runs, state, artifacts, sandbox, subagents | Used directly | |
 | `archon-implement` | Not used | It commits, installs dependencies and runs without a sandbox, and none of that can be switched off by input. v2's implementer adds the device sandbox, protected paths and the opus rule. |
 | `archon-validate` | Not used | An agent discovers its checks. v2 runs the policy's checks deterministically, without device access. |
-| `archon-review-block` | Not yet | It reviews a PR or a working diff, and after a commit there is no working diff. A candidate for a later round. |
-| `archon-pr`, `archon-deliver` | Not used | They publish before review; v2 publishes only after its gates pass. |
+| `archon-review-block` | Not used today | It could be composed before publication. With an empty scope and no open PR for the branch, it reviews the uncommitted changes and the commits ahead of the merge-base, and posts nothing. With a PR as scope it posts its report as a PR comment, which would bypass the outbound leak filter. |
+| `archon-pr` | Not used | An agent node chooses the PR base and writes the title and body. That would bypass the outbound leak filter and the base the gate decides. |
+| `archon-deliver` | Not used | It opens a draft PR before its review. v2 publishes only after its gates pass. |
 | `archon-worktree-cleanup`, `isolation cleanup --merged` | Used after merges | |

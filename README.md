@@ -24,13 +24,13 @@ archon-plugin.json      manifest: entrypoints deliver and oracle
 rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
-tools/rcf_sweep.py      remove one project's leftover worktrees, after saving their work
+tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tests/                  gate, filter, contract and tool tests
 ```
 
 ## Install
 
-1. Archon 0.14 with the Claude provider, logged in.
+1. Archon 0.14.x with the Claude provider, logged in. The manifest and preflight accept no other minor version.
    macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 2. Install a release, or link a checkout for development:
 

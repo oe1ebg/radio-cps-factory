@@ -1,0 +1,20 @@
+# Specification STOP, acknowledged by the owner: the run is cancelled before any round.
+fixture:
+  expect: cancelled
+  reached: [clarification]
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: STOP, approval_required: false, review: REVIEW-TEXT}
+clarification: {decision: approve, text: ""}

@@ -1,0 +1,28 @@
+# The rounds end without a ready candidate and the owner acknowledges: the run is cancelled, nothing is published.
+fixture:
+  expect: cancelled
+  reached: [verdict, finish, result, escalation]
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, review: REVIEW-TEXT}
+approve: {status: PASS}
+start: {allowed: true, round: 1, implement: true, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field.}
+checkpoint: {qa: false, failing: [unit]}
+verdict: {ready: false, stop: true, reason: Round limit exhausted}
+radio-plan: {ready: false, reason: no radio requirement, session: ""}
+finish: {}
+result: {ready: false, detail: DETAIL-TEXT}
+escalation: {decision: approve, text: ""}
