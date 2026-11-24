@@ -162,139 +162,160 @@ nodes:
       additionalProperties: true
 
   # ---------------------------------------------------------------- specification
-  - id: specification
+  # One loop: specify, check, ask the owner when needed, decide. Gate problems go back to the specification agent;
+  # the owner's answers or feedback start a rework too. Every rework is checked and approved again.
+  - id: specify
     depends_on: [answers]
-    command: specification
-    model: opus
-    context: fresh
-    allowed_tools: [Read, Grep, Glob]
-    idle_timeout: 600000
-    maxBudgetUsd: 6
-    output_format:
-      type: object
-      properties:
-        status:
-          type: string
-          enum: [READY, QUESTIONS]
-        title:
-          type: string
-          maxLength: 120
-        commit_message:
-          type: string
-          maxLength: 100
-        summary:
-          type: string
-          maxLength: 2000
-        requirements:
-          type: array
-          maxItems: 20
-          items:
+    loop_group:
+      # Each iteration first decides about the previous one (Archon: the wait must end the body). Specification
+      # rounds: the first + SPEC_REWORKS (3); one more iteration only decides. The gate enforces the bound.
+      max_iterations: 5
+      on_exhausted: complete
+      fresh_context: true
+      until_bash: "specify=$spec-decide.output.specify; test \"$specify\" != \"true\""
+      nodes:
+        - id: spec-decide
+          script: approve
+          runtime: bun
+          timeout: 60000
+          with:
+            decision: "$LOOP_PREV.spec-review.output"
+          output_format:
             type: object
             properties:
-              id:
+              status:
                 type: string
-                pattern: "^REQ-[0-9]{1,3}$"
-              spec_refs:
-                type: array
-                items:
-                  type: string
-              statement:
+                enum: [SPECIFY, REWORK, PASS, REJECTED, STOPPED]
+              specify:
+                type: boolean
+              round:
+                type: integer
+              brief:
                 type: string
-              acceptance:
-                type: array
-                items:
-                  type: string
-              verification:
+              reason:
                 type: string
-            required: [id, spec_refs, statement, acceptance, verification]
+            required: [status, specify, round, brief, reason]
             additionalProperties: false
-        affected_paths:
-          type: array
-          items:
-            type: string
-        dependencies:
-          type: array
-          items:
-            type: string
-        decisions:
-          type: array
-          items:
-            type: string
-        questions:
-          type: array
-          items:
-            type: string
-      required: [status, title, commit_message, summary, requirements, affected_paths, dependencies, decisions, questions]
+
+        - id: specification
+          depends_on: [spec-decide]
+          when: "$spec-decide.output.specify == true"
+          command: specification
+          model: opus
+          context: fresh
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 600000
+          maxBudgetUsd: 6
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [READY, QUESTIONS]
+              title:
+                type: string
+                maxLength: 120
+              commit_message:
+                type: string
+                maxLength: 100
+              summary:
+                type: string
+                maxLength: 2000
+              requirements:
+                type: array
+                maxItems: 20
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                      pattern: "^REQ-[0-9]{1,3}$"
+                    spec_refs:
+                      type: array
+                      items:
+                        type: string
+                    statement:
+                      type: string
+                    acceptance:
+                      type: array
+                      items:
+                        type: string
+                    verification:
+                      type: string
+                  required: [id, spec_refs, statement, acceptance, verification]
+                  additionalProperties: false
+              affected_paths:
+                type: array
+                items:
+                  type: string
+              dependencies:
+                type: array
+                items:
+                  type: string
+              decisions:
+                type: array
+                items:
+                  type: string
+              questions:
+                type: array
+                items:
+                  type: string
+            required: [status, title, commit_message, summary, requirements, affected_paths, dependencies, decisions, questions]
+            additionalProperties: false
+
+        - id: spec-check
+          depends_on: [specification]
+          script: spec
+          runtime: bun
+          timeout: 60000
+          with:
+            report: $specification.output
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+              approval_required:
+                type: boolean
+              owner:
+                type: boolean
+              review:
+                type: string
+            required: [status, approval_required, owner, review]
+            additionalProperties: true
+
+        - id: spec-review
+          depends_on: [spec-check]
+          when: "$spec-check.output.owner == true"
+          wait:
+            attention: "The specification needs you before code is written (reasons at the top). Approve, with your decisions or answers as text, to continue. Reject with text to get a reworked specification; reject without text to stop. Approval does not authorize merging.\n\n$spec-check.output.review"
+            form: approval
+
+  - id: spec-result
+    depends_on: [specify]
+    script: spec-result
+    runtime: bun
+    timeout: 60000
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [PASS, REWORK, REJECTED, STOPPED]
+        reason:
+          type: string
+      required: [status, reason]
       additionalProperties: false
 
-  - id: spec-check
-    depends_on: [specification]
-    script: spec
-    runtime: bun
-    timeout: 60000
-    with:
-      report: $specification.output
-    output_format:
-      type: object
-      properties:
-        status:
-          type: string
-        approval_required:
-          type: boolean
-        review:
-          type: string
-      required: [status, approval_required, review]
-      additionalProperties: true
-
-  - id: clarification
-    depends_on: [spec-check]
-    when: "$spec-check.output.status != 'READY'"
-    wait:
-      attention: "The specification stopped before any code was written. Acknowledge to end this run, then start a new run with the answers in the request.\n\n$spec-check.output.review"
-      form: approval
-
-  - id: clarification-stop
-    depends_on: [clarification]
-    when: "$spec-check.output.status != 'READY'"
-    cancel: "Stopped at the specification: open questions or problems."
-
-  - id: spec-approval
-    depends_on: [spec-check, clarification, clarification-stop]
-    trigger_rule: none_failed_min_one_success
-    when: "$spec-check.output.status == 'READY' && $spec-check.output.approval_required == true"
-    wait:
-      attention: "This specification needs your decision before code is written (reasons at the top). Approve to continue, or reject to stop. Approval does not authorize merging.\n\n$spec-check.output.review"
-      form: approval
-
-  - id: approve
-    depends_on: [spec-check, spec-approval]
-    when: "$spec-check.output.status == 'READY'"
-    trigger_rule: none_failed_min_one_success
-    script: approve
-    runtime: bun
-    timeout: 60000
-    with:
-      check: $spec-check.output
-      decision:
-        from: $spec-approval.output
-        if_skipped: null
-    output_format:
-      type: object
-      properties:
-        status:
-          type: string
-      required: [status]
-      additionalProperties: true
-
-  - id: spec-rejected
-    depends_on: [approve]
-    when: "$approve.output.status != 'PASS'"
-    cancel: "Specification rejected by the owner."
+  - id: spec-stopped
+    depends_on: [spec-result]
+    when: "$spec-result.output.status != 'PASS'"
+    cancel: "Stopped at the specification: $spec-result.output.reason"
 
   # ---------------------------------------------------------------- rounds
   - id: rounds
-    depends_on: [approve]
-    when: "$approve.output.status == 'PASS'"
+    depends_on: [spec-result]
+    when: "$spec-result.output.status == 'PASS'"
     loop_group:
       max_iterations: 14  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2); the gates enforce all three
       on_exhausted: complete

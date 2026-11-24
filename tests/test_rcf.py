@@ -325,11 +325,14 @@ class SpecificationTests(Repo):
         self.start()
         check = self.spec(decisions=["Width 8 or 16?"])
         self.assertTrue(check["approval_required"])
-        with self.assertRaises(ValueError) as caught:  # the leak filter withholds, so nothing is approved
-            self.gates.approve({"check": check, "decision": {"decision": "approve", "text": "16, see /Users/x/notes"}})
-        self.assertIn("leak filter (path)", str(caught.exception))
+        leaked = self.gates.approve({"decision": {"decision": "approve", "text": "16, see /Users/x/notes"}})
+        self.assertEqual((leaked["status"], leaked["specify"]), ("REWORK", True))  # the owner is asked again
+        self.assertIn("leak filter (path)", leaked["reason"])
+        self.assertIn("unchanged", json.loads(leaked["brief"])["keep"])
+        self.assertNotIn("/Users/x", leaked["brief"])
         self.assertFalse((self.gates.artifacts / "approved-spec.json").exists())
-        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve", "text": " Use 16. "}})["status"], "PASS")
+        self.spec(decisions=["Width 8 or 16?"])  # the same specification, checked again in round 2
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": " Use 16. "}})["status"], "PASS")
         approved = self.gates.approved()  # the digest covers the owner's text
         self.assertEqual(approved["owner_decision"], "Use 16.")
         self.assertEqual(approved["decisions"], ["Width 8 or 16?"])
@@ -343,14 +346,89 @@ class SpecificationTests(Repo):
         self.gates.approve({"check": self.spec(), "decision": None})
         self.assertNotIn("owner_decision", self.gates.approved())
 
+    def test_the_first_iteration_opens_round_1(self):
+        self.start()
+        first = self.gates.approve({"decision": ""})
+        self.assertEqual((first["status"], first["specify"], first["round"]), ("SPECIFY", True, 1))
+        self.assertEqual(rcf.SPEC_REWORKS, 3)
+
+    def test_gate_problems_go_back_to_the_specification_without_the_owner(self):
+        self.start()
+        self.gates.approve({"decision": ""})
+        bad = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+        for number in (1, 2, 3):
+            check = self.spec(requirements=[bad])
+            self.assertEqual((check["status"], check["owner"]), ("STOP", False))
+            decided = self.gates.approve({"decision": ""})
+            self.assertEqual((decided["status"], decided["round"]), ("REWORK", number + 1))
+            brief = json.loads(decided["brief"])
+            self.assertIn("unknown specification IDs: R99", " ".join(brief["problems"]))
+            self.assertTrue(brief["previous_specification"].endswith("spec.json"))
+        last = self.spec(requirements=[bad])  # round 4 is the last: the owner sees the stop
+        self.assertTrue(last["owner"])
+        stopped = self.gates.approve({"decision": {"decision": "approve", "text": ""}})
+        self.assertEqual((stopped["status"], stopped["specify"]), ("STOPPED", False))
+        self.assertEqual(self.gates.spec_result({})["status"], "STOPPED")
+
+    def test_an_older_answer_does_not_count_for_a_round_without_the_owner(self):
+        self.start()
+        self.spec(status="QUESTIONS", questions=["8 or 16 bits?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "16 bits"}})["status"], "REWORK")
+        bad = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+        self.assertFalse(self.spec(requirements=[bad])["owner"])
+        # the wait was skipped; even if the iteration-1 answer came through again, the gate problems are reworked
+        stale = self.gates.approve({"decision": {"decision": "approve", "text": "16 bits"}})
+        self.assertEqual(stale["status"], "REWORK")
+        self.assertEqual(json.loads(stale["brief"])["owner_answers"], "")
+        self.assertIn("unknown specification IDs: R99", " ".join(json.loads(stale["brief"])["problems"]))
+
+    def test_the_owner_answers_questions_and_the_specification_is_reworked(self):
+        self.start()
+        check = self.spec(status="QUESTIONS", questions=["8 or 16 bits?"])
+        self.assertEqual((check["status"], check["owner"]), ("STOP", True))
+        answered = self.gates.approve({"decision": json.dumps({"decision": "approve", "text": "16 bits"})})
+        self.assertEqual(answered["status"], "REWORK")
+        brief = json.loads(answered["brief"])
+        self.assertEqual((brief["questions"], brief["owner_answers"]), (["8 or 16 bits?"], "16 bits"))
+        self.spec(status="QUESTIONS", questions=["Signed?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "reject", "text": ""}})["status"], "STOPPED")
+
+    def test_the_owner_asks_for_changes_or_rejects(self):
+        self.start()
+        self.spec(decisions=["Width 8 or 16?"])
+        feedback = self.gates.approve({"decision": {"decision": "reject", "text": "Also cover width 0"}})
+        self.assertEqual((feedback["status"], json.loads(feedback["brief"])["owner_feedback"]), ("REWORK", "Also cover width 0"))
+        self.spec(decisions=["Width 8 or 16?"])
+        rejected = self.gates.approve({"decision": {"decision": "reject", "text": ""}})
+        self.assertEqual((rejected["status"], rejected["specify"]), ("REJECTED", False))
+        self.assertEqual(self.gates.spec_result({})["status"], "REJECTED")
+
+    def test_a_resumed_decision_returns_the_same_result(self):
+        self.start()
+        self.spec(decisions=["Width 8 or 16?"])
+        first = self.gates.approve({"decision": {"decision": "reject", "text": "Also cover width 0"}})
+        again = self.gates.approve({"decision": {"decision": "reject", "text": "Also cover width 0"}})
+        self.assertEqual(first, again)
+        self.assertEqual(self.gates.state.get()[1]["spec_round"], 2)
+
+    def test_spec_result_routes_an_approved_specification(self):
+        self.approved()
+        self.assertEqual(self.gates.spec_result({}), {"status": "PASS", "reason": "Approved by gate"})
+        again = self.gates.approve({"decision": ""})  # the loop's next iteration only decides: PASS again
+        self.assertEqual(set(again), {"status", "specify", "round", "brief", "reason"})
+        self.assertEqual((again["status"], again["specify"]), ("PASS", False))
+
     def test_safety_change_needs_safety_requirements_owner_and_opus(self):
         self.start()
         self.assertEqual(self.spec(affected_paths=["src/write/backup.py"])["status"], "STOP")
         reqs = [{"id": "REQ-1", "spec_refs": ["R10"], "statement": "s", "acceptance": ["a"], "verification": "test"}]
         check = self.spec(affected_paths=["src/write/backup.py"], requirements=reqs)
         self.assertEqual((check["status"], check["approval_required"], check["safety"]), ("READY", True, True))
-        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "reject"}})["status"], "REJECTED")
-        self.assertEqual(self.gates.approve({"check": check, "decision": {"decision": "approve"}})["model"], "opus")
+        self.assertEqual(self.gates.approve({"decision": {"decision": "reject"}})["status"], "REJECTED")
+        self.start()  # another run: a different specification
+        self.spec(affected_paths=["src/write/backup.py"], requirements=reqs, title="Backup width")
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve"}})["status"], "PASS")
+        self.assertEqual(self.gates.state.get()[1]["model"], "opus")
 
     def test_bad_commit_message_and_verification_stop(self):
         self.start()

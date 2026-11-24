@@ -10,6 +10,10 @@ Oracle facts, each tagged with its oracle (already filtered; answers that failed
 
 $answers.output
 
+Rework brief (`none` for the first specification): $spec-decide.output.brief
+
+When the brief is not `none`, this is a rework. Read your previous specification (`previous_specification`) and revise it. Fix every gate `problems` entry. Settle each of your earlier `questions` with the owner's `owner_answers`. Apply `owner_feedback`. When the brief says `keep`, return the previous specification unchanged. Do not ask again what the owner already answered.
+
 Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.archon/radio-cps-factory.json`, default `SPEC.md`), its notes and the code the request touches.
 
 ## Output rules (the gate enforces them)
