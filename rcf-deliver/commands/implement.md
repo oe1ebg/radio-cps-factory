@@ -26,7 +26,8 @@ $start.output.brief
 - Change only files inside the specification's `affected_paths`. A change outside them stops the run for the owner's decision. If the change cannot be made inside them, change nothing and return `BLOCKED` with the paths you need.
 - Do not change files in the policy's `safety_paths`. When the specification touches them, a second implementer (opus) does that part after you, and the gate undoes your edits there. Write in `notes` what the safety-path files need from your part: the functions, types and tests they must use or provide.
 - Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths. When the specification uses radio checks, the gate runs them on the radio after your round passed every other check; a failure comes back to you in the brief (`failing_radio`, with its log).
-- Do not read anything outside this repository. Never write vendor tool names, raw captures, personal data or how something was found into code, comments, tests or notes. The gate scans the diff.
+- Do not read anything outside this repository, except the seed below. Never write vendor tool names, raw captures, personal data or how something was found into code, comments, tests or notes. The gate scans the diff.
+- When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of another project's files at one commit, in `$ARTIFACTS_DIR/seed/`. `seed.json` lists them with the commit. You may read them. Take only radio-neutral code and structure from them. Never copy real-radio facts (radio models, frequencies, memory contents, protocol details found by observation) or names from the seed into the project; the deny lists and the leak filter apply to everything you write.
 
 Return `DONE` with a short summary, or `BLOCKED` with the reason when the specification cannot be met without an owner decision.
 

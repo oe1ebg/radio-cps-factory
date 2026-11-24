@@ -1,7 +1,9 @@
 """radio-cps-factory gates, run against a real temporary repository with a real automation signing key."""
 from copy import deepcopy
 import importlib.util
+import hashlib
 import json
+import shutil
 import os
 from pathlib import Path
 import platform
@@ -415,6 +417,145 @@ class PortTests(unittest.TestCase):
             real.touch()
             link.symlink_to(real)
             self.assertEqual(rcf.port_key(str(link)), rcf.port_key(str(real)))
+
+
+class SeedTests(Repo):
+    """Issue #64: read-only seed sources from another registered project at one commit."""
+    KEY = "example/seedsrc"
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.root / "seedsrc"
+        self.src.mkdir()
+        run = lambda *a: subprocess.run(["git", *a], cwd=self.src, check=True, capture_output=True, text=True).stdout.strip()
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "owner@localhost")
+        run("config", "user.name", "Fixture owner")
+        run("config", "commit.gpgsign", "false")
+        for name, text in {"shell/a.py": "A = 1\n", "shell/sub/b.py": "B = 2\n", "schemas/x.json": "{}\n",
+                           "README.md": "seed\n"}.items():
+            (self.src / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.src / name).write_text(text, encoding="utf-8")
+        (self.src / "shell/link.py").symlink_to("/etc/hosts")
+        run("add", "-A")
+        run("commit", "-q", "-m", "seed")
+        self.commit = run("rev-parse", "HEAD")
+        (self.src / "shell/a.py").write_text("A = 99\n", encoding="utf-8")  # the working tree is never read
+        run("commit", "-qam", "later")
+        self.projects = [{"key": self.KEY, "default_cwd": str(self.src)}]
+        lookup = patch.object(rcf.Gates, "registered_projects", lambda gates: self.projects)
+        lookup.start()
+        self.addCleanup(lookup.stop)
+
+    def init(self, seed=None, paths="shell/**,schemas/*.json", **overrides):
+        pol = policy(**{"seed_sources": [self.KEY], **overrides})
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        return self.gates.init({"preflight": pre, "seed": seed if seed is not None else self.KEY + "@" + self.commit,
+                                "seed_paths": paths})
+
+    def test_exports_the_listed_regular_files_at_the_commit_with_hashes(self):
+        context = self.init()
+        seed = self.gates.artifacts / "seed"
+        files = sorted(str(p.relative_to(seed)) for p in seed.rglob("*") if p.is_file())
+        self.assertEqual(files, ["schemas/x.json", "shell/a.py", "shell/sub/b.py"])  # no README, no symlink
+        self.assertEqual((seed / "shell/a.py").read_text(), "A = 1\n")  # the commit, not the later commit or tree
+        self.assertFalse(os.access(seed / "shell/a.py", os.W_OK) and os.geteuid() != 0)
+        manifest = json.loads((self.gates.artifacts / "seed.json").read_text())
+        self.assertEqual((manifest["project"], manifest["commit"]), (self.KEY, self.commit))
+        self.assertEqual(manifest["files"][1], {"path": "shell/a.py", "bytes": 6,
+                                                "sha256": hashlib.sha256(b"A = 1\n").hexdigest()})
+        self.assertEqual((context["seed"]["files"], context["seed"]["commit"]), (3, self.commit))
+        self.assertFalse(rcf.changed(self.repo))  # nothing in the checkout
+
+    def test_a_seed_that_is_not_allowed_or_not_exact_stops_before_any_agent(self):
+        cases = {
+            "not in the policy's seed_sources": dict(seed_sources=[]),
+            "full 40-character commit SHA": dict(seed=self.KEY + "@" + self.commit[:12]),
+            "is not a commit of": dict(seed=self.KEY + "@" + "0" * 40),
+            "is not a registered Archon project": dict(seed="example/other@" + self.commit),
+            "match no file at": dict(paths="shell/**,docs/**"),
+            "without . or .. segments": dict(paths="shell/../README.md"),
+            "at least one path": dict(paths=" , "),
+        }
+        for message, kwargs in cases.items():
+            with self.subTest(message):
+                self.gates.state.delete() if hasattr(self.gates.state, "delete") else None
+                with self.assertRaisesRegex(ValueError, message):
+                    self.init(**kwargs)
+                self.assertFalse((self.gates.artifacts / "seed").exists())
+
+    def test_a_policy_may_name_the_project_without_its_owner(self):
+        """A target project's deny list may block the owner's name in tracked files."""
+        context = self.init(seed_sources=["seedsrc"])
+        self.assertEqual((context["seed"]["project"], context["seed"]["files"]), (self.KEY, 3))  # the full key
+
+    def test_the_run_input_may_name_the_project_without_its_owner(self):
+        context = self.init(seed="seedsrc@" + self.commit, seed_sources=["seedsrc"])
+        self.assertEqual(context["seed"]["project"], self.KEY)
+
+    def test_a_name_that_fits_two_projects_or_another_project_stops(self):
+        self.projects.append({"key": "other/seedsrc", "default_cwd": str(self.src)})
+        with self.assertRaisesRegex(ValueError, "fits more than one registered Archon project; use the full key"):
+            self.init(seed_sources=["seedsrc"])
+        self.projects.append({"key": "example/third", "default_cwd": str(self.src)})
+        with self.assertRaisesRegex(ValueError, "is not in the policy's seed_sources"):
+            self.init(seed="example/third@" + self.commit, seed_sources=[self.KEY])
+
+    def test_size_limits(self):
+        with patch.object(rcf, "SEED_MAX_FILES", 2), self.assertRaisesRegex(ValueError, "at most 2"):
+            self.init()
+        with patch.object(rcf, "SEED_MAX_BYTES", 8), self.assertRaisesRegex(ValueError, "larger than"):
+            self.init()
+        self.assertFalse((self.gates.artifacts / "seed").exists())
+
+    def test_a_changed_or_missing_seed_is_restored_each_round_and_removed_at_finish(self):
+        self.init()
+        seed = self.gates.artifacts / "seed"
+        target = seed / "shell/a.py"
+        target.chmod(0o644)
+        target.write_text("tampered\n")
+        (seed / "extra.py").write_text("x\n")
+        self.gates.restore_seed(self.gates.context())
+        self.assertEqual(target.read_text(), "A = 1\n")
+        self.assertFalse((seed / "extra.py").exists())
+        finished = self.gates.finish({})
+        self.assertIn("seed", finished["removed"])
+        self.assertFalse(seed.exists())
+        self.assertTrue((self.gates.artifacts / "seed.json").exists())  # evidence stays
+        self.gates.restore_seed(self.gates.context())  # a resumed run gets it back
+        self.assertEqual(target.read_text(), "A = 1\n")
+
+    def test_a_seed_that_changed_since_init_stops_the_run(self):
+        self.init()
+        shutil.rmtree(self.gates.artifacts / "seed")
+        context = self.gates.context()
+        with patch.object(self.gates, "context", return_value={**context, "seed": {**context["seed"], "digest": "0" * 64}}):
+            with self.assertRaisesRegex(ValueError, "The seed changed since the run started"):
+                self.gates.restore_seed(self.gates.context())
+
+    def test_no_seed_changes_nothing(self):
+        pol = policy()
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        self.assertIsNone(self.gates.init({"preflight": pre, "seed": "", "seed_paths": ""})["seed"])
+        self.assertFalse((self.gates.artifacts / "seed.json").exists())
+        self.gates.restore_seed(self.gates.context())
+
+    def test_policy_seed_sources_must_be_strings(self):
+        with self.assertRaisesRegex(ValueError, "seed_sources must be a list of strings"):
+            rcf.validate_policy(policy(seed_sources="example/seedsrc"))
+
+    def test_pr_body_names_commit_and_count_but_not_the_project(self):
+        self.init()
+        self.gates.save("rounds/1/qa.json", {"coverage": {}, "tests": []})
+        self.gates.save("rounds/1/checkpoint.json", {"checks": [], "fixtures_unchanged": True})
+        self.gates.save("approved-spec.json", {"summary": "s", "requirements": [], "decisions": []})
+        body = self.gates.pr_body({"summary": "s", "requirements": []}, {"commit": "c" * 40, "round": 1}, "main")
+        self.assertIn("**Seed source:** 3 files at commit `" + self.commit[:12] + "`", body)
+        self.assertNotIn(self.KEY, body)
 
 
 class SpecificationTests(Repo):

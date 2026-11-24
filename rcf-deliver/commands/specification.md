@@ -18,6 +18,8 @@ Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.arc
 
 The implementers must not read anything outside this repository: no other checkout, no remote repository, no other file on the machine. Every fact the change needs from outside this repository must be in the request or the oracle facts. When one is missing, ask for it in `questions`. Never write a requirement or an acceptance criterion that needs anything read outside this repository.
 
+When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of another project's files at one commit, in `$ARTIFACTS_DIR/seed/`. `seed.json` lists them with the commit. You and the implementers may read them; a requirement may name a seed file as the source to adapt. Take only radio-neutral code and structure from them. Never copy real-radio facts (radio models, frequencies, memory contents, protocol details found by observation) or names from the seed into the project; the deny lists and the leak filter apply to everything you write.
+
 ## Output rules (the gate enforces them)
 
 - `status`: `READY`, or `QUESTIONS` with `questions` when the request leaves a material decision open. A stopped run costs less than a wrong one.
