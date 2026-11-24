@@ -10,6 +10,10 @@ Oracle facts, each tagged with its oracle (already filtered; answers that failed
 
 $answers.output
 
+Rework brief (`none` for the first specification): $spec-decide.output.brief
+
+When the brief is not `none`, this is a rework. Read your previous specification (`previous_specification`) and revise it. Fix every gate `problems` entry. Settle each of your earlier `questions` with the owner's `owner_answers`. Apply `owner_feedback`. When the brief says `keep`, return the previous specification unchanged. Do not ask again what the owner already answered.
+
 Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.archon/radio-cps-factory.json`, default `SPEC.md`), its notes and the code the request touches.
 
 ## Output rules (the gate enforces them)
@@ -23,6 +27,7 @@ Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.arc
   - `verification`: `test` (independent QA writes and runs a test), `oracle` (every oracle's checks against its exported fixtures prove it), `oracle:<id>` (one oracle's checks prove it), `radio:<id>` (a fixed radio check from the policy proves it on the physical radio), or `check:<id>` (a policy check proves it, for example coverage). Every round runs every oracle's checks anyway, so shared code that breaks one radio family never becomes ready.
 - `affected_paths`: every file or glob the change will create or modify, including its tests, test modules, fixtures, test data, docs and notes. Look up the layout in the checkout: where the project keeps unit tests, error types and shared test helpers. The gate stops the run when the change touches a file outside these paths, and the owner then decides. A path that overlaps the policy's `safety_paths` makes the order an opus order and may need the owner's approval; a path in `protected_paths` stops the run, because only the owner may change those.
 - When the change touches safety paths, add requirements that cite every ID in the policy's `safety_requirements`.
+- Size: an order with more than 8 requirements or more than 15 entries in `affected_paths` needs the owner's approval (the policy can set other numbers: `approve_over_requirements`, `approve_over_affected_paths`). Do not merge requirements or leave out paths to stay below a number.
 - `dependencies`: new third-party packages, if any. `decisions`: choices the owner should make; leave empty when the request settles them.
 - Use `radio:<id>` only when the behavior cannot be proven without the real radio. Radio checks run only after every project check, oracle check and independent QA passed; a radio check that writes needs the owner's approval.
 - `summary`: at most 1500 characters. Return only the fields named in these rules; a requirement has only `id`, `spec_refs`, `statement`, `acceptance` and `verification`.

@@ -118,6 +118,44 @@ class DenyListTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     leakguard.deny_terms(["TEST_DENY"])
 
+    def test_value_that_looks_like_a_path_must_be_a_readable_file(self):
+        """Issue #40: the path of a missing file is not a pattern."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for value in (str(Path(tmp) / "moved" / "deny.txt"), "~/rcf-no-such-dir/deny.txt", "./rcf-no-such-deny.txt",
+                          ".rcf-no-such-deny", "lists/rcf-no-such-deny.txt", "InventedTool|lists/rcf-no-such-deny.txt"):
+                with self.subTest(value=value), patch.dict(os.environ, {"TEST_DENY": value}):
+                    with self.assertRaises(ValueError) as caught:
+                        leakguard.deny_terms(["TEST_DENY"])
+                    self.assertIn("TEST_DENY", str(caught.exception))
+                    self.assertNotIn(value, str(caught.exception))
+                    self.assertNotIn("deny.txt", str(caught.exception))
+            with patch.dict(os.environ, {"TEST_DENY": tmp}):  # a directory is not a file
+                with self.assertRaisesRegex(ValueError, "TEST_DENY"):
+                    leakguard.deny_terms(["TEST_DENY"])
+            path = Path(tmp) / "deny.txt"
+            path.write_bytes(b"\xff\xfe not text\n")
+            with patch.dict(os.environ, {"TEST_DENY": str(path)}):
+                with self.assertRaisesRegex(ValueError, "TEST_DENY"):
+                    leakguard.deny_terms(["TEST_DENY"])
+            path.write_text("SecretTool\n", encoding="utf-8")
+            path.chmod(0)
+            if not os.access(path, os.R_OK):  # root reads every file
+                with patch.dict(os.environ, {"TEST_DENY": str(path)}):
+                    with self.assertRaisesRegex(ValueError, "TEST_DENY"):
+                        leakguard.deny_terms(["TEST_DENY"])
+            path.chmod(0o600)
+
+    def test_file_named_without_a_separator_is_still_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "deny-list").write_text("SecretTool\n", encoding="utf-8")
+            before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch.dict(os.environ, {"TEST_DENY": "deny-list"}):
+                    self.assertEqual(leakguard.deny_terms(["TEST_DENY"]), ["SecretTool"])
+            finally:
+                os.chdir(before)
+
     def test_inline_patterns_separated_by_bar_or_newline(self):
         with patch.dict(os.environ, {"TEST_DENY": "Alpha[- ]?Tool|beta\ngamma(\n"}):
             terms = leakguard.deny_terms(["TEST_DENY"])

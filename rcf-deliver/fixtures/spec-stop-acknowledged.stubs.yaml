@@ -1,7 +1,8 @@
-# Specification STOP, acknowledged by the owner: the run is cancelled before any round.
+# Specification STOP with open questions; the owner approves without answers, so the loop stops and the
+# run is cancelled before any round (spec-result STOPPED, then spec-stopped).
 fixture:
   expect: cancelled
-  reached: [clarification]
+  reached: [spec-review, spec-result, spec-stopped]
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 answers: {answers: [], withheld: [], unanswered: []}
@@ -16,5 +17,7 @@ specification:
   dependencies: []
   decisions: []
   questions: []
-spec-check: {status: STOP, approval_required: false, review: REVIEW-TEXT}
-clarification: {decision: approve, text: ""}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-check: {status: STOP, approval_required: false, owner: true, review: REVIEW-TEXT}
+spec-review: {decision: approve, text: ""}
+spec-result: {status: STOPPED, reason: The specification has open questions and the owner gave no answers}

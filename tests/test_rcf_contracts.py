@@ -285,6 +285,23 @@ class PromptReferenceTests(unittest.TestCase):
         self.assertEqual(references(declared, text), [("start", "round", True), ("start", "bogus", False)])
 
 
+class NodeTimeoutTests(unittest.TestCase):
+    """rcf.py validates a policy's check timeouts against the timeouts of the gate nodes. It cannot read the
+    workflow file, so it holds the numbers; this test ties them to the workflow."""
+    def test_gate_node_timeouts_match_the_workflow(self):
+        import importlib.util
+        import sys
+        sys.path.insert(0, str(ROOT / ".shared"))
+        spec = importlib.util.spec_from_file_location("rcf", ROOT / ".shared" / "rcf.py")
+        rcf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rcf)
+        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
+        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "radio"})
+        for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
+            self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)  # the workflow counts milliseconds
+            self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)
+
+
 class LayoutTests(unittest.TestCase):
     """A folder with exactly one direct YAML file is a workflow, so fixtures live in fixtures/ and nowhere else."""
     def test_each_workflow_has_dry_run_fixtures_in_its_fixtures_folder(self):

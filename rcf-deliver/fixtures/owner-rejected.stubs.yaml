@@ -1,7 +1,7 @@
 # The owner rejects a specification that needs approval: the run is cancelled before any round.
 fixture:
   expect: cancelled
-  reached: [spec-approval, approve]
+  reached: [spec-review, spec-result, spec-stopped]
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 answers: {answers: [], withheld: [], unanswered: []}
@@ -16,6 +16,7 @@ specification:
   dependencies: []
   decisions: []
   questions: []
-spec-check: {status: READY, approval_required: true, review: REVIEW-TEXT}
-spec-approval: {decision: reject, text: Not this way.}
-approve: {status: REJECTED}
+spec-check: {status: READY, approval_required: true, owner: true, review: REVIEW-TEXT}
+spec-review: {decision: reject, text: Not this way.}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: REJECTED, reason: Specification rejected by the owner}

@@ -17,9 +17,10 @@ specification:
   dependencies: []
   decisions: []
   questions: []
-spec-check: {status: READY, approval_required: false, review: REVIEW-TEXT}
-approve: {status: PASS}
-start: {allowed: true, round: 2, implement: false, model: sonnet, brief: BRIEF-TEXT}
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 2, implement: false, safety: false, model: sonnet, brief: BRIEF-TEXT}
 checkpoint: {qa: true, failing: []}
 qa-prepare: {commit: COMMIT-ID, executables: [python3]}
 qa:
