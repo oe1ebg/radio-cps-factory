@@ -10,7 +10,7 @@ registered project; this tool does not call them. It calls two read-only Archon 
 
 A worktree is a candidate only if Archon created it for a run: `archon isolation list` shows its path and
 the path is under <ARCHON_HOME>/workspaces/. Every other worktree is kept, and so is a locked worktree and
-a worktree whose run is running, pending or paused. If Archon cannot tell which runs are live or which
+a worktree whose run is running, pending, paused or failed (a failed run can resume). If Archon cannot tell which runs are live or which
 worktrees it created, `--apply` refuses.
 
 Before removal, the tool saves under <ARCHON_HOME>/factory/salvage/<date>-<project>/: commits that are on
@@ -29,7 +29,8 @@ import shutil
 import subprocess
 import sys
 
-LIVE = ("running", "pending", "paused")
+# `archon workflow resume` accepts a failed or a paused run, so a failed run is live too.
+LIVE = ("running", "pending", "paused", "failed")
 RUN_LIMIT = 1000
 KEEP = "keep (%s)"
 
@@ -55,6 +56,15 @@ def git_files(path: Path, *args: str) -> bytes:
 
 def archive(path: Path, names: bytes, target: Path) -> None:
     subprocess.run(["tar", "czf", str(target), "--null", "-T", "-"], cwd=path, input=names, check=True)
+
+
+def fresh(path: Path) -> Path:
+    """The first name like `path` that does not exist yet; an earlier salvage file is never overwritten."""
+    candidate, number = path, 1
+    while candidate.exists() or candidate.is_symlink():
+        candidate = path.with_name("%s.%d%s" % (path.stem, number, path.suffix))
+        number += 1
+    return candidate
 
 
 def worktrees(repo: Path) -> list[dict[str, str]]:
@@ -178,14 +188,15 @@ def main() -> int:
             git(repo, "update-ref", ref, unpushed[0])
             refs.append(ref)
         if dirty:
-            (salvage / (name + ".diff")).write_text(git(path, "diff", "HEAD", check=False) + "\n", encoding="utf-8")
+            patch = subprocess.run(["git", "diff", "--binary", "HEAD"], cwd=path, capture_output=True)
+            fresh(salvage / (name + ".diff")).write_bytes(patch.stdout)
             untracked = git_files(path, "--others", "--exclude-standard")
             if untracked:
-                archive(path, untracked, salvage / (name + ".untracked.tgz"))
+                archive(path, untracked, fresh(salvage / (name + ".untracked.tgz")))
         if ignored:
-            archive(path, ignored, salvage / (name + ".ignored.tgz"))
+            archive(path, ignored, fresh(salvage / (name + ".ignored.tgz")))
     if refs:
-        bundle = salvage / "unpushed.bundle"
+        bundle = fresh(salvage / "unpushed.bundle")
         remotes = [r for r in git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes").split() if r]
         git(repo, "bundle", "create", str(bundle), *refs, *(["--not", *remotes] if remotes else []))
         git(repo, "bundle", "verify", str(bundle))

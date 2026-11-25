@@ -77,17 +77,18 @@ class FilterTests(unittest.TestCase):
 
 
 class OutboundTests(unittest.TestCase):
-    DIFF = "\n".join(["diff --git a/src/a.rs b/src/a.rs", "--- a/src/a.rs", "+++ b/src/a.rs", "@@ -1 +1,2 @@",
-                      " keep vendortool in context", "+let x = 1; // from VendorTool", "-old vendortool line"])
-
     def test_diff_scans_added_lines_only(self):
-        findings = leakguard.scan_diff(self.DIFF, ["vendortool"])
-        self.assertEqual(findings, [{"file": "src/a.rs", "reasons": ["deny_term"]}])
-        self.assertEqual(leakguard.scan_diff(self.DIFF.replace("from VendorTool", "ok"), ["vendortool"]), [])
+        old = b"keep vendortool in context\nold vendortool line\n"
+        new = b"keep vendortool in context\nlet x = 1; // from VendorTool\n"
+        added = leakguard.added_text(old, new)
+        self.assertEqual(leakguard.scan_diff([("src/a.rs", added, False)], ["vendortool"]),
+                         [{"file": "src/a.rs", "reasons": ["deny_term"]}])
+        added = leakguard.added_text(old, new.replace(b"from VendorTool", b"ok"))
+        self.assertEqual(leakguard.scan_diff([("src/a.rs", added, False)], ["vendortool"]), [])
 
     def test_diff_allows_hex_fixtures_in_code(self):
-        diff = "+++ b/tests/f.rs\n+const IMG: &str = \"" + "0A" * 40 + "\";"
-        self.assertEqual(leakguard.scan_diff(diff, []), [])
+        changes = [("tests/f.rs", "const IMG: &str = \"" + "0A" * 40 + "\";", True)]
+        self.assertEqual(leakguard.scan_diff(changes, []), [])
 
     def test_pr_text_is_strict(self):
         found = leakguard.scan_outbound({"title": "feat(core): add squelch", "body": "dump " + "ab" * 30}, [])
@@ -108,13 +109,11 @@ class OutboundTests(unittest.TestCase):
         for text in ('"packageManager": "pnpm@12.15.0"', "/inventedpkg@5.1.0:", "npx tool-x@0.13.1 build",
                      "inventedlib@1.2.3-rc.1", "inventedlib@1.2.3-rc.beta", "pkg@10.0.0-alpha.0+build.7"):
             self.assertEqual(leakguard.scan_outbound({"body": text}, []), [], text)
-        diff = ("diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -0,0 +1 @@\n"
-                '+  "packageManager": "pnpm@12.15.0"\n'
-                "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n--- a/pnpm-lock.yaml\n+++ b/pnpm-lock.yaml\n@@ -0,0 +1 @@\n"
-                "+  inventedpkg@5.1.0:\n")
-        self.assertEqual(leakguard.scan_diff(diff, []), [])  # the diff scan withheld both files in a live run
-        self.assertEqual(leakguard.scan_diff(diff.replace("inventedpkg@5.1.0", "jane@mailbox.org"), []),
-                         [{"file": "pnpm-lock.yaml", "reasons": ["email"]}])
+        changes = [("package.json", '  "packageManager": "pnpm@12.15.0"', True),
+                   ("pnpm-lock.yaml", "  inventedpkg@5.1.0:", True)]
+        self.assertEqual(leakguard.scan_diff(changes, []), [])  # the diff scan withheld both files in a live run
+        changes[1] = ("pnpm-lock.yaml", "  jane@mailbox.org:", True)
+        self.assertEqual(leakguard.scan_diff(changes, []), [{"file": "pnpm-lock.yaml", "reasons": ["email"]}])
         for address in ("jane@mailbox.org", "ops@123mail.com", "a@mail.co.uk", "b@xn--bcher-kva.example-shop.de",
                         "c@xn--mnchen-3ya.xn--p1ai"):
             found = leakguard.scan_outbound({"body": "contact " + address}, [])
@@ -128,7 +127,7 @@ class DenyListTests(unittest.TestCase):
     def test_reads_files_and_requires_variables(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "deny.txt"
-            path.write_text("# comment\nSecretTool\nab\n", encoding="utf-8")
+            path.write_text("# comment\nSecretTool\n\n", encoding="utf-8")
             with patch.dict(os.environ, {"TEST_DENY": str(path)}):
                 self.assertEqual(leakguard.deny_terms(["TEST_DENY"]), ["SecretTool"])
             with patch.dict(os.environ, {}, clear=True):
