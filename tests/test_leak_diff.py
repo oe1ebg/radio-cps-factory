@@ -13,6 +13,11 @@ import test_rcf
 from test_rcf import rcf
 
 leakguard = rcf.leakguard
+
+
+def codes(leaks):
+    """Findings without the line numbers and the local copy the gate adds, which other tests check."""
+    return [{"file": x["file"], "reasons": x["reasons"]} for x in leaks]
 TERM = "SecretVendorTool"
 CLEAN = "def width():\n    return 8\n"
 
@@ -33,7 +38,7 @@ class LeakDiffTests(test_rcf.Repo):
         saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
         self.assertEqual(point["leaks"], len(saved["leaks"]))
         self.assertFalse(point["qa"] and saved["leaks"])
-        return saved["leaks"]
+        return codes(saved["leaks"])
 
     def head_names(self):
         out = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=self.repo, check=True,
@@ -85,7 +90,7 @@ class LeakDiffTests(test_rcf.Repo):
         self.write("src/vendored/a.py", CLEAN)
         self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
-        self.assertEqual(saved["leaks"], [{"file": "src/vendored", "reasons": ["unscannable"]}])
+        self.assertEqual(codes(saved["leaks"]), [{"file": "src/vendored", "reasons": ["unscannable"]}])
         self.assertFalse((self.repo / "src/vendored").exists())
         self.assertEqual([n for n in self.head_names() if n.startswith("src/vendored")], [])
 
@@ -130,7 +135,7 @@ class LeakDiffTests(test_rcf.Repo):
         self.checkpoint({"src/chan nels.py": "# values from " + TERM + "\n"})
         self.gates.verdict({"start": {"allowed": True}})
         brief = json.loads(self.gates.round_start({})["brief"])
-        self.assertEqual(brief["previous"]["leaks"], [{"file": "src/chan nels.py", "reasons": ["deny_term"]}])
+        self.assertEqual(codes(brief["previous"]["leaks"]), [{"file": "src/chan nels.py", "reasons": ["deny_term"]}])
         self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         self.assert_term_not_in_head()
 
@@ -170,7 +175,7 @@ class LeakDiffTests(test_rcf.Repo):
         self.write_bytes("docs/own.png", b"\x89PNG\0\0" + TERM.encode())
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
-        self.assertEqual(saved["leaks"], [{"file": "docs/own.png", "reasons": ["deny_term"]}], point)
+        self.assertEqual(codes(saved["leaks"]), [{"file": "docs/own.png", "reasons": ["deny_term"]}], point)
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
         self.assertIn("docs/logo.png", self.head_names())
         self.assert_term_not_in_head()
@@ -224,3 +229,17 @@ class ScanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FindingLinesTests(unittest.TestCase):
+    def test_line_numbers_of_added_lines_with_findings_never_text(self):
+        old = b"keep /tmp/old\nplain\n"
+        new = b"keep /tmp/old\nplain\nbase = '/tmp/x'\nok\nmail jane@mailbox.org\n"
+        found = leakguard.finding_lines(old, new, [])
+        self.assertEqual(found, [{"line": 3, "reasons": ["path"]}, {"line": 5, "reasons": ["email"]}])
+        self.assertNotIn("/tmp", json.dumps(found))
+
+    def test_binary_content_has_no_lines_and_the_list_is_capped(self):
+        self.assertEqual(leakguard.finding_lines(b"", b"/tmp/\0", []), [])
+        self.assertEqual(len(leakguard.finding_lines(b"", b"/tmp/a\n" * 80, [])), 50)
+

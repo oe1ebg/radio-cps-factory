@@ -243,6 +243,25 @@ def added_text(old: bytes, new: bytes) -> str | bytes:
     return "\n".join(added)
 
 
+def finding_lines(old: bytes, new: bytes, terms: list[str], limit: int = 50) -> list[dict[str, Any]]:
+    """Where scan_diff finds something in a text file: the numbers of the new content's added lines (1-based, as
+    added_text counts them) with their codes, never the text. A file with a NUL byte has no lines: []."""
+    if b"\0" in new:
+        return []
+    had: dict[str, int] = {}
+    for line in old.decode("utf-8", errors="replace").splitlines():
+        had[line] = had.get(line, 0) + 1
+    found = []
+    for number, line in enumerate(new.decode("utf-8", errors="replace").splitlines(), 1):
+        if had.get(line):
+            had[line] -= 1
+        elif codes := scan_text(line, terms, DIFF_CODES):
+            found.append({"line": number, "reasons": sorted(codes)})
+            if len(found) == limit:
+                break
+    return found
+
+
 def scan_bytes(content: bytes, terms: list[str]) -> list[str]:
     """Reason codes for content with a NUL byte: deny terms and paths. The content is read as latin-1, once as
     it is and once without its NUL bytes, so a term in a two-byte or four-byte encoding is found too."""

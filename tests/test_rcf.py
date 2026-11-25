@@ -1696,8 +1696,13 @@ class RoundTests(Repo):
         self.gates.checkpoint({"report": {}})
         self.gates.verdict({"start": {"allowed": True}})
         brief = self.gates.round_start({})["brief"]
-        self.assertEqual(json.loads(brief)["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["email"]}])
-        self.assertNotIn("mailbox", brief)
+        leak = json.loads(brief)["previous"]["leaks"][0]
+        copy = self.gates.artifacts / "rounds" / "1" / "withheld" / "src" / "channels.py"
+        self.assertEqual(leak, {"file": "src/channels.py", "reasons": ["email"],
+                                "lines": [{"line": 1, "reasons": ["email"]}], "copy": str(copy)})
+        self.assertNotIn("mailbox", brief)  # the text stays in the local copy, outside the checkout and the commit
+        self.assertIn("mailbox", copy.read_text())
+        self.assertNotIn("mailbox", self.git("show", "HEAD:src/channels.py"))
 
     def failing_then(self, edit):
         """Round 1 fails the unit check. Then two rounds whose only change is `edit`; returns their verdicts."""
@@ -1719,7 +1724,8 @@ class RoundTests(Repo):
             lambda: self.write("src/channels.py", "# values from SecretVendorTool\ndef width():\n    return 8\n"))
         self.assertEqual((second["stop"], second["reason"]), (False, "Repair needed"))
         brief = json.loads((self.gates.artifacts / "rounds/3/brief.json").read_text())
-        self.assertEqual(brief["previous"]["leaks"], [{"file": "src/channels.py", "reasons": ["deny_term"]}])
+        self.assertEqual([(x["file"], x["reasons"], x["lines"]) for x in brief["previous"]["leaks"]],
+                         [("src/channels.py", ["deny_term"], [{"line": 1, "reasons": ["deny_term"]}])])
         self.assertTrue(third["stop"])
         self.assertEqual(third["reason"], "No progress since the previous round. The leak filter withheld the same "
                          "files again: src/channels.py (deny_term)")

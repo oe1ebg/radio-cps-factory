@@ -1987,6 +1987,7 @@ class Gates:
         # judged as the implementer's, and a withheld file goes back to it, keeping the target's change in the merge.
         leaks = leakguard.scan_diff(self.round_changes(base), self.terms())
         if leaks:
+            self.keep_withheld(leaks, base, number)
             for name in sorted({x["file"] for x in leaks}):
                 self.undo(name, base) if name in base else self.restore(name)
             left = [n for n in {x["file"] for x in leaks}
@@ -2261,6 +2262,32 @@ class Gates:
                 shutil.rmtree(path)
             execute(["git", "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
+    def earlier_content(self, name: str, base: dict[str, Any] | None) -> tuple[bytes, bool]:
+        """What the leak filter compares a changed file with: its round base version when the round recorded one,
+        else HEAD's. Also whether the name is new."""
+        if base and name in base:
+            earlier = base[name]
+            old = (subprocess.run(["git", "cat-file", "blob", earlier], cwd=self.cwd, capture_output=True,
+                                  check=True).stdout if earlier else b"")
+            return old, earlier is None
+        head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
+        return (head.stdout if head.returncode == 0 else b""), head.returncode != 0
+
+    def keep_withheld(self, leaks: list[dict[str, Any]], base: dict[str, Any], number: int) -> None:
+        """Before the gate removes a withheld file: a copy in the round's artifacts, which stay on this machine and
+        are never committed, and the numbers of the lines with findings. The implementer edits those lines in the
+        copy instead of writing the file again blind. The finding still holds no text."""
+        for leak in leaks:
+            path = self.cwd / leak["file"]
+            if path.is_symlink() or not path.is_file():
+                continue
+            content = path.read_bytes()
+            copy = self.artifacts / "rounds" / str(number) / "withheld" / leak["file"]
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(content)
+            leak["copy"] = str(copy)
+            leak["lines"] = leakguard.finding_lines(self.earlier_content(leak["file"], base)[0], content, self.terms())
+
     def round_changes(self, base: dict[str, Any] | None = None) -> list[tuple[str, str | bytes | None, bool]]:
         """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD,
         each compared with its round base version when the round recorded one (the merge result of an open merge),
@@ -2283,14 +2310,7 @@ class Gates:
                 raise ValueError("A changed file has a name that is not UTF-8; the leak filter cannot scan it")
             else:
                 continue
-            if base and name in base:
-                earlier = base[name]
-                old = (subprocess.run(["git", "cat-file", "blob", earlier], cwd=self.cwd, capture_output=True,
-                                      check=True).stdout if earlier else b"")
-                is_new = earlier is None
-            else:
-                head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
-                old, is_new = (head.stdout if head.returncode == 0 else b""), head.returncode != 0
+            old, is_new = self.earlier_content(name, base)
             added = None if content is None else leakguard.added_text(old, content)
             changes.append((name, added, is_new))
         return changes
@@ -2765,8 +2785,9 @@ class Gates:
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
         compact["markers"] = point["markers"]
-        # File and reason codes, never the matched text: the next round needs to know what to remove.
-        compact["leaks"] = [{"file": x["file"], "reasons": x["reasons"]} for x in point["leaks"]]
+        # File, reason codes, line numbers and the local copy, never the matched text: the next round needs to know
+        # what to remove and where.
+        compact["leaks"] = [{k: x[k] for k in ("file", "reasons", "lines", "copy") if k in x} for x in point["leaks"]]
         compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
         compact["implementer_notes"] = (point.get("report") or {}).get("notes") or []
         state.update(stage="READY" if ready else "ESCALATED" if stop else "PATHS" if ask else "REPAIR", verdict=compact,
