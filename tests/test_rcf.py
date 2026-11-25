@@ -1160,7 +1160,8 @@ class RoundTests(Repo):
         self.assertFalse(point["commit_rejected"])
         self.assertIn(probe.read_text(), ("EPERM", "ENOENT"))  # macOS denies the device, Linux hides it
 
-    HOOK_PROBE = ("import json,os,sys\nseen = {'env': sorted(os.environ), 'read': {}}\n"
+    HOOK_PROBE = ("import json,os,sys\nseen = {'env': sorted(os.environ), 'read': {}, "
+                  "'filtered': os.environ.get('RCF_DIFF_FILTERED')}\n"
                   "for name in sys.argv[2:]:\n    try:\n        open(name, 'rb').read(1); seen['read'][name] = 'read'\n"
                   "    except OSError as e:\n        seen['read'][name] = 'denied'\n"
                   "open(sys.argv[1], 'w').write(json.dumps(seen))\n")
@@ -1183,6 +1184,7 @@ class RoundTests(Repo):
         self.assertIn("HOME", env)
         for name in ("FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY"):
             self.assertNotIn(name, env)
+        self.assertEqual(json.loads(probe.read_text())["filtered"], "1")  # the hook may skip its own deny-list check
         self.assertEqual(self.git("-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"),
                                   "log", "-1", "--format=%G?"), "G")  # signed with the automation key
         self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "Automation <auto@localhost>")
@@ -1329,6 +1331,17 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
         self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
+    def test_the_hook_of_a_target_merge_commit_also_learns_the_diff_is_filtered(self):
+        """A hook that checks deny lists skips that check in the gate's commits, also in the merge of the target."""
+        self.approved()
+        probe = self.probe_hook()
+        self.advance_target("docs/upstream.md", "upstream\n")
+        start = self.gates.round_start({})
+        self.assertFalse(self.gates.merging(), start)
+        seen = json.loads(probe.read_text())
+        self.assertEqual(seen["filtered"], "1")
+        self.assertNotIn("RCF_TEST_DENY", seen["env"])
 
     def test_pr_base_that_is_not_on_the_remote_falls_back_to_the_target_branch(self):
         self.start(publication="pull-request")
