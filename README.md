@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.14 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
+An [Archon](https://github.com/coleam00/Archon) 0.14 or 0.15 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
 
 ## What a run does
 
@@ -30,7 +30,7 @@ tests/                  gate, filter, contract and tool tests
 
 ## Install
 
-1. Archon 0.14.x with the Claude provider, logged in. The manifest and preflight accept no other minor version.
+1. Archon 0.14.x or 0.15.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. After an upgrade to 0.15, run `archon provider add claude` again (provider protocol 4) and restart `archon serve` while no run is active.
    macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 2. Install a release, or link a checkout for development:
 

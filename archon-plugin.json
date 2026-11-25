@@ -4,7 +4,7 @@
   "name": "radio-cps-factory",
   "description": "Gated delivery for radio CPS projects built from a reverse-engineering oracle.",
   "compatibility": {
-    "archon": ">=0.14.0 <0.15.0"
+    "archon": ">=0.14.0 <0.16.0"
   },
   "entrypoints": {
     "deliver": "rcf-deliver/rcf-deliver.yaml",
