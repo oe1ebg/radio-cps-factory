@@ -199,16 +199,16 @@ class PolicyTests(unittest.TestCase):
     def test_archon_version(self):
         self.assertTrue(rcf.archon_supported("Archon CLI v0.14.0"))
         self.assertTrue(rcf.archon_supported("0.14.12"))
-        self.assertFalse(rcf.archon_supported("Archon CLI v0.15.0"))
+        self.assertTrue(rcf.archon_supported("Archon CLI v0.15.0"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.13.2"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.16.0"))
         self.assertFalse(rcf.archon_supported("v10.14.0"))
 
-    def test_sibling_run_branches(self):
-        linked = rcf.sibling_branches("archon/task-rcf-deliver-1795304761306")
-        self.assertTrue(linked.fullmatch("archon/task-rcf-deliver-1795309999999"))
-        self.assertFalse(linked.fullmatch("archon/task-other-1795309999999"))
-        installed = rcf.sibling_branches("archon/task-owner-radio-cps-factory-deliver-1795304761306")
-        self.assertTrue(installed.fullmatch("archon/task-owner-radio-cps-factory-deliver-1795400000000"))
-        self.assertIsNone(rcf.sibling_branches("feature/my-work"))
+    def test_run_marker_of_a_pr_body(self):
+        """Stacking finds the pack's PRs by the run line of their body, whatever Archon named the branch."""
+        self.assertTrue(rcf.RUN_MARKER.search("Summary\n\nradio-cps-factory run `0b1187db-1f2e`. Commits are signed"))
+        self.assertFalse(rcf.RUN_MARKER.search("Mentions radio-cps-factory run `x` inside a sentence"))
+        self.assertFalse(rcf.RUN_MARKER.search("A pull request someone wrote by hand"))
 
     def test_glob_overlap(self):
         self.assertTrue(rcf.overlaps("src/write/**", "src/write/backup.py"))
@@ -3441,9 +3441,10 @@ class PreflightTests(Repo):
         self.assertEqual(self.gates.init({"preflight": result})["order_id"], "run1")
 
     def test_archon_version_rule(self):
-        self.assertEqual(self.problems(version="Archon CLI v0.15.0"), ["Archon 0.14.x is required"])
-        self.assertEqual(self.problems(version="Archon CLI v0.14.0", exit_code=3), ["Archon 0.14.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.16.0"), ["Archon 0.14.x or 0.15.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.14.0", exit_code=3), ["Archon 0.14.x or 0.15.x is required"])
         self.assertTrue(self.preflight(version="Archon CLI v0.14.7")["ready"])
+        self.assertTrue(self.preflight(version="Archon CLI v0.15.0")["ready"])
 
     def test_dirty_checkout(self):
         self.write("notes.txt", "left behind\n")  # untracked
@@ -3460,7 +3461,7 @@ class PreflightTests(Repo):
         self.git("push", "-q", "origin", "HEAD:main")
         self.write("src/dirty.py", "X = 1\n")
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
-                         ["Archon 0.14.x is required", "The run checkout has uncommitted changes",
+                         ["Archon 0.14.x or 0.15.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
 
     def test_invalid_or_missing_policy(self):
@@ -3652,7 +3653,8 @@ class StackTests(Repo):
     @staticmethod
     def pr(number, head, base="main", day=1, **extra):
         return {"number": number, "url": "https://example.invalid/pull/" + str(number), "headRefName": head,
-                "baseRefName": base, "createdAt": "2026-01-%02dT00:00:00Z" % day, "isCrossRepository": False, **extra}
+                "baseRefName": base, "createdAt": "2026-01-%02dT00:00:00Z" % day, "isCrossRepository": False,
+                "body": "Summary\n\nradio-cps-factory run `run-%d`. Commits are signed." % number, **extra}
 
     def test_stacks_on_an_open_pr_of_this_workflow(self):
         parent, sha = self.published(1700000000001)
@@ -3687,7 +3689,8 @@ class StackTests(Repo):
         a, b = "archon/task-rcf-deliver-1700000000001", "archon/task-rcf-deliver-1700000000002"
         cases = {
             "no open PR": [],
-            "another workflow": [self.pr(1, "archon/task-other-flow-1700000000001"), self.pr(2, "feature/tone")],
+            "another workflow": [self.pr(1, "archon/task-other-flow-1700000000001", body="Another workflow's PR"),
+                                 self.pr(2, "feature/tone", body=None)],
             "a fork": [self.pr(1, a, isCrossRepository=True)],
             "this run's own PR": [self.pr(1, self.RUN)],
             "a base that is not the target": [self.pr(1, a, base="release")],
@@ -3699,6 +3702,12 @@ class StackTests(Repo):
                 result, _ = self.stack(prs)
                 self.assertEqual(result, {"status": "NONE", "reason": "No open radio-cps-factory PR for main"})
 
+    def test_stacks_on_a_pr_whose_branch_archon_named_after_its_run_id(self):
+        """Archon 0.15 names run branches after the run id; stacking does not depend on the name."""
+        parent, sha = self.published(1700000000001)
+        result, _ = self.stack([self.pr(7, parent)], branch="archon/task-rcf-deliver-3f2a9c1e-77b0-4d2e-9a1b-5c6d7e8f9a0b")
+        self.assertEqual((result["status"], result["number"], result["sha"]), ("STACKED", 7, sha))
+
     def test_reasons_not_to_stack(self):
         parent, _ = self.published(1700000000001)
         prs = [self.pr(7, parent)]
@@ -3708,8 +3717,6 @@ class StackTests(Repo):
         for listing, exit_code in ((prs, 1), ("not json", 0), ({"prs": prs}, 0)):
             result, _ = self.stack(listing, exit_code=exit_code)
             self.assertEqual(result, {"status": "SKIPPED", "reason": "Open PRs unavailable"})
-        result, _ = self.stack(prs, branch="rcf-deliver-1")
-        self.assertEqual(result, {"status": "SKIPPED", "reason": "The run branch rcf-deliver-1 is not a generated run branch"})
         self.git("switch", "-q", self.RUN)
         self.git("commit", "-q", "--allow-empty", "-m", "local only")
         result, calls = self.stack(prs)

@@ -430,8 +430,8 @@ def digest_lines(output: str, limit: int = 60) -> list[str]:
 
 
 def archon_supported(version_text: str) -> bool:
-    """Archon 0.14.x; the CLI prints for example "Archon CLI v0.14.0"."""
-    return re.search(r"(?<![\d.])0\.14\.\d+(?![\d])", version_text) is not None
+    """Archon 0.14.x or 0.15.x; the CLI prints for example "Archon CLI v0.15.0"."""
+    return re.search(r"(?<![\d.])0\.1[45]\.\d+(?![\d])", version_text) is not None
 
 
 class CommitRejected(ValueError):
@@ -676,11 +676,9 @@ def safe_argv(argv: Any) -> None:
         raise ValueError("Shell commands are not accepted; use direct argv")
 
 
-def sibling_branches(current: str) -> "re.Pattern[str] | None":
-    """Branches of other runs of the same workflow. Archon names a run branch <workflow slug>-<timestamp>,
-    and the slug differs between an installed pack (owner/plugin:entrypoint) and a linked one."""
-    own = re.fullmatch(r"(.+)-\d{6,}", current)
-    return re.compile(re.escape(own.group(1)) + r"-\d{6,}") if own else None
+# Every PR this pack opens names its run in the body (see pr_body). Stacking finds its sibling PRs by that line, not by
+# branch names: Archon 0.14 names a run branch after its start time, 0.15 after its run id.
+RUN_MARKER = re.compile(r"^radio-cps-factory run `[^`\s]+`", re.M)
 
 
 def radios(policy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1003,7 +1001,7 @@ class Gates:
         problems: list[str] = []
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
-            problems.append("Archon 0.14.x is required")
+            problems.append("Archon 0.14.x or 0.15.x is required")
         # The scope check of a merge round runs `git merge-tree --write-tree`, new in git 2.38.
         found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
         if not found or (int(found[1]), int(found[2])) < (2, 38):
@@ -3002,7 +3000,7 @@ class Gates:
         if git(self.cwd, "log", "--format=%H", "HEAD", "--not", "--remotes"):
             return {"status": "SKIPPED", "reason": "The run started from a branch with unpublished commits"}
         listed = execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
-                          "number,url,headRefName,baseRefName,createdAt,isCrossRepository"], self.cwd)
+                          "number,url,headRefName,baseRefName,createdAt,isCrossRepository,body"], self.cwd)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
         except ValueError:
@@ -3011,13 +3009,8 @@ class Gates:
             return {"status": "SKIPPED", "reason": "Open PRs unavailable"}
         target = policy.get("target_branch", "main")
         current = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
-        # Archon names run branches after the workflow, which differs between an installed pack
-        # (owner/plugin:entrypoint) and a linked one; other runs of this workflow share this run's prefix.
-        run_branch = sibling_branches(current)
-        if run_branch is None:
-            return {"status": "SKIPPED", "reason": "The run branch " + current + " is not a generated run branch"}
         ours = {p["headRefName"]: p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")
-                and run_branch.fullmatch(str(p.get("headRefName", ""))) and p["headRefName"] != current}
+                and RUN_MARKER.search(str(p.get("body") or "")) and p.get("headRefName") and p["headRefName"] != current}
         bases = {p["baseRefName"] for p in ours.values()}
         def reaches(pr: dict[str, Any]) -> bool:
             seen = set()
