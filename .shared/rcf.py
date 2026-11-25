@@ -61,7 +61,16 @@ REJECTED = "The project's commit hook rejected the commit"
 HOOK_NAMES = ("pre-commit", "prepare-commit-msg", "commit-msg", "pre-merge-commit")  # hooks that can reject a commit
 UNSIGNED = "Commits of this run carry no valid signature of the automation identity: "
 UNCHANGED = "The candidate has no commit of its own ahead of its base"
-COMMIT_MESSAGE = re.compile(r"(feat|fix|refactor|test|docs|chore|perf|build|ci)(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "build", "ci")
+COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+# Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
+POLICY_KEYS = frozenset((
+    "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
+    "safety_requirements", "approve_safety_changes", "qa_allowed_executables", "generate", "qa_setup", "deny_list_env",
+    "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
+    "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
+    "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
+    "required_tools"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -398,13 +407,48 @@ class CommitRejected(ValueError):
 def validate_policy(policy: Any) -> dict[str, Any]:
     if not isinstance(policy, dict) or policy.get("schema_version") != 1:
         raise ValueError(POLICY_FILE + " must be an object with schema_version 1")
-    validate_commands(policy.get("checks"), "checks", required=True)
-    validate_commands(policy.get("oracle_checks", []), "oracle_checks")
-    validate_commands(policy.get("qa_setup", []), "qa_setup")
-    validate_generate(policy.get("generate", []))
-    validate_rest(policy)
-    validate_node_timeouts(policy)
+    unknown = sorted(set(policy) - POLICY_KEYS)
+    if unknown:
+        raise ValueError("Unknown policy " + ("key: " if len(unknown) == 1 else "keys: ") + ", ".join(unknown[:10])
+                         + ". Check the spelling against the policy table in docs/architecture.md")
+    try:
+        validate_types(policy)
+        validate_commands(policy.get("checks"), "checks", required=True)
+        validate_commands(policy.get("oracle_checks", []), "oracle_checks")
+        validate_commands(policy.get("qa_setup", []), "qa_setup")
+        validate_generate(policy.get("generate", []))
+        validate_rest(policy)
+        validate_node_timeouts(policy)
+    except (TypeError, KeyError, AttributeError) as exc:
+        # A value of a shape no rule above names. Refuse it as a policy problem; never let it end preflight unreported.
+        raise ValueError("Policy has a value of the wrong type (" + type(exc).__name__ + ")")
     return policy
+
+
+def validate_types(policy: dict[str, Any]) -> None:
+    """The type of every plain value the gates read. A wrong type must not pass as its default or as true: the string
+    "false" for allow_device_access would switch device isolation off."""
+    for key in ("allow_device_access", "approve_safety_changes", "stack"):
+        if key in policy and type(policy[key]) is not bool:
+            raise ValueError("Policy " + key + " must be true or false")
+    for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
+        if key in policy and (type(policy[key]) is not int or policy[key] < low):
+            raise ValueError("Policy " + key + " must be a whole number, at least " + str(low))
+    for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication"):
+        if key in policy and (not isinstance(policy[key], str) or not policy[key]):
+            raise ValueError("Policy " + key + " must be a non-empty string")
+    tools = policy.get("required_tools", [])
+    if not isinstance(tools, list) or any(not isinstance(x, str) or not x for x in tools):
+        raise ValueError("Policy required_tools must be a list of strings")
+    # An entry of another shape would be left out without notice, and with it its checks.
+    if "radio" in policy and not isinstance(policy["radio"], dict):
+        raise ValueError("Policy radio must be an object")
+    if isinstance(policy.get("radios"), list) and any(
+            not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in policy["radios"]):
+        raise ValueError("Each radio in policy radios must be an object with an id")
+    spec_file = policy.get("spec_file", "SPEC.md")
+    if spec_file.startswith("/") or "\\" in spec_file or ".." in spec_file.split("/"):
+        raise ValueError("Policy spec_file must be a path inside the repository")
 
 
 def validate_node_timeouts(policy: dict[str, Any]) -> None:
@@ -433,14 +477,15 @@ def validate_commands(value: Any, label: str, required: bool = False) -> None:
         raise ValueError("Policy " + label + " must be a " + ("non-empty " if required else "") + "list")
     ids = set()
     for item in value:
-        if not isinstance(item, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(item.get("id", ""))):
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item["id"])):
             raise ValueError("Policy " + label + " entries need an id of lowercase letters, digits, - or _")
         if item["id"] in ids:
             raise ValueError("Duplicate id in policy " + label + ": " + item["id"])
         ids.add(item["id"])
         safe_argv(item.get("argv"))
         timeout = item.get("timeout_seconds", 300)
-        if not isinstance(timeout, int) or not 1 <= timeout <= 7200:
+        if type(timeout) is not int or not 1 <= timeout <= 7200:
             raise ValueError("timeout_seconds must be 1..7200")
 
 
@@ -471,9 +516,9 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Shells are not allowed QA executables")
     if policy.get("publication", "pull-request") not in ("pull-request", "push", "none"):
         raise ValueError("Policy publication must be pull-request, push or none")
-    if not isinstance(policy.get("max_rounds", 4), int) or not 1 <= policy.get("max_rounds", 4) <= 8:
+    if type(policy.get("max_rounds", 4)) is not int or not 1 <= policy.get("max_rounds", 4) <= 8:
         raise ValueError("Policy max_rounds must be 1..8")
-    if not isinstance(policy.get("max_qa_retries", 2), int) or not 0 <= policy.get("max_qa_retries", 2) <= 4:
+    if type(policy.get("max_qa_retries", 2)) is not int or not 0 <= policy.get("max_qa_retries", 2) <= 4:
         raise ValueError("Policy max_qa_retries must be 0..4")
     for key, default, top in (("approve_over_requirements", APPROVE_OVER_REQUIREMENTS, 20),
                               ("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS, 200)):
@@ -551,9 +596,12 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
     if desk_ids(policy) and not deny_envs(policy):
         raise ValueError("An oracle desk needs deny_list_env, so its answers can be filtered")
     try:
-        re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
+        pattern = re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
     except re.error as exc:
         raise ValueError("Invalid requirement_pattern: " + str(exc))
+    if pattern.groups:
+        # The gate reads each whole match as one ID. With a capture group of its own the matches are tuples.
+        raise ValueError("requirement_pattern must not have capture groups; write a group as (?:...)")
     for key in ("protected_paths", "safety_paths"):
         for glob in policy.get(key, []):
             if not isinstance(glob, str) or not glob or glob.startswith("/") or ".." in glob.split("/"):
@@ -1195,11 +1243,24 @@ class Gates:
         if report.get("status") not in ("READY", "QUESTIONS"):
             raise ValueError("Specification status must be READY or QUESTIONS")
         if not COMMIT_MESSAGE.fullmatch(str(report.get("commit_message", ""))):
-            problems.append("commit_message must be a Conventional Commit subject (type(scope): summary)")
+            problems.append("commit_message must be a Conventional Commit subject, type(scope): summary, with a summary "
+                            "of 3 to 99 characters. The type is one of " + ", ".join(COMMIT_TYPES)
+                            + "; the scope is optional, in lowercase without spaces")
         reqs = report.get("requirements", [])
         if not isinstance(reqs, list) or not reqs:
             problems.append("At least one requirement is needed")
             reqs = []
+        # The text publish sends: the commit message (commit subjects and PR title), the summary and the requirement
+        # table of the PR body. The same scan runs here, so a finding costs a rework and not every round of the run.
+        # Field and reason codes only, never the matched text.
+        table = "\n".join(" ".join(str(x) for x in (r.get("id"), *(r.get("spec_refs") if isinstance(r.get("spec_refs"), list)
+                          else []), r.get("verification"))) for r in reqs if isinstance(r, dict))
+        for found in leakguard.scan_outbound({"title": str(report.get("title") or ""),
+                                              "commit_message": str(report.get("commit_message") or ""),
+                                              "summary": str(report.get("summary") or ""),
+                                              "requirements (id, spec_refs, verification)": table}, self.terms()):
+            problems.append(found["field"] + " fails the outbound leak filter (" + "/".join(found["reasons"])
+                            + "). Publish would refuse it: write it without that content")
         known, ids = set(context["spec_ids"]), set()
         check_ids = {c["id"] for c in policy["checks"]}
         for r in reqs:
@@ -1500,10 +1561,27 @@ class Gates:
             fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd)
             if fetched["exit_code"] == 0:
                 return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
-        branch = policy.get("target_branch", "main")
-        tracking = "refs/remotes/" + remote + "/" + branch
-        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + tracking)
+        main = policy.get("target_branch", "main")
+        tracking = "refs/remotes/" + remote + "/" + main
+        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + main + ":" + tracking)
+        if ref:
+            self.parent_merged(ref, branch, tracking)
         return tracking, git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
+
+    def parent_merged(self, ref: str, branch: str, main: str) -> None:
+        """The branch this run builds on (a stack parent or a published target_ref) is gone from the remote. When its
+        PR was merged, its commits are in the target branch and the run continues there. Otherwise the candidate
+        would carry them to the target branch without the owner's approval: stop. Its commits are the commit the run
+        started from and, while the local ref exists, the last commit fetched from it."""
+        policy = self.policy()
+        last = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
+        commits = [self.context()["base_sha"]] + ([last["stdout"].strip()] if last["exit_code"] == 0 else [])
+        if any(execute(["git", "merge-base", "--is-ancestor", c, main], self.cwd)["exit_code"] != 0 for c in commits):
+            remote = policy.get("target_remote", "origin")
+            raise ValueError("The branch " + branch + " that this run builds on is no longer on " + remote
+                             + ", and its commits are not in " + policy.get("target_branch", "main") + ". Nothing was "
+                             "pushed. Restore the branch on " + remote + " and resume this run, or start a new run "
+                             "with target_ref set to this run's branch")
 
     def sync(self) -> dict[str, Any]:
         """Merge the latest target into the candidate (never a rebase). Conflicts go to the implementer."""
@@ -1918,8 +1996,31 @@ class Gates:
         if changed(self.cwd):
             raise ValueError("qa_setup changed tracked files; it may only build and install")
         failed = [s["id"] for s in setup if s["exit_code"] != 0]
+        # The record binds the setup result to the commit. The QA gate reads it: a failed setup command fails QA.
+        logs = {}
+        for s in setup:
+            path = self.artifacts / "rounds" / str(state["round"]) / "qa-setup" / (s["id"] + ".log")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("$ " + " ".join(s["argv"]) + "\n" + s["stdout"] + "\n--- stderr\n" + s["stderr"], encoding="utf-8")
+            logs[s["id"]] = str(path)
+        self.save("rounds/" + str(state["round"]) + "/qa-setup.json", {
+            "round": state["round"], "commit": self.head(), "failed": failed, "logs": logs,
+            "passed": [s["id"] for s in setup if s["exit_code"] == 0]})
         return {"round": state["round"], "commit": self.head(), "setup_failed": failed,
                 "executables": self.policy()["qa_allowed_executables"]}
+
+    def setup_failures(self, number: int, commit: str | None) -> dict[str, str]:
+        """The qa_setup commands that keep QA from passing, each with one line that says why: the command failed at
+        this commit, or it has no record of a pass at this commit. qa_setup is binding, not best effort."""
+        commands = [str(c["id"]) for c in self.policy().get("qa_setup", [])]
+        try:
+            record = self.read("rounds/" + str(number) + "/qa-setup.json") if commands else {}
+        except (OSError, ValueError):
+            record = {}
+        if not isinstance(record, dict) or record.get("commit") != commit:
+            return {c: "qa_setup command " + c + " did not run at this commit" for c in commands}
+        return {c: "qa_setup command " + c + " failed at this commit; log: " + str((record.get("logs") or {}).get(c))
+                for c in commands if c not in (record.get("passed") or [])}
 
     def qa(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run QA's own tests at the exact commit, then remove them. Requirement coverage is computed here."""
@@ -1967,6 +2068,12 @@ class Gates:
                 shutil.copytree(self.cwd / QA_DIR, saved, dirs_exist_ok=True, ignore=qa_archive_skip)
         finally:
             self.clean_qa()
+        # A failed qa_setup command is a defect of the candidate at this commit: QA's tests ran without what the
+        # command was to build, so their result proves nothing. The round is not ready and the implementer repairs.
+        setup_lines = self.setup_failures(number, commit)
+        setup_failed = sorted(setup_lines)
+        if setup_failed:
+            defects = [setup_lines[c] for c in setup_failed] + (defects if isinstance(defects, list) else [str(defects)])
         checks = {c["id"]: c for c in self.read("rounds/" + str(number) + "/checkpoint.json")["checks"]}
         # A QA retry tests the same commit again. Tests that passed there in an earlier round still count, so a
         # retry adds the missing tests instead of starting over. A new commit starts coverage from zero.
@@ -1993,7 +2100,9 @@ class Gates:
                           if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in evidence))
         problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
                      if not any(rid in str(d) for d in defects)]
-        if report.get("status") == "BLOCKED":
+        if setup_failed:
+            status = "FAIL"
+        elif report.get("status") == "BLOCKED":
             status = "BLOCKED"
         elif stray or problems:
             status = "QA_DEFECT"
@@ -2002,7 +2111,7 @@ class Gates:
         result = {"round": number, "commit": commit, "status": status, "coverage": coverage, "tests": results,
                   "carried_tests": [{"id": t["id"], "round": t["round"], "requirement_ids": t["requirement_ids"]} for t in carried],
                   "defects": defects, "problems": problems, "stray": stray, "observations": report.get("observations", []),
-                  "blocked_reason": report.get("blocked_reason")}
+                  "blocked_reason": report.get("blocked_reason"), "setup_failed": setup_failed}
         self.save("rounds/" + str(number) + "/qa.json", result)
         state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
                      qa_passed={"commit": commit, "tests": carried + [
@@ -2264,7 +2373,9 @@ class Gates:
                   ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
                   "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
                   "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else
-                  REJECTED + ". The next round gets its message" if rejected else "Repair needed")
+                  REJECTED + ". The next round gets its message" if rejected else
+                  "QA did not pass: qa_setup failed at this commit (" + ", ".join(qa["setup_failed"][:10]) + ")"
+                  if (qa or {}).get("setup_failed") else "Repair needed")
         result = {"round": number, "commit": self.head(), "ready": ready, "stop": stop, "reason": reason,
                   "radio_pending": ready and radio_needed,
                   "failing_checks": [{"id": c["id"], "log": c["log"], "digest": c["digest"]} for c in failing],
@@ -2380,6 +2491,10 @@ class Gates:
             fetched = execute(["git", "fetch", "--no-tags", remote, fallback], self.cwd, timeout=120)
             if fetched["exit_code"] != 0:
                 raise ValueError("Fetching " + fallback + " failed: " + fetched["stderr"][:300])
+            planned = self.context().get("pr_base") or {}
+            if planned.get("branch") == base and not planned.get("carried"):
+                # Planned as the PR base at the start, so it was on the remote then: merged since, or stop.
+                self.parent_merged(ref, base, "FETCH_HEAD")
             base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
         if not self.ahead(target if mode == "pull-request" else self.publication_base(target)):
             raise ValueError(UNCHANGED + "; nothing was pushed")

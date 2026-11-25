@@ -24,7 +24,8 @@ When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of 
 
 - `status`: `READY`, or `QUESTIONS` with `questions` when the request leaves a material decision open. A stopped run costs less than a wrong one.
 - `questions` is only for an open decision or missing outside input that blocks the specification. Any question stops the run before code is written, also with `READY`. Put a note for the owner that does not block this change, such as a follow-up in a protected path or later work, in `summary`.
-- `title`: short, at most 100 characters. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 90 characters. It becomes the commit subject and the PR title.
+- `title`: short, at most 100 characters. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 90 characters. The type is one of `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `perf`, `build`, `ci`. The scope is optional, in lowercase without spaces. It becomes the commit subject and the PR title.
+- `title`, `commit_message`, `summary` and the requirements' `id`, `spec_refs` and `verification` leave the machine in the commits and the PR. The gate scans them with the outbound leak filter and returns a finding as a problem with the field and reason codes. Write them without data file names (`name.bin`, `name.csv`, …), file system paths, email addresses, callsigns or strings that read as one (one or two letters, a digit, then letters, all uppercase), long hex or base64 runs, and deny-listed terms.
 - `requirements`: at most 20, ids `REQ-1`, `REQ-2`, … Each one:
   - `spec_refs`: the project specification IDs it implements (they must exist in the spec file), or `["new"]` for behavior the spec does not cover yet.
   - `statement` and testable `acceptance` criteria.
