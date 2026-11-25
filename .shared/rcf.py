@@ -2900,6 +2900,9 @@ def parse_oracle_source(value: str) -> dict[str, str]:
     return {"kind": "repo", "repo": match.group("repo"), "ref": match.group("ref") or ""}
 
 
+ORACLE_CLONE_WAIT = 900
+
+
 def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:
     """A private clone per oracle repository under the Archon home, outside every project. Updated in place,
     checked out detached at the reference; never a worktree of a project repository."""
@@ -2910,9 +2913,27 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     repo = source["repo"]
     url = repo if "://" in repo or repo.startswith("git@") else "https://github.com/" + repo + ".git"
     home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
-    target = (cache or home / "radio-cps-factory" / "oracles") / hashlib.sha256(url.encode()).hexdigest()[:16]
+    ref = source["ref"]
+    # One clone per repository and reference: runs on other references never change this checkout.
+    key = hashlib.sha256((url + "\0" + ref).encode()).hexdigest()[:16]
+    target = (cache or home / "radio-cps-factory" / "oracles") / key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Runs on the same reference take turns while the clone is cloned, fetched and checked out.
+    with open(target.with_name(target.name + ".lock"), "w") as lock:
+        deadline = time.monotonic() + ORACLE_CLONE_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Another run is updating the oracle clone; try again later") from None
+                time.sleep(1)
+        return _update_oracle_clone(url, repo, ref, target)
+
+
+def _update_oracle_clone(url: str, repo: str, ref: str, target: Path) -> tuple[Path, str]:
     if not (target / ".git").is_dir():
-        target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)
         clone = execute(["gh", "repo", "clone", repo, str(partial), "--", "--quiet", "--no-checkout"]
@@ -2924,7 +2945,6 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     fetched = execute(["git", "fetch", "--quiet", "--tags", "origin"], target, timeout=600)
     if fetched["exit_code"] != 0:
         raise ValueError("Fetching the oracle repository failed: " + fetched["stderr"][:300])
-    ref = source["ref"]
     if not ref:
         head = execute(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], target)
         ref = head["stdout"].strip() or "origin/main"

@@ -2436,8 +2436,46 @@ class OracleSourceTests(Repo):
         self.assertTrue(cache in path.parents and self.repo not in path.parents)
         path, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(bare)), cache)
         self.assertEqual((path / "notes.md").read_text(), "v2\n")
-        self.assertEqual(len(list(cache.iterdir())), 1)
+        self.assertEqual(len([p for p in cache.iterdir() if p.is_dir()]), 2)  # one clone per reference
         self.assertNotIn(str(path), self.git("worktree", "list"))
+
+    def test_oracle_clone_is_per_reference_and_a_second_run_waits(self):
+        upstream = self.root / "oracle-src2"
+        upstream.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "t"), ("config", "user.email", "t@localhost"),
+                     ("config", "commit.gpgsign", "false")):
+            subprocess.run(["git", *args], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v1\n")
+        subprocess.run(["git", "add", "-A"], cwd=upstream, check=True)
+        subprocess.run(["git", "commit", "-qm", "one"], cwd=upstream, check=True)
+        subprocess.run(["git", "tag", "v1"], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v2\n")
+        subprocess.run(["git", "commit", "-qam", "two"], cwd=upstream, check=True)
+        bare = self.root / "oracle2.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(bare)], check=True)
+        upstream = bare
+        cache = self.root / "cache2"
+        one, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+        two, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@main"), cache)
+        self.assertNotEqual(one, two)
+        self.assertEqual((one / "notes.md").read_text(), "v1\n")  # the second reference left the first alone
+        # A run that holds the lock makes the next one wait, then fail with a clear error.
+        import fcntl, threading, time
+        with open(one.with_name(one.name + ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with patch.object(rcf, "ORACLE_CLONE_WAIT", 0):
+                with self.assertRaises(ValueError) as caught:
+                    rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+            self.assertIn("Another run", str(caught.exception))
+        with open(one.with_name(one.name + ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            timer = threading.Timer(1.5, lambda: fcntl.flock(held, fcntl.LOCK_UN))
+            timer.start()
+            started = time.monotonic()
+            again, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+            timer.join()
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)  # it waited for the first run
+        self.assertEqual(again, one)
 
     def test_disabled_oracle_asks_nothing(self):
         self.start()
