@@ -1177,6 +1177,22 @@ class RoundTests(Repo):
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
         self.assertIn("**Earlier work included:** 1 commits of the unpublished branch `archon/task-earlier`", body)
 
+    def test_a_carried_run_integrates_the_current_target_branch_with_its_protected_changes(self):
+        """A live run built on a local-only branch, PR to main: main had changed a protected file, and the gate never
+        merged main, so a requirement that the candidate contains main failed every round."""
+        self.start_on("refs/heads/archon/task-earlier")
+        self.gates.approve({"check": self.spec(), "decision": {"decision": "approve"}})
+        self.advance_target("src/gate.py", "ALLOWED = ['owner']\n")  # an owner change to a protected path on main
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        main = subprocess.run(["git", "rev-parse", "main"], cwd=self.root / "origin.git", capture_output=True,
+                              text=True, check=True).stdout.strip()
+        self.assertEqual(subprocess.run(["git", "merge-base", "--is-ancestor", main, "HEAD"], cwd=self.repo).returncode, 0)
+        self.assertEqual(self.git("show", "HEAD:src/gate.py"), "ALLOWED = ['owner']")  # main's version, kept
+        self.assertEqual(self.git("show", "HEAD:src/earlier.py"), "X = 1")  # and the carried work
+        published, base, _ = self.publish_with_fake_gh()
+        self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+
     def test_run_that_only_carries_an_earlier_runs_commits_is_a_candidate(self):
         """The earlier run's commits are ahead of the PR base, so a run that adds nothing can still publish them."""
         self.start_on("refs/heads/archon/task-earlier")

@@ -184,7 +184,7 @@ archon workflow approve RUN_ID "decision"   # specification gate, when asked
 archon workflow abandon RUN_ID              # after an escalation, to remove the worktree
 ```
 
-To continue an escalated run, start a new run from its kept branch: `--input target_ref=refs/heads/<branch>`. Init checks that the ref exists and decides the PR base. If the branch is on the remote, the PR goes to it. If it exists only here, the PR goes to `target_branch` and carries that branch's commits. The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits. The leak filter scans every commit the PR carries.
+To continue an escalated run, start a new run from its kept branch: `--input target_ref=refs/heads/<branch>`. Init checks that the ref exists and decides the PR base. If the branch is on the remote, the PR goes to it. If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths. The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits. The leak filter scans every commit the PR carries.
 
 Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, verdict), `pr-body.md`, `publication.json`.
 

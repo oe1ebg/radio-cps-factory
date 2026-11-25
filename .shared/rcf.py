@@ -1467,6 +1467,10 @@ class Gates:
         context, policy = self.context(), self.policy()
         ref = context.get("target_ref")
         remote = policy.get("target_remote", "origin")
+        if (context.get("pr_base") or {}).get("carried"):
+            # The run built on a branch that exists only here, and its PR goes to target_branch: the candidate must
+            # contain that branch's current state. The local branch was only the starting point (init reset to it).
+            ref = None
         if ref and ref.startswith("refs/heads/"):
             return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
         if ref:
