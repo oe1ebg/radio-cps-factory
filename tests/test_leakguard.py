@@ -49,6 +49,30 @@ class FilterTests(unittest.TestCase):
         fact = {"subject": "radio id", "property": "default", "value": "2321234", "confidence": "C"}
         self.assertIn("long_number", self.withheld(answer(facts=[fact])))
 
+    def fact(self, value):
+        return answer(facts=[{"subject": "block", "property": "meaning", "value": value, "confidence": "C"}])
+
+    def test_answers_catch_lowercase_callsigns_volumes_paths_and_byte_runs(self):
+        self.assertIn("callsign_any", self.withheld(self.fact("home xx1xyz")))
+        self.assertIn("callsign_any", self.withheld(answer(note="call zz9abc/p now")))
+        self.assertIn("volumes_path", self.withheld(answer(note="/Volumes/Stick/x")))
+        self.assertIn("hex_bytes", self.withheld(self.fact(" ".join("0x%02x" % (i * 7 % 256) for i in range(16)))))
+        self.assertIn("hex_bytes", self.withheld(self.fact(",".join("0X%02X" % (i * 7 % 256) for i in range(20)))))
+        self.assertIn("decimal_bytes", self.withheld(self.fact(" ".join(str(i * 7 % 256) for i in range(24)))))
+        self.assertIn("decimal_bytes", self.withheld(self.fact(", ".join(str(i * 13 % 200) for i in range(30)))))
+
+    def test_answers_with_ordinary_text_still_pass(self):
+        for text in ("see R10 and REQ-3, version 1.2.3", "uses i2c at 8 MHz", "enum 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, "
+                     "13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23", "bytes 0x10 0x20 0x30", "range 12 to 255, step 5",
+                     "values 1 2 3 5 8 13 21", "ftx1 and utf8 fields", "volumes of 3 channels"):
+            result = leakguard.filter_answers(QUESTIONS, [self.fact(text)], [])
+            self.assertEqual(result["withheld"], [], text)
+
+    def test_new_answer_detectors_stay_out_of_diffs_and_outbound_text(self):
+        text = "x1y z9abc " + " ".join("0x%02x" % i for i in range(20)) + " /Volumes/data " + ", ".join(str(i * 7 % 256) for i in range(30))
+        self.assertEqual(leakguard.scan_diff([("a.py", text, False)], []), [])
+        self.assertEqual(leakguard.scan_outbound({"body": text}, []), [])
+
     def test_method_withholds(self):
         self.assertIn("method", self.withheld(answer(note="seen in a USB capture")))
 

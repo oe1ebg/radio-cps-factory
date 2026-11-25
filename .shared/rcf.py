@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import leakguard  # noqa: E402
@@ -40,7 +40,7 @@ QA_ARCHIVE_MAX_BYTES = 256 * 1024
 SEED_DIR = "seed"
 SEED_MAX_FILES, SEED_MAX_BYTES, SEED_MAX_PATTERNS = 2000, 20 * 1024 * 1024, 200
 # An order above one of these sizes needs the owner's approval; policy keys of the same name, in lower case.
-APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
+APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 15, 40
 # Timeouts of the gate nodes that run policy commands, as in rcf-deliver.yaml (tests/test_rcf_contracts.py ties
 # them to the workflow). The commands of one node must end before Archon ends the node; the margin covers the
 # gate's own work.
@@ -49,6 +49,8 @@ GATE_MARGIN_SECONDS = 300
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 # Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
 PATH_APPROVALS = 2
+BLOCKED_QUESTIONS = 2  # questions per run to the owner about a blocked implementer that needs no path; then it stops
+ANSWER_REFUSALS = 3  # owner texts per run that the gate refuses (too long, leak filter) before the run stops
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
@@ -106,47 +108,84 @@ def bwrap_works(bwrap: str) -> str:
     return "" if probe.returncode == 0 else (probe.stderr.strip()[:300] or "exit " + str(probe.returncode))
 
 
-def isolation_prefix(allow_devices: bool, device: str | None = None) -> list[str]:
+# Variables a command the implementer wrote or influences must not see, besides those the policy names.
+SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+               "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY")
+
+
+class Secrets(NamedTuple):
+    """What a gate-run command must not reach: environment variables it does not get, paths it cannot read."""
+    env: frozenset[str] = frozenset()
+    paths: tuple[str, ...] = ()
+
+
+def sbpl(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: tuple[str, ...] = ()) -> list[str]:
     """Commands run without serial/USB device access unless the policy allows it. With device, exactly that
-    radio port is opened up and every other device stays denied. Fails closed.
-    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names).
+    radio port is opened up and every other device stays denied. deny_read lists paths (a directory with
+    everything below it, or a file) the command cannot read, also when devices are allowed. Network access
+    stays. Fails closed.
+    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names) and the paths.
     Linux: bubblewrap mounts the host filesystem without device nodes and an empty /dev (null, zero,
-    random, tty, pts, shm); the port alone is bound into it."""
-    if allow_devices:
+    random, tty, pts, shm); the port alone is bound into it. A denied directory is an empty tmpfs, a denied file
+    is /dev/null."""
+    if allow_devices and not deny_read:
         return []
     system = platform.system()
     if system == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
-        profile = DEVICE_PROFILE
-        if device:
+        profile = "(version 1)(allow default)" if allow_devices else DEVICE_PROFILE
+        if device and not allow_devices:
             names = sorted({device, re.sub(r"^/dev/(cu|tty)\.", lambda m: "/dev/" + ("tty" if m.group(1) == "cu" else "cu") + ".", device)})
             profile += "(allow file-read* file-write* file-ioctl " + " ".join('(literal "' + n + '")' for n in names) + ")"
+        for path in deny_read:
+            profile += "(deny file-read* (" + ("subpath " if os.path.isdir(path) else "literal ") + sbpl(path) + "))"
         return ["/usr/bin/sandbox-exec", "-p", profile]
     if system == "Linux":
         bwrap = shutil.which("bwrap")
         if not bwrap:
-            raise ValueError("Device isolation on Linux needs bubblewrap (bwrap); install it, or set "
-                             "allow_device_access only if no radio can be attached")
+            raise ValueError("Device isolation on Linux needs bubblewrap (bwrap); install it" + (
+                " (it also hides the signing folder and the deny lists from checks)" if allow_devices
+                else ", or set allow_device_access only if no radio can be attached"))
         reason = bwrap_works(bwrap)
         if reason:
             raise ValueError("bubblewrap cannot isolate devices here (unprivileged user namespaces "
                              "may be disabled): " + reason)
-        prefix = [bwrap, "--bind", "/", "/", "--dev", "/dev"]
-        if device:
+        prefix = [bwrap, "--bind", "/", "/"] + ([] if allow_devices else ["--dev", "/dev"])
+        for path in deny_read:
+            if os.path.isdir(path):
+                prefix += ["--tmpfs", path]
+            elif os.path.exists(path):
+                prefix += ["--ro-bind", "/dev/null", path]
+        if device and not allow_devices:
             real = os.path.realpath(device)
             for name in sorted({real, device}):
                 prefix += ["--dev-bind", real, name]
         return [*prefix, "--"]
+    if allow_devices:
+        raise ValueError("No sandbox on this platform to hide the signing folder and the deny lists from checks "
+                         "(macOS sandbox-exec or Linux bubblewrap)")
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
+def child_env(secrets: Secrets) -> dict[str, str]:
+    """The process environment without the variables of secrets. PATH, HOME, LANG and the rest stay: builds need them."""
+    return {k: v for k, v in os.environ.items() if k not in secrets.env}
+
+
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
-            isolate: bool | None = None, device: str | None = None, hooks: bool = False) -> dict[str, Any]:
-    """Run argv (never a shell string). isolate=True denies device access except the one device given;
+            isolate: bool | None = None, device: str | None = None, hooks: bool = False,
+            secrets: Secrets | None = None) -> dict[str, Any]:
+    """Run argv (never a shell string). isolate=True denies device access except the one device given.
+    secrets takes variables out of the command's environment and denies it reading its paths, also without isolate;
     the record keeps the plain argv. A git command runs no project hooks unless hooks=True: hooks are code from
     the checkout, and only the gate's commit runs them, isolated like the checks."""
     if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
         raise ValueError("Commands require non-empty argv arrays")
-    prefix = isolation_prefix(False, device) if isolate else []
+    secrets = secrets or Secrets()
+    prefix = isolation_prefix(not isolate, device, secrets.paths) if isolate or secrets.paths else []
     run = ["git", "-c", "core.hooksPath=" + os.devnull, *argv[1:]] if argv[0] == "git" and not hooks else argv
     started = now()
     process: subprocess.Popen[str] | None = None
@@ -169,7 +208,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False
     try:
-        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
@@ -695,14 +734,16 @@ class deferred_signals:
             signal.signal(s, handler)
 
 
-def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, keep_fds: tuple[int, ...]) -> dict[str, Any]:
+def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, keep_fds: tuple[int, ...],
+                      secrets: Secrets | None = None) -> dict[str, Any]:
     """One radio check: only the radio's port open, as execute(isolate=True). Unlike execute(), nothing but its own
     timeout stops it. It runs in its own session, so a signal to the node's process group does not reach it, and it
     holds the radio locks too (keep_fds): the lock stays held while it runs, even when the gate is killed."""
     safe_argv(argv)
-    prefix = isolation_prefix(False, device)
+    secrets = secrets or Secrets()
+    prefix = isolation_prefix(False, device, secrets.paths)
     started = now()
-    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), "GIT_TERMINAL_PROMPT": "0"},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace", start_new_session=True, pass_fds=keep_fds)
     timed_out = False
@@ -710,12 +751,22 @@ def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, kee
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate(timeout=5)
+        for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(process.pid, sent)
+            except (ProcessLookupError, PermissionError):
+                pass  # the group is gone, or only a zombie is left; the check still counts as timed out
+            try:
+                stdout, stderr = process.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired as error:
+                # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
+                stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+                                  for text in (error.stdout, error.stderr))
+        else:
+            for pipe in (process.stdout, process.stderr):
+                if pipe:
+                    pipe.close()
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
             "stdout": stdout, "stderr": stderr}
@@ -805,6 +856,50 @@ def fixture_globs(policy: dict[str, Any]) -> list[str]:
 def deny_envs(policy: dict[str, Any]) -> list[str]:
     """Every deny list applies everywhere: a term from one oracle's family is blocked in all output."""
     return sorted(set(policy.get("deny_list_env", [])) | {v for e in oracles(policy) for v in e["deny_list_env"]})
+
+
+def signing_paths() -> list[str]:
+    """The private key's folder, or the key alone when the folder is the home directory or the root, and the identity
+    file. Empty when no identity is configured. A configured identity that cannot be read is an error: fail closed."""
+    config = os.environ.get("FACTORY_SIGNING_CONFIG")
+    if not config:
+        return []
+    config_path = Path(config).expanduser()
+    try:
+        key = Path(json.loads(config_path.read_text(encoding="utf-8"))["private_key"]).expanduser()
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError("The signing identity cannot be read, so its folder cannot be denied to commands") from None
+    paths = [str(config_path), str(key)]
+    folder = key.parent
+    if folder.resolve() not in (Path.home().resolve(), Path("/")):
+        paths.append(str(folder))
+    return paths
+
+
+def deny_files(policy: dict[str, Any]) -> list[str]:
+    """The files that deny-list variables name. A variable that holds patterns, not a path, adds nothing."""
+    found = []
+    for name in deny_envs(policy):
+        value = os.environ.get(name, "").strip()
+        if value and len(value) < 1024 and Path(value).expanduser().is_file():
+            found.append(str(Path(value).expanduser()))
+    return found
+
+
+def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
+    """What commands the implementer wrote or influences must not reach: the factory's signing identity and
+    credentials, every deny-list and oracle source variable, the radio port variables (except keep_env, the port of the
+    radio that check works with), and the folders and files those name. Network access stays. Paths are added
+    unresolved and resolved, because a sandbox matches the real path."""
+    env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e["source_env"] for e in oracles(policy) if e["source_env"]}
+    env |= {r["port_env"] for r in radios(policy)}
+    env.discard(keep_env)
+    paths: list[str] = []
+    for path in [*signing_paths(), *deny_files(policy)]:
+        for name in (os.path.abspath(path), os.path.realpath(path)):
+            if os.path.exists(name) and name not in paths:
+                paths.append(name)
+    return Secrets(frozenset(env), tuple(paths))
 
 
 def desk_ids(policy: dict[str, Any]) -> list[str]:
@@ -899,7 +994,8 @@ class Gates:
     def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
         safe_argv(item["argv"])
         result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
-                         isolate=not self.policy().get("allow_device_access", False))
+                         isolate=not self.policy().get("allow_device_access", False),
+                         secrets=secrets_for(self.policy()))
         return {"id": item["id"], **result}
 
     # -- preflight and init
@@ -908,6 +1004,10 @@ class Gates:
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
             problems.append("Archon 0.14.x is required")
+        # The scope check of a merge round runs `git merge-tree --write-tree`, new in git 2.38.
+        found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
+        if not found or (int(found[1]), int(found[2])) < (2, 38):
+            problems.append("git 2.38 or newer is required")
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
         try:
@@ -924,7 +1024,8 @@ class Gates:
             problems.append("Signing identity: " + str(exc))
         if policy:
             try:
-                isolation_prefix(policy.get("allow_device_access", False))
+                # Without a readable identity the problem is already reported; there is no folder to hide yet.
+                isolation_prefix(policy.get("allow_device_access", False), None, secrets_for(policy).paths if identity else ())
             except ValueError as exc:
                 problems.append(str(exc))
             try:
@@ -1052,6 +1153,9 @@ class Gates:
         else:
             parent = self.stack_parent(policy)
             target_ref = parent.get("ref") if parent.get("status") == "STACKED" else None
+        reuse = str(data["reuse_spec"]).strip() if data.get("reuse_spec") else None
+        if reuse and not data.get("target_ref"):
+            raise ValueError("reuse_spec continues an earlier run's work: it needs target_ref, the earlier run's branch")
         pr_base = self.plan_base(policy, target_ref)
         if data.get("target_ref"):
             # Like a stack parent: the oracle desk, the specification and the implementer see the target's tree.
@@ -1065,7 +1169,10 @@ class Gates:
             "target_ref": target_ref, "stack_parent": parent,
             "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
-        self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet"})
+        self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
+                                  **({"reuse": {"run": reuse}} if reuse else {})})
+        if reuse:
+            self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
         return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
 
@@ -1333,9 +1440,11 @@ class Gates:
             if policy.get("approve_safety_changes", True):
                 reasons.append("The change touches radio-safety paths")
         carried = (self.context().get("pr_base") or {}).get("carried")
+        carried_reason = None
         if carried:
-            reasons.append("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
-                           + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
+            carried_reason = ("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
+                              + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
+            reasons.append(carried_reason)
         # A large order is hard to review and to repair in the round budget: the owner decides whether to split it.
         sizes = [str(count) + " " + label + " (more than " + str(limit) + ")" for count, label, limit in (
             (len(reqs), "requirements", policy.get("approve_over_requirements", APPROVE_OVER_REQUIREMENTS)),
@@ -1384,10 +1493,89 @@ class Gates:
         last = self.state.get()[1].get("spec_round", 1) > SPEC_REWORKS
         owner = approval or (status == "STOP" and (bool(questions) or last))
         check = {"status": status, "approval_required": approval, "owner": owner, "questions": questions,
-                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
+                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety,
+                 "carried_reason": carried_reason}
+        # The reasons about the specification itself stay in the state: a later run may reuse this approval (reuse_spec).
         self.update(spec_check={**{k: check[k] for k in ("status", "approval_required", "owner", "questions", "problems")},
+                                "reasons": [r for r in reasons if r != carried_reason][:20],
                                 "round": self.state.get()[1].get("spec_round", 1), "digest": sha(spec)})
         return check
+
+    def reuse_spec(self, run_id: str) -> dict[str, Any]:
+        """A continuation run takes the approved specification of an earlier run, without the specification agent.
+        Everything is checked; any failure stops the run with its reason, before an agent writes a specification.
+        1. The earlier run has a state document in this project (state is per project): its context and its
+           approved_spec_digest. Its approved-spec.json, read through Archon, must match that digest: exactly what
+           the owner or the gate approved.
+        2. The current policy and spec file accept it: the specification gate runs on it again.
+        3. The earlier approval must cover every reason the gate gives now. The owner approved the earlier reasons;
+           a new reason needs a new decision, so the run stops and the owner starts it without reuse_spec.
+        The reuse is the approval: it opens no wait. The loop starts with this specification, PASS."""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id) or run_id == self.order_id:
+            raise ValueError("reuse_spec must be the ID of an earlier run, not of this run")
+
+        def fail(why: str) -> ValueError:
+            return ValueError("reuse_spec " + run_id + " refused: " + why + ". Start the run without reuse_spec "
+                              "to get a new specification")
+        earlier = self.earlier_state(run_id).get()[1]
+        if not isinstance(earlier.get("context"), dict) or earlier["context"].get("order_id") != run_id:
+            raise fail("this project has no state of a run with that ID")
+        digest = earlier.get("approved_spec_digest")
+        if not digest:
+            raise fail("that run never approved a specification")
+        try:
+            approved = json.loads(self.earlier_artifact(run_id, "approved-spec.json"))
+        except ValueError as exc:
+            raise fail(str(exc))
+        if not isinstance(approved, dict) or sha(approved) != digest:
+            raise fail("its approved-spec.json does not match the approved_spec_digest in its run state")
+        provenance = earlier.get("approval") or {}
+        if provenance.get("by") not in ("owner", "gate"):
+            raise fail("its run state does not say who approved the specification")
+        if not isinstance(approved.get("requirements"), list) or not isinstance(approved.get("affected_paths"), list):
+            raise fail("its approved specification is malformed")
+        report = {key: approved.get(key) for key in ("title", "commit_message", "summary", "requirements",
+                                                    "affected_paths", "dependencies", "decisions")}
+        for entry in approved.get("path_approvals") or []:
+            paths = entry.get("paths") if isinstance(entry, dict) else None
+            if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
+                raise fail("paths the owner approved later are malformed or protected in the current policy")
+        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES)
+        if leaks:
+            raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
+        check = self.spec({"report": {**report, "status": "READY", "questions": []}})
+        if check["status"] != "READY":
+            raise fail("the current policy or spec file does not accept it: " + "; ".join(check["problems"])[:600])
+        extras = ("owner_decision", "path_approvals")
+        if self.read("spec.json") != {k: v for k, v in approved.items() if k not in extras}:
+            raise fail("the current policy derives other safety or radio settings for it")
+        spec_check = earlier.get("spec_check") if isinstance(earlier.get("spec_check"), dict) else {}
+        # The PR-carry reason belongs to this run's target_ref, which the owner chose together with reuse_spec.
+        new = [r for r in check["reasons"] if r != check["carried_reason"] and r not in (spec_check.get("reasons") or [])]
+        if new:
+            raise fail("the earlier approval does not cover: " + "; ".join(new)[:600])
+        self.save("approved-spec.json", approved)
+        note = ("Reused the approved specification of run " + run_id + " (approved by " + provenance["by"] + "). The "
+                "specification agent did not run. The current policy accepted it again, and the earlier approval "
+                "covers every reason for owner approval.")
+        with (self.artifacts / "00-specification.md").open("a", encoding="utf-8") as handle:
+            handle.write("\n" + note + "\n")
+        self.update(stage="APPROVED", approved_spec_digest=digest, approval={**provenance, "reused_from": run_id})
+        mine = self.state.get()[1]["spec_check"]
+        result = {"status": "PASS", "specify": False, "round": mine["round"], "brief": "",
+                  "reason": "Approved by " + provenance["by"] + " in run " + run_id + "; specification reused"}
+        self.update(spec_decision={"for": [mine["round"], mine["digest"]], "result": result})
+        return result
+
+    def earlier_state(self, run_id: str) -> Any:
+        return NativeState(self.cwd, run_id)
+
+    def earlier_artifact(self, run_id: str, name: str) -> str:
+        """An artifact of another run, as Archon prints it (Archon finds the run's artifacts directory)."""
+        found = execute([*NativeState(self.cwd, run_id).command, "workflow", "artifacts", run_id, name], self.cwd, 60)
+        if found["exit_code"] != 0 or not found["stdout"].strip():
+            raise ValueError("Archon cannot read " + name + " of that run: " + (found["stderr"] or found["stdout"])[:200].strip())
+        return found["stdout"]
 
     def approve(self, data: dict[str, Any]) -> dict[str, Any]:
         """The first node of each specification iteration. Without a checked specification it opens round 1.
@@ -1505,6 +1693,7 @@ class Gates:
         opened = state.get("round_base") or {}
         reopened = opened.get("round") == number
         approval = opened.get("approval") if reopened else state.get("path_round")
+        answer = (opened.get("answer") if reopened else state.get("path_answer")) or {}
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
         if not reopened and not last.get("target_moved") and not approval and (
@@ -1528,8 +1717,10 @@ class Gates:
         # into a checkout with changes). A file the failed attempt created is not in that base; its base is HEAD.
         base, modes = (opened["files"], opened.get("modes") or {}) if leftover else self.snapshot()
         state.update(round=number, stage="IMPLEMENTING", sync=merge,
-                     round_base={"round": number, "files": base, "modes": modes, "approval": approval})
-        brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
+                     round_base={"round": number, "files": base, "modes": modes, "approval": approval, "answer": answer})
+        # The owner's text comes first and is never cut: it settles what the blocked implementer asked.
+        brief = {**({"owner_answer": answer["text"]} if answer.get("text") else {}),
+                 "round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  # QA tests that passed in an earlier round count again: carried on the same commit, run again by the
                  # gate on a new one. QA writes tests for every other requirement.
                  "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
@@ -1543,7 +1734,8 @@ class Gates:
             # the round does not use up max_rounds.
             implement = approval == "blocked" or bool(merge.get("conflicts")) or merge.get("status") == "REJECTED"
             counter = "path_rounds"
-            brief["paths_approved"] = (self.approved().get("path_approvals") or [{}])[-1].get("paths", [])
+            if answer.get("paths"):
+                brief["paths_approved"] = answer["paths"]
         elif last.get("target_moved"):
             # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
             # only when the merge has conflicts.
@@ -1553,18 +1745,22 @@ class Gates:
             implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
             counter = None if implement else "qa_retries"
         if counter and not reopened:
-            state.update({counter: state.get(counter, 0) + 1, "path_round": None})
+            state.update({counter: state.get(counter, 0) + 1, "path_round": None, "path_answer": None})
         self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
                 "safety": bool(self.approved().get("safety")),
                 "radio": bool(self.approved().get("radio_checks")),
-                "brief": json.dumps(brief, ensure_ascii=False)[:12000]}
+                "reask": False,
+                "brief": json.dumps(brief, ensure_ascii=False)[:12000 + len(json.dumps(answer.get("text") or "", ensure_ascii=False))]}
 
     def decide_paths(self, decision: Any) -> dict[str, Any] | None:
-        """The owner's answer to a path request of the previous round. Approval adds the paths to the approved
-        specification (its digest in the run state changes with it) and opens a round that does not count against
-        max_rounds. Anything else ends the run here. None when no path request is open."""
+        """The owner's answer to the question of the previous round: paths outside the approved scope, or a blocked
+        implementer, or both. Approval adds the paths to the approved specification (its digest in the run state
+        changes with it) and opens a round that does not count against max_rounds. For a blocked implementer, the
+        approval text goes to the next round's brief, after the leak filter; a text that is too long or that the
+        filter withholds is refused and the owner is asked again. Anything else ends the run here. None when no
+        question is open."""
         revision, state = self.state.get()
         pending = state.get("pending_paths")
         if not pending:
@@ -1575,19 +1771,55 @@ class Gates:
             except ValueError:
                 decision = None
         approved = isinstance(decision, dict) and decision.get("decision") == "approve"
+        text = str(decision.get("text") or "").strip() if approved and pending["kind"] == "blocked" else ""
+        problem = ""
+        if len(text) > OWNER_TEXT_MAX:
+            problem = ("it has " + str(len(text)) + " characters, at most " + str(OWNER_TEXT_MAX)
+                       + " are accepted. Send a shorter text")
+        elif text:
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            if leaks:
+                problem = "the leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content"
+        if problem and state.get("answer_refusals", 0) < ANSWER_REFUSALS:
+            # A cut answer reads as a complete one, so the text is never cut: the owner is asked again.
+            pending = {**pending, "refused": "Your last text was not used: " + problem + "."}
+            state.update(pending_paths=pending, answer_refusals=state.get("answer_refusals", 0) + 1)
+            self.state.put(revision, state)
+            return {"allowed": True, "round": state.get("round", 0), "implement": False, "reask": True,
+                    "model": state.get("model"), "reason": pending["refused"], "brief": ""}
         state["pending_paths"] = None
-        if not approved:
+        if problem or not approved:
             state.update(stage="ESCALATED")
             self.state.put(revision, state)
-            return {"allowed": False, "round": state.get("round", 0) + 1, "implement": False, "model": state.get("model"),
-                    "reason": "The owner did not approve the paths outside affected_paths: " + ", ".join(pending["paths"][:10])}
-        spec = self.approved()
-        spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
-                "path_approvals": [*(spec.get("path_approvals") or []), {"round": pending["round"], "paths": pending["paths"]}]}
-        self.save("approved-spec.json", spec)
-        state.update(approved_spec_digest=sha(spec), path_round=pending["kind"],
-                     path_approvals=[*(state.get("path_approvals") or []), pending])
-        self.state.put(revision, state)
+            what = ", ".join(pending["paths"][:10])
+            if problem:
+                reason = "The owner's text was refused " + str(ANSWER_REFUSALS) + " times: " + problem
+            elif what:
+                reason = "The owner did not approve the paths outside affected_paths: " + what
+            else:
+                reason = ("The implementer was blocked and the owner did not approve another round: "
+                          + str(pending.get("why") or "")[:300])
+            return {"allowed": False, "round": state.get("round", 0) + 1, "implement": False,
+                    "model": state.get("model"), "reason": reason}
+        previous = self.approved()
+        if pending["paths"]:
+            spec = self.approved()
+            spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
+                    "path_approvals": [*(spec.get("path_approvals") or []), {"round": pending["round"], "paths": pending["paths"]}]}
+            self.save("approved-spec.json", spec)
+            state.update(approved_spec_digest=sha(spec),
+                         path_approvals=[*(state.get("path_approvals") or []), pending])
+        if pending["kind"] == "blocked":
+            state.update(blocked_answers=state.get("blocked_answers", 0) + 1)
+        state.update(path_round=pending["kind"], path_answer={"text": text, "paths": pending["paths"]})
+        try:
+            self.state.put(revision, state)
+        except BaseException:
+            # The state still holds the old digest and the open request. Put the old specification back: the file
+            # and the digest stay a pair, and the next start asks the same question again.
+            if pending["paths"]:
+                self.save("approved-spec.json", previous)
+            raise
         return None
 
     def target(self) -> tuple[str, str]:
@@ -1671,10 +1903,12 @@ class Gates:
         if key.stat().st_mode & 0o777 != 0o600:
             raise ValueError("Automation key permissions changed")
         before = self.head()
-        made = execute(["git", "-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
-                        "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
-                        "-c", "commit.gpgsign=true", "commit", "-S", "-m", message], self.cwd,
-                       isolate=not self.policy().get("allow_device_access", False), hooks=True)
+        who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
+        # The project's hooks run in this first commit, which is not signed and cannot read the key or the secrets of
+        # the factory. The signature is added to that commit afterwards, by git without hooks and with the full environment.
+        made = execute(["git", *who, "-c", "commit.gpgsign=false", "commit", "-m", message], self.cwd,
+                       isolate=not self.policy().get("allow_device_access", False), hooks=True,
+                       secrets=secrets_for(self.policy()))
         commit = self.head()
         if made["exit_code"] != 0:
             output = made["stdout"] + made["stderr"]
@@ -1683,6 +1917,12 @@ class Gates:
             if commit == before and self.commit_hooks() and not re.search(r"failed to (sign|write commit object)", output):
                 raise CommitRejected(output)
             raise ValueError("git commit failed: " + made["stderr"].strip()[:500])
+        signed = execute(["git", *who, "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
+                          "commit", "--amend", "--no-edit", "--no-verify", "-S"], self.cwd)
+        if signed["exit_code"] != 0:
+            execute(["git", "reset", "--soft", before], self.cwd)  # leave no unsigned commit of the gate behind
+            raise ValueError("git commit failed: " + signed["stderr"].strip()[:500])
+        commit = self.head()
         if execute(["git", "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "verify-commit", commit],
                    self.cwd)["exit_code"] != 0:
             raise ValueError("The automation commit " + commit[:12] + " does not verify against the allowed signers")
@@ -1738,11 +1978,15 @@ class Gates:
         if handoff.get("round") == number:
             reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
-        leaks = leakguard.scan_diff(self.round_changes(), self.terms())
+        # Against the round base: with an open merge that is the merge result, so the target's own lines are not
+        # judged as the implementer's, and a withheld file goes back to it, keeping the target's change in the merge.
+        leaks = leakguard.scan_diff(self.round_changes(base), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
-                self.restore(name)
-            if {x["file"] for x in leaks} & set(changed(self.cwd)):
+                self.undo(name, base) if name in base else self.restore(name)
+            left = [n for n in {x["file"] for x in leaks}
+                    if (self.differs(n, base[n]) if n in base else n in changed(self.cwd))]
+            if left:
                 raise ValueError("The gate could not restore a file that the leak filter withheld; nothing was committed")
         if self.merging() and any(self.has_markers(n) for n in self.conflicts() + names if (self.cwd / n).is_file()):
             leaks_or_markers = "Conflict markers remain"
@@ -1817,9 +2061,8 @@ class Gates:
         """A file as it was before a generate command: its earlier content, or the index version, or no file."""
         path = self.cwd / name
         if blob:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
-                                            check=True).stdout)
+            staged = execute(["git", "ls-files", "-s", "--", name], self.cwd)["stdout"].split()
+            self.put_version(name, blob, "100755" if staged[:1] == ["100755"] else "100644")  # never writes through a link
         elif execute(["git", "ls-files", "--error-unmatch", "--", name], self.cwd)["exit_code"] == 0:
             git(self.cwd, "checkout", "--", name)
         elif path.exists() or path.is_symlink():
@@ -1828,9 +2071,19 @@ class Gates:
     def blob(self, name: str, write: bool = True) -> str | None:
         """The git blob of a file in the checkout, or None when it is missing."""
         path = self.cwd / name
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or self.behind_link(name):
             return None
         return git(self.cwd, "hash-object", *(["-w"] if write else []), "--", name)
+
+    def behind_link(self, name: str) -> bool:
+        """Whether a directory in the name is a symbolic link. Such a path is not a file of the checkout, even when
+        the link leads to the same content."""
+        path = self.cwd
+        for part in Path(name).parts[:-1]:
+            path = path / part
+            if path.is_symlink():
+                return True
+        return False
 
     def base_files(self) -> dict[str, Any]:
         _, state = self.state.get()
@@ -1868,7 +2121,12 @@ class Gates:
         """Whether a path is not the given version. A link is never a regular file's version and never "no file"
         (blob() reads it as no file). It is the version only when git stores that version as the same link."""
         if not (self.cwd / name).is_symlink():
-            return self.blob(name, write=False) != version
+            if self.blob(name, write=False) != version:
+                return True
+            # Same content: the exec bit still has to match the version's git mode.
+            if version is None or not (self.cwd / name).is_file():
+                return False
+            return ("100755" if (self.cwd / name).stat().st_mode & 0o100 else "100644") != (mode or self.base_mode(name))
         return version is None or (mode or self.base_mode(name)) != "120000" or self.link_blob(name) != version
 
     def base_mode(self, name: str, recorded: dict[str, Any] | None = None) -> str:
@@ -1998,8 +2256,10 @@ class Gates:
                 shutil.rmtree(path)
             execute(["git", "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
-    def round_changes(self) -> list[tuple[str, str | bytes | None, bool]]:
-        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD.
+    def round_changes(self, base: dict[str, Any] | None = None) -> list[tuple[str, str | bytes | None, bool]]:
+        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD,
+        each compared with its round base version when the round recorded one (the merge result of an open merge),
+        else with HEAD.
         The names come from git in machine form (status -z), never from diff text, so a name with a space, a quote
         or a non-ASCII character stays whole. The added content comes from the file itself, so no diff attribute
         and no line content can hide it: added lines for text, the whole content for a file with a NUL byte. It is
@@ -2018,9 +2278,16 @@ class Gates:
                 raise ValueError("A changed file has a name that is not UTF-8; the leak filter cannot scan it")
             else:
                 continue
-            head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
-            added = None if content is None else leakguard.added_text(head.stdout if head.returncode == 0 else b"", content)
-            changes.append((name, added, head.returncode != 0))
+            if base and name in base:
+                earlier = base[name]
+                old = (subprocess.run(["git", "cat-file", "blob", earlier], cwd=self.cwd, capture_output=True,
+                                      check=True).stdout if earlier else b"")
+                is_new = earlier is None
+            else:
+                head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
+                old, is_new = (head.stdout if head.returncode == 0 else b""), head.returncode != 0
+            added = None if content is None else leakguard.added_text(old, content)
+            changes.append((name, added, is_new))
         return changes
 
     def has_markers(self, name: str) -> bool:
@@ -2328,7 +2595,9 @@ class Gates:
                                     out.mkdir(parents=True, exist_ok=True)
                                     argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
                                             for a in check["argv"]]
-                                    run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep)
+                                    own = next(r["port_env"] for r in radios(policy) if r["id"] == radio_id)
+                                    run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep,
+                                                            secrets_for(policy, own))
                                     log = out / "log.txt"
                                     log.write_text("$ " + " ".join(check["argv"]) + "\n" + run["stdout"] + "\n--- stderr\n" + run["stderr"],
                                                    encoding="utf-8")
@@ -2374,6 +2643,13 @@ class Gates:
             state.update(stage="ESCALATED", verdict=result)
             self.state.put(revision, state)
             return result
+        if start.get("reask"):
+            # The owner's text was refused: ask again, with the reason. No checkpoint ran in this iteration.
+            pending = state.get("pending_paths") or {}
+            state.update(stage="PATHS")
+            self.state.put(revision, state)
+            return {"round": number, "ready": False, "stop": False, "reason": str(start.get("reason") or "")[:600],
+                    "ask": True, "paths_review": str(pending.get("refused") or "") + "\n\n" + str(pending.get("review") or "")}
         point = self.read("rounds/" + str(number) + "/checkpoint.json")
         qa_path = self.artifacts / "rounds" / str(number) / "qa.json"
         qa = json.loads(qa_path.read_text(encoding="utf-8")) if qa_path.exists() else None
@@ -2381,7 +2657,12 @@ class Gates:
         radio_needed = bool(self.approved().get("radio_checks"))
         # Rounds validate the candidate against the project and the oracle. Radio requirements stay pending: the
         # radio session with the operator comes after the rounds, once.
-        ready = (not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
+        # Every project check and oracle check must have run at this checkpoint. A checkpoint that ran none (the
+        # implementer was blocked or the commit was rejected) cannot make a candidate ready, whatever QA's file says:
+        # policy validation requires at least one check, so an empty record is never "nothing to check".
+        ran = {c["id"] for c in point["checks"]}
+        checked = all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy())])
+        ready = (checked and not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
                  and qa is not None and qa["status"] == "PASS" and qa["commit"] == self.head()
                  and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
         # Evidence binds to the candidate as merged with the target. A target that advanced during the round (for
@@ -2485,7 +2766,8 @@ class Gates:
         compact["implementer_notes"] = (point.get("report") or {}).get("notes") or []
         state.update(stage="READY" if ready else "ESCALATED" if stop else "PATHS" if ask else "REPAIR", verdict=compact,
                      last_signature=signature, last_withheld=withheld,
-                     pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"]} if ask else None)
+                     pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"], "review": ask["review"],
+                                    "why": why} if ask else None)
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
             "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
@@ -2528,12 +2810,18 @@ class Gates:
         spec, policy = self.approved(), self.policy()
         if outside and not unsigned:
             paths, kind = outside, "outside"
-        elif point.get("blocked") and isinstance(report.get("needed_paths"), list):
-            paths = sorted({str(p).strip() for p in report["needed_paths"] if str(p).strip()})
-            paths, kind = [p for p in paths if not matches(p, spec.get("affected_paths", []))], "blocked"
+        elif point.get("blocked"):
+            # Any blocked round is a question to the owner. Paths the implementer needs outside the scope are part of
+            # it; without them it is a question that the owner answers with text.
+            needed = (sorted({str(p).strip() for p in report["needed_paths"] if str(p).strip()})
+                      if isinstance(report.get("needed_paths"), list) else [])
+            paths, kind = [p for p in needed if not matches(p, spec.get("affected_paths", []))], "blocked"
         else:
             return None
-        if (not paths or len(paths) > 50 or len(state.get("path_approvals") or []) >= PATH_APPROVALS
+        if kind == "blocked" and not paths:
+            if state.get("blocked_answers", 0) >= BLOCKED_QUESTIONS:
+                return None
+        elif (not paths or len(paths) > 50 or len(state.get("path_approvals") or []) >= PATH_APPROVALS
                 or any(p.startswith("/") or "\\" in p or any(s in ("", ".", "..") for s in p.split("/")) for p in paths)
                 or overlapping(paths, policy.get("protected_paths", []))
                 or (not spec.get("safety") and overlapping(paths, policy.get("safety_paths", [])))):
@@ -2543,14 +2831,21 @@ class Gates:
             review = ("Round " + str(state.get("round")) + " changed files outside the approved affected_paths. Every "
                       "check and independent QA passed at " + self.head()[:12] + ".\n\n" + listed)
             reason = "Needs the owner's approval for files outside the approved affected_paths: " + ", ".join(paths[:10])
+            review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
+                       "Reject to stop the run. Approval does not authorize merging.")
         else:
+            notes = [str(n)[:300] for n in report.get("notes") or []][:10]
             review = ("The implementer stopped" + ("; its work so far is committed at " + self.head()[:12]
                                                    if point.get("committed") else " and changed nothing")
-                      + ". The change needs files outside the approved affected_paths. Its reason: "
-                      + str(report.get("summary") or "")[:1500] + "\n\n" + listed)
-            reason = "The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
-        review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
-                   "Reject to stop the run. Approval does not authorize merging.")
+                      + ". Its reason: " + str(report.get("summary") or "no reason given")[:1500]
+                      + ("\n\nNotes:\n" + "\n".join("- " + n for n in notes) if notes else "")
+                      + ("\n\nThe change needs files outside the approved affected_paths:\n" + listed if paths else ""))
+            reason = ("The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
+                      if paths else "The implementer is blocked and needs the owner's answer: "
+                      + str(report.get("summary") or "no reason given")[:300])
+            review += ("\n\n" + ("Approving adds these paths to the order's affected_paths. " if paths else "")
+                       + "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                       "Reject to stop the run. Approval does not authorize merging.")
         return {"paths": paths, "kind": kind, "review": review, "reason": reason}
 
     # -- publication
@@ -2631,9 +2926,13 @@ class Gates:
         return result
 
     def ahead(self, base: str) -> int:
-        """The candidate's commits that the base does not have. Merge commits do not count: a merge of the
-        target brings nothing of the run's own."""
-        return int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        """The candidate's commits that the base does not have. A merge commit does not count by itself: a merge of
+        the target brings nothing of the run's own. When no other commit exists, a candidate whose tree differs from
+        the merge base still has work, such as a conflict resolution inside a merge commit."""
+        own = int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        if own:
+            return own
+        return int(execute(["git", "diff", "--quiet", base + "...HEAD"], self.cwd)["exit_code"] != 0)
 
     def publication_base(self, target: str) -> str:
         """The commit a publication compares the candidate with: the target, or the freshly fetched target branch
@@ -2892,6 +3191,9 @@ def parse_oracle_source(value: str) -> dict[str, str]:
     return {"kind": "repo", "repo": match.group("repo"), "ref": match.group("ref") or ""}
 
 
+ORACLE_CLONE_WAIT = 900
+
+
 def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:
     """A private clone per oracle repository under the Archon home, outside every project. Updated in place,
     checked out detached at the reference; never a worktree of a project repository."""
@@ -2902,9 +3204,27 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     repo = source["repo"]
     url = repo if "://" in repo or repo.startswith("git@") else "https://github.com/" + repo + ".git"
     home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
-    target = (cache or home / "radio-cps-factory" / "oracles") / hashlib.sha256(url.encode()).hexdigest()[:16]
+    ref = source["ref"]
+    # One clone per repository and reference: runs on other references never change this checkout.
+    key = hashlib.sha256((url + "\0" + ref).encode()).hexdigest()[:16]
+    target = (cache or home / "radio-cps-factory" / "oracles") / key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Runs on the same reference take turns while the clone is cloned, fetched and checked out.
+    with open(target.with_name(target.name + ".lock"), "w") as lock:
+        deadline = time.monotonic() + ORACLE_CLONE_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Another run is updating the oracle clone; try again later") from None
+                time.sleep(1)
+        return _update_oracle_clone(url, repo, ref, target)
+
+
+def _update_oracle_clone(url: str, repo: str, ref: str, target: Path) -> tuple[Path, str]:
     if not (target / ".git").is_dir():
-        target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)
         clone = execute(["gh", "repo", "clone", repo, str(partial), "--", "--quiet", "--no-checkout"]
@@ -2916,7 +3236,6 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     fetched = execute(["git", "fetch", "--quiet", "--tags", "origin"], target, timeout=600)
     if fetched["exit_code"] != 0:
         raise ValueError("Fetching the oracle repository failed: " + fetched["stderr"][:300])
-    ref = source["ref"]
     if not ref:
         head = execute(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], target)
         ref = head["stdout"].strip() or "origin/main"

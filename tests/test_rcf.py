@@ -108,11 +108,13 @@ class Repo(unittest.TestCase):
         self.git("config", "user.name", "Fixture owner")
         self.git("config", "user.email", "owner@localhost")
         self.git("config", "commit.gpgsign", "false")
-        key = root / "automation"
+        keys = self.keys = root / "keys"  # not the repository's parent: checks cannot read this folder
+        keys.mkdir()
+        key = keys / "automation"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
-        allowed = root / "allowed_signers"
+        allowed = keys / "allowed_signers"
         allowed.write_text("auto@localhost " + key.with_suffix(".pub").read_text(), encoding="utf-8")
-        signing = root / "identity.json"
+        signing = keys / "identity.json"
         signing.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
             "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(allowed)}), encoding="utf-8")
         deny = root / "deny.txt"
@@ -745,21 +747,21 @@ class SpecificationTests(Repo):
         return self.spec(requirements=reqs, affected_paths=["src/part%d.py" % i for i in range(paths)], **overrides)
 
     def test_large_order_needs_the_owner_and_says_its_size(self):
-        """Issue #33: more than 8 requirements or more than 15 affected paths."""
+        """Issue #33, defaults from #82: more than 15 requirements or more than 40 affected paths."""
         self.start()
-        for requirements, paths, reason in ((8, 15, None), (9, 15, "9 requirements (more than 8)"),
-                                            (8, 16, "16 affected paths (more than 15)")):
+        for requirements, paths, reason in ((15, 40, None), (16, 40, "16 requirements (more than 15)"),
+                                            (15, 41, "41 affected paths (more than 40)")):
             check = self.sized(requirements, paths)
             self.assertEqual((check["status"], check["approval_required"]), ("READY", reason is not None), (requirements, paths))
             self.assertEqual(check["reasons"], ["The order is large: " + reason] if reason else [])
             if reason:
                 self.assertIn("The order is large: " + reason, check["review"])
-        check = self.sized(9, 16)
-        self.assertEqual(check["reasons"], ["The order is large: 9 requirements (more than 8), 16 affected paths (more than 15)"])
+        check = self.sized(16, 41)
+        self.assertEqual(check["reasons"], ["The order is large: 16 requirements (more than 15), 41 affected paths (more than 40)"])
         self.assertEqual(self.gates.approve({"check": check})["status"], "REJECTED")  # no owner decision
         # A decided specification round keeps its decision (resume cache): approve another specification.
         self.start()
-        self.sized(9, 16, title="Large order, approved")
+        self.sized(16, 41, title="Large order, approved")
         self.assertEqual(self.gates.approve({"decision": {"decision": "approve"}})["status"], "PASS")
 
     def test_order_size_thresholds_come_from_the_policy(self):
@@ -781,6 +783,190 @@ class SpecificationTests(Repo):
         self.assertEqual(self.spec(commit_message="did stuff")["status"], "STOP")
         req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:nope"}
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
+
+
+class ReuseSpecTests(Repo):
+    """Issue #82 item 3: a continuation run reuses the approved specification of an earlier run of the project. The
+    earlier run's state and artifacts come through Archon; here a stand-in command serves them from a directory."""
+    CLI = ("import json, pathlib, sys\n"
+           "base = pathlib.Path(sys.argv[0]).parent / 'earlier'\n"
+           "a = sys.argv[1:]\n"
+           "if a[:2] == ['state', 'get']:\n"
+           "    f = base / (a[2].split('/')[-1] + '.state.json')\n"
+           "    print(json.dumps({'revision': 1 if f.exists() else 0, 'value': json.loads(f.read_text()) if f.exists() else None}))\n"
+           "elif a[:2] == ['workflow', 'artifacts']:\n"
+           "    f = base / a[2] / a[3]\n"
+           "    if not f.is_file():\n"
+           "        print('Workflow run not found: ' + a[2], file=sys.stderr)\n"
+           "        sys.exit(1)\n"
+           "    sys.stdout.write(f.read_text())\n"
+           "else:\n"
+           "    sys.exit(2)\n")
+    REF = "refs/heads/rcf-deliver-1"
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "earlier").mkdir()
+        cli = self.root / "cli.py"
+        cli.write_text(self.CLI, encoding="utf-8")
+        env = patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps([PY, str(cli)])})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def earlier_run(self, owner_text=None, decisions=None, extra=None, **overrides):
+        """Run 'run1' to its approved specification and publish its state and artifacts to the stand-in command."""
+        self.start(**overrides)
+        check = self.spec(decisions=decisions or [])
+        self.assertEqual(check["status"], "READY", check)
+        if check["approval_required"]:
+            answer = json.dumps({"decision": "approve", "text": owner_text or ""})
+            self.assertEqual(self.gates.approve({"decision": answer})["status"], "PASS")
+        else:
+            self.assertEqual(self.gates.approve({})["status"], "PASS")
+        return self.publish_earlier("run1", extra)
+
+    def publish_earlier(self, run_id, extra=None):
+        approved = json.loads((self.gates.artifacts / "approved-spec.json").read_text())
+        state = self.gates.state.value
+        if extra:  # what a path approval of a later round adds to the approved specification
+            approved = {**approved, **extra}
+            state = {**state, "approved_spec_digest": rcf.sha(approved)}
+        folder = self.root / "earlier" / run_id
+        folder.mkdir(exist_ok=True)
+        (folder / "approved-spec.json").write_text(json.dumps(approved, indent=2), encoding="utf-8")
+        (self.root / "earlier" / (run_id + ".state.json")).write_text(json.dumps(state), encoding="utf-8")
+        return approved
+
+    def second(self, reuse="run1", target_ref=REF, **overrides):
+        """The continuation run: a new Gates object with its own state and artifacts."""
+        pol = policy(**overrides)
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy two")
+        gates = rcf.Gates(self.repo, self.root / "artifacts2", "run2", MemoryState())
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": gates.identity()}
+        self.second_gates = gates
+        data = {"preflight": pre, "target_ref": target_ref}
+        if reuse is not None:
+            data["reuse_spec"] = reuse
+        return gates.init(data)
+
+    def refused(self, why, reuse="run1", **kwargs):
+        with self.assertRaisesRegex(ValueError, "reuse_spec " + reuse + " refused: .*" + why) as caught:
+            self.second(reuse, **kwargs)
+        self.assertIn("without reuse_spec", str(caught.exception))
+        # Nothing was approved: the loop could never pass without the specification agent.
+        self.assertIsNone(self.second_gates.state.value.get("approved_spec_digest"))
+        self.assertFalse((self.second_gates.artifacts / "approved-spec.json").exists())
+
+    def test_reuse_skips_the_specification_agent_and_keeps_the_owner_approval(self):
+        earlier = self.earlier_run(owner_text="Use 8.", decisions=["Width 8 or 16?"])
+        self.assertEqual(earlier["owner_decision"], "Use 8.")
+        self.second()
+        gates = self.second_gates
+        state = gates.state.value
+        # spec-decide ends the loop in its first iteration: no specification node, no check, no owner wait.
+        decided = gates.approve({})
+        self.assertEqual((decided["status"], decided["specify"], decided["round"]), ("PASS", False, 1))
+        self.assertEqual(conforms("spec-decide", decided), [])
+        self.assertIn("run1", decided["reason"])
+        self.assertEqual(gates.spec_result({})["status"], "PASS")
+        self.assertEqual(gates.approved(), earlier)  # same specification, same digest, with the owner's text
+        self.assertEqual(state["approved_spec_digest"], rcf.sha(earlier))
+        self.assertEqual(state["approval"], {"by": "owner", "text": "Use 8.", "reused_from": "run1"})
+        review = (gates.artifacts / "00-specification.md").read_text()
+        self.assertIn("Reused the approved specification of run run1 (approved by owner)", review)
+        # A second call, as after a resume, returns the same decision.
+        self.assertEqual(gates.approve({}), decided)
+
+    def test_reuse_keeps_path_approvals_and_gate_approval(self):
+        earlier = self.earlier_run(extra=None)
+        extra = {"affected_paths": [*earlier["affected_paths"], "src/extra.py"],
+                 "path_approvals": [{"round": 1, "paths": ["src/extra.py"]}]}
+        self.publish_earlier("run1", extra)
+        self.second()
+        approved = self.second_gates.approved()
+        self.assertEqual(approved["path_approvals"], extra["path_approvals"])
+        self.assertIn("src/extra.py", approved["affected_paths"])
+        self.assertEqual(self.second_gates.state.value["approval"]["by"], "gate")
+
+    def test_without_the_input_nothing_changes(self):
+        self.earlier_run()
+        self.second(reuse=None)
+        state = self.second_gates.state.value
+        self.assertNotIn("reuse", state)
+        self.assertNotIn("spec_check", state)
+        self.assertNotIn("approved_spec_digest", state)
+        first = self.second_gates.approve({})
+        self.assertEqual((first["status"], first["specify"], first["round"]), ("SPECIFY", True, 1))
+        self.second(reuse="")  # the input's default is the empty string
+        self.assertNotIn("reuse", self.second_gates.state.value)
+
+    def test_digest_mismatch_stops_the_run(self):
+        earlier = self.earlier_run()
+        folder = self.root / "earlier" / "run1" / "approved-spec.json"
+        folder.write_text(json.dumps({**earlier, "summary": "Changed after approval."}), encoding="utf-8")
+        self.refused("does not match the approved_spec_digest")
+
+    def test_missing_run_stops_the_run(self):
+        self.earlier_run()
+        self.refused("no state of a run with that ID", reuse="nope")
+
+    def test_run_without_approved_specification_stops_the_run(self):
+        self.earlier_run()
+        state = json.loads((self.root / "earlier" / "run1.state.json").read_text())
+        state.pop("approved_spec_digest")
+        (self.root / "earlier" / "run1.state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.refused("never approved a specification")
+
+    def test_missing_artifact_stops_the_run(self):
+        self.earlier_run()
+        (self.root / "earlier" / "run1" / "approved-spec.json").unlink()
+        self.refused("Archon cannot read approved-spec.json")
+
+    def test_run_of_another_project_has_no_state_here(self):
+        self.earlier_run()
+        # Archon state is per project: another project's run is a state document that does not exist here.
+        (self.root / "earlier" / "run1.state.json").unlink()
+        self.refused("no state of a run with that ID")
+
+    def test_current_policy_refuses_a_protected_path(self):
+        self.earlier_run()
+        self.refused("protected paths", protected_paths=["src/gate.py", "conformance/oracle/**", "src/channels.py"])
+
+    def test_current_policy_refuses_a_later_approved_protected_path(self):
+        earlier = self.earlier_run()
+        self.publish_earlier("run1", {"affected_paths": [*earlier["affected_paths"], "src/extra.py"],
+                                      "path_approvals": [{"round": 1, "paths": ["src/extra.py"]}]})
+        self.refused("approved later", protected_paths=["src/gate.py", "conformance/oracle/**", "src/extra.py"])
+
+    def test_spec_ids_must_still_exist(self):
+        self.earlier_run()
+        self.write("SPEC.md", "# Spec\n\nR10 Never write without a backup.\n")
+        self.git("commit", "-q", "-am", "R1 removed")
+        self.refused("unknown specification IDs: R1")
+
+    def test_new_safety_rule_refuses(self):
+        self.earlier_run()
+        self.refused("safety", safety_paths=["src/channels.py"], safety_requirements=["R10"])
+
+    def test_a_reason_the_earlier_approval_did_not_cover_stops_the_run(self):
+        self.earlier_run()  # approved by the gate: no reason for the owner then
+        self.refused("does not cover: The order is large", approve_over_requirements=0)
+
+    def test_the_reasons_the_owner_approved_stay_covered(self):
+        self.earlier_run(owner_text="Fine.", decisions=["Width 8 or 16?"], approve_over_requirements=0)
+        self.second(approve_over_requirements=0)
+        self.assertEqual(self.second_gates.state.value["approval"]["by"], "owner")
+
+    def test_reuse_needs_a_continuation_and_another_run(self):
+        self.earlier_run()
+        with self.assertRaisesRegex(ValueError, "needs target_ref"):
+            self.second(target_ref="")
+        with self.assertRaisesRegex(ValueError, "not of this run"):
+            self.second("run2")
+        with self.assertRaisesRegex(ValueError, "not of this run"):
+            self.second("../run1")
 
 
 class RoundTests(Repo):
@@ -807,7 +993,7 @@ class RoundTests(Repo):
         _, point, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
         self.assertIn("G", self.git("log", "-1", "--format=%G?", "--", ) + self.git(
-            "-c", "gpg.ssh.allowedSignersFile=" + str(self.root / "allowed_signers"), "log", "-1", "--format=%G?"))
+            "-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"), "log", "-1", "--format=%G?"))
         self.assertEqual(self.git("log", "-1", "--format=%s"), "feat(channels): widen the field")
         self.assertFalse((self.repo / ".factory-qa").exists())
         self.assertTrue(self.gates.result({})["ready"])
@@ -849,6 +1035,24 @@ class RoundTests(Repo):
         self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
         self.assertIn("no commit of its own", verdict["reason"])
 
+    def test_work_inside_a_merge_commit_counts_as_work(self):
+        """A conflict resolution that matches neither side lives only in the merge commit."""
+        self.approved()
+        head = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "-c", "side")
+        self.implement(5)
+        self.git("commit", "-qam", "side")
+        target = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.assertEqual(self.gates.ahead(target), 0)  # HEAD has nothing the target lacks
+        self.implement(9)
+        self.git("add", "-A")
+        tree = self.git("write-tree")
+        merge = self.git("-c", "commit.gpgsign=false", "commit-tree", tree, "-p", head, "-p", target, "-m", "merge")
+        self.git("reset", "-q", "--hard", merge)
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        self.assertEqual(self.gates.ahead(target), 1)
+
     def test_publish_refuses_an_unchanged_candidate_before_any_push(self):
         self.unchanged_round()
         before = self.remote_refs()
@@ -873,7 +1077,7 @@ class RoundTests(Repo):
     def test_unverifiable_commit_is_never_ready_or_published_even_after_a_second_checkpoint(self):
         """Issue #24: the allowed signers stop accepting the automation key after preflight."""
         self.approved()
-        (self.root / "allowed_signers").write_text("auto@localhost " + self.other_key().with_suffix(".pub").read_text())
+        (self.keys / "allowed_signers").write_text("auto@localhost " + self.other_key().with_suffix(".pub").read_text())
         start = self.gates.round_start({})
         before = self.gates.head()
         self.implement()
@@ -905,7 +1109,7 @@ class RoundTests(Repo):
                 self.implement()
                 if signed_by_another_key:  # a key the allowed signers accept, but not the automation key
                     key = self.other_key()
-                    with open(self.root / "allowed_signers", "a") as handle:
+                    with open(self.keys / "allowed_signers", "a") as handle:
                         handle.write("owner@localhost " + key.with_suffix(".pub").read_text())
                     self.git("-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), "commit", "-q", "-S", "-am", "feat: own commit")
                 else:
@@ -955,6 +1159,57 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         self.assertFalse(point["commit_rejected"])
         self.assertIn(probe.read_text(), ("EPERM", "ENOENT"))  # macOS denies the device, Linux hides it
+
+    HOOK_PROBE = ("import json,os,sys\nseen = {'env': sorted(os.environ), 'read': {}}\n"
+                  "for name in sys.argv[2:]:\n    try:\n        open(name, 'rb').read(1); seen['read'][name] = 'read'\n"
+                  "    except OSError as e:\n        seen['read'][name] = 'denied'\n"
+                  "open(sys.argv[1], 'w').write(json.dumps(seen))\n")
+
+    def probe_hook(self, *paths):
+        probe = self.root / "hook-probe.json"
+        self.hook("pre-commit", "'%s' -c \"%s\" '%s' %s\n" % (PY, self.HOOK_PROBE, probe, " ".join("'%s'" % p for p in paths)))
+        return probe
+
+    def test_a_commit_hook_has_no_secrets_and_the_commit_is_still_signed(self):
+        """Issue #81: the hook of the gate's commit runs without the factory's variables. The signature is added after it."""
+        self.approved()
+        probe = self.probe_hook()
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertFalse(point["commit_rejected"])
+        env = json.loads(probe.read_text())["env"]
+        self.assertIn("PATH", env)
+        self.assertIn("HOME", env)
+        for name in ("FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY"):
+            self.assertNotIn(name, env)
+        self.assertEqual(self.git("-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"),
+                                  "log", "-1", "--format=%G?"), "G")  # signed with the automation key
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "Automation <auto@localhost>")
+
+    @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_a_commit_hook_cannot_read_the_signing_folder_or_a_deny_list(self):
+        self.approved()
+        probe = self.probe_hook(str(self.keys / "automation"), str(self.keys / "identity.json"),
+                                str(self.root / "deny.txt"), str(self.repo / "SPEC.md"))
+        self.gates.round_start({})
+        self.implement()
+        self.assertFalse(self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})["commit_rejected"])
+        read = json.loads(probe.read_text())["read"]
+        self.assertEqual(sorted(read.values()), ["denied", "denied", "denied", "read"], read)
+        self.assertEqual(read[str(self.repo / "SPEC.md")], "read")
+
+    def test_a_failed_signature_leaves_no_unsigned_commit(self):
+        self.approved()
+        head = self.gates.head()
+        self.gates.round_start({})
+        self.implement()
+        key = self.keys / "automation"
+        key.write_text("not a key\n")
+        os.chmod(key, 0o600)
+        with self.assertRaisesRegex(ValueError, "git commit failed"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(self.gates.head(), head)
 
     def test_gate_git_commands_run_no_project_hooks(self):
         """Issue #47: only the gate's commit runs the project's hooks; a checkout, merge or push does not."""
@@ -1046,8 +1301,8 @@ class RoundTests(Repo):
         self.approved()
         self.gates.round_start({})
         self.implement()
-        (self.root / "automation").write_text("not a key\n")
-        os.chmod(self.root / "automation", 0o600)
+        (self.keys / "automation").write_text("not a key\n")
+        os.chmod(self.keys / "automation", 0o600)
         with self.assertRaisesRegex(ValueError, "git commit failed"):
             self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
 
@@ -1751,6 +2006,30 @@ class RoundTests(Repo):
         self.start(generate=[{"id": "lock", "argv": argv, "timeout_seconds": 60, "outputs": ["src/lock.txt"], **extra}])
         self.assertEqual(self.gates.approve({"check": self.spec(affected_paths=["src/channels.py", "src/lock.txt"])})["status"], "PASS")
 
+    def test_protected_directory_replaced_by_a_link_to_the_same_content_is_not_skipped(self):
+        """The revert must not read through the link and see "unchanged". It fails closed: nothing is committed."""
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        head = self.gates.head()
+        copy = self.root / "copy"
+        shutil.copytree(self.repo / "conformance/oracle", copy)
+        shutil.rmtree(self.repo / "conformance/oracle")
+        (self.repo / "conformance/oracle").symlink_to(copy)
+        with self.assertRaisesRegex(ValueError, "Refusing to restore conformance/oracle/manifest.json"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(self.gates.head(), head)
+        self.assertTrue((copy / "manifest.json").is_file())
+
+    def test_mode_change_of_a_protected_file_is_reverted(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        (self.repo / "src/gate.py").chmod(0o755)
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(point["reverted"], ["src/gate.py"])
+        self.assertEqual(self.git("ls-tree", "HEAD", "src/gate.py").split()[0], "100644")
+
     def test_generate_writes_its_outputs_before_the_commit_and_nothing_else(self):
         """The agents cannot run some tools in their sandbox (a package manager's lockfile); the gate runs them."""
         script = ("open('src/lock.txt','w').write('lock for '+open('src/channels.py').read().split()[-1]+'\\n');"
@@ -1767,6 +2046,22 @@ class RoundTests(Repo):
         self.assertEqual(saved["generated"], [{"id": "generate-lock", "ran": True, "exit_code": 0, "wrote": ["src/lock.txt"],
                                                "undone": ["src/gate.py", "stray.txt"]}])
         self.assertIn("generate-lock", [c["id"] for c in saved["checks"]])
+
+    def test_generate_cannot_write_through_a_link_it_created(self):
+        """A command replaces a changed non-output file with a link to a file outside the checkout. Putting the file
+        back must remove the link, not write the old content through it."""
+        outside = self.root / "outside.txt"
+        outside.write_text("untouched\n", encoding="utf-8")
+        script = ("import os; os.remove('src/channels.py'); os.symlink(%r, 'src/channels.py');"
+                  "open('src/lock.txt','w').write('x')" % str(outside))
+        self.generate_policy([PY, "-c", script])
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(outside.read_text(encoding="utf-8"), "untouched\n")
+        self.assertFalse((self.repo / "src/channels.py").is_symlink())
+        self.assertEqual(self.git("show", "HEAD:src/channels.py"), "def width():\n    return 8")
+        self.assertEqual(point["failing"], [])
 
     def test_generate_runs_only_when_its_inputs_changed_and_never_for_a_blocked_round(self):
         self.generate_policy([PY, "-c", "open('src/lock.txt','w').write('x')"], when_changed=["package.json"])
@@ -1930,23 +2225,131 @@ class RoundTests(Repo):
         self.gates.sync()  # the target's own files arrive with a merge
         self.assertTrue(self.validated_round()["ready"])
 
-    def test_blocked_implementer_without_changes_skips_checks_and_qa(self):
+    def blocked_round(self, summary="The spec names paths that do not exist.", **report):
+        start = self.gates.round_start({}) if not self.gates.state.get()[1].get("pending_paths") else None
+        return self.blocked_report(start, summary, **report)
+
+    def blocked_report(self, start, summary, **report):
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": summary, **report}})
+        return self.gates.verdict({"start": start})
+
+    def test_blocked_implementer_without_changes_skips_checks_and_qa_and_asks(self):
         self.approved()
         start = self.gates.round_start({})
-        point = self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The spec names paths that do not exist."}})
+        point = self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The spec names paths that do not exist.",
+                                                  "notes": ["Looked in src and docs."]}})
         self.assertEqual((point["qa"], point["failing"]), (False, []))
         saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
         self.assertEqual((saved["checks"], saved["blocked"]), ([], True))
         verdict = self.gates.verdict({"start": start})
-        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
-        self.assertIn("blocked and changed nothing: The spec names paths that do not exist.", verdict["reason"])
-        again = self.gates.round_start({})
-        self.assertTrue(again["implement"])
-        self.assertIn("paths that do not exist", json.loads(again["brief"])["previous"]["reason"])
-        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "Still the same problem."}})
-        verdict = self.gates.verdict({"start": again})
-        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
-        self.assertIn("blocked twice and changed nothing: Still the same problem.", verdict["reason"])
+        self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True))
+        self.assertIn("blocked and needs the owner's answer: The spec names paths that do not exist.", verdict["reason"])
+        for text in ("changed nothing", "The spec names paths that do not exist.", "- Looked in src and docs.",
+                     "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                     "Reject to stop the run. Approval does not authorize merging."):
+            self.assertIn(text, verdict["paths_review"])
+        self.assertNotIn("affected_paths:\n", verdict["paths_review"])  # no paths in this question
+
+    def test_a_blocked_round_approved_without_text_is_a_plain_retry(self):
+        self.approved()
+        self.blocked_round()
+        again = self.gates.round_start({"decision": {"decision": "approve"}})
+        self.assertEqual((again["allowed"], again["implement"], again["round"]), (True, True, 2))
+        brief = json.loads(again["brief"])
+        self.assertNotIn("owner_answer", brief)
+        self.assertNotIn("paths_approved", brief)
+        self.assertIn("paths that do not exist", brief["previous"]["reason"])
+        self.assertEqual(self.gates.approved()["affected_paths"], ["src/channels.py"])
+        self.assertEqual(self.gates.state.get()[1]["blocked_answers"], 1)
+
+    def test_a_blocked_round_approved_with_text_puts_owner_answer_in_the_next_brief(self):
+        self.approved()
+        self.blocked_round()
+        answer = {"decision": "approve", "text": "  Use width 8 and keep the old name.\n\"Quoted\" too.  "}
+        again = self.gates.round_start({"decision": json.dumps(answer)})
+        self.assertEqual((again["allowed"], again["implement"], again["reask"]), (True, True, False))
+        brief = json.loads(again["brief"])
+        self.assertEqual(brief["owner_answer"], 'Use width 8 and keep the old name.\n"Quoted" too.')
+        self.assertEqual(list(brief)[0], "owner_answer")
+        saved = json.loads((self.gates.artifacts / "rounds/2/brief.json").read_text())
+        self.assertEqual(saved["owner_answer"], brief["owner_answer"])
+        self.assertEqual(self.gates.state.get()[1]["path_rounds"], 1)  # not counted against max_rounds
+        # The text reaches one round only.
+        self.blocked_report(again, "Still stuck.")
+        self.assertNotIn("owner_answer", json.loads(self.gates.round_start({"decision": {"decision": "approve"}})["brief"]))
+
+    def test_a_long_owner_answer_is_never_cut_in_the_brief(self):
+        self.approved()
+        self.blocked_round()
+        text = ("Use width 8. " * rcf.OWNER_TEXT_MAX)[:rcf.OWNER_TEXT_MAX - 4] + "end."
+        again = self.gates.round_start({"decision": {"decision": "approve", "text": text}})
+        self.assertEqual(json.loads(again["brief"])["owner_answer"], text)
+
+    def test_a_blocked_round_answer_that_leaks_is_refused_and_asked_again(self):
+        self.approved()
+        self.blocked_round()
+        for text, why in (("Use 8, see /Users/x/notes", "the leak filter withheld it"),
+                          ("x" * (rcf.OWNER_TEXT_MAX + 1), "it has 8001 characters, at most 8000 are accepted")):
+            with self.subTest(why=why):
+                start = self.gates.round_start({"decision": {"decision": "approve", "text": text}})
+                self.assertEqual((start["allowed"], start["implement"], start["reask"], start["round"]), (True, False, True, 1))
+                self.assertNotIn("Users", json.dumps(start))
+                verdict = self.gates.verdict({"start": start})
+                self.assertEqual((verdict["ask"], verdict["stop"], verdict["ready"]), (True, False, False))
+                self.assertIn("Your last text was not used: " + why, verdict["paths_review"])
+                self.assertIn("Approve with text", verdict["paths_review"])  # the question stays
+                self.assertNotIn("Users", verdict["paths_review"])
+                self.assertTrue(self.gates.state.get()[1]["pending_paths"])
+        self.assertEqual(self.gates.state.get()[1]["round"], 1)  # no new round
+        again = self.gates.round_start({"decision": {"decision": "approve", "text": "Use 8."}})
+        self.assertEqual((again["implement"], again["round"], json.loads(again["brief"])["owner_answer"]), (True, 2, "Use 8."))
+
+    def test_refused_answers_stop_the_run_after_the_limit(self):
+        self.approved()
+        self.blocked_round()
+        bad = {"decision": "approve", "text": "see /Users/x/notes"}
+        for _ in range(rcf.ANSWER_REFUSALS):
+            self.assertTrue(self.gates.round_start({"decision": bad})["reask"])
+        stopped = self.gates.round_start({"decision": bad})
+        self.assertEqual(stopped["allowed"], False)
+        self.assertIn("refused", stopped["reason"])
+        self.assertEqual(self.gates.verdict({"start": stopped})["stop"], True)
+
+    def test_a_blocked_round_rejected_or_unanswered_stops_the_run(self):
+        self.approved()
+        self.blocked_round()
+        for answer in ({"decision": "reject", "text": "no"}, "", None):
+            with self.subTest(answer=answer):
+                state_before = self.gates.state.get()
+                start = self.gates.round_start({"decision": answer})
+                self.assertEqual(start["allowed"], False)
+                self.assertIn("owner did not approve another round: The spec names paths that do not exist.", start["reason"])
+                self.assertEqual(self.gates.verdict({"start": start})["stop"], True)
+                self.gates.state.put(self.gates.state.get()[0], state_before[1])
+
+    def test_blocked_questions_are_limited_per_run(self):
+        self.approved()
+        start = self.gates.round_start({})
+        for n in range(rcf.BLOCKED_QUESTIONS):
+            verdict = self.blocked_report(start, "Stuck " + str(n))
+            self.assertEqual((verdict["ask"], verdict["stop"]), (True, False), n)
+            start = self.gates.round_start({"decision": {"decision": "approve", "text": "Try " + str(n)}})
+            self.assertTrue(start["implement"])
+        verdict = self.blocked_report(start, "Stuck again")  # the limit is used up: as before, blocked twice stops
+        self.assertEqual((verdict["ask"], verdict["stop"]), (False, True))
+        self.assertIn("blocked twice and changed nothing: Stuck again", verdict["reason"])
+
+    def test_one_question_for_needed_paths_and_a_blocked_round_carries_both(self):
+        self.approved()
+        self.gates.round_start({})
+        verdict = self.blocked_report(None, "Needs the test module and a decision.", needed_paths=["tests/test_channels.py"])
+        self.assertEqual(verdict["ask"], True)
+        self.assertIn("- tests/test_channels.py", verdict["paths_review"])
+        self.assertIn("Approve with text", verdict["paths_review"])
+        again = self.gates.round_start({"decision": {"decision": "approve", "text": "Put it in tests."}})
+        brief = json.loads(again["brief"])
+        self.assertEqual((brief["owner_answer"], brief["paths_approved"]), ("Put it in tests.", ["tests/test_channels.py"]))
+        self.assertIn("tests/test_channels.py", self.gates.approved()["affected_paths"])
 
     def test_blocked_report_with_changes_is_checked_as_usual(self):
         self.approved()
@@ -1987,6 +2390,43 @@ class RoundTests(Repo):
         start = self.gates.round_start({})
         self.assertIn("<<<<<<<", (self.repo / "src/channels.py").read_text())
         return start
+
+    def test_an_open_merge_keeps_the_targets_own_lines_that_the_leak_filter_would_withhold(self):
+        """The target's merged lines are not the implementer's: they must not be withheld and dropped from the merge."""
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.write("docs/contacts.md", "Ask ops@invented-mailhost.org\n")  # an owner's change on the target
+        self.git("add", "-A")
+        self.git("commit", "-qm", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        self.gates.round_start({})
+        self.implement(8)  # resolves the conflict
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 0)
+        self.assertEqual(self.git("show", "HEAD:docs/contacts.md"), "Ask ops@invented-mailhost.org")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
+    def test_an_implementer_line_in_a_merged_file_is_still_withheld(self):
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.write("docs/contacts.md", "Ask the owner\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        self.gates.round_start({})
+        self.implement(8)
+        self.write("docs/contacts.md", "Ask the owner\nor jane@invented-mailhost.org\n")  # the implementer's line
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 1)
+        self.assertEqual(self.git("show", "HEAD:docs/contacts.md"), "Ask the owner")  # the target's version stays
 
     def test_unresolved_conflict_markers_are_not_committed(self):
         start = self.conflicting_round()
@@ -2378,12 +2818,165 @@ class OracleSourceTests(Repo):
         self.assertTrue(cache in path.parents and self.repo not in path.parents)
         path, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(bare)), cache)
         self.assertEqual((path / "notes.md").read_text(), "v2\n")
-        self.assertEqual(len(list(cache.iterdir())), 1)
+        self.assertEqual(len([p for p in cache.iterdir() if p.is_dir()]), 2)  # one clone per reference
         self.assertNotIn(str(path), self.git("worktree", "list"))
+
+    def test_oracle_clone_is_per_reference_and_a_second_run_waits(self):
+        upstream = self.root / "oracle-src2"
+        upstream.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "t"), ("config", "user.email", "t@localhost"),
+                     ("config", "commit.gpgsign", "false")):
+            subprocess.run(["git", *args], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v1\n")
+        subprocess.run(["git", "add", "-A"], cwd=upstream, check=True)
+        subprocess.run(["git", "commit", "-qm", "one"], cwd=upstream, check=True)
+        subprocess.run(["git", "tag", "v1"], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v2\n")
+        subprocess.run(["git", "commit", "-qam", "two"], cwd=upstream, check=True)
+        bare = self.root / "oracle2.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(bare)], check=True)
+        upstream = bare
+        cache = self.root / "cache2"
+        one, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+        two, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@main"), cache)
+        self.assertNotEqual(one, two)
+        self.assertEqual((one / "notes.md").read_text(), "v1\n")  # the second reference left the first alone
+        # A run that holds the lock makes the next one wait, then fail with a clear error.
+        import fcntl, threading, time
+        with open(one.with_name(one.name + ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with patch.object(rcf, "ORACLE_CLONE_WAIT", 0):
+                with self.assertRaises(ValueError) as caught:
+                    rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+            self.assertIn("Another run", str(caught.exception))
+        with open(one.with_name(one.name + ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            timer = threading.Timer(1.5, lambda: fcntl.flock(held, fcntl.LOCK_UN))
+            timer.start()
+            started = time.monotonic()
+            again, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+            timer.join()
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)  # it waited for the first run
+        self.assertEqual(again, one)
 
     def test_disabled_oracle_asks_nothing(self):
         self.start()
         self.assertFalse(self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "x"}]}})["ask"])
+
+
+class SecretDenialTests(Repo):
+    """Issue #81: commands the implementer wrote or influences run without the factory's secrets. Network access stays."""
+    ENV_PROBE = "import os\nfor name in sorted(os.environ):\n    print(name)\n"
+    READ_PROBE = ("import sys\nfor name in sys.argv[1:]:\n    try:\n        open(name, 'rb').read(1); print('read')\n"
+                  "    except OSError:\n        print('denied')\n")
+
+    def start_secret_policy(self, **overrides):
+        env = patch.dict(os.environ, {"RCF_TEST_ORACLE": str(self.root), "RCF_PORT_A": "/dev/ttyUSB1",
+                                      "RCF_PORT_B": "/dev/ttyUSB2", "GH_TOKEN": "invented-token"})
+        env.start()
+        self.addCleanup(env.stop)
+        radios = [{"id": "alpha", "port_env": "RCF_PORT_A", "setup": "Connect alpha.", "lock_wait_seconds": 0,
+                   "checks": [{"id": "alpha-read", "argv": ["tool", "{port}"]}]},
+                  {"id": "beta", "port_env": "RCF_PORT_B", "setup": "Connect beta.", "lock_wait_seconds": 0,
+                   "checks": [{"id": "beta-read", "argv": ["tool", "{port}"]}]}]
+        return self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"}, deny_list_env=["RCF_TEST_DENY"],
+                          radios=radios, **overrides)
+
+    def test_checks_get_no_secret_variables(self):
+        self.start_secret_policy()
+        out = self.gates.run({"id": "env", "argv": [PY, "-c", self.ENV_PROBE]})["stdout"].split()
+        for name in ("FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "RCF_TEST_ORACLE", "RCF_PORT_A", "RCF_PORT_B", "GH_TOKEN"):
+            self.assertNotIn(name, out)
+        for name in ("PATH", "HOME"):  # a build needs these
+            self.assertIn(name, out)
+        self.assertIn("RCF_TEST_DENY", os.environ)  # the gate itself keeps its environment
+
+    def test_oracle_checks_and_generate_commands_get_none_either(self):
+        self.start_secret_policy()
+        seen = []
+        with patch.object(rcf, "execute", lambda argv, cwd, *a, **kw: seen.append(kw.get("secrets")) or
+                          {"argv": argv, "exit_code": 0, "stdout": "", "stderr": "", "timed_out": False}):
+            self.gates.run_oracle_check({"id": "o", "oracle": "default", "argv": ["tool"]})
+            self.gates.run({"id": "generate-x", "argv": ["tool"]})
+        self.assertEqual(len(seen), 2)
+        for secrets in seen:
+            self.assertTrue({"FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "RCF_TEST_ORACLE", "RCF_PORT_A"} <= secrets.env)
+
+    def test_scope_lists_the_signing_folder_and_the_deny_file(self):
+        self.start_secret_policy()
+        paths = rcf.secrets_for(self.gates.policy()).paths
+        self.assertIn(str(self.keys), paths)
+        self.assertIn(str(self.keys / "identity.json"), paths)
+        self.assertIn(str(self.root / "deny.txt"), paths)
+        self.assertNotIn(str(self.root), paths)  # the checkout is not hidden
+
+    def test_a_key_in_the_home_directory_hides_only_the_key(self):
+        self.start_secret_policy()
+        with patch.object(rcf.Path, "home", return_value=self.keys):
+            paths = rcf.secrets_for(self.gates.policy()).paths
+        self.assertIn(str(self.keys / "automation"), paths)
+        self.assertNotIn(str(self.keys), paths)
+
+    def test_an_unreadable_identity_fails_closed(self):
+        self.start_secret_policy()
+        (self.keys / "identity.json").write_text("not json")
+        with self.assertRaisesRegex(ValueError, "cannot be read"):
+            rcf.secrets_for(self.gates.policy())
+
+    @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_checks_cannot_read_the_signing_folder_or_a_deny_list(self):
+        for allow_devices in (False, True):
+            with self.subTest(allow_device_access=allow_devices):
+                self.start_secret_policy(allow_device_access=allow_devices)
+                argv = [PY, "-c", self.READ_PROBE, str(self.keys / "automation"), str(self.keys / "identity.json"),
+                        str(self.root / "deny.txt"), str(self.repo / "SPEC.md")]
+                result = self.gates.run({"id": "read", "argv": argv})
+                self.assertEqual(result["stdout"].split(), ["denied", "denied", "denied", "read"], result["stderr"])
+
+    @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_devices_stay_denied_with_the_secret_denial(self):
+        self.start_secret_policy()
+        devices = sorted([*Path("/dev").glob("cu.*"), *Path("/dev").glob("ttyUSB*")])
+        if devices:
+            probe = rcf.execute([PY, "-c", "import os,sys; os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)", str(devices[0])],
+                                self.repo, isolate=True, secrets=rcf.secrets_for(self.gates.policy()))
+            self.assertNotEqual(probe["exit_code"], 0)
+
+    def test_the_profile_denies_reads_and_keeps_the_network(self):
+        deny = (str(self.keys), str(self.root / "deny.txt"))
+        if DARWIN and Path("/usr/bin/sandbox-exec").exists():
+            for allow_devices in (False, True):
+                prefix = rcf.isolation_prefix(allow_devices, None, deny)
+                self.assertEqual(prefix[:2], ["/usr/bin/sandbox-exec", "-p"])
+                self.assertIn('(deny file-read* (subpath "%s"))' % self.keys, prefix[2])
+                self.assertIn('(deny file-read* (literal "%s"))' % (self.root / "deny.txt"), prefix[2])
+                self.assertNotIn("network", prefix[2])
+                self.assertEqual("/dev/" in prefix[2], not allow_devices)
+        with patch.object(rcf.platform, "system", return_value="Linux"), patch.object(rcf.shutil, "which", return_value="/usr/bin/bwrap"), \
+                patch.object(rcf, "bwrap_works", return_value=""):
+            prefix = rcf.isolation_prefix(True, None, deny)
+        self.assertEqual(prefix, ["/usr/bin/bwrap", "--bind", "/", "/", "--tmpfs", str(self.keys),
+                                  "--ro-bind", "/dev/null", str(self.root / "deny.txt"), "--"])
+        self.assertFalse([a for a in prefix if a.startswith("--unshare") or "net" in a])
+
+    def test_secret_denial_without_a_sandbox_fails_closed(self):
+        with patch.object(rcf.platform, "system", return_value="Windows"), self.assertRaisesRegex(ValueError, "No sandbox"):
+            rcf.isolation_prefix(True, None, ("/somewhere",))
+        self.assertEqual(rcf.isolation_prefix(True), [])  # nothing to hide: no sandbox needed
+
+    def test_a_radio_check_keeps_its_own_port_variable_only(self):
+        self.start_secret_policy()
+        secrets = rcf.secrets_for(self.gates.policy(), "RCF_PORT_A")
+        self.assertNotIn("RCF_PORT_A", secrets.env)
+        self.assertIn("RCF_PORT_B", secrets.env)
+        if not (ISOLATED and Path(RADIO_PORT).exists()):
+            return
+        run = rcf.run_radio_command([PY, "-c", self.ENV_PROBE], self.repo, 30, RADIO_PORT, (), secrets)
+        names = run["stdout"].split()
+        self.assertEqual(run["exit_code"], 0, run["stderr"])
+        self.assertIn("RCF_PORT_A", names)
+        for name in ("RCF_PORT_B", "FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "GH_TOKEN"):
+            self.assertNotIn(name, names)
 
 
 if __name__ == "__main__":
@@ -2819,10 +3412,23 @@ class PreflightTests(Repo):
         self.assertTrue(found[0].startswith(start), found)
 
     def identity_file(self, **changes):
-        path = self.root / "identity.json"
+        path = self.keys / "identity.json"
         identity = json.loads(path.read_text())
         identity.update(changes)
         path.write_text(json.dumps({k: v for k, v in identity.items() if v is not None}))
+
+    def test_old_git_fails_preflight(self):
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[:2] == ["git", "--version"]:
+                return {"exit_code": 0, "stdout": "git version 2.37.1\n", "stderr": ""}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            self.one_problem("git 2.38 or newer is required")
+        with patch.object(rcf, "execute", lambda argv, *a, **k: {**real(argv, *a, **k), "stdout": "git version 2.38.0\n"}
+                          if argv[:2] == ["git", "--version"] else real(argv, *a, **k)):
+            self.assertEqual(self.preflight()["problems"], [])
 
     def test_clean_project_is_ready_and_init_needs_a_ready_preflight(self):
         result = self.preflight()
@@ -2893,19 +3499,19 @@ class PreflightTests(Repo):
         with patch.dict(os.environ):
             del os.environ["FACTORY_SIGNING_CONFIG"]
             self.assertEqual(self.problems(), ["Signing identity: FACTORY_SIGNING_CONFIG is not set"])
-        with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.root / "no-identity.json")}):
+        with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.keys / "no-identity.json")}):
             self.one_problem("Signing identity: ")
-        (self.root / "identity.json").write_text("not json")
+        (self.keys / "identity.json").write_text("not json")
         self.one_problem("Signing identity: ")
 
     def test_signing_identity_fields_and_files(self):
-        key = self.root / "automation"
+        key = self.keys / "automation"
         os.chmod(key, 0o644)
         self.assertEqual(self.problems(), ["Signing identity: The automation key must have mode 0600"])
         os.chmod(key, 0o600)
         self.assertTrue(self.preflight()["ready"])
         for name in ("public_key", "allowed_signers"):
-            original = json.loads((self.root / "identity.json").read_text())[name]
+            original = json.loads((self.keys / "identity.json").read_text())[name]
             self.identity_file(**{name: str(self.root / "gone")})
             self.assertEqual(self.problems(), ["Signing identity: " + name + " is missing"])
             self.identity_file(**{name: original})
@@ -2918,7 +3524,7 @@ class PreflightTests(Repo):
         """Issue #24: the files exist, but a signature made with the key does not verify against the allowed signers."""
         other = self.root / "other"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
-        allowed = self.root / "allowed_signers"
+        allowed = self.keys / "allowed_signers"
         good = allowed.read_text()
         objects = self.git("count-objects", "-v")
         allowed.write_text("auto@localhost " + other.with_suffix(".pub").read_text())
@@ -2928,17 +3534,17 @@ class PreflightTests(Repo):
         allowed.write_text(good)
         self.identity_file(public_key=str(other.with_suffix(".pub")))
         self.one_problem("Signing identity: public_key does not belong to the automation key")
-        self.identity_file(public_key=str(self.root / "automation.pub"))
+        self.identity_file(public_key=str(self.keys / "automation.pub"))
         self.assertTrue(self.preflight()["ready"])
-        (self.root / "automation").write_text("not a key\n")
-        os.chmod(self.root / "automation", 0o600)
+        (self.keys / "automation").write_text("not a key\n")
+        os.chmod(self.keys / "automation", 0o600)
         self.one_problem("Signing identity: The automation key cannot be read")
         self.assertEqual((self.git("count-objects", "-v"), self.git("status", "--porcelain")), (objects, ""))  # nothing left behind
 
     def test_device_isolation(self):
         with patch.object(rcf.platform, "system", return_value="Windows"):
             self.one_problem("No device isolation on this platform", allow_device_access=False)
-            self.assertTrue(self.preflight(allow_device_access=True)["ready"])  # the policy's explicit choice
+            self.one_problem("No sandbox on this platform to hide the signing folder", allow_device_access=True)  # fails closed
         with patch.object(rcf.platform, "system", return_value="Linux"), patch.object(rcf.shutil, "which", return_value=None):
             self.one_problem("Device isolation on Linux needs bubblewrap", allow_device_access=False)
 

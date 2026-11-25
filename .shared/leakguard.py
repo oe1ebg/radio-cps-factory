@@ -39,6 +39,43 @@ class _Email:
 
 EMAIL = _Email()
 CALLSIGN = re.compile(r"\b(?:[A-Z]{1,2}|[0-9][A-Z]|[A-Z][0-9])[0-9][A-Z]{1,4}(?:/[A-Z0-9]{1,4})?\b")
+# Oracle answers only (a diff or a commit message may hold a lowercase identifier, an enum list or a mount path in
+# ordinary text): lowercase callsigns, /Volumes/ paths, and byte dumps written as 0x.. or as decimal numbers.
+CALLSIGN_ANY = re.compile(CALLSIGN.pattern, re.I)
+# Ordinary lowercase terms of the shape of a callsign.
+NOT_CALLSIGN = {"i2c", "i2s", "e2e", "b2b", "p2p", "k8s", "s3a", "a4b"}
+VOLUMES_PATH = re.compile(r"/Volumes/")
+HEX_BYTES = re.compile(r"(?<![\w])(?:0x[0-9A-Fa-f]{2}\b[\s,;:.-]*){16,}", re.I)
+DECIMAL_BYTES = re.compile(r"(?<![\w.])\d{1,3}(?:[\s,;:]+\d{1,3}(?![\w.])){23,}")
+
+
+class _Callsign:
+    """Finds a callsign in any case, except a known ordinary term."""
+
+    @staticmethod
+    def search(text: str) -> bool:
+        return any(m.group(0).lower() not in NOT_CALLSIGN for m in CALLSIGN_ANY.finditer(text))
+
+
+class _DecimalBytes:
+    """Finds a run of 24 or more byte values written as decimal numbers, except a counting sequence
+    (0, 1, 2, ... is an enum list, not a dump)."""
+
+    @staticmethod
+    def search(text: str) -> bool:
+        for m in DECIMAL_BYTES.finditer(text):
+            numbers = [int(n) for n in re.findall(r"\d+", m.group(0))]
+            if max(numbers) <= 255 and any(b - a != 1 for a, b in zip(numbers, numbers[1:])):
+                return True
+        return False
+
+
+class _HexBytes:
+    @staticmethod
+    def search(text: str) -> bool:
+        return bool(HEX_BYTES.search(text))
+
+
 LONG_NUMBER = re.compile(r"(?<![\d.])\d{7,}(?![\d.])")
 MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 # How something was found.
@@ -48,7 +85,7 @@ METHOD = re.compile(r"\b(?:captur\w*|sniff\w*|wireshark|usbpcap|pcap\w*|decompil
                     r"we (?:found|saw|noticed|tried)|i (?:found|saw|noticed|tried)|cps|oracle)\b", re.I)
 
 ORACLE_CODES = ("deny_term", "hex_dump", "hex_run", "base64", "path", "data_file", "email", "callsign",
-                "long_number", "mac", "method")
+                "long_number", "mac", "method", "callsign_any", "volumes_path", "hex_bytes", "decimal_bytes")
 # Code diffs: test fixtures legitimately hold hex data; the project's own hooks judge raw radio data in code.
 DIFF_CODES = ("deny_term", "path", "email")
 # A file with a NUL byte is scanned as bytes, for deny terms and paths only: random bytes look like an email
@@ -59,7 +96,8 @@ UNSCANNABLE = "unscannable"
 OUTBOUND_CODES = ("deny_term", "hex_dump", "hex_run", "base64", "path", "email", "callsign", "data_file")
 DETECTORS = {"hex_dump": HEX_DUMP, "hex_run": HEX_RUN, "base64": BASE64_RUN, "path": HOME_PATH,
              "data_file": DATA_FILE, "email": EMAIL, "callsign": CALLSIGN, "long_number": LONG_NUMBER,
-             "mac": MAC, "method": METHOD}
+             "mac": MAC, "method": METHOD, "callsign_any": _Callsign(), "volumes_path": VOLUMES_PATH,
+             "hex_bytes": _HexBytes(), "decimal_bytes": _DecimalBytes()}
 
 
 def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = None) -> list[str]:
@@ -90,7 +128,12 @@ def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = Non
             raise ValueError("Deny list environment variable " + name + " names a file that does not exist or cannot be read")
         else:
             entries = re.split(r"[\n|]", value)
-        terms += [e.strip() for e in entries if e.strip()]
+        found = [e.strip() for e in entries if e.strip()]
+        short = sum(len(e) < 3 for e in found)
+        if short:
+            raise ValueError("Deny list environment variable " + name + " has " + str(short) + " term"
+                             + ("s" if short > 1 else "") + " that are too short: every term needs at least 3 characters")
+        terms += found
     patterns = []
     for term in terms:
         if len(term) < 3:

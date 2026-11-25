@@ -66,7 +66,16 @@ archon --cwd /path/to/project workflow run rcf-deliver "Describe the change" \
   --input seed=other-project@<full commit SHA> --input seed_paths='src/shell/**,schemas/*.json'
 ```
 
-The seed project must be a registered Archon project, listed in the policy's `seed_sources`. Both the input and the list may name it by its full key or by its name alone; a name must fit exactly one registered project. Before any agent starts, the gate copies exactly the matching regular files at that commit, from git objects and never from a working tree, into the run's artifacts. The agents can read the copy but cannot change it. `seed.json` records the project, the commit and a sha256 per file. The copy is removed when the run ends, and `seed.json` stays. The agents take only radio-neutral code from a seed. The diff leak filter and the deny lists apply as usual.
+The seed project must be a registered Archon project, listed in the policy's `seed_sources`. Both the input and the list may name it by its full key or by its name alone; a name must fit exactly one registered project. Before any agent starts, the gate copies exactly the matching regular files at that commit, from git objects and never from a working tree, into the run's artifacts. The agents can read the copy but cannot change it. `seed.json` records the project, the commit and a sha256 per file. `finish` removes the copy, and so does a stop at the specification; `seed.json` stays. Any other cancelled run skips `finish` and keeps the copy in its run artifacts. The agents take only radio-neutral code from a seed. The diff leak filter and the deny lists apply as usual.
+
+To continue an escalated run, start a new run from its kept branch (`--input target_ref=refs/heads/<branch>`). By default the run writes a new specification. When the request has not changed, reuse the earlier run's approved specification and save the specification agent:
+
+```sh
+archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" \
+  --input target_ref=refs/heads/<branch> --input reuse_spec=<earlier run ID>
+```
+
+`reuse_spec` needs `target_ref`. At init, before any agent starts, the gate checks that the earlier run belongs to this project and that its `approved-spec.json` matches the approved digest in its run state. It then runs the specification gate on it again with the current policy and spec file. The run stops with the reason if any check fails, or if the current gate gives a reason for owner approval that the earlier approval did not cover. In that case, start the run without `reuse_spec`. A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands. The run's `00-specification.md` says so.
 
 ## Maintain
 

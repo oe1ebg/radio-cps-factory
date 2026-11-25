@@ -1,0 +1,27 @@
+# The owner's text for a blocked round was refused (too long, or withheld by the leak filter): start returns
+# reask, the checkpoint is skipped, and the run pauses at the same question again. checkpoint, qa-prepare, qa and
+# qa-run have no stub: a fixture fails when it reaches a node without one.
+fixture:
+  expect: paused
+  reached: [start, verdict]
+  resolved-text-contains:
+    path-review: REASKED-TEXT
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: false, safety: false, model: sonnet, reask: true, brief: ""}
+verdict: {ready: false, stop: false, ask: true, reason: Your last text was not used, paths_review: REASKED-TEXT}
