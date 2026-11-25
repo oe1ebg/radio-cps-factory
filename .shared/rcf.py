@@ -1405,6 +1405,10 @@ class Gates:
         state.update(round=number, stage="IMPLEMENTING", sync=merge, round_base={"round": number, "files": base})
         self.state.put(revision, state)
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
+                 # QA tests that passed in an earlier round count again: carried on the same commit, run again by the
+                 # gate on a new one. QA writes tests for every other requirement.
+                 "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
+                                      for x in (state.get("qa_passed") or {}).get("tests", [])],
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes")} if last else None}
@@ -1839,7 +1843,9 @@ class Gates:
                 result = self.run({"id": str(test.get("id")), "argv": argv,
                                    "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
                 results.append({"id": result["id"], "requirement_ids": refs, "exit_code": result["exit_code"],
-                                "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000)})
+                                "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000),
+                                "argv": argv, "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
+            results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)}, requirements)
             stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
             saved = self.artifacts / "rounds" / str(number) / "qa-tests"
             if (self.cwd / QA_DIR).is_dir():
@@ -1885,10 +1891,45 @@ class Gates:
         self.save("rounds/" + str(number) + "/qa.json", result)
         state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
                      qa_passed={"commit": commit, "tests": carried + [
-                         {"id": t["id"], "round": number, "requirement_ids": t["requirement_ids"], "exit_code": 0}
+                         {"id": t["id"], "round": number, "requirement_ids": t["requirement_ids"], "exit_code": 0,
+                          "argv": t.get("argv"), "timeout_seconds": t.get("timeout_seconds", 300)}
                          for t in results if t["exit_code"] == 0]})
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    def rerun_qa(self, state: dict[str, Any], commit: str, new_ids: set[str],
+                 requirements: dict[str, Any]) -> list[dict[str, Any]]:
+        """QA tests that passed at an earlier commit run again at this one, from the round's archive, so a repair
+        round does not cost QA its earlier tests. QA's own files win: a test whose file QA wrote again, or whose id QA
+        used again, is replaced, not run. A re-run counts like a new test; a failing one fails its requirement."""
+        earlier = state.get("qa_passed") or {}
+        if not earlier.get("tests") or earlier.get("commit") == commit:
+            return []  # nothing earlier, or the same commit: those results still count (carried)
+        root, results = self.cwd / QA_DIR, []
+        for test in earlier["tests"]:
+            argv, refs = test.get("argv"), [r for r in test.get("requirement_ids", []) if r in requirements]
+            if not argv or not refs or str(test["id"]) in new_ids:
+                continue
+            saved = self.artifacts / "rounds" / str(test["round"]) / "qa-tests"
+            needed = [a.split("::", 1)[0] for a in (x.split("=", 1)[1] if x.startswith("--") and "=" in x else x
+                                                     for x in argv[1:]) if a.startswith(QA_DIR + "/")]
+            sources = [saved / Path(n).relative_to(QA_DIR) for n in needed]
+            if not saved.is_dir() or not all(s.is_file() for s in sources):
+                continue
+            if any((self.cwd / n).is_file() and (self.cwd / n).read_bytes() != s.read_bytes() for n, s in zip(needed, sources)):
+                continue  # QA wrote this file again: its new test replaces the earlier one
+            for source in saved.rglob("*"):
+                target = root / source.relative_to(saved)
+                if source.is_file() and not source.is_symlink() and not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+            if not all(self.inside_qa(n) for n in needed):
+                continue
+            result = self.run({"id": str(test["id"]), "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300)})
+            results.append({"id": result["id"], "requirement_ids": refs, "exit_code": result["exit_code"],
+                            "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000),
+                            "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300), "rerun": True})
+        return results
 
     def inside_qa(self, path: str) -> bool:
         """The path, with every symlink resolved, stays in QA_DIR."""

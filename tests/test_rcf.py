@@ -1624,7 +1624,7 @@ class RoundTests(Repo):
         self.assertEqual([(t["id"], t["round"]) for t in saved["carried_tests"]], [("REQ-1", 1)])
         self.assertTrue(self.gates.verdict({"start": start})["ready"])
 
-    def test_carried_tests_do_not_cover_a_new_commit_or_a_failure(self):
+    def test_on_a_new_commit_earlier_tests_run_again_and_never_cover_a_failure(self):
         self.two_test_requirements()
         start = self.gates.round_start({})
         self.implement()
@@ -1638,8 +1638,9 @@ class RoundTests(Repo):
         self.gates.checkpoint({"report": {}})
         self.gates.qa_prepare({})
         result = self.gates.qa({"report": self.qa_for("REQ-2")})
-        self.assertEqual(result["status"], "QA_DEFECT")
-        self.assertIn("no test for REQ-1; write one from its acceptance criteria", result["problems"])
+        self.assertEqual((result["status"], result["coverage"]), ("PASS", {"REQ-1": "PASS", "REQ-2": "PASS"}))
+        rerun = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())["tests"]
+        self.assertIn(("REQ-1", True), [(t["id"], t.get("rerun")) for t in rerun])  # run again, not carried
         state["qa_passed"] = {"commit": self.gates.head(), "tests": [{"id": "REQ-1", "round": 1, "requirement_ids": ["REQ-1"], "exit_code": 0}]}
         self.gates.qa_prepare({})
         report = self.qa_for("REQ-1", expected=9)  # the same requirement now fails at this commit
@@ -1774,6 +1775,40 @@ class RoundTests(Repo):
         self.assertFalse(point["qa"])
         self.assertNotIn("src/lock.txt", self.git("ls-files"))
         self.assertEqual(self.git("show", "HEAD:src/channels.py").split()[-1], "8")  # the implementer's work is committed
+
+    def second_round(self, width, qa_report, before_qa=None):
+        """Round 1 passes with QA's test t1; round 2 makes a new commit and returns its QA result."""
+        self.approved()
+        self.assertTrue(self.round()[2]["ready"])
+        start = self.gates.round_start({})
+        self.assertEqual(json.loads(start["brief"])["qa_earlier_tests"], [{"id": "t1", "requirement_ids": ["REQ-1"]}])
+        self.write("src/channels.py", "def width():\n    # round 2\n    return %d\n" % width)
+        self.assertTrue(self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})["qa"])
+        self.gates.qa_prepare({})
+        if before_qa:
+            before_qa()  # what QA writes in round 2
+        self.gates.qa({"report": qa_report})
+        return json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+
+    def test_a_new_commit_runs_the_earlier_qa_tests_again(self):
+        """A live run lost a round when QA, after a repair, wrote only the test for the requirement that had failed."""
+        qa = self.second_round(8, {"status": "PASS", "tests": [], "defects": []})
+        self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
+        self.assertEqual([(t["id"], t.get("rerun")) for t in qa["tests"]], [("t1", True)])
+        self.assertTrue((self.gates.artifacts / "rounds/2/qa-tests/test_req1.py").exists())  # kept for the next round
+
+    def test_a_failing_rerun_fails_its_requirement(self):
+        qa = self.second_round(9, {"status": "PASS", "tests": [], "defects": []})
+        self.assertEqual((qa["status"], qa["coverage"]), ("FAIL", {"REQ-1": "FAIL"}))
+
+    def test_qa_replaces_an_earlier_test_by_writing_its_file_again(self):
+        report = {"status": "PASS", "defects": [],
+                  "tests": [{"id": "t2", "argv": [PY, ".factory-qa/test_req1.py"], "requirement_ids": ["REQ-1"]}]}
+        qa = self.second_round(9, report, lambda: self.write(
+            ".factory-qa/test_req1.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\n"
+                                        "assert width() > 0\n"))
+        self.assertEqual([t["id"] for t in qa["tests"]], ["t2"])  # t1 (width 8) would fail; it is not run
+        self.assertEqual(qa["coverage"], {"REQ-1": "PASS"})
 
     def test_changes_outside_affected_paths_ask_the_owner_and_stop_without_approval(self):
         """Issue #56: the owner decides about the paths; without approval the run stops as before."""
