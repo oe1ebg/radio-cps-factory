@@ -908,6 +908,10 @@ class Gates:
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
             problems.append("Archon 0.14.x is required")
+        # The scope check of a merge round runs `git merge-tree --write-tree`, new in git 2.38.
+        found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
+        if not found or (int(found[1]), int(found[2])) < (2, 38):
+            problems.append("git 2.38 or newer is required")
         policy_path = self.cwd / POLICY_FILE
         policy: dict[str, Any] = {}
         try:
@@ -1781,9 +1785,8 @@ class Gates:
         """A file as it was before a generate command: its earlier content, or the index version, or no file."""
         path = self.cwd / name
         if blob:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
-                                            check=True).stdout)
+            staged = execute(["git", "ls-files", "-s", "--", name], self.cwd)["stdout"].split()
+            self.put_version(name, blob, "100755" if staged[:1] == ["100755"] else "100644")  # never writes through a link
         elif execute(["git", "ls-files", "--error-unmatch", "--", name], self.cwd)["exit_code"] == 0:
             git(self.cwd, "checkout", "--", name)
         elif path.exists() or path.is_symlink():
@@ -1792,9 +1795,19 @@ class Gates:
     def blob(self, name: str, write: bool = True) -> str | None:
         """The git blob of a file in the checkout, or None when it is missing."""
         path = self.cwd / name
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or self.behind_link(name):
             return None
         return git(self.cwd, "hash-object", *(["-w"] if write else []), "--", name)
+
+    def behind_link(self, name: str) -> bool:
+        """Whether a directory in the name is a symbolic link. Such a path is not a file of the checkout, even when
+        the link leads to the same content."""
+        path = self.cwd
+        for part in Path(name).parts[:-1]:
+            path = path / part
+            if path.is_symlink():
+                return True
+        return False
 
     def base_files(self) -> dict[str, Any]:
         _, state = self.state.get()
@@ -1832,7 +1845,12 @@ class Gates:
         """Whether a path is not the given version. A link is never a regular file's version and never "no file"
         (blob() reads it as no file). It is the version only when git stores that version as the same link."""
         if not (self.cwd / name).is_symlink():
-            return self.blob(name, write=False) != version
+            if self.blob(name, write=False) != version:
+                return True
+            # Same content: the exec bit still has to match the version's git mode.
+            if version is None or not (self.cwd / name).is_file():
+                return False
+            return ("100755" if (self.cwd / name).stat().st_mode & 0o100 else "100644") != (mode or self.base_mode(name))
         return version is None or (mode or self.base_mode(name)) != "120000" or self.link_blob(name) != version
 
     def base_mode(self, name: str, recorded: dict[str, Any] | None = None) -> str:
@@ -2595,9 +2613,13 @@ class Gates:
         return result
 
     def ahead(self, base: str) -> int:
-        """The candidate's commits that the base does not have. Merge commits do not count: a merge of the
-        target brings nothing of the run's own."""
-        return int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        """The candidate's commits that the base does not have. A merge commit does not count by itself: a merge of
+        the target brings nothing of the run's own. When no other commit exists, a candidate whose tree differs from
+        the merge base still has work, such as a conflict resolution inside a merge commit."""
+        own = int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        if own:
+            return own
+        return int(execute(["git", "diff", "--quiet", base + "...HEAD"], self.cwd)["exit_code"] != 0)
 
     def publication_base(self, target: str) -> str:
         """The commit a publication compares the candidate with: the target, or the freshly fetched target branch

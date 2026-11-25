@@ -849,6 +849,24 @@ class RoundTests(Repo):
         self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
         self.assertIn("no commit of its own", verdict["reason"])
 
+    def test_work_inside_a_merge_commit_counts_as_work(self):
+        """A conflict resolution that matches neither side lives only in the merge commit."""
+        self.approved()
+        head = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "-c", "side")
+        self.implement(5)
+        self.git("commit", "-qam", "side")
+        target = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.assertEqual(self.gates.ahead(target), 0)  # HEAD has nothing the target lacks
+        self.implement(9)
+        self.git("add", "-A")
+        tree = self.git("write-tree")
+        merge = self.git("-c", "commit.gpgsign=false", "commit-tree", tree, "-p", head, "-p", target, "-m", "merge")
+        self.git("reset", "-q", "--hard", merge)
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        self.assertEqual(self.gates.ahead(target), 1)
+
     def test_publish_refuses_an_unchanged_candidate_before_any_push(self):
         self.unchanged_round()
         before = self.remote_refs()
@@ -1751,6 +1769,30 @@ class RoundTests(Repo):
         self.start(generate=[{"id": "lock", "argv": argv, "timeout_seconds": 60, "outputs": ["src/lock.txt"], **extra}])
         self.assertEqual(self.gates.approve({"check": self.spec(affected_paths=["src/channels.py", "src/lock.txt"])})["status"], "PASS")
 
+    def test_protected_directory_replaced_by_a_link_to_the_same_content_is_not_skipped(self):
+        """The revert must not read through the link and see "unchanged". It fails closed: nothing is committed."""
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        head = self.gates.head()
+        copy = self.root / "copy"
+        shutil.copytree(self.repo / "conformance/oracle", copy)
+        shutil.rmtree(self.repo / "conformance/oracle")
+        (self.repo / "conformance/oracle").symlink_to(copy)
+        with self.assertRaisesRegex(ValueError, "Refusing to restore conformance/oracle/manifest.json"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(self.gates.head(), head)
+        self.assertTrue((copy / "manifest.json").is_file())
+
+    def test_mode_change_of_a_protected_file_is_reverted(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        (self.repo / "src/gate.py").chmod(0o755)
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(point["reverted"], ["src/gate.py"])
+        self.assertEqual(self.git("ls-tree", "HEAD", "src/gate.py").split()[0], "100644")
+
     def test_generate_writes_its_outputs_before_the_commit_and_nothing_else(self):
         """The agents cannot run some tools in their sandbox (a package manager's lockfile); the gate runs them."""
         script = ("open('src/lock.txt','w').write('lock for '+open('src/channels.py').read().split()[-1]+'\\n');"
@@ -1767,6 +1809,22 @@ class RoundTests(Repo):
         self.assertEqual(saved["generated"], [{"id": "generate-lock", "ran": True, "exit_code": 0, "wrote": ["src/lock.txt"],
                                                "undone": ["src/gate.py", "stray.txt"]}])
         self.assertIn("generate-lock", [c["id"] for c in saved["checks"]])
+
+    def test_generate_cannot_write_through_a_link_it_created(self):
+        """A command replaces a changed non-output file with a link to a file outside the checkout. Putting the file
+        back must remove the link, not write the old content through it."""
+        outside = self.root / "outside.txt"
+        outside.write_text("untouched\n", encoding="utf-8")
+        script = ("import os; os.remove('src/channels.py'); os.symlink(%r, 'src/channels.py');"
+                  "open('src/lock.txt','w').write('x')" % str(outside))
+        self.generate_policy([PY, "-c", script])
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(outside.read_text(encoding="utf-8"), "untouched\n")
+        self.assertFalse((self.repo / "src/channels.py").is_symlink())
+        self.assertEqual(self.git("show", "HEAD:src/channels.py"), "def width():\n    return 8")
+        self.assertEqual(point["failing"], [])
 
     def test_generate_runs_only_when_its_inputs_changed_and_never_for_a_blocked_round(self):
         self.generate_policy([PY, "-c", "open('src/lock.txt','w').write('x')"], when_changed=["package.json"])
@@ -2822,6 +2880,19 @@ class PreflightTests(Repo):
         identity = json.loads(path.read_text())
         identity.update(changes)
         path.write_text(json.dumps({k: v for k, v in identity.items() if v is not None}))
+
+    def test_old_git_fails_preflight(self):
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[:2] == ["git", "--version"]:
+                return {"exit_code": 0, "stdout": "git version 2.37.1\n", "stderr": ""}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            self.one_problem("git 2.38 or newer is required")
+        with patch.object(rcf, "execute", lambda argv, *a, **k: {**real(argv, *a, **k), "stdout": "git version 2.38.0\n"}
+                          if argv[:2] == ["git", "--version"] else real(argv, *a, **k)):
+            self.assertEqual(self.preflight()["problems"], [])
 
     def test_clean_project_is_ready_and_init_needs_a_ready_preflight(self):
         result = self.preflight()
