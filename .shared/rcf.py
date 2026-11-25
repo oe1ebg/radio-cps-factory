@@ -47,6 +47,8 @@ APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
 NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600}
 GATE_MARGIN_SECONDS = 300
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
+# Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
+PATH_APPROVALS = 2
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
@@ -1363,6 +1365,9 @@ class Gates:
         """Open the next round: budget, merge of the latest target, and the brief for the implementer."""
         self.approved()
         self.restore_seed(self.context())  # every round reads the seed as recorded at init
+        decided = self.decide_paths(data.get("decision"))
+        if decided:
+            return decided
         revision, state = self.state.get()
         last = state.get("verdict") or {}
         # A round that failed before its verdict (a provider limit, then Archon resumed the run from the loop) is
@@ -1370,9 +1375,10 @@ class Gates:
         number = state.get("round", 0) + (0 if state.get("round", 0) > last.get("round", 0) else 1)
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
-        if not last.get("target_moved") and (
+        if not last.get("target_moved") and not state.get("path_round") and (
                 last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
-                or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0) >= limit):
+                or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0)
+                - state.get("path_rounds", 0) >= limit):
             return {"allowed": False, "round": number, "implement": False, "reason": "Round limit exhausted",
                     "model": state.get("model")}
         merge = self.sync()
@@ -1385,7 +1391,15 @@ class Gates:
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes")} if last else None}
-        if last.get("target_moved"):
+        approval = state.get("path_round")
+        if approval:
+            # The owner approved extra paths. Files a round already changed: validate the same work again (the
+            # implementer only resolves merge conflicts). Paths a blocked implementer needed: it works now. Either way
+            # the round does not use up max_rounds.
+            implement = approval == "blocked" or bool(merge.get("conflicts")) or merge.get("status") == "REJECTED"
+            counter = "path_rounds"
+            brief["paths_approved"] = (self.approved().get("path_approvals") or [{}])[-1].get("paths", [])
+        elif last.get("target_moved"):
             # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
             # only when the merge has conflicts.
             implement, counter = bool(merge.get("conflicts")) or merge.get("status") == "REJECTED", "sync_rounds"
@@ -1395,13 +1409,42 @@ class Gates:
             counter = None if implement else "qa_retries"
         if counter:
             revision, state = self.state.get()
-            state.update({counter: state.get(counter, 0) + 1})
+            state.update({counter: state.get(counter, 0) + 1, "path_round": None})
             self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
                 "safety": bool(self.approved().get("safety")),
                 "radio": bool(self.approved().get("radio_checks")),
                 "brief": json.dumps(brief, ensure_ascii=False)[:12000]}
+
+    def decide_paths(self, decision: Any) -> dict[str, Any] | None:
+        """The owner's answer to a path request of the previous round. Approval adds the paths to the approved
+        specification (its digest in the run state changes with it) and opens a round that does not count against
+        max_rounds. Anything else ends the run here. None when no path request is open."""
+        revision, state = self.state.get()
+        pending = state.get("pending_paths")
+        if not pending:
+            return None
+        if isinstance(decision, str):
+            try:
+                decision = json.loads(decision) if decision.strip() else None
+            except ValueError:
+                decision = None
+        approved = isinstance(decision, dict) and decision.get("decision") == "approve"
+        state["pending_paths"] = None
+        if not approved:
+            state.update(stage="ESCALATED")
+            self.state.put(revision, state)
+            return {"allowed": False, "round": state.get("round", 0) + 1, "implement": False, "model": state.get("model"),
+                    "reason": "The owner did not approve the paths outside affected_paths: " + ", ".join(pending["paths"][:10])}
+        spec = self.approved()
+        spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
+                "path_approvals": [*(spec.get("path_approvals") or []), {"round": pending["round"], "paths": pending["paths"]}]}
+        self.save("approved-spec.json", spec)
+        state.update(approved_spec_digest=sha(spec), path_round=pending["kind"],
+                     path_approvals=[*(state.get("path_approvals") or []), pending])
+        self.state.put(revision, state)
+        return None
 
     def target(self) -> tuple[str, str]:
         context, policy = self.context(), self.policy()
@@ -1508,7 +1551,10 @@ class Gates:
         report = {"status": "BLOCKED" if any(r.get("status") == "BLOCKED" for r in reports) else
                   (reports[-1].get("status") if reports else None),
                   "summary": " / ".join(str(r.get("summary", "")) for r in reports)[:2000],
-                  "notes": [str(n)[:300] for r in reports for n in (r.get("notes") or [])][:10]}
+                  "notes": [str(n)[:300] for r in reports for n in (r.get("notes") or [])][:10],
+                  # Paths a blocked implementer needs outside the approved scope; the owner may approve them.
+                  "needed_paths": sorted({str(p)[:300] for r in reports if isinstance(r.get("needed_paths"), list)
+                                          for p in r["needed_paths"]})[:50]}
         policy, spec = self.policy(), self.approved()
         revision, state = self.state.get()
         number = state.get("round", 1)
@@ -1556,7 +1602,7 @@ class Gates:
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
                   "blocked": blocked, "commit_rejected": rejected,
-                  "report": {k: report.get(k) for k in ("status", "summary", "notes")}}
+                  "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
         stored = []
         for c in checks + oracle:
             path = self.artifacts / "rounds" / str(number) / "checks" / (c["id"] + ".log")
@@ -2005,16 +2051,22 @@ class Gates:
         if qa_retry:
             exhausted = retries >= self.policy().get("max_qa_retries", 2)
         else:
-            exhausted = number - retries - syncs >= self.policy().get("max_rounds", 4)
+            exhausted = number - retries - syncs - state.get("path_rounds", 0) >= self.policy().get("max_rounds", 4)
         if moved:
             exhausted = syncs >= SYNC_ROUNDS
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
-        stop = ready or blocked or repeated or exhausted or bool(outside) or blocked_again or unchanged or bool(unsigned)
+        ask = self.path_request(state, outside, point, unsigned) if not ready and not blocked else None
+        if ask:
+            # The owner decides about the extra paths at the next wait; the work stays. Nothing else stops this round.
+            exhausted = repeated = blocked_again = False
+        stop = (ready or blocked or repeated or exhausted or (bool(outside) and not ask) or blocked_again or unchanged
+                or bool(unsigned))
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
+                  ask["reason"] if ask else
                   ("Changes outside the approved affected_paths: " + ", ".join(outside[:10])
                    + (" and " + str(len(outside) - 10) + " more" if len(outside) > 10 else "")
                    + ". The owner decides: continue with a new run from this branch whose specification lists them")
@@ -2044,7 +2096,8 @@ class Gates:
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
                   "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now,
-                  "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected}
+                  "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected,
+                  "ask": bool(ask), "ask_paths": ask["paths"] if ask else []}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
@@ -2058,10 +2111,44 @@ class Gates:
         compact["leaks"] = [{"file": x["file"], "reasons": x["reasons"]} for x in point["leaks"]]
         compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
         compact["implementer_notes"] = (point.get("report") or {}).get("notes") or []
-        state.update(stage="READY" if ready else "ESCALATED" if stop else "REPAIR", verdict=compact,
-                     last_signature=signature, last_withheld=withheld)
+        state.update(stage="READY" if ready else "ESCALATED" if stop else "PATHS" if ask else "REPAIR", verdict=compact,
+                     last_signature=signature, last_withheld=withheld,
+                     pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"]} if ask else None)
         self.state.put(revision, state)
-        return {k: result[k] for k in ("round", "ready", "stop", "reason")}
+        return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
+            "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
+
+    def path_request(self, state: dict[str, Any], outside: list[str], point: dict[str, Any],
+                     unsigned: list[str]) -> dict[str, Any] | None:
+        """Paths outside the approved scope that the owner may approve, so the run continues with its work: files a
+        round changed (everything else passed), or paths a blocked implementer named. None when the owner cannot
+        approve them here: protected paths, safety paths of an order without them, or the approvals are used up."""
+        report = point.get("report") or {}
+        spec, policy = self.approved(), self.policy()
+        if outside and not unsigned:
+            paths, kind = outside, "outside"
+        elif point.get("blocked") and isinstance(report.get("needed_paths"), list):
+            paths = sorted({str(p).strip() for p in report["needed_paths"] if str(p).strip()})
+            paths, kind = [p for p in paths if not matches(p, spec.get("affected_paths", []))], "blocked"
+        else:
+            return None
+        if (not paths or len(paths) > 50 or len(state.get("path_approvals") or []) >= PATH_APPROVALS
+                or any(p.startswith("/") or "\\" in p or any(s in ("", ".", "..") for s in p.split("/")) for p in paths)
+                or overlapping(paths, policy.get("protected_paths", []))
+                or (not spec.get("safety") and overlapping(paths, policy.get("safety_paths", [])))):
+            return None
+        listed = "\n".join("- " + p for p in paths)
+        if kind == "outside":
+            review = ("Round " + str(state.get("round")) + " changed files outside the approved affected_paths. Every "
+                      "check and independent QA passed at " + self.head()[:12] + ".\n\n" + listed)
+            reason = "Needs the owner's approval for files outside the approved affected_paths: " + ", ".join(paths[:10])
+        else:
+            review = ("The implementer changed nothing: the change needs files outside the approved affected_paths. "
+                      "Its reason: " + str(report.get("summary") or "")[:1500] + "\n\n" + listed)
+            reason = "The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
+        review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
+                   "Reject to stop the run. Approval does not authorize merging.")
+        return {"paths": paths, "kind": kind, "review": review, "reason": reason}
 
     # -- publication
     def publish(self, data: dict[str, Any]) -> dict[str, Any]:

@@ -29,7 +29,7 @@ $start.output.brief
 
 - Do not commit, merge, push, rebase or change git configuration. The gate merges the target and commits with the automation identity.
 - Do not change `protected_paths`, or anything under `.factory-qa/`.
-- A change outside the specification's `affected_paths` stops the run for the owner's decision. If the change cannot be made inside them, change nothing and return `BLOCKED` with the paths you need.
+- A change outside the specification's `affected_paths` stops the run for the owner's decision. If the change cannot be made inside them, change nothing and return `BLOCKED`, with each file or glob you need in `needed_paths` and the reason in `summary`. The owner may approve them, and the next round continues with them.
 - Change only files in the policy's `safety_paths` that are inside the specification's `affected_paths`. The gate restores every other file to the first implementer's version. When a fix outside the safety paths is needed, describe it in `notes`; the next round gets it.
 - Do not undo or rewrite the first implementer's work outside the safety paths.
 - Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths. When the specification uses radio checks, the gate runs them on the radio after your round passed every other check; a failure comes back to you in the brief (`failing_radio`, with its log).
@@ -38,4 +38,4 @@ $start.output.brief
 
 Return `DONE` with a short summary, or `BLOCKED` with the reason when the specification cannot be met without an owner decision.
 
-`summary`: at most 1200 characters; put further detail in `notes`, one string per item. Return only the fields `status`, `summary` and `notes`.
+`summary`: at most 1200 characters; put further detail in `notes`, one string per item. Return only the fields `status`, `summary`, `notes` and, when blocked by the scope, `needed_paths`.
