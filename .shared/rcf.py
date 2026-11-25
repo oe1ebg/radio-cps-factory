@@ -1616,10 +1616,12 @@ class Gates:
         if handoff.get("round") == number:
             reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
-        leaks = leakguard.scan_diff(self.diff(), self.terms())
+        leaks = leakguard.scan_diff(self.round_changes(), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
                 self.restore(name)
+            if {x["file"] for x in leaks} & set(changed(self.cwd)):
+                raise ValueError("The gate could not restore a file that the leak filter withheld; nothing was committed")
         if self.merging() and any(self.has_markers(n) for n in self.conflicts() + names if (self.cwd / n).is_file()):
             leaks_or_markers = "Conflict markers remain"
         else:
@@ -1859,19 +1861,42 @@ class Gates:
         return {**result, "argv": template, "oracle": check["oracle"]}
 
     def restore(self, name: str) -> None:
+        """Put a withheld file back to HEAD, or remove it when HEAD does not have it. The name is literal: a name
+        with glob characters restores only itself."""
         if execute(["git", "cat-file", "-e", "HEAD:" + name], self.cwd)["exit_code"] == 0:
-            git(self.cwd, "checkout", "HEAD", "--", name)
+            git(self.cwd, "--literal-pathspecs", "checkout", "HEAD", "--", name)
         else:
             path = self.cwd / name
             if path.is_file() or path.is_symlink():
                 path.unlink()
             elif path.is_dir():
                 shutil.rmtree(path)
-            execute(["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
+            execute(["git", "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
-    def diff(self) -> str:
+    def round_changes(self) -> list[tuple[str, str | bytes | None, bool]]:
+        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD.
+        The names come from git in machine form (status -z), never from diff text, so a name with a space, a quote
+        or a non-ASCII character stays whole. The added content comes from the file itself, so no diff attribute
+        and no line content can hide it: added lines for text, the whole content for a file with a NUL byte. It is
+        None for an entry that cannot be read. A deleted file adds nothing."""
         execute(["git", "add", "-A", "--intent-to-add"], self.cwd)
-        return execute(["git", "diff", "HEAD", "--no-color", "--no-ext-diff"], self.cwd)["stdout"]
+        changes: list[tuple[str, str | bytes | None, bool]] = []
+        for name in changed(self.cwd):
+            path = self.cwd / name
+            if path.is_symlink():
+                content: bytes | None = os.fsencode(os.readlink(path))
+            elif path.is_file():
+                content = path.read_bytes()
+            elif path.exists():
+                content = None  # a directory that git lists as one entry: a nested repository
+            elif "\ufffd" in name:
+                raise ValueError("A changed file has a name that is not UTF-8; the leak filter cannot scan it")
+            else:
+                continue
+            head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
+            added = None if content is None else leakguard.added_text(head.stdout if head.returncode == 0 else b"", content)
+            changes.append((name, added, head.returncode != 0))
+        return changes
 
     def has_markers(self, name: str) -> bool:
         try:

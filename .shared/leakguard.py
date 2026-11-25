@@ -51,6 +51,11 @@ ORACLE_CODES = ("deny_term", "hex_dump", "hex_run", "base64", "path", "data_file
                 "long_number", "mac", "method")
 # Code diffs: test fixtures legitimately hold hex data; the project's own hooks judge raw radio data in code.
 DIFF_CODES = ("deny_term", "path", "email")
+# A file with a NUL byte is scanned as bytes, for deny terms and paths only: random bytes look like an email
+# address too often. For the same reason its path detector knows only the long directory prefixes.
+BINARY_PATH = re.compile(r"/Users/|/home/|/private/|/tmp/")
+# A changed entry that cannot be read at all (a nested repository). scan_diff reports it; no detector has this code.
+UNSCANNABLE = "unscannable"
 OUTBOUND_CODES = ("deny_term", "hex_dump", "hex_run", "base64", "path", "email", "callsign", "data_file")
 DETECTORS = {"hex_dump": HEX_DUMP, "hex_run": HEX_RUN, "base64": BASE64_RUN, "path": HOME_PATH,
              "data_file": DATA_FILE, "email": EMAIL, "callsign": CALLSIGN, "long_number": LONG_NUMBER,
@@ -61,6 +66,8 @@ def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = Non
     """Deny-list patterns from environment variables. A variable holds either the path of a file with one
     pattern per line (# comments allowed), or the patterns themselves, separated by newlines or |.
     Patterns are regular expressions, matched case-insensitively; an invalid one is matched literally.
+    A pattern shorter than 3 characters is an error: it would match almost every text, and to drop it would
+    leave its term unprotected. The error never shows the pattern.
     A value that contains / or starts with ~ or . is a path: it must name a readable file. A deny list that
     moved must stop the run, not become a pattern. Errors name the variable, never its value."""
     terms: list[str] = list(extra or [])
@@ -87,7 +94,7 @@ def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = Non
     patterns = []
     for term in terms:
         if len(term) < 3:
-            continue
+            raise ValueError("A deny list term is too short: every term needs at least 3 characters")
         try:
             re.compile(term)
             patterns.append(term)
@@ -175,25 +182,56 @@ def filter_answers(questions: list[dict[str, Any]], answers: Any, terms: list[st
     return {"schema_version": 1, "answers": accepted, "withheld": withheld, "unanswered": unanswered}
 
 
-def added_lines(diff: str) -> list[tuple[str, str]]:
-    """(file, line) for every added line of a unified diff."""
-    current, out = "", []
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            current = line[6:] if line.startswith("+++ b/") else line[4:]
-        elif line.startswith("+") and not line.startswith("+++"):
-            out.append((current, line[1:]))
-    return out
+def added_text(old: bytes, new: bytes) -> str | bytes:
+    """What a file's new content adds. For text: the lines that the old content does not have, joined by newlines.
+    A line that the old content has once and the new content has twice is added once. For content with a NUL
+    byte: the whole new content, as bytes."""
+    if b"\0" in new:
+        return new
+    had: dict[str, int] = {}
+    for line in old.decode("utf-8", errors="replace").splitlines():
+        had[line] = had.get(line, 0) + 1
+    added = []
+    for line in new.decode("utf-8", errors="replace").splitlines():
+        if had.get(line):
+            had[line] -= 1
+        else:
+            added.append(line)
+    return "\n".join(added)
 
 
-def scan_diff(diff: str, terms: list[str], exempt: list[str] | None = None) -> list[dict[str, Any]]:
-    """Findings for added lines: file, line number within the added set and codes, never the text."""
+def scan_bytes(content: bytes, terms: list[str]) -> list[str]:
+    """Reason codes for content with a NUL byte: deny terms and paths. The content is read as latin-1, once as
+    it is and once without its NUL bytes, so a term in a two-byte or four-byte encoding is found too."""
+    found: set[str] = set()
+    for data in (content, content.replace(b"\0", b"")):
+        text = data.decode("latin-1")
+        found.update(scan_text(text, terms, ("deny_term",)))
+        if BINARY_PATH.search(text):
+            found.add("path")
+    return sorted(found)
+
+
+def scan_diff(changes: list[tuple[str, str | bytes | None, bool]], terms: list[str],
+              exempt: list[str] | None = None) -> list[dict[str, Any]]:
+    """Findings for changed files: file and codes, never the text. A change is (name, added content, name is new).
+    The name is the file's real name, as git lists it in machine form; it is never parsed from diff text. Added
+    text is scanned line by line. Added bytes (a file with a NUL byte) are scanned whole, for deny terms and
+    paths. A new name is scanned for deny terms; a relative name is no home path. Added content of None means
+    that the entry cannot be read: it is withheld with the code UNSCANNABLE."""
     import fnmatch
     findings: dict[str, set[str]] = {}
-    for name, line in added_lines(diff):
+    for name, added, new in changes:
         if any(fnmatch.fnmatchcase(name, pattern) for pattern in exempt or []):
             continue
-        codes = scan_text(line, terms, DIFF_CODES)
+        codes = set(scan_text(name, terms, ("deny_term",))) if new else set()
+        if added is None:
+            codes.add(UNSCANNABLE)
+        elif isinstance(added, bytes):
+            codes.update(scan_bytes(added, terms))
+        else:
+            for line in added.splitlines():
+                codes.update(scan_text(line, terms, DIFF_CODES))
         if codes:
             findings.setdefault(name, set()).update(codes)
     return [{"file": name, "reasons": sorted(codes)} for name, codes in sorted(findings.items())]
