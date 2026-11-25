@@ -50,3 +50,4 @@ A dry run does not reach the oracle fan-out (a `workflow:` node fails a dry run 
 
 - Work on a branch, never directly on `main`. Use Conventional Commits.
 - Commits are signed. Ask the owner before you commit, push or open a PR. Never merge.
+- Close issues through the PR that resolves them: put `Fixes #<n>` in the PR body, one per issue, so the merge closes them. Use `Refs #<n>` for a PR that only helps. When a PR fixes a finding that has no issue yet, open the issue first, then link it. Close an issue by hand only when it needs no code change, with a comment that says why.
