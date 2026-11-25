@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import leakguard  # noqa: E402
@@ -108,47 +108,84 @@ def bwrap_works(bwrap: str) -> str:
     return "" if probe.returncode == 0 else (probe.stderr.strip()[:300] or "exit " + str(probe.returncode))
 
 
-def isolation_prefix(allow_devices: bool, device: str | None = None) -> list[str]:
+# Variables a command the implementer wrote or influences must not see, besides those the policy names.
+SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+               "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY")
+
+
+class Secrets(NamedTuple):
+    """What a gate-run command must not reach: environment variables it does not get, paths it cannot read."""
+    env: frozenset[str] = frozenset()
+    paths: tuple[str, ...] = ()
+
+
+def sbpl(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: tuple[str, ...] = ()) -> list[str]:
     """Commands run without serial/USB device access unless the policy allows it. With device, exactly that
-    radio port is opened up and every other device stays denied. Fails closed.
-    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names).
+    radio port is opened up and every other device stays denied. deny_read lists paths (a directory with
+    everything below it, or a file) the command cannot read, also when devices are allowed. Network access
+    stays. Fails closed.
+    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names) and the paths.
     Linux: bubblewrap mounts the host filesystem without device nodes and an empty /dev (null, zero,
-    random, tty, pts, shm); the port alone is bound into it."""
-    if allow_devices:
+    random, tty, pts, shm); the port alone is bound into it. A denied directory is an empty tmpfs, a denied file
+    is /dev/null."""
+    if allow_devices and not deny_read:
         return []
     system = platform.system()
     if system == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
-        profile = DEVICE_PROFILE
-        if device:
+        profile = "(version 1)(allow default)" if allow_devices else DEVICE_PROFILE
+        if device and not allow_devices:
             names = sorted({device, re.sub(r"^/dev/(cu|tty)\.", lambda m: "/dev/" + ("tty" if m.group(1) == "cu" else "cu") + ".", device)})
             profile += "(allow file-read* file-write* file-ioctl " + " ".join('(literal "' + n + '")' for n in names) + ")"
+        for path in deny_read:
+            profile += "(deny file-read* (" + ("subpath " if os.path.isdir(path) else "literal ") + sbpl(path) + "))"
         return ["/usr/bin/sandbox-exec", "-p", profile]
     if system == "Linux":
         bwrap = shutil.which("bwrap")
         if not bwrap:
-            raise ValueError("Device isolation on Linux needs bubblewrap (bwrap); install it, or set "
-                             "allow_device_access only if no radio can be attached")
+            raise ValueError("Device isolation on Linux needs bubblewrap (bwrap); install it" + (
+                " (it also hides the signing folder and the deny lists from checks)" if allow_devices
+                else ", or set allow_device_access only if no radio can be attached"))
         reason = bwrap_works(bwrap)
         if reason:
             raise ValueError("bubblewrap cannot isolate devices here (unprivileged user namespaces "
                              "may be disabled): " + reason)
-        prefix = [bwrap, "--bind", "/", "/", "--dev", "/dev"]
-        if device:
+        prefix = [bwrap, "--bind", "/", "/"] + ([] if allow_devices else ["--dev", "/dev"])
+        for path in deny_read:
+            if os.path.isdir(path):
+                prefix += ["--tmpfs", path]
+            elif os.path.exists(path):
+                prefix += ["--ro-bind", "/dev/null", path]
+        if device and not allow_devices:
             real = os.path.realpath(device)
             for name in sorted({real, device}):
                 prefix += ["--dev-bind", real, name]
         return [*prefix, "--"]
+    if allow_devices:
+        raise ValueError("No sandbox on this platform to hide the signing folder and the deny lists from checks "
+                         "(macOS sandbox-exec or Linux bubblewrap)")
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
+def child_env(secrets: Secrets) -> dict[str, str]:
+    """The process environment without the variables of secrets. PATH, HOME, LANG and the rest stay: builds need them."""
+    return {k: v for k, v in os.environ.items() if k not in secrets.env}
+
+
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
-            isolate: bool | None = None, device: str | None = None, hooks: bool = False) -> dict[str, Any]:
-    """Run argv (never a shell string). isolate=True denies device access except the one device given;
+            isolate: bool | None = None, device: str | None = None, hooks: bool = False,
+            secrets: Secrets | None = None) -> dict[str, Any]:
+    """Run argv (never a shell string). isolate=True denies device access except the one device given.
+    secrets takes variables out of the command's environment and denies it reading its paths, also without isolate;
     the record keeps the plain argv. A git command runs no project hooks unless hooks=True: hooks are code from
     the checkout, and only the gate's commit runs them, isolated like the checks."""
     if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
         raise ValueError("Commands require non-empty argv arrays")
-    prefix = isolation_prefix(False, device) if isolate else []
+    secrets = secrets or Secrets()
+    prefix = isolation_prefix(not isolate, device, secrets.paths) if isolate or secrets.paths else []
     run = ["git", "-c", "core.hooksPath=" + os.devnull, *argv[1:]] if argv[0] == "git" and not hooks else argv
     started = now()
     process: subprocess.Popen[str] | None = None
@@ -171,7 +208,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False
     try:
-        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
@@ -697,14 +734,16 @@ class deferred_signals:
             signal.signal(s, handler)
 
 
-def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, keep_fds: tuple[int, ...]) -> dict[str, Any]:
+def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, keep_fds: tuple[int, ...],
+                      secrets: Secrets | None = None) -> dict[str, Any]:
     """One radio check: only the radio's port open, as execute(isolate=True). Unlike execute(), nothing but its own
     timeout stops it. It runs in its own session, so a signal to the node's process group does not reach it, and it
     holds the radio locks too (keep_fds): the lock stays held while it runs, even when the gate is killed."""
     safe_argv(argv)
-    prefix = isolation_prefix(False, device)
+    secrets = secrets or Secrets()
+    prefix = isolation_prefix(False, device, secrets.paths)
     started = now()
-    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), "GIT_TERMINAL_PROMPT": "0"},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace", start_new_session=True, pass_fds=keep_fds)
     timed_out = False
@@ -809,6 +848,50 @@ def deny_envs(policy: dict[str, Any]) -> list[str]:
     return sorted(set(policy.get("deny_list_env", [])) | {v for e in oracles(policy) for v in e["deny_list_env"]})
 
 
+def signing_paths() -> list[str]:
+    """The private key's folder, or the key alone when the folder is the home directory or the root, and the identity
+    file. Empty when no identity is configured. A configured identity that cannot be read is an error: fail closed."""
+    config = os.environ.get("FACTORY_SIGNING_CONFIG")
+    if not config:
+        return []
+    config_path = Path(config).expanduser()
+    try:
+        key = Path(json.loads(config_path.read_text(encoding="utf-8"))["private_key"]).expanduser()
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError("The signing identity cannot be read, so its folder cannot be denied to commands") from None
+    paths = [str(config_path), str(key)]
+    folder = key.parent
+    if folder.resolve() not in (Path.home().resolve(), Path("/")):
+        paths.append(str(folder))
+    return paths
+
+
+def deny_files(policy: dict[str, Any]) -> list[str]:
+    """The files that deny-list variables name. A variable that holds patterns, not a path, adds nothing."""
+    found = []
+    for name in deny_envs(policy):
+        value = os.environ.get(name, "").strip()
+        if value and len(value) < 1024 and Path(value).expanduser().is_file():
+            found.append(str(Path(value).expanduser()))
+    return found
+
+
+def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
+    """What commands the implementer wrote or influences must not reach: the factory's signing identity and
+    credentials, every deny-list and oracle source variable, the radio port variables (except keep_env, the port of the
+    radio that check works with), and the folders and files those name. Network access stays. Paths are added
+    unresolved and resolved, because a sandbox matches the real path."""
+    env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e["source_env"] for e in oracles(policy) if e["source_env"]}
+    env |= {r["port_env"] for r in radios(policy)}
+    env.discard(keep_env)
+    paths: list[str] = []
+    for path in [*signing_paths(), *deny_files(policy)]:
+        for name in (os.path.abspath(path), os.path.realpath(path)):
+            if os.path.exists(name) and name not in paths:
+                paths.append(name)
+    return Secrets(frozenset(env), tuple(paths))
+
+
 def desk_ids(policy: dict[str, Any]) -> list[str]:
     return [e["id"] for e in oracles(policy) if e["source_env"] is not None]
 
@@ -901,7 +984,8 @@ class Gates:
     def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
         safe_argv(item["argv"])
         result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
-                         isolate=not self.policy().get("allow_device_access", False))
+                         isolate=not self.policy().get("allow_device_access", False),
+                         secrets=secrets_for(self.policy()))
         return {"id": item["id"], **result}
 
     # -- preflight and init
@@ -926,7 +1010,8 @@ class Gates:
             problems.append("Signing identity: " + str(exc))
         if policy:
             try:
-                isolation_prefix(policy.get("allow_device_access", False))
+                # Without a readable identity the problem is already reported; there is no folder to hide yet.
+                isolation_prefix(policy.get("allow_device_access", False), None, secrets_for(policy).paths if identity else ())
             except ValueError as exc:
                 problems.append(str(exc))
             try:
@@ -1760,10 +1845,12 @@ class Gates:
         if key.stat().st_mode & 0o777 != 0o600:
             raise ValueError("Automation key permissions changed")
         before = self.head()
-        made = execute(["git", "-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
-                        "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
-                        "-c", "commit.gpgsign=true", "commit", "-S", "-m", message], self.cwd,
-                       isolate=not self.policy().get("allow_device_access", False), hooks=True)
+        who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
+        # The project's hooks run in this first commit, which is not signed and cannot read the key or the secrets of
+        # the factory. The signature is added to that commit afterwards, by git without hooks and with the full environment.
+        made = execute(["git", *who, "-c", "commit.gpgsign=false", "commit", "-m", message], self.cwd,
+                       isolate=not self.policy().get("allow_device_access", False), hooks=True,
+                       secrets=secrets_for(self.policy()))
         commit = self.head()
         if made["exit_code"] != 0:
             output = made["stdout"] + made["stderr"]
@@ -1772,6 +1859,12 @@ class Gates:
             if commit == before and self.commit_hooks() and not re.search(r"failed to (sign|write commit object)", output):
                 raise CommitRejected(output)
             raise ValueError("git commit failed: " + made["stderr"].strip()[:500])
+        signed = execute(["git", *who, "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "user.signingkey=" + str(key),
+                          "commit", "--amend", "--no-edit", "--no-verify", "-S"], self.cwd)
+        if signed["exit_code"] != 0:
+            execute(["git", "reset", "--soft", before], self.cwd)  # leave no unsigned commit of the gate behind
+            raise ValueError("git commit failed: " + signed["stderr"].strip()[:500])
+        commit = self.head()
         if execute(["git", "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "verify-commit", commit],
                    self.cwd)["exit_code"] != 0:
             raise ValueError("The automation commit " + commit[:12] + " does not verify against the allowed signers")
@@ -2417,7 +2510,9 @@ class Gates:
                                     out.mkdir(parents=True, exist_ok=True)
                                     argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
                                             for a in check["argv"]]
-                                    run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep)
+                                    own = next(r["port_env"] for r in radios(policy) if r["id"] == radio_id)
+                                    run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep,
+                                                            secrets_for(policy, own))
                                     log = out / "log.txt"
                                     log.write_text("$ " + " ".join(check["argv"]) + "\n" + run["stdout"] + "\n--- stderr\n" + run["stderr"],
                                                    encoding="utf-8")

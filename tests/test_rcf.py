@@ -108,11 +108,13 @@ class Repo(unittest.TestCase):
         self.git("config", "user.name", "Fixture owner")
         self.git("config", "user.email", "owner@localhost")
         self.git("config", "commit.gpgsign", "false")
-        key = root / "automation"
+        keys = self.keys = root / "keys"  # not the repository's parent: checks cannot read this folder
+        keys.mkdir()
+        key = keys / "automation"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
-        allowed = root / "allowed_signers"
+        allowed = keys / "allowed_signers"
         allowed.write_text("auto@localhost " + key.with_suffix(".pub").read_text(), encoding="utf-8")
-        signing = root / "identity.json"
+        signing = keys / "identity.json"
         signing.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
             "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(allowed)}), encoding="utf-8")
         deny = root / "deny.txt"
@@ -991,7 +993,7 @@ class RoundTests(Repo):
         _, point, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
         self.assertIn("G", self.git("log", "-1", "--format=%G?", "--", ) + self.git(
-            "-c", "gpg.ssh.allowedSignersFile=" + str(self.root / "allowed_signers"), "log", "-1", "--format=%G?"))
+            "-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"), "log", "-1", "--format=%G?"))
         self.assertEqual(self.git("log", "-1", "--format=%s"), "feat(channels): widen the field")
         self.assertFalse((self.repo / ".factory-qa").exists())
         self.assertTrue(self.gates.result({})["ready"])
@@ -1057,7 +1059,7 @@ class RoundTests(Repo):
     def test_unverifiable_commit_is_never_ready_or_published_even_after_a_second_checkpoint(self):
         """Issue #24: the allowed signers stop accepting the automation key after preflight."""
         self.approved()
-        (self.root / "allowed_signers").write_text("auto@localhost " + self.other_key().with_suffix(".pub").read_text())
+        (self.keys / "allowed_signers").write_text("auto@localhost " + self.other_key().with_suffix(".pub").read_text())
         start = self.gates.round_start({})
         before = self.gates.head()
         self.implement()
@@ -1089,7 +1091,7 @@ class RoundTests(Repo):
                 self.implement()
                 if signed_by_another_key:  # a key the allowed signers accept, but not the automation key
                     key = self.other_key()
-                    with open(self.root / "allowed_signers", "a") as handle:
+                    with open(self.keys / "allowed_signers", "a") as handle:
                         handle.write("owner@localhost " + key.with_suffix(".pub").read_text())
                     self.git("-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), "commit", "-q", "-S", "-am", "feat: own commit")
                 else:
@@ -1139,6 +1141,57 @@ class RoundTests(Repo):
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         self.assertFalse(point["commit_rejected"])
         self.assertIn(probe.read_text(), ("EPERM", "ENOENT"))  # macOS denies the device, Linux hides it
+
+    HOOK_PROBE = ("import json,os,sys\nseen = {'env': sorted(os.environ), 'read': {}}\n"
+                  "for name in sys.argv[2:]:\n    try:\n        open(name, 'rb').read(1); seen['read'][name] = 'read'\n"
+                  "    except OSError as e:\n        seen['read'][name] = 'denied'\n"
+                  "open(sys.argv[1], 'w').write(json.dumps(seen))\n")
+
+    def probe_hook(self, *paths):
+        probe = self.root / "hook-probe.json"
+        self.hook("pre-commit", "'%s' -c \"%s\" '%s' %s\n" % (PY, self.HOOK_PROBE, probe, " ".join("'%s'" % p for p in paths)))
+        return probe
+
+    def test_a_commit_hook_has_no_secrets_and_the_commit_is_still_signed(self):
+        """Issue #81: the hook of the gate's commit runs without the factory's variables. The signature is added after it."""
+        self.approved()
+        probe = self.probe_hook()
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertFalse(point["commit_rejected"])
+        env = json.loads(probe.read_text())["env"]
+        self.assertIn("PATH", env)
+        self.assertIn("HOME", env)
+        for name in ("FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY"):
+            self.assertNotIn(name, env)
+        self.assertEqual(self.git("-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"),
+                                  "log", "-1", "--format=%G?"), "G")  # signed with the automation key
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "Automation <auto@localhost>")
+
+    @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_a_commit_hook_cannot_read_the_signing_folder_or_a_deny_list(self):
+        self.approved()
+        probe = self.probe_hook(str(self.keys / "automation"), str(self.keys / "identity.json"),
+                                str(self.root / "deny.txt"), str(self.repo / "SPEC.md"))
+        self.gates.round_start({})
+        self.implement()
+        self.assertFalse(self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})["commit_rejected"])
+        read = json.loads(probe.read_text())["read"]
+        self.assertEqual(sorted(read.values()), ["denied", "denied", "denied", "read"], read)
+        self.assertEqual(read[str(self.repo / "SPEC.md")], "read")
+
+    def test_a_failed_signature_leaves_no_unsigned_commit(self):
+        self.approved()
+        head = self.gates.head()
+        self.gates.round_start({})
+        self.implement()
+        key = self.keys / "automation"
+        key.write_text("not a key\n")
+        os.chmod(key, 0o600)
+        with self.assertRaisesRegex(ValueError, "git commit failed"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(self.gates.head(), head)
 
     def test_gate_git_commands_run_no_project_hooks(self):
         """Issue #47: only the gate's commit runs the project's hooks; a checkout, merge or push does not."""
@@ -1230,8 +1283,8 @@ class RoundTests(Repo):
         self.approved()
         self.gates.round_start({})
         self.implement()
-        (self.root / "automation").write_text("not a key\n")
-        os.chmod(self.root / "automation", 0o600)
+        (self.keys / "automation").write_text("not a key\n")
+        os.chmod(self.keys / "automation", 0o600)
         with self.assertRaisesRegex(ValueError, "git commit failed"):
             self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
 
@@ -2678,6 +2731,121 @@ class OracleSourceTests(Repo):
         self.assertFalse(self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "x"}]}})["ask"])
 
 
+class SecretDenialTests(Repo):
+    """Issue #81: commands the implementer wrote or influences run without the factory's secrets. Network access stays."""
+    ENV_PROBE = "import os\nfor name in sorted(os.environ):\n    print(name)\n"
+    READ_PROBE = ("import sys\nfor name in sys.argv[1:]:\n    try:\n        open(name, 'rb').read(1); print('read')\n"
+                  "    except OSError:\n        print('denied')\n")
+
+    def start_secret_policy(self, **overrides):
+        env = patch.dict(os.environ, {"RCF_TEST_ORACLE": str(self.root), "RCF_PORT_A": "/dev/ttyUSB1",
+                                      "RCF_PORT_B": "/dev/ttyUSB2", "GH_TOKEN": "invented-token"})
+        env.start()
+        self.addCleanup(env.stop)
+        radios = [{"id": "alpha", "port_env": "RCF_PORT_A", "setup": "Connect alpha.", "lock_wait_seconds": 0,
+                   "checks": [{"id": "alpha-read", "argv": ["tool", "{port}"]}]},
+                  {"id": "beta", "port_env": "RCF_PORT_B", "setup": "Connect beta.", "lock_wait_seconds": 0,
+                   "checks": [{"id": "beta-read", "argv": ["tool", "{port}"]}]}]
+        return self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"}, deny_list_env=["RCF_TEST_DENY"],
+                          radios=radios, **overrides)
+
+    def test_checks_get_no_secret_variables(self):
+        self.start_secret_policy()
+        out = self.gates.run({"id": "env", "argv": [PY, "-c", self.ENV_PROBE]})["stdout"].split()
+        for name in ("FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "RCF_TEST_ORACLE", "RCF_PORT_A", "RCF_PORT_B", "GH_TOKEN"):
+            self.assertNotIn(name, out)
+        for name in ("PATH", "HOME"):  # a build needs these
+            self.assertIn(name, out)
+        self.assertIn("RCF_TEST_DENY", os.environ)  # the gate itself keeps its environment
+
+    def test_oracle_checks_and_generate_commands_get_none_either(self):
+        self.start_secret_policy()
+        seen = []
+        with patch.object(rcf, "execute", lambda argv, cwd, *a, **kw: seen.append(kw.get("secrets")) or
+                          {"argv": argv, "exit_code": 0, "stdout": "", "stderr": "", "timed_out": False}):
+            self.gates.run_oracle_check({"id": "o", "oracle": "default", "argv": ["tool"]})
+            self.gates.run({"id": "generate-x", "argv": ["tool"]})
+        self.assertEqual(len(seen), 2)
+        for secrets in seen:
+            self.assertTrue({"FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "RCF_TEST_ORACLE", "RCF_PORT_A"} <= secrets.env)
+
+    def test_scope_lists_the_signing_folder_and_the_deny_file(self):
+        self.start_secret_policy()
+        paths = rcf.secrets_for(self.gates.policy()).paths
+        self.assertIn(str(self.keys), paths)
+        self.assertIn(str(self.keys / "identity.json"), paths)
+        self.assertIn(str(self.root / "deny.txt"), paths)
+        self.assertNotIn(str(self.root), paths)  # the checkout is not hidden
+
+    def test_a_key_in_the_home_directory_hides_only_the_key(self):
+        self.start_secret_policy()
+        with patch.object(rcf.Path, "home", return_value=self.keys):
+            paths = rcf.secrets_for(self.gates.policy()).paths
+        self.assertIn(str(self.keys / "automation"), paths)
+        self.assertNotIn(str(self.keys), paths)
+
+    def test_an_unreadable_identity_fails_closed(self):
+        self.start_secret_policy()
+        (self.keys / "identity.json").write_text("not json")
+        with self.assertRaisesRegex(ValueError, "cannot be read"):
+            rcf.secrets_for(self.gates.policy())
+
+    @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_checks_cannot_read_the_signing_folder_or_a_deny_list(self):
+        for allow_devices in (False, True):
+            with self.subTest(allow_device_access=allow_devices):
+                self.start_secret_policy(allow_device_access=allow_devices)
+                argv = [PY, "-c", self.READ_PROBE, str(self.keys / "automation"), str(self.keys / "identity.json"),
+                        str(self.root / "deny.txt"), str(self.repo / "SPEC.md")]
+                result = self.gates.run({"id": "read", "argv": argv})
+                self.assertEqual(result["stdout"].split(), ["denied", "denied", "denied", "read"], result["stderr"])
+
+    @unittest.skipUnless(ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_devices_stay_denied_with_the_secret_denial(self):
+        self.start_secret_policy()
+        devices = sorted([*Path("/dev").glob("cu.*"), *Path("/dev").glob("ttyUSB*")])
+        if devices:
+            probe = rcf.execute([PY, "-c", "import os,sys; os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)", str(devices[0])],
+                                self.repo, isolate=True, secrets=rcf.secrets_for(self.gates.policy()))
+            self.assertNotEqual(probe["exit_code"], 0)
+
+    def test_the_profile_denies_reads_and_keeps_the_network(self):
+        deny = (str(self.keys), str(self.root / "deny.txt"))
+        if DARWIN and Path("/usr/bin/sandbox-exec").exists():
+            for allow_devices in (False, True):
+                prefix = rcf.isolation_prefix(allow_devices, None, deny)
+                self.assertEqual(prefix[:2], ["/usr/bin/sandbox-exec", "-p"])
+                self.assertIn('(deny file-read* (subpath "%s"))' % self.keys, prefix[2])
+                self.assertIn('(deny file-read* (literal "%s"))' % (self.root / "deny.txt"), prefix[2])
+                self.assertNotIn("network", prefix[2])
+                self.assertEqual("/dev/" in prefix[2], not allow_devices)
+        with patch.object(rcf.platform, "system", return_value="Linux"), patch.object(rcf.shutil, "which", return_value="/usr/bin/bwrap"), \
+                patch.object(rcf, "bwrap_works", return_value=""):
+            prefix = rcf.isolation_prefix(True, None, deny)
+        self.assertEqual(prefix, ["/usr/bin/bwrap", "--bind", "/", "/", "--tmpfs", str(self.keys),
+                                  "--ro-bind", "/dev/null", str(self.root / "deny.txt"), "--"])
+        self.assertFalse([a for a in prefix if a.startswith("--unshare") or "net" in a])
+
+    def test_secret_denial_without_a_sandbox_fails_closed(self):
+        with patch.object(rcf.platform, "system", return_value="Windows"), self.assertRaisesRegex(ValueError, "No sandbox"):
+            rcf.isolation_prefix(True, None, ("/somewhere",))
+        self.assertEqual(rcf.isolation_prefix(True), [])  # nothing to hide: no sandbox needed
+
+    def test_a_radio_check_keeps_its_own_port_variable_only(self):
+        self.start_secret_policy()
+        secrets = rcf.secrets_for(self.gates.policy(), "RCF_PORT_A")
+        self.assertNotIn("RCF_PORT_A", secrets.env)
+        self.assertIn("RCF_PORT_B", secrets.env)
+        if not (ISOLATED and Path(RADIO_PORT).exists()):
+            return
+        run = rcf.run_radio_command([PY, "-c", self.ENV_PROBE], self.repo, 30, RADIO_PORT, (), secrets)
+        names = run["stdout"].split()
+        self.assertEqual(run["exit_code"], 0, run["stderr"])
+        self.assertIn("RCF_PORT_A", names)
+        for name in ("RCF_PORT_B", "FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "GH_TOKEN"):
+            self.assertNotIn(name, names)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -3110,7 +3278,7 @@ class PreflightTests(Repo):
         self.assertTrue(found[0].startswith(start), found)
 
     def identity_file(self, **changes):
-        path = self.root / "identity.json"
+        path = self.keys / "identity.json"
         identity = json.loads(path.read_text())
         identity.update(changes)
         path.write_text(json.dumps({k: v for k, v in identity.items() if v is not None}))
@@ -3157,19 +3325,19 @@ class PreflightTests(Repo):
         with patch.dict(os.environ):
             del os.environ["FACTORY_SIGNING_CONFIG"]
             self.assertEqual(self.problems(), ["Signing identity: FACTORY_SIGNING_CONFIG is not set"])
-        with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.root / "no-identity.json")}):
+        with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.keys / "no-identity.json")}):
             self.one_problem("Signing identity: ")
-        (self.root / "identity.json").write_text("not json")
+        (self.keys / "identity.json").write_text("not json")
         self.one_problem("Signing identity: ")
 
     def test_signing_identity_fields_and_files(self):
-        key = self.root / "automation"
+        key = self.keys / "automation"
         os.chmod(key, 0o644)
         self.assertEqual(self.problems(), ["Signing identity: The automation key must have mode 0600"])
         os.chmod(key, 0o600)
         self.assertTrue(self.preflight()["ready"])
         for name in ("public_key", "allowed_signers"):
-            original = json.loads((self.root / "identity.json").read_text())[name]
+            original = json.loads((self.keys / "identity.json").read_text())[name]
             self.identity_file(**{name: str(self.root / "gone")})
             self.assertEqual(self.problems(), ["Signing identity: " + name + " is missing"])
             self.identity_file(**{name: original})
@@ -3182,7 +3350,7 @@ class PreflightTests(Repo):
         """Issue #24: the files exist, but a signature made with the key does not verify against the allowed signers."""
         other = self.root / "other"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
-        allowed = self.root / "allowed_signers"
+        allowed = self.keys / "allowed_signers"
         good = allowed.read_text()
         objects = self.git("count-objects", "-v")
         allowed.write_text("auto@localhost " + other.with_suffix(".pub").read_text())
@@ -3192,17 +3360,17 @@ class PreflightTests(Repo):
         allowed.write_text(good)
         self.identity_file(public_key=str(other.with_suffix(".pub")))
         self.one_problem("Signing identity: public_key does not belong to the automation key")
-        self.identity_file(public_key=str(self.root / "automation.pub"))
+        self.identity_file(public_key=str(self.keys / "automation.pub"))
         self.assertTrue(self.preflight()["ready"])
-        (self.root / "automation").write_text("not a key\n")
-        os.chmod(self.root / "automation", 0o600)
+        (self.keys / "automation").write_text("not a key\n")
+        os.chmod(self.keys / "automation", 0o600)
         self.one_problem("Signing identity: The automation key cannot be read")
         self.assertEqual((self.git("count-objects", "-v"), self.git("status", "--porcelain")), (objects, ""))  # nothing left behind
 
     def test_device_isolation(self):
         with patch.object(rcf.platform, "system", return_value="Windows"):
             self.one_problem("No device isolation on this platform", allow_device_access=False)
-            self.assertTrue(self.preflight(allow_device_access=True)["ready"])  # the policy's explicit choice
+            self.one_problem("No sandbox on this platform to hide the signing folder", allow_device_access=True)  # fails closed
         with patch.object(rcf.platform, "system", return_value="Linux"), patch.object(rcf.shutil, "which", return_value=None):
             self.one_problem("Device isolation on Linux needs bubblewrap", allow_device_access=False)
 
