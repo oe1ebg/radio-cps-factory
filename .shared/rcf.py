@@ -710,12 +710,22 @@ def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, kee
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate(timeout=5)
+        for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(process.pid, sent)
+            except (ProcessLookupError, PermissionError):
+                pass  # the group is gone, or only a zombie is left; the check still counts as timed out
+            try:
+                stdout, stderr = process.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired as error:
+                # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
+                stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+                                  for text in (error.stdout, error.stderr))
+        else:
+            for pipe in (process.stdout, process.stderr):
+                if pipe:
+                    pipe.close()
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
             "stdout": stdout, "stderr": stderr}
@@ -1552,10 +1562,17 @@ class Gates:
         spec = self.approved()
         spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
                 "path_approvals": [*(spec.get("path_approvals") or []), {"round": pending["round"], "paths": pending["paths"]}]}
+        previous = self.approved()
         self.save("approved-spec.json", spec)
         state.update(approved_spec_digest=sha(spec), path_round=pending["kind"],
                      path_approvals=[*(state.get("path_approvals") or []), pending])
-        self.state.put(revision, state)
+        try:
+            self.state.put(revision, state)
+        except BaseException:
+            # The state still holds the old digest and the open request. Put the old specification back: the file
+            # and the digest stay a pair, and the next start asks the same question again.
+            self.save("approved-spec.json", previous)
+            raise
         return None
 
     def target(self) -> tuple[str, str]:
@@ -2363,7 +2380,12 @@ class Gates:
         radio_needed = bool(self.approved().get("radio_checks"))
         # Rounds validate the candidate against the project and the oracle. Radio requirements stay pending: the
         # radio session with the operator comes after the rounds, once.
-        ready = (not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
+        # Every project check and oracle check must have run at this checkpoint. A checkpoint that ran none (the
+        # implementer was blocked or the commit was rejected) cannot make a candidate ready, whatever QA's file says:
+        # policy validation requires at least one check, so an empty record is never "nothing to check".
+        ran = {c["id"] for c in point["checks"]}
+        checked = all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy())])
+        ready = (checked and not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
                  and qa is not None and qa["status"] == "PASS" and qa["commit"] == self.head()
                  and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
         # Evidence binds to the candidate as merged with the target. A target that advanced during the round (for

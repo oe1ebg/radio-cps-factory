@@ -90,7 +90,12 @@ def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = Non
             raise ValueError("Deny list environment variable " + name + " names a file that does not exist or cannot be read")
         else:
             entries = re.split(r"[\n|]", value)
-        terms += [e.strip() for e in entries if e.strip()]
+        found = [e.strip() for e in entries if e.strip()]
+        short = sum(len(e) < 3 for e in found)
+        if short:
+            raise ValueError("Deny list environment variable " + name + " has " + str(short) + " term"
+                             + ("s" if short > 1 else "") + " that are too short: every term needs at least 3 characters")
+        terms += found
     patterns = []
     for term in terms:
         if len(term) < 3:
