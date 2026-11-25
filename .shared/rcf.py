@@ -1403,25 +1403,39 @@ class Gates:
         # A round that failed before its verdict (a provider limit, then Archon resumed the run from the loop) is
         # opened again under its own number: it was never judged, so it uses no round budget.
         number = state.get("round", 0) + (0 if state.get("round", 0) > last.get("round", 0) else 1)
+        # What the first start of this round recorded, when the round is opened again. That start already passed the
+        # budget and counted the round, so this one checks no budget and counts nothing.
+        opened = state.get("round_base") or {}
+        reopened = opened.get("round") == number
+        approval = opened.get("approval") if reopened else state.get("path_round")
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
-        if not last.get("target_moved") and not state.get("path_round") and (
+        if not reopened and not last.get("target_moved") and not approval and (
                 last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
                 or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0)
                 - state.get("path_rounds", 0) >= limit):
             return {"allowed": False, "round": number, "implement": False, "reason": "Round limit exhausted",
                     "model": state.get("model")}
+        # Edits that a failed attempt at this round left in the checkout. They are an implementer's work, never the
+        # round base: the gates that undo an edit must still undo them.
+        leftover = reopened and bool(changed(self.cwd))
+        handoff = state.get("handoff") or {}
+        if leftover and handoff.get("round") == number:
+            # The failed attempt got past the handoff, so opus may have worked. Its edits outside safety paths go
+            # back to the version sonnet left; otherwise the next handoff would record them as sonnet's.
+            self.back_to_handoff(handoff["files"], self.policy().get("safety_paths", []), [])
         merge = self.sync()
         # The version of each file before the implementers work: with an open merge, that is the merge result, not
         # HEAD. Gates that undo an implementer's edit restore to it, so the target's changes stay in the candidate.
-        base = {name: self.blob(name) for name in changed(self.cwd)}
-        state.update(round=number, stage="IMPLEMENTING", sync=merge, round_base={"round": number, "files": base})
-        self.state.put(revision, state)
+        # A round that starts again with leftover edits keeps the base of its first start (sync() merges nothing
+        # into a checkout with changes). A file the failed attempt created is not in that base; its base is HEAD.
+        base, modes = (opened["files"], opened.get("modes") or {}) if leftover else self.snapshot()
+        state.update(round=number, stage="IMPLEMENTING", sync=merge,
+                     round_base={"round": number, "files": base, "modes": modes, "approval": approval})
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes")} if last else None}
-        approval = state.get("path_round")
         if approval:
             # The owner approved extra paths. Files a round already changed: validate the same work again (the
             # implementer only resolves merge conflicts). Paths a blocked implementer needed: it works now. Either way
@@ -1437,10 +1451,9 @@ class Gates:
             # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
             implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
             counter = None if implement else "qa_retries"
-        if counter:
-            revision, state = self.state.get()
+        if counter and not reopened:
             state.update({counter: state.get(counter, 0) + 1, "path_round": None})
-            self.state.put(revision, state)
+        self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
                 "safety": bool(self.approved().get("safety")),
@@ -1593,7 +1606,7 @@ class Gates:
         # of the target is open, so the target's own changes to these files stay in the candidate.
         base = self.base_files()
         reverted = sorted(n for n in names if (matches(n, policy.get("protected_paths", [])) or n.startswith(QA_DIR + "/"))
-                          and self.blob(n, write=False) != self.base_version(n, base))
+                          and self.differs(n, self.base_version(n, base)))
         for name in reverted:
             self.undo(name, base)
         # In a safety order opus works after sonnet and only in safety paths: every other file goes back to the
@@ -1704,21 +1717,91 @@ class Gates:
         found = execute(["git", "rev-parse", "--verify", "-q", "HEAD:" + name], self.cwd)
         return found["stdout"].strip() if found["exit_code"] == 0 else None
 
-    def put_version(self, name: str, blob: str | None) -> None:
-        path = self.cwd / name
+    def link_blob(self, name: str, write: bool = False) -> str:
+        """The git blob of a symbolic link in the checkout: its text."""
+        text = os.fsencode(os.readlink(self.cwd / name))
+        return subprocess.run(["git", "hash-object", *(["-w"] if write else []), "--stdin"], cwd=self.cwd, input=text,
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    def snapshot(self) -> tuple[dict[str, Any], dict[str, str]]:
+        """Every file that differs from HEAD, as it is in the checkout: its blob (None: no file) and its git mode. A
+        link is recorded as git stores it, as its text with mode 120000."""
+        files: dict[str, Any] = {}
+        modes: dict[str, str] = {}
+        for name in changed(self.cwd):
+            if (self.cwd / name).is_symlink():
+                files[name], modes[name] = self.link_blob(name, write=True), "120000"
+                continue
+            files[name] = self.blob(name)
+            if files[name]:
+                modes[name] = "100755" if (self.cwd / name).stat().st_mode & 0o100 else "100644"
+        return files, modes
+
+    def differs(self, name: str, version: str | None, mode: str | None = None) -> bool:
+        """Whether a path is not the given version. A link is never a regular file's version and never "no file"
+        (blob() reads it as no file). It is the version only when git stores that version as the same link."""
+        if not (self.cwd / name).is_symlink():
+            return self.blob(name, write=False) != version
+        return version is None or (mode or self.base_mode(name)) != "120000" or self.link_blob(name) != version
+
+    def base_mode(self, name: str, recorded: dict[str, Any] | None = None) -> str:
+        """The git mode of a file's version before the implementers worked: as recorded at the handoff, else in the
+        round base, else at HEAD."""
+        if recorded and recorded.get(name):
+            return recorded[name]
+        _, state = self.state.get()
+        base = state.get("round_base") or {}
+        if base.get("round") == state.get("round") and name in base.get("files", {}):
+            return (base.get("modes") or {}).get(name) or "100644"
+        entry = execute(["git", "ls-tree", "HEAD", "--", name], self.cwd)["stdout"].split()
+        return entry[0] if entry else "100644"
+
+    def restore_path(self, name: str) -> Path:
+        """Where the gate restores a file. Fails closed when the name leaves the checkout, or when a directory in the
+        name is a symbolic link or not a directory. git lists no file behind a link, so such a link came after the
+        name was recorded, and a write or a delete would go through it."""
+        parts = Path(name).parts
+        if not parts or Path(name).is_absolute() or ".." in parts:
+            raise ValueError("Refusing to restore a path outside the checkout")
+        path = self.cwd
+        for part in parts[:-1]:
+            path = path / part
+            if path.is_symlink() or (os.path.lexists(path) and not path.is_dir()):
+                raise ValueError("Refusing to restore " + name + ": " + "/".join(path.relative_to(self.cwd).parts)
+                                 + " is not a directory of the checkout")
+        return path / parts[-1]
+
+    def put_version(self, name: str, blob: str | None, mode: str = "100644") -> None:
+        """Make a path the given version: a regular file with that content and mode, or no file. The gate removes
+        what is at the path (a file or a link, never what a link points to) and creates the file new, so it never
+        writes through a link. It refuses a directory at the path. A version that git stores as a link (mode 120000)
+        becomes that link again."""
+        path = self.restore_path(name)
+        if path.is_dir() and not path.is_symlink():
+            raise ValueError("Refusing to restore " + name + ": a directory is in its place")
+        data = b"" if blob is None else subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd,
+                                                       capture_output=True, check=True).stdout
+        if os.path.lexists(path):
+            path.unlink()
         if blob is None:
-            if path.is_file() or path.is_symlink():
-                path.unlink()
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
-                                        check=True).stdout)
+        self.restore_path(name)  # again, now that the directories exist
+        if mode == "120000":
+            os.symlink(os.fsdecode(data), path)
+            return
+        bits = 0o755 if mode == "100755" else 0o644
+        # O_EXCL fails when something is at the path again, a link included.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), bits)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            os.fchmod(out.fileno(), bits)
 
     def undo(self, name: str, base: dict[str, Any]) -> None:
         """Put a file back to its version before the implementers worked. A file without one is removed from the
         checkout and the index."""
         version = self.base_version(name, base)
-        self.put_version(name, version)
+        self.put_version(name, version, self.base_mode(name))
         if version is None:
             execute(["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
@@ -1732,11 +1815,11 @@ class Gates:
         base = self.base_files()
         reverted = []
         for name in sorted(set(changed(self.cwd)) | set(base)):
-            if matches(name, policy.get("safety_paths", [])) and self.blob(name, write=False) != self.base_version(name, base):
-                self.put_version(name, self.base_version(name, base))
+            if matches(name, policy.get("safety_paths", [])) and self.differs(name, self.base_version(name, base)):
+                self.put_version(name, self.base_version(name, base), self.base_mode(name))
                 reverted.append(name)
-        files = {name: self.blob(name) for name in changed(self.cwd)}
-        record = {"round": number, "reverted": reverted, "files": files}
+        files, modes = self.snapshot()
+        record = {"round": number, "reverted": reverted, "files": files, "modes": modes}
         self.save("rounds/" + str(number) + "/handoff.json", record)
         self.update(handoff=record)
         return {"round": number, "reverted": reverted, "files": sorted(files)}
@@ -1744,13 +1827,16 @@ class Gates:
     def back_to_handoff(self, files: dict[str, Any], safety: list[str], skip: list[str]) -> list[str]:
         """Restore every file outside safety paths that opus changed after the handoff. Returns those paths."""
         restored, base = [], self.base_files()
+        _, state = self.state.get()
+        modes = (state.get("handoff") or {}).get("modes") or {}
         for name in sorted(set(changed(self.cwd)) | set(files)):
             if matches(name, safety) or name in skip:
                 continue
             want = files[name] if name in files else self.base_version(name, base)
-            if self.blob(name, write=False) == want:
+            mode = self.base_mode(name, modes if name in files else None)
+            if not self.differs(name, want, mode):
                 continue
-            self.put_version(name, want)
+            self.put_version(name, want, mode)
             restored.append(name)
         return restored
 
@@ -2084,11 +2170,10 @@ class Gates:
         # example a stacked parent PR that was merged) needs a sync round: merge it and validate again.
         target = self.target()[1] if ready else None
         moved = ready and execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] != 0
-        # The owner approved a scope. The files of this run's own commits (after base_sha, not from the target, merge
-        # commits aside) must stay inside affected_paths.
-        own = git(self.cwd, "log", "--no-merges", "--name-only", "--format=", "HEAD", "^" + self.context()["base_sha"],
-                  "^" + target) if ready and not moved else ""
-        outside = sorted({n for n in own.splitlines() if n and not matches(n, self.approved().get("affected_paths", []))})
+        # The owner approved a scope. The files this run changed in its own commits (after base_sha, not from the
+        # target), merge commits included, must stay inside affected_paths.
+        own = self.own_files(target) if ready and not moved else []
+        outside = sorted(n for n in own if not matches(n, self.approved().get("affected_paths", [])))
         # A candidate needs a commit of its own. When every requirement already passes at the base, there is
         # nothing to publish: a PR without commits cannot be opened.
         unchanged = ready and not moved and not self.ahead(self.publication_base(target))
@@ -2184,6 +2269,35 @@ class Gates:
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
             "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
+
+    def own_files(self, target: str) -> list[str]:
+        """The files this run changed, over its own commits: the commits after base_sha that the target does not
+        have. A commit with one parent changed the files in which it differs from that parent. A merge commit of the
+        run merges the target, and the checkpoint commits the implementer's work of that round inside it. So the gate
+        merges the two parents again, without a checkout. The merge commit changed every file in which it differs
+        from that plain merge, and every file that the plain merge leaves in conflict. A file that only the target
+        changed is the same in both and does not count; the files of a stacked parent or a carried branch are older
+        than base_sha. Fails closed when the plain merge cannot be computed."""
+        log = git(self.cwd, "log", "--format=%H %P", "HEAD", "^" + self.context()["base_sha"], "^" + target)
+        names: set[str] = set()
+        for commit, *parents in (line.split() for line in log.splitlines() if line.strip()):
+            if len(parents) == 2:
+                again = execute(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", *parents],
+                                self.cwd)
+                tree, *conflicted = again["stdout"].split("\0")
+                if again["exit_code"] not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+                    raise ValueError("The scope of the merge commit " + commit[:12] + " cannot be checked: git merge-tree "
+                                     "--write-tree failed (it needs git 2.38 or newer)")
+                names.update(x for x in conflicted if x)
+                parents = [tree]
+            # A commit with more than two parents is not a merge the gates make: every file that differs from any
+            # parent counts. A commit without a parent changed every file it has.
+            for other in parents or [git(self.cwd, "hash-object", "-t", "tree", "/dev/null")]:
+                diff = execute(["git", "diff", "--name-only", "--no-renames", "-z", other, commit], self.cwd)
+                if diff["exit_code"] != 0:
+                    raise ValueError("The scope of the commit " + commit[:12] + " cannot be checked: git diff failed")
+                names.update(x for x in diff["stdout"].split("\0") if x)
+        return sorted(names)
 
     def path_request(self, state: dict[str, Any], outside: list[str], point: dict[str, Any],
                      unsigned: list[str]) -> dict[str, Any] | None:
