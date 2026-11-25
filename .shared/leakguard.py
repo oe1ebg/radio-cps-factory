@@ -22,14 +22,19 @@ DATA_FILE = re.compile(r"\b[\w.-]+\.(?:pcapng|pcap|bin|dat|img|dmp|log|csv|exe|d
 EMAIL_ADDRESS = re.compile(r"\b[\w.+-]+@([\w-]+\.[\w.-]+)\b")
 # Reserved names (RFC 2606, RFC 6761) belong to no one, so tests may use them for an invented identity.
 RESERVED_DOMAIN = re.compile(r"(?:^|\.)(?:example\.(?:com|net|org)|example|invalid|test|localhost)\.?$", re.I)
+# A mail domain ends in a top-level domain of letters (or an IDN label). name@1.2.3 and name@1.2.3-rc.beta are
+# package versions (package manifests, lockfiles, install commands), not addresses.
+MAIL_TLD = re.compile(r"\.(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})\.?$")
+VERSION = re.compile(r"\d+\.\d+(?:[.-]|$)")
 
 
 class _Email:
-    """Finds an email address, except one at a reserved domain."""
+    """Finds an email address, except one at a reserved domain or a package version written as name@version."""
 
     @staticmethod
     def search(text: str) -> bool:
-        return any(not RESERVED_DOMAIN.search(m.group(1)) for m in EMAIL_ADDRESS.finditer(text))
+        return any(MAIL_TLD.search(m.group(1)) and not VERSION.match(m.group(1)) and not RESERVED_DOMAIN.search(m.group(1))
+                   for m in EMAIL_ADDRESS.finditer(text))
 
 
 EMAIL = _Email()
