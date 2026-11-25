@@ -1821,8 +1821,15 @@ class RoundTests(Repo):
 
     def test_protected_paths_or_too_many_approvals_are_not_asked(self):
         self.approved()
-        verdict = self.validated_round(extra=["src/gate.py"])  # protected: the checkpoint undoes it
-        self.assertFalse(verdict.get("ask"))
+        # A blocked implementer needs a protected path: the request reaches path_request, which must not ask.
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The gate must change too.",
+                                          "needed_paths": ["src/gate.py", "docs/new.md"]}})
+        self.assertEqual(self.gates.state.get()[1]["round"], 1)
+        verdict = self.gates.verdict({"start": start})
+        self.assertFalse(verdict.get("ask"), verdict)
+        self.assertEqual(verdict["stop"], False)
+        self.assertIn("blocked and changed nothing", verdict["reason"])
         with patch.object(rcf, "PATH_APPROVALS", 0):
             verdict = self.validated_round(extra=["docs/new.md"])
         self.assertEqual((verdict["ask"], verdict["stop"]), (False, True))
