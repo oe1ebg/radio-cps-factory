@@ -103,6 +103,23 @@ class OutboundTests(unittest.TestCase):
         mixed = leakguard.scan_outbound({"body": "t@example.invalid and jane@mailbox.org"}, [])
         self.assertEqual(mixed, [{"field": "body", "reasons": ["email"]}])
 
+    def test_package_versions_are_not_email_addresses(self):
+        """A JavaScript workspace's manifest and lockfile write name@version; the filter withheld them every round."""
+        for text in ('"packageManager": "pnpm@12.15.0"', "/inventedpkg@5.1.0:", "npx tool-x@0.13.1 build",
+                     "inventedlib@1.2.3-rc.1", "inventedlib@1.2.3-rc.beta", "pkg@10.0.0-alpha.0+build.7"):
+            self.assertEqual(leakguard.scan_outbound({"body": text}, []), [], text)
+        diff = ("diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -0,0 +1 @@\n"
+                '+  "packageManager": "pnpm@12.15.0"\n'
+                "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n--- a/pnpm-lock.yaml\n+++ b/pnpm-lock.yaml\n@@ -0,0 +1 @@\n"
+                "+  inventedpkg@5.1.0:\n")
+        self.assertEqual(leakguard.scan_diff(diff, []), [])  # the diff scan withheld both files in a live run
+        self.assertEqual(leakguard.scan_diff(diff.replace("inventedpkg@5.1.0", "jane@mailbox.org"), []),
+                         [{"file": "pnpm-lock.yaml", "reasons": ["email"]}])
+        for address in ("jane@mailbox.org", "ops@123mail.com", "a@mail.co.uk", "b@xn--bcher-kva.example-shop.de",
+                        "c@xn--mnchen-3ya.xn--p1ai"):
+            found = leakguard.scan_outbound({"body": "contact " + address}, [])
+            self.assertEqual(found, [{"field": "body", "reasons": ["email"]}], address)
+
     def test_requirement_ids_are_not_callsigns(self):
         self.assertEqual(leakguard.scan_outbound({"body": "Implements R10, R22 and REQ-3 for FT3185 and FTX1"}, []), [])
 
