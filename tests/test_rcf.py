@@ -1828,6 +1828,31 @@ class RoundTests(Repo):
         self.assertEqual((verdict["ask"], verdict["stop"]), (False, True))
         self.assertIn("Changes outside the approved affected_paths: docs/new.md", verdict["reason"])
 
+    def test_blocked_with_needed_paths_after_some_work_commits_it_skips_the_checks_and_asks(self):
+        """A live run: the implementer worked, then needed a file outside the scope; the checks ran for an hour."""
+        self.approved()
+        start = self.gates.round_start({})
+        self.implement()  # work inside the approved scope
+        point = self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The CLI library must change too.",
+                                                  "needed_paths": ["src/cli.py"]}})
+        self.assertEqual((point["failing"], point["qa"]), ([], False))
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual((saved["committed"], saved["blocked"], saved["checks"]), (True, True, []))
+        self.assertEqual(self.git("show", "HEAD:src/channels.py").split()[-1], "8")  # the work is kept
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["stop"], verdict["ask"]), (False, True))
+        self.assertIn("its work so far is committed at " + self.git("rev-parse", "HEAD")[:12], verdict["paths_review"])
+        self.assertIn("- src/cli.py", verdict["paths_review"])
+
+    def test_blocked_with_already_approved_paths_after_some_work_runs_the_checks(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "s", "needed_paths": ["src/channels.py"]}})
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["blocked"], False)
+        self.assertTrue(saved["checks"])
+
     def test_a_blocked_implementer_with_needed_paths_asks_in_the_same_round(self):
         self.approved()
         start = self.gates.round_start({})

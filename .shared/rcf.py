@@ -1612,7 +1612,10 @@ class Gates:
                 rejected = self.hook_message(exc.output)
         # The implementer stopped and nothing was committed: the candidate is unchanged, so checks and QA would only
         # repeat. The verdict passes the implementer's reason to the next round.
-        blocked = report.get("status") == "BLOCKED" and not committed and not rejected
+        # A blocked implementer that needs paths outside the approved scope: its work so far is committed, but the
+        # checks cannot pass without those paths, so none runs and the verdict asks the owner about the paths.
+        needs = [p for p in report.get("needed_paths") or [] if not matches(p, spec.get("affected_paths", []))]
+        blocked = report.get("status") == "BLOCKED" and not rejected and (not committed or bool(needs))
         checks = [] if blocked or rejected else [self.run(c) for c in policy["checks"]]
         oracle = [] if blocked or rejected else [self.run_oracle_check(c) for c in oracle_checks(policy)]
         fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
@@ -2195,8 +2198,10 @@ class Gates:
                       "check and independent QA passed at " + self.head()[:12] + ".\n\n" + listed)
             reason = "Needs the owner's approval for files outside the approved affected_paths: " + ", ".join(paths[:10])
         else:
-            review = ("The implementer changed nothing: the change needs files outside the approved affected_paths. "
-                      "Its reason: " + str(report.get("summary") or "")[:1500] + "\n\n" + listed)
+            review = ("The implementer stopped" + ("; its work so far is committed at " + self.head()[:12]
+                                                   if point.get("committed") else " and changed nothing")
+                      + ". The change needs files outside the approved affected_paths. Its reason: "
+                      + str(report.get("summary") or "")[:1500] + "\n\n" + listed)
             reason = "The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
         review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
                    "Reject to stop the run. Approval does not authorize merging.")
