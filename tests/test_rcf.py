@@ -1035,6 +1035,24 @@ class RoundTests(Repo):
         self.assertEqual((verdict["ready"], verdict["stop"]), (False, True))
         self.assertIn("no commit of its own", verdict["reason"])
 
+    def test_work_inside_a_merge_commit_counts_as_work(self):
+        """A conflict resolution that matches neither side lives only in the merge commit."""
+        self.approved()
+        head = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "-c", "side")
+        self.implement(5)
+        self.git("commit", "-qam", "side")
+        target = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.assertEqual(self.gates.ahead(target), 0)  # HEAD has nothing the target lacks
+        self.implement(9)
+        self.git("add", "-A")
+        tree = self.git("write-tree")
+        merge = self.git("-c", "commit.gpgsign=false", "commit-tree", tree, "-p", head, "-p", target, "-m", "merge")
+        self.git("reset", "-q", "--hard", merge)
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        self.assertEqual(self.gates.ahead(target), 1)
+
     def test_publish_refuses_an_unchanged_candidate_before_any_push(self):
         self.unchanged_round()
         before = self.remote_refs()
@@ -1988,6 +2006,30 @@ class RoundTests(Repo):
         self.start(generate=[{"id": "lock", "argv": argv, "timeout_seconds": 60, "outputs": ["src/lock.txt"], **extra}])
         self.assertEqual(self.gates.approve({"check": self.spec(affected_paths=["src/channels.py", "src/lock.txt"])})["status"], "PASS")
 
+    def test_protected_directory_replaced_by_a_link_to_the_same_content_is_not_skipped(self):
+        """The revert must not read through the link and see "unchanged". It fails closed: nothing is committed."""
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        head = self.gates.head()
+        copy = self.root / "copy"
+        shutil.copytree(self.repo / "conformance/oracle", copy)
+        shutil.rmtree(self.repo / "conformance/oracle")
+        (self.repo / "conformance/oracle").symlink_to(copy)
+        with self.assertRaisesRegex(ValueError, "Refusing to restore conformance/oracle/manifest.json"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(self.gates.head(), head)
+        self.assertTrue((copy / "manifest.json").is_file())
+
+    def test_mode_change_of_a_protected_file_is_reverted(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        (self.repo / "src/gate.py").chmod(0o755)
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(point["reverted"], ["src/gate.py"])
+        self.assertEqual(self.git("ls-tree", "HEAD", "src/gate.py").split()[0], "100644")
+
     def test_generate_writes_its_outputs_before_the_commit_and_nothing_else(self):
         """The agents cannot run some tools in their sandbox (a package manager's lockfile); the gate runs them."""
         script = ("open('src/lock.txt','w').write('lock for '+open('src/channels.py').read().split()[-1]+'\\n');"
@@ -2004,6 +2046,22 @@ class RoundTests(Repo):
         self.assertEqual(saved["generated"], [{"id": "generate-lock", "ran": True, "exit_code": 0, "wrote": ["src/lock.txt"],
                                                "undone": ["src/gate.py", "stray.txt"]}])
         self.assertIn("generate-lock", [c["id"] for c in saved["checks"]])
+
+    def test_generate_cannot_write_through_a_link_it_created(self):
+        """A command replaces a changed non-output file with a link to a file outside the checkout. Putting the file
+        back must remove the link, not write the old content through it."""
+        outside = self.root / "outside.txt"
+        outside.write_text("untouched\n", encoding="utf-8")
+        script = ("import os; os.remove('src/channels.py'); os.symlink(%r, 'src/channels.py');"
+                  "open('src/lock.txt','w').write('x')" % str(outside))
+        self.generate_policy([PY, "-c", script])
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(outside.read_text(encoding="utf-8"), "untouched\n")
+        self.assertFalse((self.repo / "src/channels.py").is_symlink())
+        self.assertEqual(self.git("show", "HEAD:src/channels.py"), "def width():\n    return 8")
+        self.assertEqual(point["failing"], [])
 
     def test_generate_runs_only_when_its_inputs_changed_and_never_for_a_blocked_round(self):
         self.generate_policy([PY, "-c", "open('src/lock.txt','w').write('x')"], when_changed=["package.json"])
@@ -2332,6 +2390,43 @@ class RoundTests(Repo):
         start = self.gates.round_start({})
         self.assertIn("<<<<<<<", (self.repo / "src/channels.py").read_text())
         return start
+
+    def test_an_open_merge_keeps_the_targets_own_lines_that_the_leak_filter_would_withhold(self):
+        """The target's merged lines are not the implementer's: they must not be withheld and dropped from the merge."""
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.write("docs/contacts.md", "Ask ops@invented-mailhost.org\n")  # an owner's change on the target
+        self.git("add", "-A")
+        self.git("commit", "-qm", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        self.gates.round_start({})
+        self.implement(8)  # resolves the conflict
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 0)
+        self.assertEqual(self.git("show", "HEAD:docs/contacts.md"), "Ask ops@invented-mailhost.org")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
+    def test_an_implementer_line_in_a_merged_file_is_still_withheld(self):
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.write("docs/contacts.md", "Ask the owner\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        self.gates.round_start({})
+        self.implement(8)
+        self.write("docs/contacts.md", "Ask the owner\nor jane@invented-mailhost.org\n")  # the implementer's line
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 1)
+        self.assertEqual(self.git("show", "HEAD:docs/contacts.md"), "Ask the owner")  # the target's version stays
 
     def test_unresolved_conflict_markers_are_not_committed(self):
         start = self.conflicting_round()
@@ -2723,8 +2818,46 @@ class OracleSourceTests(Repo):
         self.assertTrue(cache in path.parents and self.repo not in path.parents)
         path, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(bare)), cache)
         self.assertEqual((path / "notes.md").read_text(), "v2\n")
-        self.assertEqual(len(list(cache.iterdir())), 1)
+        self.assertEqual(len([p for p in cache.iterdir() if p.is_dir()]), 2)  # one clone per reference
         self.assertNotIn(str(path), self.git("worktree", "list"))
+
+    def test_oracle_clone_is_per_reference_and_a_second_run_waits(self):
+        upstream = self.root / "oracle-src2"
+        upstream.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "t"), ("config", "user.email", "t@localhost"),
+                     ("config", "commit.gpgsign", "false")):
+            subprocess.run(["git", *args], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v1\n")
+        subprocess.run(["git", "add", "-A"], cwd=upstream, check=True)
+        subprocess.run(["git", "commit", "-qm", "one"], cwd=upstream, check=True)
+        subprocess.run(["git", "tag", "v1"], cwd=upstream, check=True)
+        (upstream / "notes.md").write_text("v2\n")
+        subprocess.run(["git", "commit", "-qam", "two"], cwd=upstream, check=True)
+        bare = self.root / "oracle2.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(bare)], check=True)
+        upstream = bare
+        cache = self.root / "cache2"
+        one, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+        two, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@main"), cache)
+        self.assertNotEqual(one, two)
+        self.assertEqual((one / "notes.md").read_text(), "v1\n")  # the second reference left the first alone
+        # A run that holds the lock makes the next one wait, then fail with a clear error.
+        import fcntl, threading, time
+        with open(one.with_name(one.name + ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with patch.object(rcf, "ORACLE_CLONE_WAIT", 0):
+                with self.assertRaises(ValueError) as caught:
+                    rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+            self.assertIn("Another run", str(caught.exception))
+        with open(one.with_name(one.name + ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            timer = threading.Timer(1.5, lambda: fcntl.flock(held, fcntl.LOCK_UN))
+            timer.start()
+            started = time.monotonic()
+            again, _ = rcf.oracle_checkout(rcf.parse_oracle_source("file://" + str(upstream) + "@v1"), cache)
+            timer.join()
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)  # it waited for the first run
+        self.assertEqual(again, one)
 
     def test_disabled_oracle_asks_nothing(self):
         self.start()
@@ -3261,6 +3394,7 @@ class PreflightTests(Repo):
         if overrides:
             self.write(".archon/radio-cps-factory.json", json.dumps(policy(**overrides)))
             self.git("commit", "-q", "--allow-empty", "-am", "policy")
+            self.git("push", "-q", "origin", "HEAD:main")  # the policy counts as it is on the target branch
         cli = [PY, "-c", "import sys; print(%r); sys.exit(%d)" % (version, exit_code)]
         with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
             return self.gates.preflight({})
@@ -3282,6 +3416,19 @@ class PreflightTests(Repo):
         identity = json.loads(path.read_text())
         identity.update(changes)
         path.write_text(json.dumps({k: v for k, v in identity.items() if v is not None}))
+
+    def test_old_git_fails_preflight(self):
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[:2] == ["git", "--version"]:
+                return {"exit_code": 0, "stdout": "git version 2.37.1\n", "stderr": ""}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            self.one_problem("git 2.38 or newer is required")
+        with patch.object(rcf, "execute", lambda argv, *a, **k: {**real(argv, *a, **k), "stdout": "git version 2.38.0\n"}
+                          if argv[:2] == ["git", "--version"] else real(argv, *a, **k)):
+            self.assertEqual(self.preflight()["problems"], [])
 
     def test_clean_project_is_ready_and_init_needs_a_ready_preflight(self):
         result = self.preflight()
@@ -3309,6 +3456,9 @@ class PreflightTests(Repo):
 
     def test_every_problem_is_reported_at_once(self):
         self.write(".archon/radio-cps-factory.json", json.dumps(policy(required_tools=["rcf-no-such-tool"])))
+        self.git("commit", "-qam", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.write("src/dirty.py", "X = 1\n")
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
                          ["Archon 0.14.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
@@ -3316,10 +3466,34 @@ class PreflightTests(Repo):
     def test_invalid_or_missing_policy(self):
         self.write(".archon/radio-cps-factory.json", json.dumps({**policy(), "schema_version": 2}))
         self.git("commit", "-qam", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
         self.assertTrue(any(p.startswith("Project policy: ") for p in self.problems()))
         self.git("rm", "-q", ".archon/radio-cps-factory.json")
         self.git("commit", "-qm", "no policy")
-        self.assertTrue(any(p.startswith("Project policy: ") for p in self.problems()))
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.assertIn("Project policy: .archon/radio-cps-factory.json is missing on main", self.problems())
+
+    def test_an_old_checkout_cannot_bring_older_rules(self):
+        """Issue #85: a run that adopted an old branch got that branch's policy, without a newer entry of main."""
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy(protected_paths=["src/gate.py", "conformance/oracle/**", "src/new/**"])))
+        self.git("commit", "-qam", "policy on main")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", "old-run", "HEAD~1")  # cut before the policy change
+        result = self.preflight()
+        self.assertEqual(result["policy"]["protected_paths"], ["src/gate.py", "conformance/oracle/**", "src/new/**"])  # main's rules
+        self.assertEqual(result["policy_source"]["checkout_differs"], ["protected_paths"])
+        self.assertEqual(result["policy_source"]["ref"], "refs/remotes/origin/main")
+        self.gates.init({"preflight": result})
+        check = self.spec()
+        self.assertIn("This run uses the project policy of main at " + result["policy_source"]["commit"][:12]
+                      + "; the run checkout's copy differs in: protected_paths", check["review"])
+
+    def test_the_target_policy_must_be_readable(self):
+        self.git("remote", "set-url", "origin", str(self.root / "gone.git"))
+        found = self.problems()
+        self.assertTrue(any(p.startswith("Project policy: Fetching main from origin failed") for p in found), found)
+        self.git("remote", "remove", "origin")  # a project without that remote: its local target branch counts
+        self.assertEqual(self.preflight()["policy_source"]["ref"], "refs/heads/main")
 
     def test_signing_identity_variable_and_file(self):
         with patch.dict(os.environ):

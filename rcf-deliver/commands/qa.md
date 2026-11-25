@@ -17,6 +17,7 @@ $start.output.brief
 - Tests must not write outside `.factory-qa/` or a temporary directory. A test that changes other files fails this round.
 - Never access serial, USB or other devices.
 - When `$ARTIFACTS_DIR/seed.json` exists, `$ARTIFACTS_DIR/seed/` holds read-only reference files of another project. You may read them to understand the intent; your tests must not read or depend on them.
+- The gate runs the project's `qa_setup` commands (build and install) before you start. When one fails at this commit, QA fails whatever your tests show, and the failure goes to the implementer as a defect; do not work around it.
 - Start no background commands, and end every process you started before you return the result.
 
 `defects`: one line each, naming the requirement ID and the observed behavior. `observations`: out-of-scope remarks. `BLOCKED` only when the environment prevents testing; say why in `blocked_reason`. Return only the fields `status`, `tests`, `defects`, `observations` and `blocked_reason`; a test has only `id`, `argv`, `requirement_ids` and `timeout_seconds`.

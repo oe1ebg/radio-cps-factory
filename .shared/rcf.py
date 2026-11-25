@@ -751,12 +751,22 @@ def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, kee
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate(timeout=5)
+        for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(process.pid, sent)
+            except (ProcessLookupError, PermissionError):
+                pass  # the group is gone, or only a zombie is left; the check still counts as timed out
+            try:
+                stdout, stderr = process.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired as error:
+                # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
+                stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+                                  for text in (error.stdout, error.stderr))
+        else:
+            for pipe in (process.stdout, process.stderr):
+                if pipe:
+                    pipe.close()
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
             "stdout": stdout, "stderr": stderr}
@@ -994,10 +1004,14 @@ class Gates:
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
             problems.append("Archon 0.14.x is required")
-        policy_path = self.cwd / POLICY_FILE
+        # The scope check of a merge round runs `git merge-tree --write-tree`, new in git 2.38.
+        found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
+        if not found or (int(found[1]), int(found[2])) < (2, 38):
+            problems.append("git 2.38 or newer is required")
         policy: dict[str, Any] = {}
+        source: dict[str, Any] = {}
         try:
-            policy = validate_policy(json.loads(policy_path.read_text(encoding="utf-8")))
+            policy, source = self.target_policy()
         except (OSError, ValueError) as exc:
             problems.append("Project policy: " + str(exc))
         if changed(self.cwd):
@@ -1034,12 +1048,42 @@ class Gates:
         problems += self.capacity(policy)
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
-            "policy_digest": sha(policy) if policy else None, "identity_public": identity,
+            "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
             raise ValueError("Preflight failed: " + "; ".join(problems))
         return result
+
+    def target_policy(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The project policy as it is now on the target branch, not as an adopted or old run checkout has it: an old
+        branch must not bring older, weaker rules. The checkout's copy only names the target. Without that remote the
+        local target branch counts; a remote that cannot be fetched, or a target without the file, stops the run."""
+        try:
+            checkout = json.loads((self.cwd / POLICY_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            checkout = {}
+        checkout = checkout if isinstance(checkout, dict) else {}
+        remote, branch = str(checkout.get("target_remote", "origin")), str(checkout.get("target_branch", "main"))
+        for value in (remote, branch):
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+", value) or ".." in value:
+                raise ValueError("Invalid target_remote or target_branch")
+        if execute(["git", "remote", "get-url", remote], self.cwd)["exit_code"] == 0:
+            ref = "refs/remotes/" + remote + "/" + branch
+            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, 120)
+            if fetched["exit_code"] != 0:
+                raise ValueError("Fetching " + branch + " from " + remote + " failed: " + fetched["stderr"].strip()[:200])
+        else:
+            ref = "refs/heads/" + branch
+        commit = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
+        if commit["exit_code"] != 0:
+            raise ValueError("The target branch " + branch + " does not exist")
+        text = execute(["git", "show", commit["stdout"].strip() + ":" + POLICY_FILE], self.cwd)
+        if text["exit_code"] != 0:
+            raise ValueError(POLICY_FILE + " is missing on " + branch)
+        policy = validate_policy(json.loads(text["stdout"]))
+        differs = sorted(k for k in set(policy) | set(checkout) if policy.get(k) != checkout.get(k))
+        return policy, {"ref": ref, "commit": commit["stdout"].strip(), "checkout_differs": differs}
 
     def capacity(self, policy: dict[str, Any]) -> list[str]:
         """Refuse to start on a nearly full disk or a worktree pile-up; both cause failures unrelated to the change."""
@@ -1121,7 +1165,8 @@ class Gates:
                                     spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
         context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
-            "identity_public": preflight["identity_public"], "target_ref": target_ref, "stack_parent": parent,
+            "identity_public": preflight["identity_public"], "policy_source": preflight.get("policy_source"),
+            "target_ref": target_ref, "stack_parent": parent,
             "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
         self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
@@ -1422,8 +1467,13 @@ class Gates:
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
+        source = self.context().get("policy_source") or {}
+        policy_note = ("This run uses the project policy of " + source["ref"].split("/")[-1] + " at "
+                       + source["commit"][:12] + "; the run checkout's copy differs in: " + ", ".join(source["checkout_differs"])
+                       if source.get("checkout_differs") else "")
         review = "\n".join(
             (["**" + refused + "**", ""] if refused else [])
+            + (["*" + policy_note + "*", ""] if policy_note else [])
             + ["# " + str(report.get("title")), "", str(report.get("summary", "")), ""]
             + (["**Owner approval needed because:**"] + ["- " + r for r in reasons] + [""] if reasons else [])
             + (["**Stopped:**"] + ["- " + p for p in problems] + ["- Question: " + str(q) for q in report.get("questions", [])] + [""]
@@ -1751,6 +1801,7 @@ class Gates:
                           + str(pending.get("why") or "")[:300])
             return {"allowed": False, "round": state.get("round", 0) + 1, "implement": False,
                     "model": state.get("model"), "reason": reason}
+        previous = self.approved()
         if pending["paths"]:
             spec = self.approved()
             spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
@@ -1761,7 +1812,14 @@ class Gates:
         if pending["kind"] == "blocked":
             state.update(blocked_answers=state.get("blocked_answers", 0) + 1)
         state.update(path_round=pending["kind"], path_answer={"text": text, "paths": pending["paths"]})
-        self.state.put(revision, state)
+        try:
+            self.state.put(revision, state)
+        except BaseException:
+            # The state still holds the old digest and the open request. Put the old specification back: the file
+            # and the digest stay a pair, and the next start asks the same question again.
+            if pending["paths"]:
+                self.save("approved-spec.json", previous)
+            raise
         return None
 
     def target(self) -> tuple[str, str]:
@@ -1920,11 +1978,15 @@ class Gates:
         if handoff.get("round") == number:
             reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
-        leaks = leakguard.scan_diff(self.round_changes(), self.terms())
+        # Against the round base: with an open merge that is the merge result, so the target's own lines are not
+        # judged as the implementer's, and a withheld file goes back to it, keeping the target's change in the merge.
+        leaks = leakguard.scan_diff(self.round_changes(base), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
-                self.restore(name)
-            if {x["file"] for x in leaks} & set(changed(self.cwd)):
+                self.undo(name, base) if name in base else self.restore(name)
+            left = [n for n in {x["file"] for x in leaks}
+                    if (self.differs(n, base[n]) if n in base else n in changed(self.cwd))]
+            if left:
                 raise ValueError("The gate could not restore a file that the leak filter withheld; nothing was committed")
         if self.merging() and any(self.has_markers(n) for n in self.conflicts() + names if (self.cwd / n).is_file()):
             leaks_or_markers = "Conflict markers remain"
@@ -1999,9 +2061,8 @@ class Gates:
         """A file as it was before a generate command: its earlier content, or the index version, or no file."""
         path = self.cwd / name
         if blob:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
-                                            check=True).stdout)
+            staged = execute(["git", "ls-files", "-s", "--", name], self.cwd)["stdout"].split()
+            self.put_version(name, blob, "100755" if staged[:1] == ["100755"] else "100644")  # never writes through a link
         elif execute(["git", "ls-files", "--error-unmatch", "--", name], self.cwd)["exit_code"] == 0:
             git(self.cwd, "checkout", "--", name)
         elif path.exists() or path.is_symlink():
@@ -2010,9 +2071,19 @@ class Gates:
     def blob(self, name: str, write: bool = True) -> str | None:
         """The git blob of a file in the checkout, or None when it is missing."""
         path = self.cwd / name
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or self.behind_link(name):
             return None
         return git(self.cwd, "hash-object", *(["-w"] if write else []), "--", name)
+
+    def behind_link(self, name: str) -> bool:
+        """Whether a directory in the name is a symbolic link. Such a path is not a file of the checkout, even when
+        the link leads to the same content."""
+        path = self.cwd
+        for part in Path(name).parts[:-1]:
+            path = path / part
+            if path.is_symlink():
+                return True
+        return False
 
     def base_files(self) -> dict[str, Any]:
         _, state = self.state.get()
@@ -2050,7 +2121,12 @@ class Gates:
         """Whether a path is not the given version. A link is never a regular file's version and never "no file"
         (blob() reads it as no file). It is the version only when git stores that version as the same link."""
         if not (self.cwd / name).is_symlink():
-            return self.blob(name, write=False) != version
+            if self.blob(name, write=False) != version:
+                return True
+            # Same content: the exec bit still has to match the version's git mode.
+            if version is None or not (self.cwd / name).is_file():
+                return False
+            return ("100755" if (self.cwd / name).stat().st_mode & 0o100 else "100644") != (mode or self.base_mode(name))
         return version is None or (mode or self.base_mode(name)) != "120000" or self.link_blob(name) != version
 
     def base_mode(self, name: str, recorded: dict[str, Any] | None = None) -> str:
@@ -2180,8 +2256,10 @@ class Gates:
                 shutil.rmtree(path)
             execute(["git", "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
-    def round_changes(self) -> list[tuple[str, str | bytes | None, bool]]:
-        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD.
+    def round_changes(self, base: dict[str, Any] | None = None) -> list[tuple[str, str | bytes | None, bool]]:
+        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD,
+        each compared with its round base version when the round recorded one (the merge result of an open merge),
+        else with HEAD.
         The names come from git in machine form (status -z), never from diff text, so a name with a space, a quote
         or a non-ASCII character stays whole. The added content comes from the file itself, so no diff attribute
         and no line content can hide it: added lines for text, the whole content for a file with a NUL byte. It is
@@ -2200,9 +2278,16 @@ class Gates:
                 raise ValueError("A changed file has a name that is not UTF-8; the leak filter cannot scan it")
             else:
                 continue
-            head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
-            added = None if content is None else leakguard.added_text(head.stdout if head.returncode == 0 else b"", content)
-            changes.append((name, added, head.returncode != 0))
+            if base and name in base:
+                earlier = base[name]
+                old = (subprocess.run(["git", "cat-file", "blob", earlier], cwd=self.cwd, capture_output=True,
+                                      check=True).stdout if earlier else b"")
+                is_new = earlier is None
+            else:
+                head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
+                old, is_new = (head.stdout if head.returncode == 0 else b""), head.returncode != 0
+            added = None if content is None else leakguard.added_text(old, content)
+            changes.append((name, added, is_new))
         return changes
 
     def has_markers(self, name: str) -> bool:
@@ -2572,7 +2657,12 @@ class Gates:
         radio_needed = bool(self.approved().get("radio_checks"))
         # Rounds validate the candidate against the project and the oracle. Radio requirements stay pending: the
         # radio session with the operator comes after the rounds, once.
-        ready = (not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
+        # Every project check and oracle check must have run at this checkpoint. A checkpoint that ran none (the
+        # implementer was blocked or the commit was rejected) cannot make a candidate ready, whatever QA's file says:
+        # policy validation requires at least one check, so an empty record is never "nothing to check".
+        ran = {c["id"] for c in point["checks"]}
+        checked = all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy())])
+        ready = (checked and not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
                  and qa is not None and qa["status"] == "PASS" and qa["commit"] == self.head()
                  and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
         # Evidence binds to the candidate as merged with the target. A target that advanced during the round (for
@@ -2836,9 +2926,13 @@ class Gates:
         return result
 
     def ahead(self, base: str) -> int:
-        """The candidate's commits that the base does not have. Merge commits do not count: a merge of the
-        target brings nothing of the run's own."""
-        return int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        """The candidate's commits that the base does not have. A merge commit does not count by itself: a merge of
+        the target brings nothing of the run's own. When no other commit exists, a candidate whose tree differs from
+        the merge base still has work, such as a conflict resolution inside a merge commit."""
+        own = int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        if own:
+            return own
+        return int(execute(["git", "diff", "--quiet", base + "...HEAD"], self.cwd)["exit_code"] != 0)
 
     def publication_base(self, target: str) -> str:
         """The commit a publication compares the candidate with: the target, or the freshly fetched target branch
@@ -3097,6 +3191,9 @@ def parse_oracle_source(value: str) -> dict[str, str]:
     return {"kind": "repo", "repo": match.group("repo"), "ref": match.group("ref") or ""}
 
 
+ORACLE_CLONE_WAIT = 900
+
+
 def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:
     """A private clone per oracle repository under the Archon home, outside every project. Updated in place,
     checked out detached at the reference; never a worktree of a project repository."""
@@ -3107,9 +3204,27 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     repo = source["repo"]
     url = repo if "://" in repo or repo.startswith("git@") else "https://github.com/" + repo + ".git"
     home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
-    target = (cache or home / "radio-cps-factory" / "oracles") / hashlib.sha256(url.encode()).hexdigest()[:16]
+    ref = source["ref"]
+    # One clone per repository and reference: runs on other references never change this checkout.
+    key = hashlib.sha256((url + "\0" + ref).encode()).hexdigest()[:16]
+    target = (cache or home / "radio-cps-factory" / "oracles") / key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Runs on the same reference take turns while the clone is cloned, fetched and checked out.
+    with open(target.with_name(target.name + ".lock"), "w") as lock:
+        deadline = time.monotonic() + ORACLE_CLONE_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Another run is updating the oracle clone; try again later") from None
+                time.sleep(1)
+        return _update_oracle_clone(url, repo, ref, target)
+
+
+def _update_oracle_clone(url: str, repo: str, ref: str, target: Path) -> tuple[Path, str]:
     if not (target / ".git").is_dir():
-        target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)
         clone = execute(["gh", "repo", "clone", repo, str(partial), "--", "--quiet", "--no-checkout"]
@@ -3121,7 +3236,6 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     fetched = execute(["git", "fetch", "--quiet", "--tags", "origin"], target, timeout=600)
     if fetched["exit_code"] != 0:
         raise ValueError("Fetching the oracle repository failed: " + fetched["stderr"][:300])
-    ref = source["ref"]
     if not ref:
         head = execute(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], target)
         ref = head["stdout"].strip() or "origin/main"
