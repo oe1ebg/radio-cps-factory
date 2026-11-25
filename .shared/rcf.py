@@ -113,6 +113,11 @@ SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPR
                "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY")
 
 
+# Set for the project's hooks in the gate's commit: the leak filter has checked every change the implementer made
+# against the deny lists. The rest of that commit is content of the target branch, merged in.
+DIFF_FILTERED = "RCF_DIFF_FILTERED"
+
+
 class Secrets(NamedTuple):
     """What a gate-run command must not reach: environment variables it does not get, paths it cannot read."""
     env: frozenset[str] = frozenset()
@@ -1904,8 +1909,10 @@ class Gates:
         who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
         # The project's hooks run in this first commit, which is not signed and cannot read the key or the secrets of
         # the factory. The signature is added to that commit afterwards, by git without hooks and with the full environment.
+        # The hooks do not get the deny lists either. DIFF_FILTERED tells them the factory's leak filter has already
+        # checked every change of the implementer against those lists, so a project hook can skip its own check.
         made = execute(["git", *who, "-c", "commit.gpgsign=false", "commit", "-m", message], self.cwd,
-                       isolate=not self.policy().get("allow_device_access", False), hooks=True,
+                       env={DIFF_FILTERED: "1"}, isolate=not self.policy().get("allow_device_access", False), hooks=True,
                        secrets=secrets_for(self.policy()))
         commit = self.head()
         if made["exit_code"] != 0:
