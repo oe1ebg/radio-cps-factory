@@ -2794,6 +2794,7 @@ class PreflightTests(Repo):
         if overrides:
             self.write(".archon/radio-cps-factory.json", json.dumps(policy(**overrides)))
             self.git("commit", "-q", "--allow-empty", "-am", "policy")
+            self.git("push", "-q", "origin", "HEAD:main")  # the policy counts as it is on the target branch
         cli = [PY, "-c", "import sys; print(%r); sys.exit(%d)" % (version, exit_code)]
         with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
             return self.gates.preflight({})
@@ -2842,6 +2843,9 @@ class PreflightTests(Repo):
 
     def test_every_problem_is_reported_at_once(self):
         self.write(".archon/radio-cps-factory.json", json.dumps(policy(required_tools=["rcf-no-such-tool"])))
+        self.git("commit", "-qam", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.write("src/dirty.py", "X = 1\n")
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
                          ["Archon 0.14.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
@@ -2849,10 +2853,34 @@ class PreflightTests(Repo):
     def test_invalid_or_missing_policy(self):
         self.write(".archon/radio-cps-factory.json", json.dumps({**policy(), "schema_version": 2}))
         self.git("commit", "-qam", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
         self.assertTrue(any(p.startswith("Project policy: ") for p in self.problems()))
         self.git("rm", "-q", ".archon/radio-cps-factory.json")
         self.git("commit", "-qm", "no policy")
-        self.assertTrue(any(p.startswith("Project policy: ") for p in self.problems()))
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.assertIn("Project policy: .archon/radio-cps-factory.json is missing on main", self.problems())
+
+    def test_an_old_checkout_cannot_bring_older_rules(self):
+        """Issue #85: a run that adopted an old branch got that branch's policy, without a newer entry of main."""
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy(protected_paths=["src/gate.py", "conformance/oracle/**", "src/new/**"])))
+        self.git("commit", "-qam", "policy on main")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", "old-run", "HEAD~1")  # cut before the policy change
+        result = self.preflight()
+        self.assertEqual(result["policy"]["protected_paths"], ["src/gate.py", "conformance/oracle/**", "src/new/**"])  # main's rules
+        self.assertEqual(result["policy_source"]["checkout_differs"], ["protected_paths"])
+        self.assertEqual(result["policy_source"]["ref"], "refs/remotes/origin/main")
+        self.gates.init({"preflight": result})
+        check = self.spec()
+        self.assertIn("This run uses the project policy of main at " + result["policy_source"]["commit"][:12]
+                      + "; the run checkout's copy differs in: protected_paths", check["review"])
+
+    def test_the_target_policy_must_be_readable(self):
+        self.git("remote", "set-url", "origin", str(self.root / "gone.git"))
+        found = self.problems()
+        self.assertTrue(any(p.startswith("Project policy: Fetching main from origin failed") for p in found), found)
+        self.git("remote", "remove", "origin")  # a project without that remote: its local target branch counts
+        self.assertEqual(self.preflight()["policy_source"]["ref"], "refs/heads/main")
 
     def test_signing_identity_variable_and_file(self):
         with patch.dict(os.environ):

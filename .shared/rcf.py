@@ -849,10 +849,10 @@ class Gates:
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
             problems.append("Archon 0.14.x is required")
-        policy_path = self.cwd / POLICY_FILE
         policy: dict[str, Any] = {}
+        source: dict[str, Any] = {}
         try:
-            policy = validate_policy(json.loads(policy_path.read_text(encoding="utf-8")))
+            policy, source = self.target_policy()
         except (OSError, ValueError) as exc:
             problems.append("Project policy: " + str(exc))
         if changed(self.cwd):
@@ -888,12 +888,42 @@ class Gates:
         problems += self.capacity(policy)
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
-            "policy_digest": sha(policy) if policy else None, "identity_public": identity,
+            "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
             raise ValueError("Preflight failed: " + "; ".join(problems))
         return result
+
+    def target_policy(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The project policy as it is now on the target branch, not as an adopted or old run checkout has it: an old
+        branch must not bring older, weaker rules. The checkout's copy only names the target. Without that remote the
+        local target branch counts; a remote that cannot be fetched, or a target without the file, stops the run."""
+        try:
+            checkout = json.loads((self.cwd / POLICY_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            checkout = {}
+        checkout = checkout if isinstance(checkout, dict) else {}
+        remote, branch = str(checkout.get("target_remote", "origin")), str(checkout.get("target_branch", "main"))
+        for value in (remote, branch):
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+", value) or ".." in value:
+                raise ValueError("Invalid target_remote or target_branch")
+        if execute(["git", "remote", "get-url", remote], self.cwd)["exit_code"] == 0:
+            ref = "refs/remotes/" + remote + "/" + branch
+            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, 120)
+            if fetched["exit_code"] != 0:
+                raise ValueError("Fetching " + branch + " from " + remote + " failed: " + fetched["stderr"].strip()[:200])
+        else:
+            ref = "refs/heads/" + branch
+        commit = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
+        if commit["exit_code"] != 0:
+            raise ValueError("The target branch " + branch + " does not exist")
+        text = execute(["git", "show", commit["stdout"].strip() + ":" + POLICY_FILE], self.cwd)
+        if text["exit_code"] != 0:
+            raise ValueError(POLICY_FILE + " is missing on " + branch)
+        policy = validate_policy(json.loads(text["stdout"]))
+        differs = sorted(k for k in set(policy) | set(checkout) if policy.get(k) != checkout.get(k))
+        return policy, {"ref": ref, "commit": commit["stdout"].strip(), "checkout_differs": differs}
 
     def capacity(self, policy: dict[str, Any]) -> list[str]:
         """Refuse to start on a nearly full disk or a worktree pile-up; both cause failures unrelated to the change."""
@@ -972,7 +1002,8 @@ class Gates:
                                     spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
         context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
-            "identity_public": preflight["identity_public"], "target_ref": target_ref, "stack_parent": parent,
+            "identity_public": preflight["identity_public"], "policy_source": preflight.get("policy_source"),
+            "target_ref": target_ref, "stack_parent": parent,
             "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
         self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet"})
@@ -1255,8 +1286,13 @@ class Gates:
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
+        source = self.context().get("policy_source") or {}
+        policy_note = ("This run uses the project policy of " + source["ref"].split("/")[-1] + " at "
+                       + source["commit"][:12] + "; the run checkout's copy differs in: " + ", ".join(source["checkout_differs"])
+                       if source.get("checkout_differs") else "")
         review = "\n".join(
             (["**" + refused + "**", ""] if refused else [])
+            + (["*" + policy_note + "*", ""] if policy_note else [])
             + ["# " + str(report.get("title")), "", str(report.get("summary", "")), ""]
             + (["**Owner approval needed because:**"] + ["- " + r for r in reasons] + [""] if reasons else [])
             + (["**Stopped:**"] + ["- " + p for p in problems] + ["- Question: " + str(q) for q in report.get("questions", [])] + [""]
