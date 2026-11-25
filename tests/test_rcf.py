@@ -269,6 +269,20 @@ class NodeTimeoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "qa-prepare node"):
             rcf.validate_policy(self.plain(qa_setup=self.checks(limit, 1)))
 
+    def test_generate_entries(self):
+        good = {"id": "lock", "argv": [PY, "-V"], "outputs": ["pnpm-lock.yaml"], "when_changed": ["**/package.json"]}
+        rcf.validate_policy(self.plain(generate=[good]))
+        for bad, message in (({**good, "outputs": []}, "outputs must be a non-empty"),
+                             ({**good, "outputs": ["../x"]}, "outputs must be"),
+                             ({**good, "when_changed": "x"}, "when_changed must be"),
+                             ({**good, "shell": True}, "Each generate entry is"),
+                             ({**good, "argv": ["sh", "-c", "x"]}, "Shell commands")):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                rcf.validate_policy(self.plain(generate=[bad]))
+        limit = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
+        with self.assertRaisesRegex(ValueError, "generate commands, checks and oracle checks .*lock 600"):
+            rcf.validate_policy(self.plain(checks=self.checks(limit - 599), generate=[{**good, "timeout_seconds": 600}]))
+
     def test_every_node_over_its_limit_is_named_at_once(self):
         """A project fixed one limit, ran again and met the next one. One message names them all."""
         checkpoint = rcf.NODE_TIMEOUT_SECONDS["checkpoint"] - rcf.GATE_MARGIN_SECONDS
@@ -1715,6 +1729,51 @@ class RoundTests(Repo):
         self.gates.qa_prepare({})
         self.gates.qa({"report": self.qa_report()})
         return self.gates.verdict({"start": start})
+
+    def generate_policy(self, argv, **extra):
+        self.start(generate=[{"id": "lock", "argv": argv, "timeout_seconds": 60, "outputs": ["src/lock.txt"], **extra}])
+        self.assertEqual(self.gates.approve({"check": self.spec(affected_paths=["src/channels.py", "src/lock.txt"])})["status"], "PASS")
+
+    def test_generate_writes_its_outputs_before_the_commit_and_nothing_else(self):
+        """The agents cannot run some tools in their sandbox (a package manager's lockfile); the gate runs them."""
+        script = ("open('src/lock.txt','w').write('lock for '+open('src/channels.py').read().split()[-1]+'\\n');"
+                  "open('stray.txt','w').write('x\\n'); open('src/gate.py','a').write('# changed\\n')")
+        self.generate_policy([PY, "-c", script], when_changed=["src/*.py"])
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(point["failing"], [])
+        self.assertEqual(self.git("show", "HEAD:src/lock.txt"), "lock for 8")  # made from the implementer's change
+        self.assertFalse((self.repo / "stray.txt").exists())  # not an output: put back
+        self.assertEqual(self.git("show", "HEAD:src/gate.py"), "ALLOWED = []")
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["generated"], [{"id": "generate-lock", "ran": True, "exit_code": 0, "wrote": ["src/lock.txt"],
+                                               "undone": ["src/gate.py", "stray.txt"]}])
+        self.assertIn("generate-lock", [c["id"] for c in saved["checks"]])
+
+    def test_generate_runs_only_when_its_inputs_changed_and_never_for_a_blocked_round(self):
+        self.generate_policy([PY, "-c", "open('src/lock.txt','w').write('x')"], when_changed=["package.json"])
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertNotIn("src/lock.txt", self.git("ls-files"))
+        saved = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        self.assertEqual(saved["generated"][0]["ran"], False)
+        self.start(generate=[{"id": "lock", "argv": [PY, "-c", "open('src/lock.txt','w').write('x')"], "outputs": ["src/lock.txt"]}])
+        self.gates.approve({"check": self.spec()})
+        self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "cannot"}})
+        self.assertFalse((self.repo / "src/lock.txt").exists())
+
+    def test_a_failed_generate_command_keeps_nothing_and_fails_the_round(self):
+        self.generate_policy([PY, "-c", "open('src/lock.txt','w').write('half'); raise SystemExit(3)"])
+        self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertIn("generate-lock", point["failing"])
+        self.assertFalse(point["qa"])
+        self.assertNotIn("src/lock.txt", self.git("ls-files"))
+        self.assertEqual(self.git("show", "HEAD:src/channels.py").split()[-1], "8")  # the implementer's work is committed
 
     def test_changes_outside_affected_paths_ask_the_owner_and_stop_without_approval(self):
         """Issue #56: the owner decides about the paths; without approval the run stops as before."""
