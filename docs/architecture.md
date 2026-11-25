@@ -168,7 +168,7 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | `spec_file`, `requirement_pattern` | Default `SPEC.md` and `R\d+[a-z]?`. `spec_file` is a path inside the repository. `requirement_pattern` is a regular expression without capture groups: each whole match is one ID, so write a group as `(?:...)`. |
 | `max_rounds` | 1–8, default 4. |
 | `max_qa_retries` | 0–4, default 2. QA-only retries (QA left requirements untested, the candidate is unchanged). They do not use up `max_rounds`. |
-| `approve_over_requirements`, `approve_over_affected_paths` | Default 8 and 15 (0–20 and 0–200). A specification with more requirements, or with more entries in `affected_paths`, needs the owner's approval; the review states the size. |
+| `approve_over_requirements`, `approve_over_affected_paths` | Default 15 and 40 (0–20 and 0–200). Raised from 8 and 15 after 16 of 25 specifications went to the owner for size alone (#82). A specification with more requirements, or with more entries in `affected_paths`, needs the owner's approval; the review states the size. |
 | `publication` | `pull-request` (default), `push` or `none`. |
 | `seed_sources` | Registered Archon projects this project may seed from (run inputs `seed` and `seed_paths`): a full key (`owner/name`), or the name alone when exactly one registered project has it, so that the tracked policy need not name the owner. Empty or missing: no seed. |
 | `stack` | Default `true`: stack on the last PR of the open `rcf-deliver` PR stack. Several independent stacks stop the run at init; set `target_ref`. |

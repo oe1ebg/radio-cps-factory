@@ -745,21 +745,21 @@ class SpecificationTests(Repo):
         return self.spec(requirements=reqs, affected_paths=["src/part%d.py" % i for i in range(paths)], **overrides)
 
     def test_large_order_needs_the_owner_and_says_its_size(self):
-        """Issue #33: more than 8 requirements or more than 15 affected paths."""
+        """Issue #33, defaults from #82: more than 15 requirements or more than 40 affected paths."""
         self.start()
-        for requirements, paths, reason in ((8, 15, None), (9, 15, "9 requirements (more than 8)"),
-                                            (8, 16, "16 affected paths (more than 15)")):
+        for requirements, paths, reason in ((15, 40, None), (16, 40, "16 requirements (more than 15)"),
+                                            (15, 41, "41 affected paths (more than 40)")):
             check = self.sized(requirements, paths)
             self.assertEqual((check["status"], check["approval_required"]), ("READY", reason is not None), (requirements, paths))
             self.assertEqual(check["reasons"], ["The order is large: " + reason] if reason else [])
             if reason:
                 self.assertIn("The order is large: " + reason, check["review"])
-        check = self.sized(9, 16)
-        self.assertEqual(check["reasons"], ["The order is large: 9 requirements (more than 8), 16 affected paths (more than 15)"])
+        check = self.sized(16, 41)
+        self.assertEqual(check["reasons"], ["The order is large: 16 requirements (more than 15), 41 affected paths (more than 40)"])
         self.assertEqual(self.gates.approve({"check": check})["status"], "REJECTED")  # no owner decision
         # A decided specification round keeps its decision (resume cache): approve another specification.
         self.start()
-        self.sized(9, 16, title="Large order, approved")
+        self.sized(16, 41, title="Large order, approved")
         self.assertEqual(self.gates.approve({"decision": {"decision": "approve"}})["status"], "PASS")
 
     def test_order_size_thresholds_come_from_the_policy(self):

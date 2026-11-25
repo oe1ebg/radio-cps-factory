@@ -40,7 +40,7 @@ QA_ARCHIVE_MAX_BYTES = 256 * 1024
 SEED_DIR = "seed"
 SEED_MAX_FILES, SEED_MAX_BYTES, SEED_MAX_PATTERNS = 2000, 20 * 1024 * 1024, 200
 # An order above one of these sizes needs the owner's approval; policy keys of the same name, in lower case.
-APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 8, 15
+APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 15, 40
 # Timeouts of the gate nodes that run policy commands, as in rcf-deliver.yaml (tests/test_rcf_contracts.py ties
 # them to the workflow). The commands of one node must end before Archon ends the node; the margin covers the
 # gate's own work.
