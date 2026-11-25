@@ -224,7 +224,7 @@ class SweepTests(unittest.TestCase):
     def test_only_read_only_archon_commands_are_called(self):
         self.sweep("--apply")
         calls = (self.home / "calls.log").read_text().splitlines()
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         for call in calls:
             self.assertRegex(call, r"^(isolation list|workflow runs --all --json --status \w+ --limit \d+)$")
 

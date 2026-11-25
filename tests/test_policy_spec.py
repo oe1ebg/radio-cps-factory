@@ -1,0 +1,297 @@
+"""Policy validation, a stack parent that is gone, the outbound scan at the specification gate, and qa_setup."""
+import json
+from pathlib import Path
+import subprocess
+import unittest
+
+import test_rcf as T
+
+rcf, policy, PY = T.rcf, T.policy, T.PY
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PolicyTypeTests(unittest.TestCase):
+    def refused(self, pattern, **overrides):
+        with self.assertRaisesRegex(ValueError, pattern):
+            rcf.validate_policy(policy(**overrides))
+
+    def test_booleans_must_be_booleans(self):
+        for key in ("allow_device_access", "approve_safety_changes", "stack"):
+            for value in ("false", "no", 0, 1, None, []):
+                self.refused("Policy " + key + " must be true or false", **{key: value})
+
+    def test_integers_must_be_integers(self):
+        for key, values in (("min_free_gb", ("lots", "20", -1, 1.5, True, None)),
+                            ("max_worktrees", ("many", -1, 2.0, True)),
+                            ("max_rounds", ("4", True, 2.0)), ("max_qa_retries", ("2", True, False))):
+            for value in values:
+                self.refused(key, **{key: value})
+
+    def test_strings_must_be_strings(self):
+        for key in ("spec_file", "requirement_pattern", "target_remote", "target_branch", "publication"):
+            for value in (5, "", ["x"], None, True):
+                self.refused("Policy " + key + " must be a non-empty string", **{key: value})
+
+    def test_spec_file_stays_inside_the_repository(self):
+        for value in ("../SPEC.md", "/SPEC.md", "docs/../../SPEC.md"):
+            self.refused("spec_file must be a path inside the repository", spec_file=value)
+        rcf.validate_policy(policy(spec_file="docs/SPEC.md"))
+
+    def test_required_tools_is_a_list_of_strings(self):
+        for value in ("cargo", [5], [""], {"cargo": True}, None):
+            self.refused("Policy required_tools must be a list of strings", required_tools=value)
+        rcf.validate_policy(policy(required_tools=["cargo"]))
+
+    def test_a_radio_of_another_shape_is_not_left_out(self):
+        self.refused("Policy radio must be an object", radio="default")
+        self.refused("Each radio in policy radios must be an object with an id", radios=["default"])
+        self.refused("Each radio in policy radios must be an object with an id", radios=[{"port_env": "RCF_PORT"}])
+
+    def test_command_ids_and_timeouts_have_their_type(self):
+        self.refused("checks entries need an id", checks=[{"id": 5, "argv": [PY]}])
+        self.refused("timeout_seconds", checks=[{"id": "unit", "argv": [PY], "timeout_seconds": True}])
+
+    def test_an_unknown_key_is_refused_by_name(self):
+        self.refused("Unknown policy key: protected_path\\.", protected_path=["src/gate.py"])
+        self.refused("Unknown policy keys: allow_devices, protected_path\\.", protected_path=[], allow_devices=True)
+
+    def test_every_documented_key_is_known(self):
+        """The policy table in docs/architecture.md and the gate's list of keys name the same keys."""
+        text = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+        table = text.split("## Project policy", 1)[1].split("\n## ", 1)[0]
+        documented = set()
+        for line in table.splitlines():
+            if line.startswith("| `"):
+                documented |= {name.strip("` ") for name in line.split("|")[1].split(",")}
+        self.assertEqual(documented, set(rcf.POLICY_KEYS))
+
+    def test_every_key_the_gates_read_is_known(self):
+        source = (ROOT / ".shared" / "rcf.py").read_text(encoding="utf-8")
+        read = set(rcf.re.findall(r"\bpolicy(?:\(\))?(?:\.get\(|\[)\"([a-z_]+)\"", source))
+        self.assertGreater(len(read), 20)
+        self.assertEqual(read - set(rcf.POLICY_KEYS), set())
+
+    def test_requirement_pattern_with_a_capture_group_is_refused(self):
+        self.refused("requirement_pattern must not have capture groups", requirement_pattern=r"(R|S)\d+")
+        self.refused("requirement_pattern must not have capture groups", requirement_pattern=r"(?P<kind>R)\d+")
+        rcf.validate_policy(policy(requirement_pattern=r"(?:R|S)\d+[a-z]?"))
+
+    def test_a_value_of_an_unforeseen_shape_is_a_policy_problem(self):
+        """No TypeError, KeyError or AttributeError leaves the validation: preflight catches ValueError only."""
+        for overrides in ({"oracles": [{"id": "a", "checks": [5]}]}, {"radios": [{"id": "a", "checks": "x"}]},
+                          {"generate": [{"id": "lock", "argv": [PY], "outputs": 5}]}, {"checks": [None]},
+                          {"qa_setup": {"id": "x"}}, {"oracle": {"enabled": True, "source_env": 5}},
+                          {"radios": [{"id": 5, "port_env": "RCF_PORT", "setup": "s", "checks": []}]},
+                          {"checks": [{"id": 5, "argv": [PY]}, {"id": 5, "argv": [PY]}]}, {"oracle": {"enabled": 1}},
+                          {"seed_sources": 5}, {"publication": ["push"]}, {"requirement_pattern": 5}):
+            base = {k: v for k, v in policy().items() if not (k.startswith("oracle") and "oracles" in overrides)}
+            with self.assertRaises(ValueError, msg=str(overrides)):
+                rcf.validate_policy({**base, **overrides})
+
+
+class PolicyPreflightTests(T.Repo):
+    preflight, problems = T.PreflightTests.preflight, T.PreflightTests.problems
+
+    def test_preflight_reports_a_wrong_type_and_an_unknown_key(self):
+        # The first problem is the policy; a nearly full disk may add its own.
+        self.assertEqual(self.problems(allow_device_access="false")[0],
+                         "Project policy: Policy allow_device_access must be true or false")
+        found = self.problems(allow_device_access=not T.ISOLATED, protected_path=["src/gate.py"])
+        self.assertTrue(found[0].startswith("Project policy: Unknown policy key: protected_path."), found)
+        found = self.problems(min_free_gb="lots", required_tools="cargo")
+        self.assertEqual(found[0], "Project policy: Policy min_free_gb must be a whole number, at least 0")
+
+    def test_preflight_reports_a_requirement_pattern_with_a_capture_group(self):
+        found = self.problems(requirement_pattern=r"(R)\d+")
+        self.assertEqual(found[0], "Project policy: requirement_pattern must not have capture groups; "
+                         "write a group as (?:...)")
+
+
+class ParentGoneTests(T.Repo):
+    """Issue #75: the branch a run builds on is deleted on the remote. Merged: the run continues on the target
+    branch. Not merged: the run stops and names the branch."""
+    implement, qa_report, round = T.RoundTests.implement, T.RoundTests.qa_report, T.RoundTests.round
+    start_on, publish_with_fake_gh = T.RoundTests.start_on, T.RoundTests.publish_with_fake_gh
+    PARENT = "archon/task-earlier"
+
+    def on_origin(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root / "origin.git", check=True, capture_output=True,
+                              text=True).stdout
+
+    def begin(self, ref):
+        context = self.start_on(ref, publish_earlier=True)
+        self.assertEqual(context["pr_base"], {"branch": self.PARENT, "carried": None})
+        self.gates.approve({"check": self.spec()})
+
+    def merge_parent(self):
+        self.git("push", "-q", "origin", self.PARENT + ":main")  # the parent PR is merged: its commits are in main
+
+    def test_deleted_unmerged_parent_stops_the_round(self):
+        self.begin("refs/remotes/origin/" + self.PARENT)
+        self.on_origin("branch", "-D", self.PARENT)
+        with self.assertRaisesRegex(ValueError, "The branch archon/task-earlier that this run builds on is no longer "
+                                    "on origin, and its commits are not in main.*Restore the branch.*target_ref"):
+            self.gates.round_start({})
+
+    def test_deleted_unmerged_parent_stops_publish_before_any_push(self):
+        self.begin("refs/remotes/origin/" + self.PARENT)
+        self.assertTrue(self.round()[2]["ready"])
+        self.on_origin("branch", "-D", self.PARENT)
+        before = self.on_origin("for-each-ref")
+        with self.assertRaisesRegex(ValueError, "archon/task-earlier that this run builds on is no longer on origin"):
+            self.publish_with_fake_gh()
+        self.assertEqual(self.on_origin("for-each-ref"), before)
+        self.assertEqual([c for c in self.gh_calls if c[1:3] == ["pr", "create"]], [])
+
+    def test_a_pruned_local_ref_does_not_hide_an_unmerged_parent(self):
+        self.begin("refs/remotes/origin/" + self.PARENT)
+        self.on_origin("branch", "-D", self.PARENT)
+        self.git("update-ref", "-d", "refs/remotes/origin/" + self.PARENT)
+        with self.assertRaisesRegex(ValueError, "its commits are not in main"):
+            self.gates.target()
+
+    def test_merged_and_deleted_parent_continues_on_the_target_branch(self):
+        self.begin("refs/remotes/origin/" + self.PARENT)
+        self.merge_parent()
+        self.on_origin("branch", "-D", self.PARENT)
+        self.assertEqual(self.gates.target()[0], "refs/remotes/origin/main")
+        self.assertTrue(self.round()[2]["ready"])
+        published, base, body = self.publish_with_fake_gh()
+        self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+        self.assertNotIn("Stacked on", body)
+        self.assertEqual(self.git("log", "--format=%s", published["target_sha"] + "..HEAD").splitlines(),
+                         ["feat(channels): widen the field"])
+
+    def test_deleted_unmerged_local_target_ref_stops_publish(self):
+        """The same branch named as refs/heads/<branch>: publish must not retarget its commits to the target branch."""
+        self.begin("refs/heads/" + self.PARENT)
+        self.assertTrue(self.round()[2]["ready"])
+        self.on_origin("branch", "-D", self.PARENT)
+        before = self.on_origin("for-each-ref")
+        with self.assertRaisesRegex(ValueError, "archon/task-earlier that this run builds on is no longer on origin"):
+            self.publish_with_fake_gh()
+        self.assertEqual(self.on_origin("for-each-ref"), before)
+
+    def test_merged_and_deleted_local_target_ref_publishes_to_the_target_branch(self):
+        self.begin("refs/heads/" + self.PARENT)
+        self.assertTrue(self.round()[2]["ready"])
+        self.merge_parent()
+        self.on_origin("branch", "-D", self.PARENT)
+        published, base, _ = self.publish_with_fake_gh()
+        self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+
+
+class SpecificationOutboundTests(T.Repo):
+    """Issue #76: the specification gate runs the scan that publish runs, on the text that publish sends."""
+    def problems_for(self, **overrides):
+        self.start()
+        check = self.spec(**overrides)
+        self.assertEqual((check["status"], check["approval_required"], check["owner"]), ("STOP", False, False), check)
+        return check["problems"]
+
+    def test_clean_specification_is_ready(self):
+        self.start()
+        self.assertEqual(self.spec()["problems"], [])
+
+    def test_deny_term_in_the_commit_message_is_a_rework_problem(self):
+        problems = self.problems_for(commit_message="feat(codec): read SecretVendorTool images")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("commit_message fails the outbound leak filter (deny_term)"), problems)
+        self.assertNotIn("SecretVendorTool", json.dumps(problems))
+
+    def test_data_file_name_in_the_summary_is_a_rework_problem(self):
+        problems = self.problems_for(summary="Decode the layout seen in image0.bin.")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("summary fails the outbound leak filter (data_file)"), problems)
+        self.assertNotIn("image0", json.dumps(problems))
+
+    def test_title_is_scanned(self):
+        problems = self.problems_for(title="Read the image of AB1CDE")
+        self.assertTrue(problems[0].startswith("title fails the outbound leak filter (callsign)"), problems)
+        self.assertNotIn("AB1CDE", json.dumps(problems))
+
+    def test_requirement_table_is_scanned(self):
+        req = {"id": "REQ-1", "spec_refs": ["new", "SecretVendorTool"], "statement": "s", "acceptance": ["a"],
+               "verification": "test"}
+        problems = [p for p in self.problems_for(requirements=[req]) if "leak filter" in p]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("requirements (id, spec_refs, verification) fails the outbound leak "
+                                               "filter (deny_term)"), problems)
+
+    def test_the_gate_and_publish_agree(self):
+        """Text the gate accepts passes the scan publish runs, and text it refuses fails that scan."""
+        terms = rcf.leakguard.deny_terms(["RCF_TEST_DENY"])
+        self.start()
+        for message, ok in (("feat(channels): widen the field", True), ("fix(codec): parse dump.csv rows", False)):
+            found = rcf.leakguard.scan_outbound({"title": message}, terms)
+            self.assertEqual(not found, ok, message)
+            self.assertEqual(not [p for p in self.spec(commit_message=message)["problems"] if "leak filter" in p], ok)
+
+    def test_a_rejected_commit_type_names_the_allowed_types(self):
+        problems = self.problems_for(commit_message="style(ui): align the columns")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("The type is one of " + ", ".join(rcf.COMMIT_TYPES), problems[0])
+        for kind in rcf.COMMIT_TYPES:
+            self.assertTrue(rcf.COMMIT_MESSAGE.fullmatch(kind + "(ui): align the columns"), kind)
+
+    def test_the_specification_prompt_lists_the_allowed_types(self):
+        prompt = (ROOT / "rcf-deliver" / "commands" / "specification.md").read_text(encoding="utf-8")
+        line = next(x for x in prompt.splitlines() if x.startswith("- `title`"))
+        listed = set(rcf.re.findall(r"`([a-z]+)`", line.split("The type is one of", 1)[1].split(".", 1)[0]))
+        self.assertEqual(listed, set(rcf.COMMIT_TYPES))
+
+
+class QaSetupTests(T.Repo):
+    """Issue #77: qa_setup is binding. A setup command that failed, or did not run at the commit, fails QA."""
+    implement, qa_report = T.RoundTests.implement, T.RoundTests.qa_report
+
+    def round(self, setup, prepare=True):
+        self.start(qa_setup=[{"id": "build", "argv": [PY, "-c", setup]}])
+        self.gates.approve({"check": self.spec()})
+        start = self.gates.round_start({})
+        self.implement()
+        self.assertTrue(self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})["qa"])
+        prepared = self.gates.qa_prepare({}) if prepare else None
+        qa = self.gates.qa({"report": self.qa_report()})
+        return prepared, qa, self.gates.verdict({"start": start})
+
+    def test_setup_that_passes_leaves_qa_as_it_was(self):
+        prepared, qa, verdict = self.round("pass")
+        self.assertEqual((prepared["setup_failed"], qa["status"], verdict["ready"]), ([], "PASS", True))
+
+    def test_failed_setup_command_fails_qa_and_names_the_command(self):
+        prepared, qa, verdict = self.round("import sys; print('no compiler'); sys.exit(3)")
+        self.assertEqual(prepared["setup_failed"], ["build"])
+        self.assertEqual(qa["status"], "FAIL")
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertEqual(verdict["reason"], "QA did not pass: qa_setup failed at this commit (build)")
+        saved = json.loads((self.gates.artifacts / "rounds/1/qa.json").read_text())
+        self.assertEqual(saved["setup_failed"], ["build"])
+        self.assertTrue(saved["defects"][0].startswith("qa_setup command build failed at this commit; log: "))
+        self.assertIn("no compiler", Path(saved["defects"][0].split("log: ")[1]).read_text())
+        # The next round's brief carries it to the implementer as a defect of the candidate.
+        brief = json.loads(self.gates.round_start({})["brief"])
+        self.assertIn("qa_setup command build failed", brief["previous"]["qa_defects"][0])
+
+    def test_blocked_qa_after_a_failed_setup_is_a_repair_round(self):
+        self.start(qa_setup=[{"id": "build", "argv": [PY, "-c", "raise SystemExit(1)"]}])
+        self.gates.approve({"check": self.spec()})
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        qa = self.gates.qa({"report": {"status": "BLOCKED", "tests": [], "defects": [], "blocked_reason": "no build"}})
+        self.assertEqual(qa["status"], "FAIL")
+        self.assertFalse(self.gates.verdict({"start": start})["ready"])
+
+    def test_setup_without_a_record_at_the_commit_fails_qa(self):
+        _, qa, verdict = self.round("pass", prepare=False)
+        self.assertEqual(qa["status"], "FAIL")
+        self.assertFalse(verdict["ready"])
+        self.assertEqual(verdict["reason"], "QA did not pass: qa_setup failed at this commit (build)")
+        saved = json.loads((self.gates.artifacts / "rounds/1/qa.json").read_text())
+        self.assertEqual(saved["defects"], ["qa_setup command build did not run at this commit"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -61,7 +61,16 @@ REJECTED = "The project's commit hook rejected the commit"
 HOOK_NAMES = ("pre-commit", "prepare-commit-msg", "commit-msg", "pre-merge-commit")  # hooks that can reject a commit
 UNSIGNED = "Commits of this run carry no valid signature of the automation identity: "
 UNCHANGED = "The candidate has no commit of its own ahead of its base"
-COMMIT_MESSAGE = re.compile(r"(feat|fix|refactor|test|docs|chore|perf|build|ci)(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "build", "ci")
+COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+# Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
+POLICY_KEYS = frozenset((
+    "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
+    "safety_requirements", "approve_safety_changes", "qa_allowed_executables", "generate", "qa_setup", "deny_list_env",
+    "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
+    "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
+    "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
+    "required_tools"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -167,12 +176,23 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                stdout, stderr = process.communicate(timeout=2)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                stdout, stderr = process.communicate(timeout=5)
+            stdout, stderr = "", ""
+            for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(process.pid, sent)
+                except (ProcessLookupError, PermissionError):
+                    pass  # the group is gone, or only a zombie is left; the check still counts as timed out
+                try:
+                    stdout, stderr = process.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired as error:
+                    # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
+                    stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+                                      for text in (error.stdout, error.stderr))
+            else:
+                for pipe in (process.stdout, process.stderr):
+                    if pipe:
+                        pipe.close()
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -387,13 +407,48 @@ class CommitRejected(ValueError):
 def validate_policy(policy: Any) -> dict[str, Any]:
     if not isinstance(policy, dict) or policy.get("schema_version") != 1:
         raise ValueError(POLICY_FILE + " must be an object with schema_version 1")
-    validate_commands(policy.get("checks"), "checks", required=True)
-    validate_commands(policy.get("oracle_checks", []), "oracle_checks")
-    validate_commands(policy.get("qa_setup", []), "qa_setup")
-    validate_generate(policy.get("generate", []))
-    validate_rest(policy)
-    validate_node_timeouts(policy)
+    unknown = sorted(set(policy) - POLICY_KEYS)
+    if unknown:
+        raise ValueError("Unknown policy " + ("key: " if len(unknown) == 1 else "keys: ") + ", ".join(unknown[:10])
+                         + ". Check the spelling against the policy table in docs/architecture.md")
+    try:
+        validate_types(policy)
+        validate_commands(policy.get("checks"), "checks", required=True)
+        validate_commands(policy.get("oracle_checks", []), "oracle_checks")
+        validate_commands(policy.get("qa_setup", []), "qa_setup")
+        validate_generate(policy.get("generate", []))
+        validate_rest(policy)
+        validate_node_timeouts(policy)
+    except (TypeError, KeyError, AttributeError) as exc:
+        # A value of a shape no rule above names. Refuse it as a policy problem; never let it end preflight unreported.
+        raise ValueError("Policy has a value of the wrong type (" + type(exc).__name__ + ")")
     return policy
+
+
+def validate_types(policy: dict[str, Any]) -> None:
+    """The type of every plain value the gates read. A wrong type must not pass as its default or as true: the string
+    "false" for allow_device_access would switch device isolation off."""
+    for key in ("allow_device_access", "approve_safety_changes", "stack"):
+        if key in policy and type(policy[key]) is not bool:
+            raise ValueError("Policy " + key + " must be true or false")
+    for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
+        if key in policy and (type(policy[key]) is not int or policy[key] < low):
+            raise ValueError("Policy " + key + " must be a whole number, at least " + str(low))
+    for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication"):
+        if key in policy and (not isinstance(policy[key], str) or not policy[key]):
+            raise ValueError("Policy " + key + " must be a non-empty string")
+    tools = policy.get("required_tools", [])
+    if not isinstance(tools, list) or any(not isinstance(x, str) or not x for x in tools):
+        raise ValueError("Policy required_tools must be a list of strings")
+    # An entry of another shape would be left out without notice, and with it its checks.
+    if "radio" in policy and not isinstance(policy["radio"], dict):
+        raise ValueError("Policy radio must be an object")
+    if isinstance(policy.get("radios"), list) and any(
+            not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in policy["radios"]):
+        raise ValueError("Each radio in policy radios must be an object with an id")
+    spec_file = policy.get("spec_file", "SPEC.md")
+    if spec_file.startswith("/") or "\\" in spec_file or ".." in spec_file.split("/"):
+        raise ValueError("Policy spec_file must be a path inside the repository")
 
 
 def validate_node_timeouts(policy: dict[str, Any]) -> None:
@@ -422,14 +477,15 @@ def validate_commands(value: Any, label: str, required: bool = False) -> None:
         raise ValueError("Policy " + label + " must be a " + ("non-empty " if required else "") + "list")
     ids = set()
     for item in value:
-        if not isinstance(item, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(item.get("id", ""))):
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item["id"])):
             raise ValueError("Policy " + label + " entries need an id of lowercase letters, digits, - or _")
         if item["id"] in ids:
             raise ValueError("Duplicate id in policy " + label + ": " + item["id"])
         ids.add(item["id"])
         safe_argv(item.get("argv"))
         timeout = item.get("timeout_seconds", 300)
-        if not isinstance(timeout, int) or not 1 <= timeout <= 7200:
+        if type(timeout) is not int or not 1 <= timeout <= 7200:
             raise ValueError("timeout_seconds must be 1..7200")
 
 
@@ -460,9 +516,9 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Shells are not allowed QA executables")
     if policy.get("publication", "pull-request") not in ("pull-request", "push", "none"):
         raise ValueError("Policy publication must be pull-request, push or none")
-    if not isinstance(policy.get("max_rounds", 4), int) or not 1 <= policy.get("max_rounds", 4) <= 8:
+    if type(policy.get("max_rounds", 4)) is not int or not 1 <= policy.get("max_rounds", 4) <= 8:
         raise ValueError("Policy max_rounds must be 1..8")
-    if not isinstance(policy.get("max_qa_retries", 2), int) or not 0 <= policy.get("max_qa_retries", 2) <= 4:
+    if type(policy.get("max_qa_retries", 2)) is not int or not 0 <= policy.get("max_qa_retries", 2) <= 4:
         raise ValueError("Policy max_qa_retries must be 0..4")
     for key, default, top in (("approve_over_requirements", APPROVE_OVER_REQUIREMENTS, 20),
                               ("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS, 200)):
@@ -540,9 +596,12 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
     if desk_ids(policy) and not deny_envs(policy):
         raise ValueError("An oracle desk needs deny_list_env, so its answers can be filtered")
     try:
-        re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
+        pattern = re.compile(policy.get("requirement_pattern", r"R\d+[a-z]?"))
     except re.error as exc:
         raise ValueError("Invalid requirement_pattern: " + str(exc))
+    if pattern.groups:
+        # The gate reads each whole match as one ID. With a capture group of its own the matches are tuples.
+        raise ValueError("requirement_pattern must not have capture groups; write a group as (?:...)")
     for key in ("protected_paths", "safety_paths"):
         for glob in policy.get(key, []):
             if not isinstance(glob, str) or not glob or glob.startswith("/") or ".." in glob.split("/"):
@@ -1184,11 +1243,24 @@ class Gates:
         if report.get("status") not in ("READY", "QUESTIONS"):
             raise ValueError("Specification status must be READY or QUESTIONS")
         if not COMMIT_MESSAGE.fullmatch(str(report.get("commit_message", ""))):
-            problems.append("commit_message must be a Conventional Commit subject (type(scope): summary)")
+            problems.append("commit_message must be a Conventional Commit subject, type(scope): summary, with a summary "
+                            "of 3 to 99 characters. The type is one of " + ", ".join(COMMIT_TYPES)
+                            + "; the scope is optional, in lowercase without spaces")
         reqs = report.get("requirements", [])
         if not isinstance(reqs, list) or not reqs:
             problems.append("At least one requirement is needed")
             reqs = []
+        # The text publish sends: the commit message (commit subjects and PR title), the summary and the requirement
+        # table of the PR body. The same scan runs here, so a finding costs a rework and not every round of the run.
+        # Field and reason codes only, never the matched text.
+        table = "\n".join(" ".join(str(x) for x in (r.get("id"), *(r.get("spec_refs") if isinstance(r.get("spec_refs"), list)
+                          else []), r.get("verification"))) for r in reqs if isinstance(r, dict))
+        for found in leakguard.scan_outbound({"title": str(report.get("title") or ""),
+                                              "commit_message": str(report.get("commit_message") or ""),
+                                              "summary": str(report.get("summary") or ""),
+                                              "requirements (id, spec_refs, verification)": table}, self.terms()):
+            problems.append(found["field"] + " fails the outbound leak filter (" + "/".join(found["reasons"])
+                            + "). Publish would refuse it: write it without that content")
         known, ids = set(context["spec_ids"]), set()
         check_ids = {c["id"] for c in policy["checks"]}
         for r in reqs:
@@ -1313,6 +1385,8 @@ class Gates:
         if result.get("status") == "PASS":
             self.approved()  # the approved specification still matches its digest
         status = result.get("status") if result.get("status") in ("PASS", "REJECTED", "STOPPED") else "STOPPED"
+        if status != "PASS":
+            self.remove_seed()  # a stopped run is cancelled and skips finish
         return {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
 
     def decide_spec(self, check: dict[str, Any], decision: Any) -> dict[str, Any]:
@@ -1390,20 +1464,35 @@ class Gates:
         # A round that failed before its verdict (a provider limit, then Archon resumed the run from the loop) is
         # opened again under its own number: it was never judged, so it uses no round budget.
         number = state.get("round", 0) + (0 if state.get("round", 0) > last.get("round", 0) else 1)
+        # What the first start of this round recorded, when the round is opened again. That start already passed the
+        # budget and counted the round, so this one checks no budget and counts nothing.
+        opened = state.get("round_base") or {}
+        reopened = opened.get("round") == number
+        approval = opened.get("approval") if reopened else state.get("path_round")
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
-        if not last.get("target_moved") and not state.get("path_round") and (
+        if not reopened and not last.get("target_moved") and not approval and (
                 last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
                 or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0)
                 - state.get("path_rounds", 0) >= limit):
             return {"allowed": False, "round": number, "implement": False, "reason": "Round limit exhausted",
                     "model": state.get("model")}
+        # Edits that a failed attempt at this round left in the checkout. They are an implementer's work, never the
+        # round base: the gates that undo an edit must still undo them.
+        leftover = reopened and bool(changed(self.cwd))
+        handoff = state.get("handoff") or {}
+        if leftover and handoff.get("round") == number:
+            # The failed attempt got past the handoff, so opus may have worked. Its edits outside safety paths go
+            # back to the version sonnet left; otherwise the next handoff would record them as sonnet's.
+            self.back_to_handoff(handoff["files"], self.policy().get("safety_paths", []), [])
         merge = self.sync()
         # The version of each file before the implementers work: with an open merge, that is the merge result, not
         # HEAD. Gates that undo an implementer's edit restore to it, so the target's changes stay in the candidate.
-        base = {name: self.blob(name) for name in changed(self.cwd)}
-        state.update(round=number, stage="IMPLEMENTING", sync=merge, round_base={"round": number, "files": base})
-        self.state.put(revision, state)
+        # A round that starts again with leftover edits keeps the base of its first start (sync() merges nothing
+        # into a checkout with changes). A file the failed attempt created is not in that base; its base is HEAD.
+        base, modes = (opened["files"], opened.get("modes") or {}) if leftover else self.snapshot()
+        state.update(round=number, stage="IMPLEMENTING", sync=merge,
+                     round_base={"round": number, "files": base, "modes": modes, "approval": approval})
         brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  # QA tests that passed in an earlier round count again: carried on the same commit, run again by the
                  # gate on a new one. QA writes tests for every other requirement.
@@ -1412,7 +1501,6 @@ class Gates:
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes")} if last else None}
-        approval = state.get("path_round")
         if approval:
             # The owner approved extra paths. Files a round already changed: validate the same work again (the
             # implementer only resolves merge conflicts). Paths a blocked implementer needed: it works now. Either way
@@ -1428,10 +1516,9 @@ class Gates:
             # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
             implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
             counter = None if implement else "qa_retries"
-        if counter:
-            revision, state = self.state.get()
+        if counter and not reopened:
             state.update({counter: state.get(counter, 0) + 1, "path_round": None})
-            self.state.put(revision, state)
+        self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
                 "safety": bool(self.approved().get("safety")),
@@ -1482,10 +1569,27 @@ class Gates:
             fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd)
             if fetched["exit_code"] == 0:
                 return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
-        branch = policy.get("target_branch", "main")
-        tracking = "refs/remotes/" + remote + "/" + branch
-        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + tracking)
+        main = policy.get("target_branch", "main")
+        tracking = "refs/remotes/" + remote + "/" + main
+        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + main + ":" + tracking)
+        if ref:
+            self.parent_merged(ref, branch, tracking)
         return tracking, git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
+
+    def parent_merged(self, ref: str, branch: str, main: str) -> None:
+        """The branch this run builds on (a stack parent or a published target_ref) is gone from the remote. When its
+        PR was merged, its commits are in the target branch and the run continues there. Otherwise the candidate
+        would carry them to the target branch without the owner's approval: stop. Its commits are the commit the run
+        started from and, while the local ref exists, the last commit fetched from it."""
+        policy = self.policy()
+        last = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
+        commits = [self.context()["base_sha"]] + ([last["stdout"].strip()] if last["exit_code"] == 0 else [])
+        if any(execute(["git", "merge-base", "--is-ancestor", c, main], self.cwd)["exit_code"] != 0 for c in commits):
+            remote = policy.get("target_remote", "origin")
+            raise ValueError("The branch " + branch + " that this run builds on is no longer on " + remote
+                             + ", and its commits are not in " + policy.get("target_branch", "main") + ". Nothing was "
+                             "pushed. Restore the branch on " + remote + " and resume this run, or start a new run "
+                             "with target_ref set to this run's branch")
 
     def sync(self) -> dict[str, Any]:
         """Merge the latest target into the candidate (never a rebase). Conflicts go to the implementer."""
@@ -1588,7 +1692,7 @@ class Gates:
         # of the target is open, so the target's own changes to these files stay in the candidate.
         base = self.base_files()
         reverted = sorted(n for n in names if (matches(n, policy.get("protected_paths", [])) or n.startswith(QA_DIR + "/"))
-                          and self.blob(n, write=False) != self.base_version(n, base))
+                          and self.differs(n, self.base_version(n, base)))
         for name in reverted:
             self.undo(name, base)
         # In a safety order opus works after sonnet and only in safety paths: every other file goes back to the
@@ -1598,10 +1702,12 @@ class Gates:
         if handoff.get("round") == number:
             reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
-        leaks = leakguard.scan_diff(self.diff(), self.terms())
+        leaks = leakguard.scan_diff(self.round_changes(), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
                 self.restore(name)
+            if {x["file"] for x in leaks} & set(changed(self.cwd)):
+                raise ValueError("The gate could not restore a file that the leak filter withheld; nothing was committed")
         if self.merging() and any(self.has_markers(n) for n in self.conflicts() + names if (self.cwd / n).is_file()):
             leaks_or_markers = "Conflict markers remain"
         else:
@@ -1702,21 +1808,91 @@ class Gates:
         found = execute(["git", "rev-parse", "--verify", "-q", "HEAD:" + name], self.cwd)
         return found["stdout"].strip() if found["exit_code"] == 0 else None
 
-    def put_version(self, name: str, blob: str | None) -> None:
-        path = self.cwd / name
+    def link_blob(self, name: str, write: bool = False) -> str:
+        """The git blob of a symbolic link in the checkout: its text."""
+        text = os.fsencode(os.readlink(self.cwd / name))
+        return subprocess.run(["git", "hash-object", *(["-w"] if write else []), "--stdin"], cwd=self.cwd, input=text,
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    def snapshot(self) -> tuple[dict[str, Any], dict[str, str]]:
+        """Every file that differs from HEAD, as it is in the checkout: its blob (None: no file) and its git mode. A
+        link is recorded as git stores it, as its text with mode 120000."""
+        files: dict[str, Any] = {}
+        modes: dict[str, str] = {}
+        for name in changed(self.cwd):
+            if (self.cwd / name).is_symlink():
+                files[name], modes[name] = self.link_blob(name, write=True), "120000"
+                continue
+            files[name] = self.blob(name)
+            if files[name]:
+                modes[name] = "100755" if (self.cwd / name).stat().st_mode & 0o100 else "100644"
+        return files, modes
+
+    def differs(self, name: str, version: str | None, mode: str | None = None) -> bool:
+        """Whether a path is not the given version. A link is never a regular file's version and never "no file"
+        (blob() reads it as no file). It is the version only when git stores that version as the same link."""
+        if not (self.cwd / name).is_symlink():
+            return self.blob(name, write=False) != version
+        return version is None or (mode or self.base_mode(name)) != "120000" or self.link_blob(name) != version
+
+    def base_mode(self, name: str, recorded: dict[str, Any] | None = None) -> str:
+        """The git mode of a file's version before the implementers worked: as recorded at the handoff, else in the
+        round base, else at HEAD."""
+        if recorded and recorded.get(name):
+            return recorded[name]
+        _, state = self.state.get()
+        base = state.get("round_base") or {}
+        if base.get("round") == state.get("round") and name in base.get("files", {}):
+            return (base.get("modes") or {}).get(name) or "100644"
+        entry = execute(["git", "ls-tree", "HEAD", "--", name], self.cwd)["stdout"].split()
+        return entry[0] if entry else "100644"
+
+    def restore_path(self, name: str) -> Path:
+        """Where the gate restores a file. Fails closed when the name leaves the checkout, or when a directory in the
+        name is a symbolic link or not a directory. git lists no file behind a link, so such a link came after the
+        name was recorded, and a write or a delete would go through it."""
+        parts = Path(name).parts
+        if not parts or Path(name).is_absolute() or ".." in parts:
+            raise ValueError("Refusing to restore a path outside the checkout")
+        path = self.cwd
+        for part in parts[:-1]:
+            path = path / part
+            if path.is_symlink() or (os.path.lexists(path) and not path.is_dir()):
+                raise ValueError("Refusing to restore " + name + ": " + "/".join(path.relative_to(self.cwd).parts)
+                                 + " is not a directory of the checkout")
+        return path / parts[-1]
+
+    def put_version(self, name: str, blob: str | None, mode: str = "100644") -> None:
+        """Make a path the given version: a regular file with that content and mode, or no file. The gate removes
+        what is at the path (a file or a link, never what a link points to) and creates the file new, so it never
+        writes through a link. It refuses a directory at the path. A version that git stores as a link (mode 120000)
+        becomes that link again."""
+        path = self.restore_path(name)
+        if path.is_dir() and not path.is_symlink():
+            raise ValueError("Refusing to restore " + name + ": a directory is in its place")
+        data = b"" if blob is None else subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd,
+                                                       capture_output=True, check=True).stdout
+        if os.path.lexists(path):
+            path.unlink()
         if blob is None:
-            if path.is_file() or path.is_symlink():
-                path.unlink()
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
-                                        check=True).stdout)
+        self.restore_path(name)  # again, now that the directories exist
+        if mode == "120000":
+            os.symlink(os.fsdecode(data), path)
+            return
+        bits = 0o755 if mode == "100755" else 0o644
+        # O_EXCL fails when something is at the path again, a link included.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), bits)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            os.fchmod(out.fileno(), bits)
 
     def undo(self, name: str, base: dict[str, Any]) -> None:
         """Put a file back to its version before the implementers worked. A file without one is removed from the
         checkout and the index."""
         version = self.base_version(name, base)
-        self.put_version(name, version)
+        self.put_version(name, version, self.base_mode(name))
         if version is None:
             execute(["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
@@ -1730,11 +1906,11 @@ class Gates:
         base = self.base_files()
         reverted = []
         for name in sorted(set(changed(self.cwd)) | set(base)):
-            if matches(name, policy.get("safety_paths", [])) and self.blob(name, write=False) != self.base_version(name, base):
-                self.put_version(name, self.base_version(name, base))
+            if matches(name, policy.get("safety_paths", [])) and self.differs(name, self.base_version(name, base)):
+                self.put_version(name, self.base_version(name, base), self.base_mode(name))
                 reverted.append(name)
-        files = {name: self.blob(name) for name in changed(self.cwd)}
-        record = {"round": number, "reverted": reverted, "files": files}
+        files, modes = self.snapshot()
+        record = {"round": number, "reverted": reverted, "files": files, "modes": modes}
         self.save("rounds/" + str(number) + "/handoff.json", record)
         self.update(handoff=record)
         return {"round": number, "reverted": reverted, "files": sorted(files)}
@@ -1742,13 +1918,16 @@ class Gates:
     def back_to_handoff(self, files: dict[str, Any], safety: list[str], skip: list[str]) -> list[str]:
         """Restore every file outside safety paths that opus changed after the handoff. Returns those paths."""
         restored, base = [], self.base_files()
+        _, state = self.state.get()
+        modes = (state.get("handoff") or {}).get("modes") or {}
         for name in sorted(set(changed(self.cwd)) | set(files)):
             if matches(name, safety) or name in skip:
                 continue
             want = files[name] if name in files else self.base_version(name, base)
-            if self.blob(name, write=False) == want:
+            mode = self.base_mode(name, modes if name in files else None)
+            if not self.differs(name, want, mode):
                 continue
-            self.put_version(name, want)
+            self.put_version(name, want, mode)
             restored.append(name)
         return restored
 
@@ -1771,19 +1950,42 @@ class Gates:
         return {**result, "argv": template, "oracle": check["oracle"]}
 
     def restore(self, name: str) -> None:
+        """Put a withheld file back to HEAD, or remove it when HEAD does not have it. The name is literal: a name
+        with glob characters restores only itself."""
         if execute(["git", "cat-file", "-e", "HEAD:" + name], self.cwd)["exit_code"] == 0:
-            git(self.cwd, "checkout", "HEAD", "--", name)
+            git(self.cwd, "--literal-pathspecs", "checkout", "HEAD", "--", name)
         else:
             path = self.cwd / name
             if path.is_file() or path.is_symlink():
                 path.unlink()
             elif path.is_dir():
                 shutil.rmtree(path)
-            execute(["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
+            execute(["git", "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
-    def diff(self) -> str:
+    def round_changes(self) -> list[tuple[str, str | bytes | None, bool]]:
+        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD.
+        The names come from git in machine form (status -z), never from diff text, so a name with a space, a quote
+        or a non-ASCII character stays whole. The added content comes from the file itself, so no diff attribute
+        and no line content can hide it: added lines for text, the whole content for a file with a NUL byte. It is
+        None for an entry that cannot be read. A deleted file adds nothing."""
         execute(["git", "add", "-A", "--intent-to-add"], self.cwd)
-        return execute(["git", "diff", "HEAD", "--no-color", "--no-ext-diff"], self.cwd)["stdout"]
+        changes: list[tuple[str, str | bytes | None, bool]] = []
+        for name in changed(self.cwd):
+            path = self.cwd / name
+            if path.is_symlink():
+                content: bytes | None = os.fsencode(os.readlink(path))
+            elif path.is_file():
+                content = path.read_bytes()
+            elif path.exists():
+                content = None  # a directory that git lists as one entry: a nested repository
+            elif "\ufffd" in name:
+                raise ValueError("A changed file has a name that is not UTF-8; the leak filter cannot scan it")
+            else:
+                continue
+            head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
+            added = None if content is None else leakguard.added_text(head.stdout if head.returncode == 0 else b"", content)
+            changes.append((name, added, head.returncode != 0))
+        return changes
 
     def has_markers(self, name: str) -> bool:
         try:
@@ -1805,8 +2007,31 @@ class Gates:
         if changed(self.cwd):
             raise ValueError("qa_setup changed tracked files; it may only build and install")
         failed = [s["id"] for s in setup if s["exit_code"] != 0]
+        # The record binds the setup result to the commit. The QA gate reads it: a failed setup command fails QA.
+        logs = {}
+        for s in setup:
+            path = self.artifacts / "rounds" / str(state["round"]) / "qa-setup" / (s["id"] + ".log")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("$ " + " ".join(s["argv"]) + "\n" + s["stdout"] + "\n--- stderr\n" + s["stderr"], encoding="utf-8")
+            logs[s["id"]] = str(path)
+        self.save("rounds/" + str(state["round"]) + "/qa-setup.json", {
+            "round": state["round"], "commit": self.head(), "failed": failed, "logs": logs,
+            "passed": [s["id"] for s in setup if s["exit_code"] == 0]})
         return {"round": state["round"], "commit": self.head(), "setup_failed": failed,
                 "executables": self.policy()["qa_allowed_executables"]}
+
+    def setup_failures(self, number: int, commit: str | None) -> dict[str, str]:
+        """The qa_setup commands that keep QA from passing, each with one line that says why: the command failed at
+        this commit, or it has no record of a pass at this commit. qa_setup is binding, not best effort."""
+        commands = [str(c["id"]) for c in self.policy().get("qa_setup", [])]
+        try:
+            record = self.read("rounds/" + str(number) + "/qa-setup.json") if commands else {}
+        except (OSError, ValueError):
+            record = {}
+        if not isinstance(record, dict) or record.get("commit") != commit:
+            return {c: "qa_setup command " + c + " did not run at this commit" for c in commands}
+        return {c: "qa_setup command " + c + " failed at this commit; log: " + str((record.get("logs") or {}).get(c))
+                for c in commands if c not in (record.get("passed") or [])}
 
     def qa(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run QA's own tests at the exact commit, then remove them. Requirement coverage is computed here."""
@@ -1856,6 +2081,12 @@ class Gates:
                 shutil.copytree(self.cwd / QA_DIR, saved, dirs_exist_ok=True, ignore=qa_archive_skip)
         finally:
             self.clean_qa()
+        # A failed qa_setup command is a defect of the candidate at this commit: QA's tests ran without what the
+        # command was to build, so their result proves nothing. The round is not ready and the implementer repairs.
+        setup_lines = self.setup_failures(number, commit)
+        setup_failed = sorted(setup_lines)
+        if setup_failed:
+            defects = [setup_lines[c] for c in setup_failed] + (defects if isinstance(defects, list) else [str(defects)])
         checks = {c["id"]: c for c in self.read("rounds/" + str(number) + "/checkpoint.json")["checks"]}
         # A QA retry tests the same commit again. Tests that passed there in an earlier round still count, so a
         # retry adds the missing tests instead of starting over. A new commit starts coverage from zero.
@@ -1882,7 +2113,9 @@ class Gates:
                           if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in evidence))
         problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
                      if not any(rid in str(d) for d in defects)]
-        if report.get("status") == "BLOCKED":
+        if setup_failed:
+            status = "FAIL"
+        elif report.get("status") == "BLOCKED":
             status = "BLOCKED"
         elif stray or problems:
             status = "QA_DEFECT"
@@ -1891,7 +2124,7 @@ class Gates:
         result = {"round": number, "commit": commit, "status": status, "coverage": coverage, "tests": results,
                   "carried_tests": [{"id": t["id"], "round": t["round"], "requirement_ids": t["requirement_ids"]} for t in carried],
                   "defects": defects, "problems": problems, "stray": stray, "observations": report.get("observations", []),
-                  "blocked_reason": report.get("blocked_reason")}
+                  "blocked_reason": report.get("blocked_reason"), "setup_failed": setup_failed}
         self.save("rounds/" + str(number) + "/qa.json", result)
         state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
                      qa_passed={"commit": commit, "tests": carried + [
@@ -1987,6 +2220,8 @@ class Gates:
                         if not self.ahead_of_target() else "")
                        or "; ".join(radio_port_problems(policy, {c["radio"] for c in used})))
         ready = bool(used) and not refused
+        # Without this record, result would still say "the radio session comes next".
+        self.update(radio_refused={"commit": self.head(), "reason": refused} if used and refused else None)
         session = ("Round " + str(state.get("round")) + ": candidate `" + self.head()[:12] + "` passed every project check, "
                    "every oracle check and independent QA. It is ready for the physical radio.\n\n"
                    + radio_session_text(policy, used)
@@ -2117,11 +2352,10 @@ class Gates:
         # example a stacked parent PR that was merged) needs a sync round: merge it and validate again.
         target = self.target()[1] if ready else None
         moved = ready and execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] != 0
-        # The owner approved a scope. The files of this run's own commits (after base_sha, not from the target, merge
-        # commits aside) must stay inside affected_paths.
-        own = git(self.cwd, "log", "--no-merges", "--name-only", "--format=", "HEAD", "^" + self.context()["base_sha"],
-                  "^" + target) if ready and not moved else ""
-        outside = sorted({n for n in own.splitlines() if n and not matches(n, self.approved().get("affected_paths", []))})
+        # The owner approved a scope. The files this run changed in its own commits (after base_sha, not from the
+        # target), merge commits included, must stay inside affected_paths.
+        own = self.own_files(target) if ready and not moved else []
+        outside = sorted(n for n in own if not matches(n, self.approved().get("affected_paths", [])))
         # A candidate needs a commit of its own. When every requirement already passes at the base, there is
         # nothing to publish: a PR without commits cannot be opened.
         unchanged = ready and not moved and not self.ahead(self.publication_base(target))
@@ -2187,7 +2421,9 @@ class Gates:
                   ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
                   "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
                   "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else
-                  REJECTED + ". The next round gets its message" if rejected else "Repair needed")
+                  REJECTED + ". The next round gets its message" if rejected else
+                  "QA did not pass: qa_setup failed at this commit (" + ", ".join(qa["setup_failed"][:10]) + ")"
+                  if (qa or {}).get("setup_failed") else "Repair needed")
         result = {"round": number, "commit": self.head(), "ready": ready, "stop": stop, "reason": reason,
                   "radio_pending": ready and radio_needed,
                   "failing_checks": [{"id": c["id"], "log": c["log"], "digest": c["digest"]} for c in failing],
@@ -2217,6 +2453,35 @@ class Gates:
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
             "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
+
+    def own_files(self, target: str) -> list[str]:
+        """The files this run changed, over its own commits: the commits after base_sha that the target does not
+        have. A commit with one parent changed the files in which it differs from that parent. A merge commit of the
+        run merges the target, and the checkpoint commits the implementer's work of that round inside it. So the gate
+        merges the two parents again, without a checkout. The merge commit changed every file in which it differs
+        from that plain merge, and every file that the plain merge leaves in conflict. A file that only the target
+        changed is the same in both and does not count; the files of a stacked parent or a carried branch are older
+        than base_sha. Fails closed when the plain merge cannot be computed."""
+        log = git(self.cwd, "log", "--format=%H %P", "HEAD", "^" + self.context()["base_sha"], "^" + target)
+        names: set[str] = set()
+        for commit, *parents in (line.split() for line in log.splitlines() if line.strip()):
+            if len(parents) == 2:
+                again = execute(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", *parents],
+                                self.cwd)
+                tree, *conflicted = again["stdout"].split("\0")
+                if again["exit_code"] not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+                    raise ValueError("The scope of the merge commit " + commit[:12] + " cannot be checked: git merge-tree "
+                                     "--write-tree failed (it needs git 2.38 or newer)")
+                names.update(x for x in conflicted if x)
+                parents = [tree]
+            # A commit with more than two parents is not a merge the gates make: every file that differs from any
+            # parent counts. A commit without a parent changed every file it has.
+            for other in parents or [git(self.cwd, "hash-object", "-t", "tree", "/dev/null")]:
+                diff = execute(["git", "diff", "--name-only", "--no-renames", "-z", other, commit], self.cwd)
+                if diff["exit_code"] != 0:
+                    raise ValueError("The scope of the commit " + commit[:12] + " cannot be checked: git diff failed")
+                names.update(x for x in diff["stdout"].split("\0") if x)
+        return sorted(names)
 
     def path_request(self, state: dict[str, Any], outside: list[str], point: dict[str, Any],
                      unsigned: list[str]) -> dict[str, Any] | None:
@@ -2276,6 +2541,10 @@ class Gates:
             fetched = execute(["git", "fetch", "--no-tags", remote, fallback], self.cwd, timeout=120)
             if fetched["exit_code"] != 0:
                 raise ValueError("Fetching " + fallback + " failed: " + fetched["stderr"][:300])
+            planned = self.context().get("pr_base") or {}
+            if planned.get("branch") == base and not planned.get("carried"):
+                # Planned as the PR base at the start, so it was on the remote then: merged since, or stop.
+                self.parent_merged(ref, base, "FETCH_HEAD")
             base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
         if not self.ahead(target if mode == "pull-request" else self.publication_base(target)):
             raise ValueError(UNCHANGED + "; nothing was pushed")
@@ -2463,8 +2732,12 @@ class Gates:
             + (["Reverted by the gate: " + ", ".join(verdict["reverted"][:10])] if verdict.get("reverted") else []) \
             + ([str(verdict["markers"])] if verdict.get("markers") else [])
         uncovered = ", ".join(verdict.get("uncovered", []))
+        reason = str(verdict.get("reason", "the rounds did not finish"))
+        refused = state.get("radio_refused") or {}
+        if verdict.get("radio_pending") and refused.get("commit") == verdict.get("commit"):
+            reason = reason.replace("; the radio session comes next", "") + "; the radio session was refused: " + str(refused.get("reason"))
         detail = ". ".join(
-            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))]
+            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + reason]
             + kept_out
             + (["Failing checks: " + failing] if failing != "none" or not kept_out else [])
             + (["Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])]
@@ -2474,16 +2747,20 @@ class Gates:
         return {"ready": ready, "stage": state.get("stage"), "detail": detail}
 
     # -- end of run
+    def remove_seed(self) -> list[str]:
+        """The seed is a copy of another project's files: seed.json stays as evidence, the files go."""
+        if not (self.artifacts / SEED_DIR).exists():
+            return []
+        shutil.rmtree(self.artifacts / SEED_DIR)
+        return [SEED_DIR]
+
     def finish(self, data: dict[str, Any]) -> dict[str, Any]:
         """Runs after success and failure (trigger_rule all_done): remove scratch so nothing is left behind."""
         removed = []
         if (self.cwd / QA_DIR).exists():
             shutil.rmtree(self.cwd / QA_DIR)
             removed.append(QA_DIR)
-        if (self.artifacts / SEED_DIR).exists():
-            # The seed is a copy of another project's files: seed.json stays as evidence, the files go.
-            shutil.rmtree(self.artifacts / SEED_DIR)
-            removed.append(SEED_DIR)
+        removed += self.remove_seed()
         try:
             _, state = self.state.get()
         except ValueError:
