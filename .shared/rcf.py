@@ -167,12 +167,23 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                stdout, stderr = process.communicate(timeout=2)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                stdout, stderr = process.communicate(timeout=5)
+            stdout, stderr = "", ""
+            for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(process.pid, sent)
+                except (ProcessLookupError, PermissionError):
+                    pass  # the group is gone, or only a zombie is left; the check still counts as timed out
+                try:
+                    stdout, stderr = process.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired as error:
+                    # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
+                    stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+                                      for text in (error.stdout, error.stderr))
+            else:
+                for pipe in (process.stdout, process.stderr):
+                    if pipe:
+                        pipe.close()
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -1313,6 +1324,8 @@ class Gates:
         if result.get("status") == "PASS":
             self.approved()  # the approved specification still matches its digest
         status = result.get("status") if result.get("status") in ("PASS", "REJECTED", "STOPPED") else "STOPPED"
+        if status != "PASS":
+            self.remove_seed()  # a stopped run is cancelled and skips finish
         return {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
 
     def decide_spec(self, check: dict[str, Any], decision: Any) -> dict[str, Any]:
@@ -1939,6 +1952,8 @@ class Gates:
                         if not self.ahead_of_target() else "")
                        or "; ".join(radio_port_problems(policy, {c["radio"] for c in used})))
         ready = bool(used) and not refused
+        # Without this record, result would still say "the radio session comes next".
+        self.update(radio_refused={"commit": self.head(), "reason": refused} if used and refused else None)
         session = ("Round " + str(state.get("round")) + ": candidate `" + self.head()[:12] + "` passed every project check, "
                    "every oracle check and independent QA. It is ready for the physical radio.\n\n"
                    + radio_session_text(policy, used)
@@ -2413,8 +2428,12 @@ class Gates:
             + (["Reverted by the gate: " + ", ".join(verdict["reverted"][:10])] if verdict.get("reverted") else []) \
             + ([str(verdict["markers"])] if verdict.get("markers") else [])
         uncovered = ", ".join(verdict.get("uncovered", []))
+        reason = str(verdict.get("reason", "the rounds did not finish"))
+        refused = state.get("radio_refused") or {}
+        if verdict.get("radio_pending") and refused.get("commit") == verdict.get("commit"):
+            reason = reason.replace("; the radio session comes next", "") + "; the radio session was refused: " + str(refused.get("reason"))
         detail = ". ".join(
-            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + str(verdict.get("reason", "the rounds did not finish"))]
+            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + reason]
             + kept_out
             + (["Failing checks: " + failing] if failing != "none" or not kept_out else [])
             + (["Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])]
@@ -2424,16 +2443,20 @@ class Gates:
         return {"ready": ready, "stage": state.get("stage"), "detail": detail}
 
     # -- end of run
+    def remove_seed(self) -> list[str]:
+        """The seed is a copy of another project's files: seed.json stays as evidence, the files go."""
+        if not (self.artifacts / SEED_DIR).exists():
+            return []
+        shutil.rmtree(self.artifacts / SEED_DIR)
+        return [SEED_DIR]
+
     def finish(self, data: dict[str, Any]) -> dict[str, Any]:
         """Runs after success and failure (trigger_rule all_done): remove scratch so nothing is left behind."""
         removed = []
         if (self.cwd / QA_DIR).exists():
             shutil.rmtree(self.cwd / QA_DIR)
             removed.append(QA_DIR)
-        if (self.artifacts / SEED_DIR).exists():
-            # The seed is a copy of another project's files: seed.json stays as evidence, the files go.
-            shutil.rmtree(self.artifacts / SEED_DIR)
-            removed.append(SEED_DIR)
+        removed += self.remove_seed()
         try:
             _, state = self.state.get()
         except ValueError:
