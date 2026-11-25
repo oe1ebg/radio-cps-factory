@@ -390,6 +390,7 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     validate_commands(policy.get("checks"), "checks", required=True)
     validate_commands(policy.get("oracle_checks", []), "oracle_checks")
     validate_commands(policy.get("qa_setup", []), "qa_setup")
+    validate_generate(policy.get("generate", []))
     validate_rest(policy)
     validate_node_timeouts(policy)
     return policy
@@ -399,7 +400,8 @@ def validate_node_timeouts(policy: dict[str, Any]) -> None:
     """The commands one gate node runs, each for its full timeout, must end before Archon ends the node."""
     def parts(items: list[dict[str, Any]], default: int = 300) -> list[tuple[str, int]]:
         return [(str(item.get("id")), item.get("timeout_seconds", default)) for item in items]
-    used = {"checkpoint": ("checks and oracle checks", parts(policy["checks"]) + parts(oracle_checks(policy))),
+    used = {"checkpoint": ("generate commands, checks and oracle checks", parts(policy.get("generate", []))
+                           + parts(policy["checks"]) + parts(oracle_checks(policy))),
             "qa-prepare": ("qa_setup", parts(policy.get("qa_setup", []))),
             "radio": ("radio checks and lock_wait_seconds", [p for radio in radios(policy) for p in (
                 parts(radio["checks"], 600) + [("lock wait", radio.get("lock_wait_seconds", 1800))])])}
@@ -429,6 +431,21 @@ def validate_commands(value: Any, label: str, required: bool = False) -> None:
         timeout = item.get("timeout_seconds", 300)
         if not isinstance(timeout, int) or not 1 <= timeout <= 7200:
             raise ValueError("timeout_seconds must be 1..7200")
+
+
+def validate_generate(value: Any) -> None:
+    """Commands the gate runs after the implementer and before the commit, outside the agents' sandbox, for files the
+    agents cannot produce there (a lockfile, for example). Each names the files it may write."""
+    validate_commands(value, "generate")
+    for item in value:
+        if set(item) - {"id", "argv", "timeout_seconds", "outputs", "when_changed"}:
+            raise ValueError("Each generate entry is {id, argv, timeout_seconds, outputs, when_changed}")
+        for key, required in (("outputs", True), ("when_changed", False)):
+            globs = item.get(key, [])
+            if (not isinstance(globs, list) or (required and not globs)
+                    or any(not isinstance(g, str) or not g or g.startswith("/") or ".." in g.split("/") for g in globs)):
+                raise ValueError("Policy generate " + item["id"] + ": " + key + " must be a " + ("non-empty " if required
+                                 else "") + "list of relative paths or globs")
 
 
 def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
@@ -1572,6 +1589,7 @@ class Gates:
         handoff = state.get("handoff") or {}
         if handoff.get("round") == number:
             reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
+        generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
         leaks = leakguard.scan_diff(self.diff(), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
@@ -1598,10 +1616,12 @@ class Gates:
         checks = [] if blocked or rejected else [self.run(c) for c in policy["checks"]]
         oracle = [] if blocked or rejected else [self.run_oracle_check(c) for c in oracle_checks(policy)]
         fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
+        checks = [g for g in generated if g["ran"]] + checks  # a failed generate command fails like a check
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
                   "blocked": blocked, "commit_rejected": rejected,
+                  "generated": [{k: g[k] for k in ("id", "ran", "exit_code", "wrote", "undone")} for g in generated],
                   "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
         stored = []
         for c in checks + oracle:
@@ -1619,6 +1639,38 @@ class Gates:
                 "leaks": len(leaks), "commit_rejected": bool(rejected),
                 "qa": not blocked and not rejected and not failing and not leaks
                 and not leaks_or_markers and fixtures_ok}
+
+    def generate(self, policy: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
+        """Run the policy's generate commands in the checkout, without device access unless the policy allows it. A
+        command runs when the round changed a file in its when_changed globs (always without them). It may write only
+        its outputs: every other file it changed is put back, and a failed command keeps nothing it wrote."""
+        results = []
+        for item in policy.get("generate", []):
+            if item.get("when_changed") and not any(matches(n, item["when_changed"]) for n in names):
+                results.append({"id": "generate-" + item["id"], "ran": False, "exit_code": 0, "wrote": [], "undone": []})
+                continue
+            before = {n: self.blob(n) for n in changed(self.cwd)}
+            result = self.run({**item, "id": "generate-" + item["id"]})
+            touched = [n for n in changed(self.cwd) if before.get(n, "absent") != self.blob(n, write=False)]
+            touched += [n for n in before if n not in changed(self.cwd)]  # a file the command put back to HEAD
+            keep = [] if result["exit_code"] != 0 else [n for n in touched if matches(n, item["outputs"])]
+            undone = sorted(n for n in set(touched) if n not in keep)
+            for name in undone:
+                self.put_back(name, before.get(name))
+            results.append({**result, "ran": True, "wrote": sorted(keep), "undone": undone})
+        return results
+
+    def put_back(self, name: str, blob: str | None) -> None:
+        """A file as it was before a generate command: its earlier content, or the index version, or no file."""
+        path = self.cwd / name
+        if blob:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(subprocess.run(["git", "cat-file", "blob", blob], cwd=self.cwd, capture_output=True,
+                                            check=True).stdout)
+        elif execute(["git", "ls-files", "--error-unmatch", "--", name], self.cwd)["exit_code"] == 0:
+            git(self.cwd, "checkout", "--", name)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
 
     def blob(self, name: str, write: bool = True) -> str | None:
         """The git blob of a file in the checkout, or None when it is missing."""
