@@ -423,15 +423,30 @@ def qa_archive_skip(directory: str, names: list[str]) -> set[str]:
     return skipped
 
 
+# A line that reports a passing test, also when the test's name contains "error" or "failed":
+# "test a_failed_command_is_an_error ... ok", "PASSED", "✓ name". Such a line is no failure.
+PASSING_LINE = re.compile(r"\.\.\. ok\s*$|\bPASS(ED)?\b|^\s*[✓✔]", re.I)
+
+
 def digest_lines(output: str, limit: int = 60) -> list[str]:
-    """Lines that name an error, with one line of context: what a repair agent needs first."""
+    """Lines that name an error, with one line of context: what a repair agent needs first. Lines of passing tests
+    do not count. When there are more than limit lines, the digest keeps the first quarter (often the first error)
+    and the end (where test runners summarise their failures)."""
     lines = output.splitlines()
     marker = re.compile(r"error|fail|panic|assert|expected|traceback|exception|✗|×", re.I)
     keep: set[int] = set()
     for i, line in enumerate(lines):
-        if marker.search(line):
+        if marker.search(line) and not PASSING_LINE.search(line):
             keep.update(range(max(0, i - 1), min(len(lines), i + 2)))
-    return [lines[i][:300] for i in sorted(keep)][:limit]
+    return ends([lines[i][:300] for i in sorted(keep) if lines[i].strip()], limit)
+
+
+def ends(items: list[Any], limit: int) -> list[Any]:
+    """At most limit items: the first quarter and the rest from the end."""
+    if len(items) <= limit:
+        return items
+    head = limit // 4
+    return items[:head] + items[len(items) - (limit - head):]
 
 
 def archon_supported(version_text: str) -> bool:
@@ -2651,7 +2666,7 @@ class Gates:
                        radio={"status": result["status"], "checks": {c["id"]: c["exit_code"] for c in result["checks"]}},
                        reason=("Ready: " + validated_by(policy) + " and the radio session passed at " + self.head()[:12])
                        if ok else "Radio stage " + result["status"].lower() + ": " + result["reason"],
-                       failing_radio=[{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]}
+                       failing_radio=[{"id": c["id"], "log": c["log"], "digest": ends(c["digest"], 40)}
                                       for c in result["checks"] if c["exit_code"] != 0])
         state.update(verdict=verdict, stage="READY" if verdict["ready"] else "ESCALATED")
         self.state.put(revision, state)
@@ -2782,7 +2797,7 @@ class Gates:
                                            "reverted", "fixtures_unchanged", "qa_retry", "target_moved", "outside_scope",
                                            "blocked", "commit_rejected")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
-        compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": c["digest"][:15]} for c in failing]
+        compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": ends(c["digest"], 40)} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
         compact["markers"] = point["markers"]
         # File, reason codes, line numbers and the local copy, never the matched text: the next round needs to know

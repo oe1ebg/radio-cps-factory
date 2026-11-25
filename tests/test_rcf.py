@@ -210,6 +210,20 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(rcf.RUN_MARKER.search("Mentions radio-cps-factory run `x` inside a sentence"))
         self.assertFalse(rcf.RUN_MARKER.search("A pull request someone wrote by hand"))
 
+    def test_digest_skips_passing_tests_whose_names_say_error(self):
+        output = "\n".join(["test a_failed_command_is_an_error ... ok", "PASSED tests/test_x.py::test_error_text",
+                            "  ✓ reports an error", "", "FAIL tests/radio.test.ts > identify",
+                            "RigpackError: disconnected", "next"])
+        self.assertEqual(rcf.digest_lines(output), ["FAIL tests/radio.test.ts > identify",
+                                                    "RigpackError: disconnected", "next"])
+
+    def test_digest_keeps_the_start_and_the_end(self):
+        output = "\n".join("error %d" % i for i in range(100))
+        digest = rcf.digest_lines(output, limit=8)
+        self.assertEqual(digest, ["error 0", "error 1", "error 94", "error 95", "error 96", "error 97", "error 98",
+                                  "error 99"])
+        self.assertEqual(rcf.ends([1, 2, 3], 5), [1, 2, 3])
+
     def test_glob_overlap(self):
         self.assertTrue(rcf.overlaps("src/write/**", "src/write/backup.py"))
         self.assertTrue(rcf.overlaps("src/**", "src/write/**"))
