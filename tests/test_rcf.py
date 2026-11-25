@@ -1694,6 +1694,27 @@ class RoundTests(Repo):
         self.assertFalse(point["qa"])
         self.assertTrue(json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())["blocked"])
 
+    def test_checkpoint_removes_empty_sandbox_folders_and_nothing_else(self):
+        """The agents' sandbox leaves `.claude/.cc-writes`; checks must see the tree of the commit."""
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        cwd = self.gates.cwd
+        for leftover in (".claude", "src/.claude", "docs/deep/.claude"):
+            (cwd / leftover / ".cc-writes").mkdir(parents=True)
+        (cwd / "keep" / ".claude" / ".cc-writes").mkdir(parents=True)
+        (cwd / "keep" / ".claude" / "settings.json").write_text("{}")
+        (cwd / "full" / ".claude" / ".cc-writes").mkdir(parents=True)
+        (cwd / "full" / ".claude" / ".cc-writes" / "note").write_text("x")
+        (cwd / "bare" / ".claude").mkdir(parents=True)
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertFalse(point["commit_rejected"])
+        for leftover in (".claude", "src/.claude", "docs/deep/.claude"):
+            self.assertFalse((cwd / leftover).exists(), leftover)
+        self.assertTrue((cwd / "keep" / ".claude" / ".cc-writes").is_dir())
+        self.assertTrue((cwd / "full" / ".claude" / ".cc-writes" / "note").is_file())
+        self.assertTrue((cwd / "bare" / ".claude").is_dir())
+
     def test_leaking_file_is_not_committed(self):
         self.approved()
         self.gates.round_start({})

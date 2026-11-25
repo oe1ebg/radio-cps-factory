@@ -1948,6 +1948,34 @@ class Gates:
             raise ValueError("The automation commit " + commit[:12] + " does not verify against the allowed signers")
         return commit
 
+    def clear_sandbox_leftovers(self) -> list[str]:
+        """Remove what the agents' sandbox leaves where they ran commands: a `.claude` folder that holds nothing but
+        empty `.cc-writes` folders. git never commits an empty folder, but the project's commands see it, so a check
+        could fail on the checkout and pass on the commit. Only empty folders go (rmdir), never a link, a file or a
+        folder git tracks a file in. Returns the removed `.claude` folders, relative."""
+        removed = []
+        for root, dirs, _ in os.walk(self.cwd):
+            if ".git" in dirs:
+                dirs.remove(".git")
+            if ".claude" not in dirs:
+                continue
+            dirs.remove(".claude")
+            folder = Path(root) / ".claude"
+            if folder.is_symlink():
+                continue
+            entries = list(folder.iterdir())
+            if not entries or any(e.name != ".cc-writes" or e.is_symlink() or not e.is_dir() or any(e.iterdir())
+                                  for e in entries):
+                continue
+            relative = str(folder.relative_to(self.cwd))
+            if git(self.cwd, "ls-files", "--", relative):
+                continue
+            for entry in entries:
+                entry.rmdir()
+            folder.rmdir()
+            removed.append(relative)
+        return sorted(removed)
+
     def commit_hooks(self) -> list[str]:
         found = execute(["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"], self.cwd, hooks=True)
         hooks = Path(found["stdout"].strip())  # with hooks enabled: the project's hooks path, not the gate's
@@ -1983,6 +2011,7 @@ class Gates:
         policy, spec = self.policy(), self.approved()
         revision, state = self.state.get()
         number = state.get("round", 1)
+        self.clear_sandbox_leftovers()
         names = changed(self.cwd)
         # Undo edits to protected paths and QA files: back to the round base, which is the merge result while a merge
         # of the target is open, so the target's own changes to these files stay in the candidate.
@@ -2385,6 +2414,7 @@ class Gates:
         try:
             if self.head() != commit:
                 raise ValueError("QA must test the checkpoint commit")
+            self.clear_sandbox_leftovers()
             requirements = {r["id"]: r for r in spec["requirements"]}
             stray = [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/")]
             tests, results, defects = report.get("tests", []), [], report.get("defects", [])
