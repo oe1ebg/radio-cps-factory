@@ -1,0 +1,29 @@
+# The implementer is blocked and changed nothing (any blocked round, not only one that needs paths): the run
+# pauses at the owner's question in the same round. The checks and QA do not run, so checkpoint's qa is false and
+# qa-prepare, qa and qa-run have no stub. The nodes after the rounds have no stub either.
+fixture:
+  expect: paused
+  reached: [start, implement, checkpoint, verdict]
+  resolved-text-contains:
+    path-review: BLOCKED-REVIEW-TEXT
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, reask: false, brief: BRIEF-TEXT}
+implement: {status: BLOCKED, summary: The tone format is not specified.}
+checkpoint: {qa: false, failing: []}
+verdict: {ready: false, stop: false, ask: true, reason: The implementer is blocked and needs the owner's answer, paths_review: BLOCKED-REVIEW-TEXT}

@@ -325,7 +325,7 @@ nodes:
     depends_on: [spec-result]
     when: "$spec-result.output.status == 'PASS'"
     loop_group:
-      max_iterations: 16  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2) + path approvals (2); the gates enforce all four
+      max_iterations: 21  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2) + path approvals (2) + blocked questions (2) + refused answers (3); the gates enforce all six
       on_exhausted: complete
       fresh_context: true
       until_bash: "stop=$verdict.output.stop; test \"$stop\" = \"true\""
@@ -350,6 +350,8 @@ nodes:
               safety:
                 type: boolean
               radio:
+                type: boolean
+              reask:
                 type: boolean
               brief:
                 type: string
@@ -448,7 +450,7 @@ nodes:
 
         - id: checkpoint
           depends_on: [start, implement, safety-handoff, implement-opus]
-          when: "$start.output.allowed == true"
+          when: "$start.output.allowed == true && $start.output.reask != true"
           trigger_rule: none_failed_min_one_success
           script: checkpoint
           runtime: bun
@@ -573,9 +575,10 @@ nodes:
             required: [ready, stop, reason]
             additionalProperties: true
 
-        # Files outside the approved affected_paths (changed by a round that otherwise passed, or needed by a blocked
-        # implementer): the owner may approve them and the run continues. Archon: the wait must end the body; the
-        # next round's start reads the answer.
+        # The owner's question: files outside the approved affected_paths (changed by a round that otherwise passed,
+        # or needed by a blocked implementer), or any other blocked round. Approval continues the run; approval text
+        # goes to the next round's brief. A refused text asks again (start returns reask, checkpoint is skipped).
+        # Archon: the wait must end the body; the next round's start reads the answer.
         - id: path-review
           depends_on: [verdict]
           when: "$verdict.output.ask == true"

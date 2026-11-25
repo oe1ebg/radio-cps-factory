@@ -49,6 +49,8 @@ GATE_MARGIN_SECONDS = 300
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 # Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
 PATH_APPROVALS = 2
+BLOCKED_QUESTIONS = 2  # questions per run to the owner about a blocked implementer that needs no path; then it stops
+ANSWER_REFUSALS = 3  # owner texts per run that the gate refuses (too long, leak filter) before the run stops
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
@@ -1469,6 +1471,7 @@ class Gates:
         opened = state.get("round_base") or {}
         reopened = opened.get("round") == number
         approval = opened.get("approval") if reopened else state.get("path_round")
+        answer = (opened.get("answer") if reopened else state.get("path_answer")) or {}
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
         if not reopened and not last.get("target_moved") and not approval and (
@@ -1492,8 +1495,10 @@ class Gates:
         # into a checkout with changes). A file the failed attempt created is not in that base; its base is HEAD.
         base, modes = (opened["files"], opened.get("modes") or {}) if leftover else self.snapshot()
         state.update(round=number, stage="IMPLEMENTING", sync=merge,
-                     round_base={"round": number, "files": base, "modes": modes, "approval": approval})
-        brief = {"round": number, "of": limit, "conflicts": merge.get("conflicts", []),
+                     round_base={"round": number, "files": base, "modes": modes, "approval": approval, "answer": answer})
+        # The owner's text comes first and is never cut: it settles what the blocked implementer asked.
+        brief = {**({"owner_answer": answer["text"]} if answer.get("text") else {}),
+                 "round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  # QA tests that passed in an earlier round count again: carried on the same commit, run again by the
                  # gate on a new one. QA writes tests for every other requirement.
                  "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
@@ -1507,7 +1512,8 @@ class Gates:
             # the round does not use up max_rounds.
             implement = approval == "blocked" or bool(merge.get("conflicts")) or merge.get("status") == "REJECTED"
             counter = "path_rounds"
-            brief["paths_approved"] = (self.approved().get("path_approvals") or [{}])[-1].get("paths", [])
+            if answer.get("paths"):
+                brief["paths_approved"] = answer["paths"]
         elif last.get("target_moved"):
             # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
             # only when the merge has conflicts.
@@ -1517,18 +1523,22 @@ class Gates:
             implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
             counter = None if implement else "qa_retries"
         if counter and not reopened:
-            state.update({counter: state.get(counter, 0) + 1, "path_round": None})
+            state.update({counter: state.get(counter, 0) + 1, "path_round": None, "path_answer": None})
         self.state.put(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
                 "safety": bool(self.approved().get("safety")),
                 "radio": bool(self.approved().get("radio_checks")),
-                "brief": json.dumps(brief, ensure_ascii=False)[:12000]}
+                "reask": False,
+                "brief": json.dumps(brief, ensure_ascii=False)[:12000 + len(json.dumps(answer.get("text") or "", ensure_ascii=False))]}
 
     def decide_paths(self, decision: Any) -> dict[str, Any] | None:
-        """The owner's answer to a path request of the previous round. Approval adds the paths to the approved
-        specification (its digest in the run state changes with it) and opens a round that does not count against
-        max_rounds. Anything else ends the run here. None when no path request is open."""
+        """The owner's answer to the question of the previous round: paths outside the approved scope, or a blocked
+        implementer, or both. Approval adds the paths to the approved specification (its digest in the run state
+        changes with it) and opens a round that does not count against max_rounds. For a blocked implementer, the
+        approval text goes to the next round's brief, after the leak filter; a text that is too long or that the
+        filter withholds is refused and the owner is asked again. Anything else ends the run here. None when no
+        question is open."""
         revision, state = self.state.get()
         pending = state.get("pending_paths")
         if not pending:
@@ -1539,18 +1549,46 @@ class Gates:
             except ValueError:
                 decision = None
         approved = isinstance(decision, dict) and decision.get("decision") == "approve"
+        text = str(decision.get("text") or "").strip() if approved and pending["kind"] == "blocked" else ""
+        problem = ""
+        if len(text) > OWNER_TEXT_MAX:
+            problem = ("it has " + str(len(text)) + " characters, at most " + str(OWNER_TEXT_MAX)
+                       + " are accepted. Send a shorter text")
+        elif text:
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            if leaks:
+                problem = "the leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content"
+        if problem and state.get("answer_refusals", 0) < ANSWER_REFUSALS:
+            # A cut answer reads as a complete one, so the text is never cut: the owner is asked again.
+            pending = {**pending, "refused": "Your last text was not used: " + problem + "."}
+            state.update(pending_paths=pending, answer_refusals=state.get("answer_refusals", 0) + 1)
+            self.state.put(revision, state)
+            return {"allowed": True, "round": state.get("round", 0), "implement": False, "reask": True,
+                    "model": state.get("model"), "reason": pending["refused"], "brief": ""}
         state["pending_paths"] = None
-        if not approved:
+        if problem or not approved:
             state.update(stage="ESCALATED")
             self.state.put(revision, state)
-            return {"allowed": False, "round": state.get("round", 0) + 1, "implement": False, "model": state.get("model"),
-                    "reason": "The owner did not approve the paths outside affected_paths: " + ", ".join(pending["paths"][:10])}
-        spec = self.approved()
-        spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
-                "path_approvals": [*(spec.get("path_approvals") or []), {"round": pending["round"], "paths": pending["paths"]}]}
-        self.save("approved-spec.json", spec)
-        state.update(approved_spec_digest=sha(spec), path_round=pending["kind"],
-                     path_approvals=[*(state.get("path_approvals") or []), pending])
+            what = ", ".join(pending["paths"][:10])
+            if problem:
+                reason = "The owner's text was refused " + str(ANSWER_REFUSALS) + " times: " + problem
+            elif what:
+                reason = "The owner did not approve the paths outside affected_paths: " + what
+            else:
+                reason = ("The implementer was blocked and the owner did not approve another round: "
+                          + str(pending.get("why") or "")[:300])
+            return {"allowed": False, "round": state.get("round", 0) + 1, "implement": False,
+                    "model": state.get("model"), "reason": reason}
+        if pending["paths"]:
+            spec = self.approved()
+            spec = {**spec, "affected_paths": sorted(set(spec.get("affected_paths", [])) | set(pending["paths"])),
+                    "path_approvals": [*(spec.get("path_approvals") or []), {"round": pending["round"], "paths": pending["paths"]}]}
+            self.save("approved-spec.json", spec)
+            state.update(approved_spec_digest=sha(spec),
+                         path_approvals=[*(state.get("path_approvals") or []), pending])
+        if pending["kind"] == "blocked":
+            state.update(blocked_answers=state.get("blocked_answers", 0) + 1)
+        state.update(path_round=pending["kind"], path_answer={"text": text, "paths": pending["paths"]})
         self.state.put(revision, state)
         return None
 
@@ -2338,6 +2376,13 @@ class Gates:
             state.update(stage="ESCALATED", verdict=result)
             self.state.put(revision, state)
             return result
+        if start.get("reask"):
+            # The owner's text was refused: ask again, with the reason. No checkpoint ran in this iteration.
+            pending = state.get("pending_paths") or {}
+            state.update(stage="PATHS")
+            self.state.put(revision, state)
+            return {"round": number, "ready": False, "stop": False, "reason": str(start.get("reason") or "")[:600],
+                    "ask": True, "paths_review": str(pending.get("refused") or "") + "\n\n" + str(pending.get("review") or "")}
         point = self.read("rounds/" + str(number) + "/checkpoint.json")
         qa_path = self.artifacts / "rounds" / str(number) / "qa.json"
         qa = json.loads(qa_path.read_text(encoding="utf-8")) if qa_path.exists() else None
@@ -2449,7 +2494,8 @@ class Gates:
         compact["implementer_notes"] = (point.get("report") or {}).get("notes") or []
         state.update(stage="READY" if ready else "ESCALATED" if stop else "PATHS" if ask else "REPAIR", verdict=compact,
                      last_signature=signature, last_withheld=withheld,
-                     pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"]} if ask else None)
+                     pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"], "review": ask["review"],
+                                    "why": why} if ask else None)
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
             "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
@@ -2492,12 +2538,18 @@ class Gates:
         spec, policy = self.approved(), self.policy()
         if outside and not unsigned:
             paths, kind = outside, "outside"
-        elif point.get("blocked") and isinstance(report.get("needed_paths"), list):
-            paths = sorted({str(p).strip() for p in report["needed_paths"] if str(p).strip()})
-            paths, kind = [p for p in paths if not matches(p, spec.get("affected_paths", []))], "blocked"
+        elif point.get("blocked"):
+            # Any blocked round is a question to the owner. Paths the implementer needs outside the scope are part of
+            # it; without them it is a question that the owner answers with text.
+            needed = (sorted({str(p).strip() for p in report["needed_paths"] if str(p).strip()})
+                      if isinstance(report.get("needed_paths"), list) else [])
+            paths, kind = [p for p in needed if not matches(p, spec.get("affected_paths", []))], "blocked"
         else:
             return None
-        if (not paths or len(paths) > 50 or len(state.get("path_approvals") or []) >= PATH_APPROVALS
+        if kind == "blocked" and not paths:
+            if state.get("blocked_answers", 0) >= BLOCKED_QUESTIONS:
+                return None
+        elif (not paths or len(paths) > 50 or len(state.get("path_approvals") or []) >= PATH_APPROVALS
                 or any(p.startswith("/") or "\\" in p or any(s in ("", ".", "..") for s in p.split("/")) for p in paths)
                 or overlapping(paths, policy.get("protected_paths", []))
                 or (not spec.get("safety") and overlapping(paths, policy.get("safety_paths", [])))):
@@ -2507,14 +2559,21 @@ class Gates:
             review = ("Round " + str(state.get("round")) + " changed files outside the approved affected_paths. Every "
                       "check and independent QA passed at " + self.head()[:12] + ".\n\n" + listed)
             reason = "Needs the owner's approval for files outside the approved affected_paths: " + ", ".join(paths[:10])
+            review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
+                       "Reject to stop the run. Approval does not authorize merging.")
         else:
+            notes = [str(n)[:300] for n in report.get("notes") or []][:10]
             review = ("The implementer stopped" + ("; its work so far is committed at " + self.head()[:12]
                                                    if point.get("committed") else " and changed nothing")
-                      + ". The change needs files outside the approved affected_paths. Its reason: "
-                      + str(report.get("summary") or "")[:1500] + "\n\n" + listed)
-            reason = "The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
-        review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
-                   "Reject to stop the run. Approval does not authorize merging.")
+                      + ". Its reason: " + str(report.get("summary") or "no reason given")[:1500]
+                      + ("\n\nNotes:\n" + "\n".join("- " + n for n in notes) if notes else "")
+                      + ("\n\nThe change needs files outside the approved affected_paths:\n" + listed if paths else ""))
+            reason = ("The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
+                      if paths else "The implementer is blocked and needs the owner's answer: "
+                      + str(report.get("summary") or "no reason given")[:300])
+            review += ("\n\n" + ("Approving adds these paths to the order's affected_paths. " if paths else "")
+                       + "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                       "Reject to stop the run. Approval does not authorize merging.")
         return {"paths": paths, "kind": kind, "review": review, "reason": reason}
 
     # -- publication
