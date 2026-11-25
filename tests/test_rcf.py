@@ -2046,6 +2046,43 @@ class RoundTests(Repo):
         self.assertIn("<<<<<<<", (self.repo / "src/channels.py").read_text())
         return start
 
+    def test_an_open_merge_keeps_the_targets_own_lines_that_the_leak_filter_would_withhold(self):
+        """The target's merged lines are not the implementer's: they must not be withheld and dropped from the merge."""
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.write("docs/contacts.md", "Ask ops@invented-mailhost.org\n")  # an owner's change on the target
+        self.git("add", "-A")
+        self.git("commit", "-qm", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        self.gates.round_start({})
+        self.implement(8)  # resolves the conflict
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 0)
+        self.assertEqual(self.git("show", "HEAD:docs/contacts.md"), "Ask ops@invented-mailhost.org")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+
+    def test_an_implementer_line_in_a_merged_file_is_still_withheld(self):
+        self.approved()
+        self.git("switch", "-q", "main")
+        self.write("src/channels.py", "def width():\n    return 6\n")
+        self.write("docs/contacts.md", "Ask the owner\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "upstream change")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.implement(8)
+        self.git("commit", "-qam", "local work")
+        self.gates.round_start({})
+        self.implement(8)
+        self.write("docs/contacts.md", "Ask the owner\nor jane@invented-mailhost.org\n")  # the implementer's line
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 1)
+        self.assertEqual(self.git("show", "HEAD:docs/contacts.md"), "Ask the owner")  # the target's version stays
+
     def test_unresolved_conflict_markers_are_not_committed(self):
         start = self.conflicting_round()
         head = self.git("rev-parse", "HEAD")

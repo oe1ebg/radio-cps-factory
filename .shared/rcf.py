@@ -1723,11 +1723,15 @@ class Gates:
         if handoff.get("round") == number:
             reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
-        leaks = leakguard.scan_diff(self.round_changes(), self.terms())
+        # Against the round base: with an open merge that is the merge result, so the target's own lines are not
+        # judged as the implementer's, and a withheld file goes back to it, keeping the target's change in the merge.
+        leaks = leakguard.scan_diff(self.round_changes(base), self.terms())
         if leaks:
             for name in sorted({x["file"] for x in leaks}):
-                self.restore(name)
-            if {x["file"] for x in leaks} & set(changed(self.cwd)):
+                self.undo(name, base) if name in base else self.restore(name)
+            left = [n for n in {x["file"] for x in leaks}
+                    if (self.differs(n, base[n]) if n in base else n in changed(self.cwd))]
+            if left:
                 raise ValueError("The gate could not restore a file that the leak filter withheld; nothing was committed")
         if self.merging() and any(self.has_markers(n) for n in self.conflicts() + names if (self.cwd / n).is_file()):
             leaks_or_markers = "Conflict markers remain"
@@ -1997,8 +2001,10 @@ class Gates:
                 shutil.rmtree(path)
             execute(["git", "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", name], self.cwd)
 
-    def round_changes(self) -> list[tuple[str, str | bytes | None, bool]]:
-        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD.
+    def round_changes(self, base: dict[str, Any] | None = None) -> list[tuple[str, str | bytes | None, bool]]:
+        """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD,
+        each compared with its round base version when the round recorded one (the merge result of an open merge),
+        else with HEAD.
         The names come from git in machine form (status -z), never from diff text, so a name with a space, a quote
         or a non-ASCII character stays whole. The added content comes from the file itself, so no diff attribute
         and no line content can hide it: added lines for text, the whole content for a file with a NUL byte. It is
@@ -2017,9 +2023,16 @@ class Gates:
                 raise ValueError("A changed file has a name that is not UTF-8; the leak filter cannot scan it")
             else:
                 continue
-            head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
-            added = None if content is None else leakguard.added_text(head.stdout if head.returncode == 0 else b"", content)
-            changes.append((name, added, head.returncode != 0))
+            if base and name in base:
+                earlier = base[name]
+                old = (subprocess.run(["git", "cat-file", "blob", earlier], cwd=self.cwd, capture_output=True,
+                                      check=True).stdout if earlier else b"")
+                is_new = earlier is None
+            else:
+                head = subprocess.run(["git", "cat-file", "blob", "HEAD:" + name], cwd=self.cwd, capture_output=True)
+                old, is_new = (head.stdout if head.returncode == 0 else b""), head.returncode != 0
+            added = None if content is None else leakguard.added_text(old, content)
+            changes.append((name, added, is_new))
         return changes
 
     def has_markers(self, name: str) -> bool:
