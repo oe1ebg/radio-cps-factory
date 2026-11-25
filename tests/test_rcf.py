@@ -783,6 +783,190 @@ class SpecificationTests(Repo):
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
 
 
+class ReuseSpecTests(Repo):
+    """Issue #82 item 3: a continuation run reuses the approved specification of an earlier run of the project. The
+    earlier run's state and artifacts come through Archon; here a stand-in command serves them from a directory."""
+    CLI = ("import json, pathlib, sys\n"
+           "base = pathlib.Path(sys.argv[0]).parent / 'earlier'\n"
+           "a = sys.argv[1:]\n"
+           "if a[:2] == ['state', 'get']:\n"
+           "    f = base / (a[2].split('/')[-1] + '.state.json')\n"
+           "    print(json.dumps({'revision': 1 if f.exists() else 0, 'value': json.loads(f.read_text()) if f.exists() else None}))\n"
+           "elif a[:2] == ['workflow', 'artifacts']:\n"
+           "    f = base / a[2] / a[3]\n"
+           "    if not f.is_file():\n"
+           "        print('Workflow run not found: ' + a[2], file=sys.stderr)\n"
+           "        sys.exit(1)\n"
+           "    sys.stdout.write(f.read_text())\n"
+           "else:\n"
+           "    sys.exit(2)\n")
+    REF = "refs/heads/rcf-deliver-1"
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "earlier").mkdir()
+        cli = self.root / "cli.py"
+        cli.write_text(self.CLI, encoding="utf-8")
+        env = patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps([PY, str(cli)])})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def earlier_run(self, owner_text=None, decisions=None, extra=None, **overrides):
+        """Run 'run1' to its approved specification and publish its state and artifacts to the stand-in command."""
+        self.start(**overrides)
+        check = self.spec(decisions=decisions or [])
+        self.assertEqual(check["status"], "READY", check)
+        if check["approval_required"]:
+            answer = json.dumps({"decision": "approve", "text": owner_text or ""})
+            self.assertEqual(self.gates.approve({"decision": answer})["status"], "PASS")
+        else:
+            self.assertEqual(self.gates.approve({})["status"], "PASS")
+        return self.publish_earlier("run1", extra)
+
+    def publish_earlier(self, run_id, extra=None):
+        approved = json.loads((self.gates.artifacts / "approved-spec.json").read_text())
+        state = self.gates.state.value
+        if extra:  # what a path approval of a later round adds to the approved specification
+            approved = {**approved, **extra}
+            state = {**state, "approved_spec_digest": rcf.sha(approved)}
+        folder = self.root / "earlier" / run_id
+        folder.mkdir(exist_ok=True)
+        (folder / "approved-spec.json").write_text(json.dumps(approved, indent=2), encoding="utf-8")
+        (self.root / "earlier" / (run_id + ".state.json")).write_text(json.dumps(state), encoding="utf-8")
+        return approved
+
+    def second(self, reuse="run1", target_ref=REF, **overrides):
+        """The continuation run: a new Gates object with its own state and artifacts."""
+        pol = policy(**overrides)
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy two")
+        gates = rcf.Gates(self.repo, self.root / "artifacts2", "run2", MemoryState())
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": gates.identity()}
+        self.second_gates = gates
+        data = {"preflight": pre, "target_ref": target_ref}
+        if reuse is not None:
+            data["reuse_spec"] = reuse
+        return gates.init(data)
+
+    def refused(self, why, reuse="run1", **kwargs):
+        with self.assertRaisesRegex(ValueError, "reuse_spec " + reuse + " refused: .*" + why) as caught:
+            self.second(reuse, **kwargs)
+        self.assertIn("without reuse_spec", str(caught.exception))
+        # Nothing was approved: the loop could never pass without the specification agent.
+        self.assertIsNone(self.second_gates.state.value.get("approved_spec_digest"))
+        self.assertFalse((self.second_gates.artifacts / "approved-spec.json").exists())
+
+    def test_reuse_skips_the_specification_agent_and_keeps_the_owner_approval(self):
+        earlier = self.earlier_run(owner_text="Use 8.", decisions=["Width 8 or 16?"])
+        self.assertEqual(earlier["owner_decision"], "Use 8.")
+        self.second()
+        gates = self.second_gates
+        state = gates.state.value
+        # spec-decide ends the loop in its first iteration: no specification node, no check, no owner wait.
+        decided = gates.approve({})
+        self.assertEqual((decided["status"], decided["specify"], decided["round"]), ("PASS", False, 1))
+        self.assertEqual(conforms("spec-decide", decided), [])
+        self.assertIn("run1", decided["reason"])
+        self.assertEqual(gates.spec_result({})["status"], "PASS")
+        self.assertEqual(gates.approved(), earlier)  # same specification, same digest, with the owner's text
+        self.assertEqual(state["approved_spec_digest"], rcf.sha(earlier))
+        self.assertEqual(state["approval"], {"by": "owner", "text": "Use 8.", "reused_from": "run1"})
+        review = (gates.artifacts / "00-specification.md").read_text()
+        self.assertIn("Reused the approved specification of run run1 (approved by owner)", review)
+        # A second call, as after a resume, returns the same decision.
+        self.assertEqual(gates.approve({}), decided)
+
+    def test_reuse_keeps_path_approvals_and_gate_approval(self):
+        earlier = self.earlier_run(extra=None)
+        extra = {"affected_paths": [*earlier["affected_paths"], "src/extra.py"],
+                 "path_approvals": [{"round": 1, "paths": ["src/extra.py"]}]}
+        self.publish_earlier("run1", extra)
+        self.second()
+        approved = self.second_gates.approved()
+        self.assertEqual(approved["path_approvals"], extra["path_approvals"])
+        self.assertIn("src/extra.py", approved["affected_paths"])
+        self.assertEqual(self.second_gates.state.value["approval"]["by"], "gate")
+
+    def test_without_the_input_nothing_changes(self):
+        self.earlier_run()
+        self.second(reuse=None)
+        state = self.second_gates.state.value
+        self.assertNotIn("reuse", state)
+        self.assertNotIn("spec_check", state)
+        self.assertNotIn("approved_spec_digest", state)
+        first = self.second_gates.approve({})
+        self.assertEqual((first["status"], first["specify"], first["round"]), ("SPECIFY", True, 1))
+        self.second(reuse="")  # the input's default is the empty string
+        self.assertNotIn("reuse", self.second_gates.state.value)
+
+    def test_digest_mismatch_stops_the_run(self):
+        earlier = self.earlier_run()
+        folder = self.root / "earlier" / "run1" / "approved-spec.json"
+        folder.write_text(json.dumps({**earlier, "summary": "Changed after approval."}), encoding="utf-8")
+        self.refused("does not match the approved_spec_digest")
+
+    def test_missing_run_stops_the_run(self):
+        self.earlier_run()
+        self.refused("no state of a run with that ID", reuse="nope")
+
+    def test_run_without_approved_specification_stops_the_run(self):
+        self.earlier_run()
+        state = json.loads((self.root / "earlier" / "run1.state.json").read_text())
+        state.pop("approved_spec_digest")
+        (self.root / "earlier" / "run1.state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.refused("never approved a specification")
+
+    def test_missing_artifact_stops_the_run(self):
+        self.earlier_run()
+        (self.root / "earlier" / "run1" / "approved-spec.json").unlink()
+        self.refused("Archon cannot read approved-spec.json")
+
+    def test_run_of_another_project_has_no_state_here(self):
+        self.earlier_run()
+        # Archon state is per project: another project's run is a state document that does not exist here.
+        (self.root / "earlier" / "run1.state.json").unlink()
+        self.refused("no state of a run with that ID")
+
+    def test_current_policy_refuses_a_protected_path(self):
+        self.earlier_run()
+        self.refused("protected paths", protected_paths=["src/gate.py", "conformance/oracle/**", "src/channels.py"])
+
+    def test_current_policy_refuses_a_later_approved_protected_path(self):
+        earlier = self.earlier_run()
+        self.publish_earlier("run1", {"affected_paths": [*earlier["affected_paths"], "src/extra.py"],
+                                      "path_approvals": [{"round": 1, "paths": ["src/extra.py"]}]})
+        self.refused("approved later", protected_paths=["src/gate.py", "conformance/oracle/**", "src/extra.py"])
+
+    def test_spec_ids_must_still_exist(self):
+        self.earlier_run()
+        self.write("SPEC.md", "# Spec\n\nR10 Never write without a backup.\n")
+        self.git("commit", "-q", "-am", "R1 removed")
+        self.refused("unknown specification IDs: R1")
+
+    def test_new_safety_rule_refuses(self):
+        self.earlier_run()
+        self.refused("safety", safety_paths=["src/channels.py"], safety_requirements=["R10"])
+
+    def test_a_reason_the_earlier_approval_did_not_cover_stops_the_run(self):
+        self.earlier_run()  # approved by the gate: no reason for the owner then
+        self.refused("does not cover: The order is large", approve_over_requirements=0)
+
+    def test_the_reasons_the_owner_approved_stay_covered(self):
+        self.earlier_run(owner_text="Fine.", decisions=["Width 8 or 16?"], approve_over_requirements=0)
+        self.second(approve_over_requirements=0)
+        self.assertEqual(self.second_gates.state.value["approval"]["by"], "owner")
+
+    def test_reuse_needs_a_continuation_and_another_run(self):
+        self.earlier_run()
+        with self.assertRaisesRegex(ValueError, "needs target_ref"):
+            self.second(target_ref="")
+        with self.assertRaisesRegex(ValueError, "not of this run"):
+            self.second("run2")
+        with self.assertRaisesRegex(ValueError, "not of this run"):
+            self.second("../run1")
+
+
 class RoundTests(Repo):
     def implement(self, width=8):
         self.write("src/channels.py", "def width():\n    return %d\n" % width)

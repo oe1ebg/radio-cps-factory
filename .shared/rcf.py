@@ -1024,6 +1024,9 @@ class Gates:
         else:
             parent = self.stack_parent(policy)
             target_ref = parent.get("ref") if parent.get("status") == "STACKED" else None
+        reuse = str(data["reuse_spec"]).strip() if data.get("reuse_spec") else None
+        if reuse and not data.get("target_ref"):
+            raise ValueError("reuse_spec continues an earlier run's work: it needs target_ref, the earlier run's branch")
         pr_base = self.plan_base(policy, target_ref)
         if data.get("target_ref"):
             # Like a stack parent: the oracle desk, the specification and the implementer see the target's tree.
@@ -1036,7 +1039,10 @@ class Gates:
             "identity_public": preflight["identity_public"], "target_ref": target_ref, "stack_parent": parent,
             "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
-        self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet"})
+        self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
+                                  **({"reuse": {"run": reuse}} if reuse else {})})
+        if reuse:
+            self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
         return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
 
@@ -1304,9 +1310,11 @@ class Gates:
             if policy.get("approve_safety_changes", True):
                 reasons.append("The change touches radio-safety paths")
         carried = (self.context().get("pr_base") or {}).get("carried")
+        carried_reason = None
         if carried:
-            reasons.append("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
-                           + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
+            carried_reason = ("The PR will go to " + self.context()["pr_base"]["branch"] + " and also carry "
+                              + str(carried["commits"]) + " unpublished commits of " + carried["branch"] + " (an earlier run)")
+            reasons.append(carried_reason)
         # A large order is hard to review and to repair in the round budget: the owner decides whether to split it.
         sizes = [str(count) + " " + label + " (more than " + str(limit) + ")" for count, label, limit in (
             (len(reqs), "requirements", policy.get("approve_over_requirements", APPROVE_OVER_REQUIREMENTS)),
@@ -1350,10 +1358,89 @@ class Gates:
         last = self.state.get()[1].get("spec_round", 1) > SPEC_REWORKS
         owner = approval or (status == "STOP" and (bool(questions) or last))
         check = {"status": status, "approval_required": approval, "owner": owner, "questions": questions,
-                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety}
+                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety,
+                 "carried_reason": carried_reason}
+        # The reasons about the specification itself stay in the state: a later run may reuse this approval (reuse_spec).
         self.update(spec_check={**{k: check[k] for k in ("status", "approval_required", "owner", "questions", "problems")},
+                                "reasons": [r for r in reasons if r != carried_reason][:20],
                                 "round": self.state.get()[1].get("spec_round", 1), "digest": sha(spec)})
         return check
+
+    def reuse_spec(self, run_id: str) -> dict[str, Any]:
+        """A continuation run takes the approved specification of an earlier run, without the specification agent.
+        Everything is checked; any failure stops the run with its reason, before an agent writes a specification.
+        1. The earlier run has a state document in this project (state is per project): its context and its
+           approved_spec_digest. Its approved-spec.json, read through Archon, must match that digest: exactly what
+           the owner or the gate approved.
+        2. The current policy and spec file accept it: the specification gate runs on it again.
+        3. The earlier approval must cover every reason the gate gives now. The owner approved the earlier reasons;
+           a new reason needs a new decision, so the run stops and the owner starts it without reuse_spec.
+        The reuse is the approval: it opens no wait. The loop starts with this specification, PASS."""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id) or run_id == self.order_id:
+            raise ValueError("reuse_spec must be the ID of an earlier run, not of this run")
+
+        def fail(why: str) -> ValueError:
+            return ValueError("reuse_spec " + run_id + " refused: " + why + ". Start the run without reuse_spec "
+                              "to get a new specification")
+        earlier = self.earlier_state(run_id).get()[1]
+        if not isinstance(earlier.get("context"), dict) or earlier["context"].get("order_id") != run_id:
+            raise fail("this project has no state of a run with that ID")
+        digest = earlier.get("approved_spec_digest")
+        if not digest:
+            raise fail("that run never approved a specification")
+        try:
+            approved = json.loads(self.earlier_artifact(run_id, "approved-spec.json"))
+        except ValueError as exc:
+            raise fail(str(exc))
+        if not isinstance(approved, dict) or sha(approved) != digest:
+            raise fail("its approved-spec.json does not match the approved_spec_digest in its run state")
+        provenance = earlier.get("approval") or {}
+        if provenance.get("by") not in ("owner", "gate"):
+            raise fail("its run state does not say who approved the specification")
+        if not isinstance(approved.get("requirements"), list) or not isinstance(approved.get("affected_paths"), list):
+            raise fail("its approved specification is malformed")
+        report = {key: approved.get(key) for key in ("title", "commit_message", "summary", "requirements",
+                                                    "affected_paths", "dependencies", "decisions")}
+        for entry in approved.get("path_approvals") or []:
+            paths = entry.get("paths") if isinstance(entry, dict) else None
+            if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
+                raise fail("paths the owner approved later are malformed or protected in the current policy")
+        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES)
+        if leaks:
+            raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
+        check = self.spec({"report": {**report, "status": "READY", "questions": []}})
+        if check["status"] != "READY":
+            raise fail("the current policy or spec file does not accept it: " + "; ".join(check["problems"])[:600])
+        extras = ("owner_decision", "path_approvals")
+        if self.read("spec.json") != {k: v for k, v in approved.items() if k not in extras}:
+            raise fail("the current policy derives other safety or radio settings for it")
+        spec_check = earlier.get("spec_check") if isinstance(earlier.get("spec_check"), dict) else {}
+        # The PR-carry reason belongs to this run's target_ref, which the owner chose together with reuse_spec.
+        new = [r for r in check["reasons"] if r != check["carried_reason"] and r not in (spec_check.get("reasons") or [])]
+        if new:
+            raise fail("the earlier approval does not cover: " + "; ".join(new)[:600])
+        self.save("approved-spec.json", approved)
+        note = ("Reused the approved specification of run " + run_id + " (approved by " + provenance["by"] + "). The "
+                "specification agent did not run. The current policy accepted it again, and the earlier approval "
+                "covers every reason for owner approval.")
+        with (self.artifacts / "00-specification.md").open("a", encoding="utf-8") as handle:
+            handle.write("\n" + note + "\n")
+        self.update(stage="APPROVED", approved_spec_digest=digest, approval={**provenance, "reused_from": run_id})
+        mine = self.state.get()[1]["spec_check"]
+        result = {"status": "PASS", "specify": False, "round": mine["round"], "brief": "",
+                  "reason": "Approved by " + provenance["by"] + " in run " + run_id + "; specification reused"}
+        self.update(spec_decision={"for": [mine["round"], mine["digest"]], "result": result})
+        return result
+
+    def earlier_state(self, run_id: str) -> Any:
+        return NativeState(self.cwd, run_id)
+
+    def earlier_artifact(self, run_id: str, name: str) -> str:
+        """An artifact of another run, as Archon prints it (Archon finds the run's artifacts directory)."""
+        found = execute([*NativeState(self.cwd, run_id).command, "workflow", "artifacts", run_id, name], self.cwd, 60)
+        if found["exit_code"] != 0 or not found["stdout"].strip():
+            raise ValueError("Archon cannot read " + name + " of that run: " + (found["stderr"] or found["stdout"])[:200].strip())
+        return found["stdout"]
 
     def approve(self, data: dict[str, Any]) -> dict[str, Any]:
         """The first node of each specification iteration. Without a checked specification it opens round 1.

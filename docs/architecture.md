@@ -189,6 +189,15 @@ archon workflow abandon RUN_ID              # after an escalation, to remove the
 
 To continue an escalated run, start a new run from its kept branch: `--input target_ref=refs/heads/<branch>`. Init checks that the ref exists and decides the PR base. If the branch is on the remote, the PR goes to it. If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths. The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits. The leak filter scans every commit the PR carries.
 
+**Reuse of an approved specification (`reuse_spec=<run ID>`, with `target_ref`).** Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:
+
+1. The run's state document `rcf/orders/<run ID>` exists in this project (state is per project) and records an `approved_spec_digest` and who approved (`approval`).
+2. `approved-spec.json` of that run, read with `archon workflow artifacts <run ID> approved-spec.json`, hashes to that digest.
+3. The specification gate runs again on it with the current policy and spec file: spec IDs, protected paths, safety rules, size limits, the leak filter, and the owner's text. The derived `safety` and `radio_checks` must equal the approved ones. Paths the owner approved later must not be protected now.
+4. Every reason for owner approval that the gate gives now must be among the reasons the earlier run recorded in its `spec_check` state. The PR-carry reason is excluded: the owner chose it with `target_ref`. A new reason stops the run; the owner starts it again without `reuse_spec`. A reuse never opens an approval wait and never replaces a decision.
+
+On success the gate writes the same `approved-spec.json` (same digest, with `owner_decision` and `path_approvals`), records `approval.reused_from` and the PASS decision, and adds a note to `00-specification.md`. `spec-decide` then returns PASS in the first iteration, so the `specification`, `spec-check` and `spec-review` nodes are skipped by their existing `when` and dependencies. Any refusal fails the `init` node with its reason.
+
 Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, verdict), `pr-body.md`, `publication.json`.
 
 ## Reuse of Archon's bundled workflows

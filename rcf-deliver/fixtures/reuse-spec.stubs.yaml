@@ -1,0 +1,29 @@
+# Reused specification (input reuse_spec): init has approved the earlier run's specification, so spec-decide returns
+# PASS in the first iteration and the loop ends there. There is no stub for specification, spec-check and spec-review:
+# a dry run fails the fixture if one of them is reached. The rest is the green path.
+fixture:
+  expect: completed
+  reached: [spec-decide, spec-result, implement, checkpoint, qa, qa-run, verdict, radio-plan, finish, publish]
+  resolved-text-contains:
+    implement: BRIEF-TEXT
+    qa: COMMIT-ID
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+answers: {answers: [], withheld: [], unanswered: []}
+spec-decide: {status: PASS, specify: false, round: 1, brief: "", reason: "Approved by owner in run run-0; specification reused"}
+spec-result: {status: PASS, reason: "Approved by owner in run run-0; specification reused"}
+start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field.}
+checkpoint: {qa: true, failing: []}
+qa-prepare: {commit: COMMIT-ID, executables: [python3]}
+qa:
+  status: PASS
+  tests:
+    - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
+  defects: []
+qa-run: {status: PASS}
+verdict: {ready: true, stop: true, reason: ready}
+radio-plan: {ready: false, reason: no radio requirement, session: ""}
+finish: {}
+result: {ready: true, detail: ready}
+publish: {status: PR_OPEN}
