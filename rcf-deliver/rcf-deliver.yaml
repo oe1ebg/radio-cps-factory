@@ -16,6 +16,7 @@ sandbox:
       - "~/.local/share/uv"
       - "~/.cargo/registry"
       - "~/.cargo/git"
+      - "~/.cargo/advisory-dbs"
       - "~/.rustup"
       - "~/Library/pnpm"
       - "~/Library/Caches/pnpm"
@@ -27,6 +28,9 @@ sandbox:
     denyRead: ["/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing"]
     denyWrite: ["/dev/cu.*", "/dev/tty.*"]
   network:
+    # Test servers on localhost (a vitest browser server, a dev server for an end-to-end test). Outbound traffic stays
+    # limited to allowedDomains.
+    allowLocalBinding: true
     allowedDomains:
       - crates.io
       - index.crates.io
