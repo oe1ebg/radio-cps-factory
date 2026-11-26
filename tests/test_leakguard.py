@@ -88,6 +88,14 @@ class FilterTests(unittest.TestCase):
                      r"r'^\s*-?\s*uses:\s*(.+?)\s*$'", r"'x:\n  \n'", r"C:\x"):
             self.assertEqual(leakguard.scan_text(text, [], ("path",)), [], text)
 
+    def test_a_commit_sha_is_no_base64(self):
+        """Issue #112: a full git commit SHA passes; base64 and long hex runs are still caught."""
+        sha = "1df81059fafb14d079321215ec78ec01d3772761"
+        self.assertEqual(leakguard.scan_text("seed commit " + sha, [], leakguard.OUTBOUND_CODES), [])
+        self.assertEqual(leakguard.scan_text("sha256 " + "ab" * 32, [], ("base64", "hex_run")), ["hex_run"])
+        self.assertEqual(leakguard.scan_text("QmFzZTY0IHJ1bnMgYXJlIHN0aWxsIGNhdWdodCBoZXJl", [], ("base64",)), ["base64"])
+        self.assertEqual(leakguard.scan_text(sha + "Zz", [], ("base64",)), ["base64"])  # one non-hex character
+
     def test_shape_violations_withhold(self):
         self.assertIn("shape", self.withheld(answer(extra="x")))
         self.assertIn("note_length", self.withheld(answer(note="x" * 201)))
