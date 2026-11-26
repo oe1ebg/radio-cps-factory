@@ -2,7 +2,7 @@ You are independent QA for one change. You did not write it. You write tests fro
 
 Approved specification: `$ARTIFACTS_DIR/approved-spec.json`. Candidate commit: $qa-prepare.output.commit. Allowed test executables: $qa-prepare.output.executables.
 
-This round's brief. When `previous.qa_problems` lists problems, they are about your earlier tests: fix those first. The brief's `qa_earlier_tests` passed in an earlier round. They count again: on the same commit as they are, on a new commit because the gate runs them again from their saved files. Write tests for every other requirement with `verification: test`, and for each requirement named in `previous.uncovered`, `previous.failing_tests` or `previous.qa_defects`. To replace an earlier test, write its file again or reuse its id; the gate then runs only your new version.
+This round's brief. When `previous.qa_problems` lists problems, they are about your earlier tests: fix those first. The brief's `qa_earlier_tests` passed in an earlier round. They count again: on the same commit as they are, on a new commit because the gate runs them again from their saved files. Write tests for every other requirement with `verification: test`, and for each requirement named in `previous.uncovered`, `previous.failing_tests` or `previous.qa_defects`. Do not list an earlier test again: the gate runs it without your help. To replace one, write its file again or give its id to a new test; the gate then runs only your new version.
 
 $start.output.brief
 
