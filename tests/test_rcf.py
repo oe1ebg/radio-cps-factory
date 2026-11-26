@@ -2162,6 +2162,44 @@ class RoundTests(Repo):
         self.assertEqual([(t["id"], t.get("rerun")) for t in qa["tests"]], [("t1", True)])
         self.assertTrue((self.gates.artifacts / "rounds/2/qa-tests/test_req1.py").exists())  # kept for the next round
 
+    def cwd_report(self, expected=8, cwd="src", path="../.factory-qa/test_in_src.py", extra=()):
+        """A QA test that must run in src/: it imports the module from its own folder."""
+        self.write(".factory-qa/test_in_src.py", "import os, sys\nassert os.path.basename(os.getcwd()) == 'src', "
+                   "os.getcwd()\nsys.path.insert(0, '.')\nfrom channels import width\nassert width() == %d\n" % expected)
+        return {"status": "PASS", "defects": [], "tests": [
+            {"id": "t1", "argv": [PY, path], "cwd": cwd, "requirement_ids": ["REQ-1"]}, *extra]}
+
+    def test_a_qa_test_runs_in_its_cwd_and_reads_its_paths_from_there(self):
+        """A live run: QA ran vitest in a package folder and named its config as ../../.factory-qa/..."""
+        self.qa_report = self.cwd_report
+        self.approved()
+        self.assertTrue(self.round()[2]["ready"])
+        qa = json.loads((self.gates.artifacts / "rounds/1/qa.json").read_text())
+        self.assertEqual([(t["id"], t["cwd"], t["exit_code"]) for t in qa["tests"]], [("t1", "src", 0)])
+
+    def test_a_qa_cwd_outside_the_checkout_or_a_path_out_of_qa_is_refused(self):
+        bad = [{"id": "up", "argv": [PY, ".factory-qa/test_in_src.py"], "cwd": "..", "requirement_ids": ["REQ-1"]},
+               {"id": "git", "argv": [PY, "../.factory-qa/test_in_src.py"], "cwd": ".git", "requirement_ids": ["REQ-1"]},
+               {"id": "missing", "argv": [PY, "x"], "cwd": "nowhere", "requirement_ids": ["REQ-1"]},
+               {"id": "absolute", "argv": [PY, "x"], "cwd": "/tmp", "requirement_ids": ["REQ-1"]},
+               {"id": "out", "argv": [PY, "../../.factory-qa/test_in_src.py"], "cwd": "src",
+                "requirement_ids": ["REQ-1"]}]
+        self.qa_report = lambda expected=8: self.cwd_report(expected, extra=bad)
+        self.approved()
+        self.round()
+        problems = json.loads((self.gates.artifacts / "rounds/1/qa.json").read_text())["problems"]
+        self.assertEqual(problems, ["up: cwd must be a folder inside the checkout",
+                                    "git: cwd must be a folder inside the checkout",
+                                    "missing: cwd must be a folder inside the checkout",
+                                    "absolute: cwd must be a folder relative to the checkout",
+                                    "out: must run a file QA wrote under .factory-qa/"])
+
+    def test_an_earlier_qa_test_runs_again_in_its_cwd(self):
+        self.qa_report = self.cwd_report
+        qa = self.second_round(8, {"status": "PASS", "tests": [], "defects": []})
+        self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
+        self.assertEqual([(t["id"], t.get("rerun"), t["cwd"]) for t in qa["tests"]], [("t1", True, "src")])
+
     def test_a_failing_rerun_fails_its_requirement(self):
         qa = self.second_round(9, {"status": "PASS", "tests": [], "defects": []})
         self.assertEqual((qa["status"], qa["coverage"]), ("FAIL", {"REQ-1": "FAIL"}))
