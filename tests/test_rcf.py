@@ -2237,6 +2237,18 @@ class RoundTests(Repo):
         self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
         self.assertEqual([(t["id"], t.get("rerun"), t["cwd"]) for t in qa["tests"]], [("t1", True, "src")])
 
+    def test_an_earlier_qa_test_with_its_cwd_inside_qa_runs_again(self):
+        """Issue #116: the test ran in .factory-qa/ui and named a folder and a filter besides its file."""
+        def report(expected=8):
+            self.write(".factory-qa/ui/test_ui.py", "import sys\nsys.path.insert(0, '../..')\nfrom src.channels import "
+                       "width\nassert width() == %d\n" % expected)
+            return {"status": "PASS", "defects": [], "tests": [
+                {"id": "t1", "argv": [PY, "test_ui.py", ".", "static"], "cwd": ".factory-qa/ui", "requirement_ids": ["REQ-1"]}]}
+        self.qa_report = report
+        qa = self.second_round(8, {"status": "PASS", "tests": [], "defects": []})
+        self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
+        self.assertEqual([(t["id"], t.get("rerun"), t["cwd"]) for t in qa["tests"]], [("t1", True, ".factory-qa/ui")])
+
     def test_a_failing_rerun_fails_its_requirement(self):
         qa = self.second_round(9, {"status": "PASS", "tests": [], "defects": []})
         self.assertEqual((qa["status"], qa["coverage"]), ("FAIL", {"REQ-1": "FAIL"}))
