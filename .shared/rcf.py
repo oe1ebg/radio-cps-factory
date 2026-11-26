@@ -2433,6 +2433,11 @@ class Gates:
             stray = [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/")]
             tests, results, defects = report.get("tests", []), [], report.get("defects", [])
             problems = []
+            # An earlier passing test that QA lists again unchanged, without writing its files again, still counts:
+            # it is carried or run again from its saved files, not refused (issue #114).
+            passed_before = {str(t.get("id")): t for t in (state.get("qa_passed") or {}).get("tests", [])
+                             if isinstance(t, dict)}
+            restated = set()
             for test in tests if isinstance(tests, list) else []:
                 argv = test.get("argv")
                 try:
@@ -2457,6 +2462,11 @@ class Gates:
                 # from the test's folder (cwd), as the command reads them.
                 paths = self.qa_paths(argv, folder)
                 files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
+                same = passed_before.get(str(test.get("id"))) or {}
+                if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
+                        and all(self.inside_qa(a) for a in paths)):
+                    restated.add(str(test.get("id")))
+                    continue
                 if not files or any(not self.inside_qa(a) for a in paths):
                     problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
                     continue
@@ -2471,7 +2481,8 @@ class Gates:
                                 "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000),
                                 "argv": argv, "cwd": folder,
                                 "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
-            results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)}, requirements)
+            results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)} - restated,
+                                     requirements)
             stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
             saved = self.artifacts / "rounds" / str(number) / "qa-tests"
             if (self.cwd / QA_DIR).is_dir():

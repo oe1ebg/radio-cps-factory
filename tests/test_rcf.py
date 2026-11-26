@@ -2241,6 +2241,21 @@ class RoundTests(Repo):
         qa = self.second_round(9, {"status": "PASS", "tests": [], "defects": []})
         self.assertEqual((qa["status"], qa["coverage"]), ("FAIL", {"REQ-1": "FAIL"}))
 
+    def test_an_earlier_test_listed_again_without_its_file_runs_from_its_saved_copy(self):
+        """Issue #114: after a sync round QA listed its earlier tests again but wrote no files; all were refused."""
+        restated = {"status": "PASS", "defects": [],
+                    "tests": [{"id": "t1", "argv": [PY, ".factory-qa/test_req1.py"], "requirement_ids": ["REQ-1"]}]}
+        qa = self.second_round(8, restated)
+        self.assertEqual((qa["status"], qa["problems"], qa["coverage"]), ("PASS", [], {"REQ-1": "PASS"}))
+        self.assertEqual([(t["id"], t.get("rerun")) for t in qa["tests"]], [("t1", True)])
+
+    def test_a_changed_argv_under_an_earlier_id_without_a_file_is_refused(self):
+        changed = {"status": "PASS", "defects": [],
+                   "tests": [{"id": "t1", "argv": [PY, ".factory-qa/other.py"], "requirement_ids": ["REQ-1"]}]}
+        qa = self.second_round(8, changed)
+        self.assertIn("t1: must run a file QA wrote under .factory-qa/", qa["problems"])
+        self.assertEqual(qa["status"], "QA_DEFECT")
+
     def test_qa_replaces_an_earlier_test_by_writing_its_file_again(self):
         report = {"status": "PASS", "defects": [],
                   "tests": [{"id": "t2", "argv": [PY, ".factory-qa/test_req1.py"], "requirement_ids": ["REQ-1"]}]}
