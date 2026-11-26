@@ -2439,11 +2439,15 @@ class Gates:
                 if argv[0] not in policy["qa_allowed_executables"] or "-c" in argv or "-e" in argv:
                     problems.append(str(test.get("id")) + ": executable not allowed, or inline code")
                     continue
+                try:
+                    folder = self.qa_cwd(test)
+                except ValueError as exc:
+                    problems.append(str(test.get("id")) + ": " + str(exc))
+                    continue
                 # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory,
-                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR. A test selector
-                # after the file (file::name) selects inside the file; the file part is what is checked.
-                paths = [a.split("=", 1)[1] if a.startswith("--") and "=" in a else a for a in argv[1:]]
-                paths = [a.split("::", 1)[0] for a in paths if a.startswith(QA_DIR + "/")]
+                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR. Paths are read
+                # from the test's folder (cwd), as the command reads them.
+                paths = self.qa_paths(argv, folder)
                 files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
                 if not files or any(not self.inside_qa(a) for a in paths):
                     problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
@@ -2453,10 +2457,12 @@ class Gates:
                     problems.append(str(test.get("id")) + ": names no approved requirement")
                     continue
                 result = self.run({"id": str(test.get("id")), "argv": argv,
-                                   "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
+                                   "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))},
+                                  self.cwd / folder)
                 results.append({"id": result["id"], "requirement_ids": refs, "exit_code": result["exit_code"],
                                 "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000),
-                                "argv": argv, "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
+                                "argv": argv, "cwd": folder,
+                                "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
             results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)}, requirements)
             stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
             saved = self.artifacts / "rounds" / str(number) / "qa-tests"
@@ -2512,7 +2518,7 @@ class Gates:
         state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
                      qa_passed={"commit": commit, "tests": carried + [
                          {"id": t["id"], "round": number, "requirement_ids": t["requirement_ids"], "exit_code": 0,
-                          "argv": t.get("argv"), "timeout_seconds": t.get("timeout_seconds", 300)}
+                          "argv": t.get("argv"), "cwd": t.get("cwd") or "", "timeout_seconds": t.get("timeout_seconds", 300)}
                          for t in results if t["exit_code"] == 0]})
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
@@ -2531,8 +2537,10 @@ class Gates:
             if not argv or not refs or str(test["id"]) in new_ids:
                 continue
             saved = self.artifacts / "rounds" / str(test["round"]) / "qa-tests"
-            needed = [a.split("::", 1)[0] for a in (x.split("=", 1)[1] if x.startswith("--") and "=" in x else x
-                                                     for x in argv[1:]) if a.startswith(QA_DIR + "/")]
+            folder = test.get("cwd") or ""
+            if folder and not (self.cwd / folder).is_dir():
+                continue
+            needed = self.qa_paths(argv, folder)
             sources = [saved / Path(n).relative_to(QA_DIR) for n in needed]
             if not saved.is_dir() or not all(s.is_file() for s in sources):
                 continue
@@ -2545,11 +2553,48 @@ class Gates:
                     shutil.copy2(source, target)
             if not all(self.inside_qa(n) for n in needed):
                 continue
-            result = self.run({"id": str(test["id"]), "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300)})
+            result = self.run({"id": str(test["id"]), "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300)},
+                              self.cwd / folder)
             results.append({"id": result["id"], "requirement_ids": refs, "exit_code": result["exit_code"],
                             "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000),
-                            "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300), "rerun": True})
+                            "argv": argv, "cwd": folder, "timeout_seconds": test.get("timeout_seconds", 300),
+                            "rerun": True})
         return results
+
+    def qa_cwd(self, test: dict[str, Any]) -> str:
+        """The folder a QA test runs in, relative to the checkout: "" for the checkout itself. A test that names
+        `cwd` runs in that folder, which must be a real folder inside the checkout and not inside .git."""
+        cwd = test.get("cwd")
+        if cwd in (None, "", "."):
+            return ""
+        if not isinstance(cwd, str) or os.path.isabs(cwd) or "\\" in cwd:
+            raise ValueError("cwd must be a folder relative to the checkout")
+        relative = os.path.normpath(cwd)
+        folder = self.cwd / relative
+        root = self.cwd.resolve()
+        if relative.startswith("..") or ".git" in Path(relative).parts or folder.is_symlink() or not folder.is_dir() \
+                or root not in folder.resolve().parents:
+            raise ValueError("cwd must be a folder inside the checkout")
+        return relative
+
+    def qa_paths(self, argv: list[str], cwd: str) -> list[str]:
+        """The arguments of a QA test that name something in QA_DIR, as paths relative to the checkout. Each one is
+        read from the test's folder, so `../../.factory-qa/x` from a package folder counts. A `--name=value` option
+        counts by its value; a test selector after the file (file::name) by its file part. An argument that names
+        QA_DIR but leads out of it (`.factory-qa/../src`) is returned as written, so the caller refuses it."""
+        found = []
+        for arg in argv[1:]:
+            value = arg.split("=", 1)[1] if arg.startswith("--") and "=" in arg else arg
+            value = value.split("::", 1)[0]
+            if not value or os.path.isabs(value):
+                continue
+            joined = os.path.join(cwd, value)
+            relative = os.path.normpath(joined)
+            if relative.startswith(QA_DIR + "/"):
+                found.append(relative)
+            elif QA_DIR in Path(joined).parts:
+                found.append(joined)  # names QA_DIR but leads out of it: inside_qa refuses it
+        return found
 
     def inside_qa(self, path: str) -> bool:
         """The path, with every symlink resolved, stays in QA_DIR."""

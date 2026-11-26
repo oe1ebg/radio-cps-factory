@@ -525,6 +525,8 @@ nodes:
                         type: string
                     timeout_seconds:
                       type: integer
+                    cwd:
+                      type: string
                   required: [id, argv, requirement_ids]
                   additionalProperties: false
               defects:
