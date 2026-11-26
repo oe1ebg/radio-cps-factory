@@ -162,6 +162,27 @@ class ParentGoneTests(T.Repo):
         self.assertEqual(self.git("log", "--format=%s", published["target_sha"] + "..HEAD").splitlines(),
                          ["feat(channels): widen the field"])
 
+    def test_merged_parent_that_is_kept_continues_on_the_target_branch(self):
+        """Issue #103: a repository that keeps merged branches. The PR goes to main, not to the merged parent."""
+        self.begin("refs/remotes/origin/" + self.PARENT)
+        self.merge_parent()
+        self.assertEqual(self.gates.target()[0], "refs/remotes/origin/main")
+        self.assertTrue(self.round()[2]["ready"])
+        published, base, body = self.publish_with_fake_gh()
+        self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+        self.assertNotIn("Stacked on", body)
+
+    def test_merged_local_target_ref_that_is_kept_publishes_to_the_target_branch(self):
+        self.begin("refs/heads/" + self.PARENT)
+        self.assertTrue(self.round()[2]["ready"])
+        self.merge_parent()
+        published, base, _ = self.publish_with_fake_gh()
+        self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+
+    def test_an_open_parent_with_its_own_commits_stays_the_base(self):
+        self.begin("refs/remotes/origin/" + self.PARENT)
+        self.assertEqual(self.gates.target()[0], "refs/remotes/origin/" + self.PARENT)
+
     def test_deleted_unmerged_local_target_ref_stops_publish(self):
         """The same branch named as refs/heads/<branch>: publish must not retarget its commits to the target branch."""
         self.begin("refs/heads/" + self.PARENT)

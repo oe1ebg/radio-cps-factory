@@ -1848,19 +1848,29 @@ class Gates:
             # The run built on a branch that exists only here, and its PR goes to target_branch: the candidate must
             # contain that branch's current state. The local branch was only the starting point (init reset to it).
             ref = None
-        if ref and ref.startswith("refs/heads/"):
-            return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
-        if ref:
-            branch = ref.removeprefix("refs/remotes/" + remote + "/")
-            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd)
-            if fetched["exit_code"] == 0:
-                return ref, git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
         main = policy.get("target_branch", "main")
         tracking = "refs/remotes/" + remote + "/" + main
+        found = None
+        if ref and ref.startswith("refs/heads/"):
+            found = ref
+        elif ref:
+            branch = ref.removeprefix("refs/remotes/" + remote + "/")
+            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd)
+            found = ref if fetched["exit_code"] == 0 else None
         git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + main + ":" + tracking)
+        main_tip = git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
+        if found:
+            tip = git(self.cwd, "rev-parse", "--verify", found + "^{commit}")
+            # A branch whose tip is in the target branch was merged (or has nothing of its own): the run continues
+            # on the target branch, as when a merged branch is deleted. A repository that keeps merged branches would
+            # otherwise get a PR to a branch that was already merged. Like the deleted case, this relies on merge
+            # commits: a squash-merged parent keeps its own commits and is not seen as merged.
+            if execute(["git", "merge-base", "--is-ancestor", tip, main_tip], self.cwd)["exit_code"] != 0:
+                return found, tip
+            return tracking, main_tip
         if ref:
             self.parent_merged(ref, branch, tracking)
-        return tracking, git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
+        return tracking, main_tip
 
     def parent_merged(self, ref: str, branch: str, main: str) -> None:
         """The branch this run builds on (a stack parent or a published target_ref) is gone from the remote. When its
