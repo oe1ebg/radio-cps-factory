@@ -553,6 +553,7 @@ class SeedTests(Repo):
         self.assertFalse((seed / "extra.py").exists())
         finished = self.gates.finish({})
         self.assertIn("seed", finished["removed"])
+        self.assertNotIn("publication", finished)  # publish runs after finish (issue #109)
         self.assertFalse(seed.exists())
         self.assertTrue((self.gates.artifacts / "seed.json").exists())  # evidence stays
         self.gates.restore_seed(self.gates.context())  # a resumed run gets it back
