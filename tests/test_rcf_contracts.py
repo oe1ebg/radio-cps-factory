@@ -332,6 +332,10 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("~/.archon/factory/signing", fs["denyRead"])
         for cache in ("~/.cache/uv", "~/Library/Caches/pnpm", "~/.cache/pnpm", "~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"):
             self.assertIn(cache, fs["allowWrite"])  # macOS and Linux locations
+        self.assertIn("~/.cargo/advisory-dbs", fs["allowWrite"])  # cargo-deny's advisory database
+        # Test servers on localhost; outbound traffic stays limited to the listed domains, no wildcard.
+        self.assertIs(sandbox["network"]["allowLocalBinding"], True)
+        self.assertTrue(all("*" not in d for d in sandbox["network"]["allowedDomains"]))
         for path in fs["allowWrite"]:
             self.assertTrue(path.startswith("~/") and len(path.strip("/")) > 2, path)  # inside home, never home itself
             self.assertNotIn(".archon", path)

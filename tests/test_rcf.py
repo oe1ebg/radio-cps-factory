@@ -1926,6 +1926,42 @@ class RoundTests(Repo):
         self.assertEqual(second["reason"], "QA retry limit exhausted")
         self.assertFalse(self.gates.round_start({})["allowed"])
 
+    def qa_round_with(self, report):
+        start = self.gates.round_start({})
+        if start["implement"]:
+            self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": report()})  # QA writes its files after qa_prepare
+        return result, self.gates.verdict({"start": start})
+
+    def test_a_refused_qa_test_names_the_executable_and_the_allowed_ones(self):
+        self.two_test_requirements(count=1)
+
+        def report():
+            self.write(".factory-qa/t.py", "assert True\n")
+            return {"status": "PASS", "defects": [], "tests": [
+                {"id": "direct", "argv": ["./node_modules/.bin/vitest", ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]},
+                {"id": "inline", "argv": [PY, "-c", "print(1)", ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]}]}
+        result, _ = self.qa_round_with(report)
+        self.assertEqual(result["problems"][:2], [
+            "direct: executable ./node_modules/.bin/vitest is not allowed; use one of " + PY,
+            "inline: inline code (-c, -e) is not allowed; run a file QA wrote"])
+
+    def test_a_qa_retry_that_fails_for_a_new_reason_is_progress(self):
+        """A live run stopped after one QA retry: QA's test for a requirement went from missing to refused."""
+        self.two_test_requirements(count=2, max_rounds=1, max_qa_retries=2)
+        def refused():
+            report = self.qa_for("REQ-1")
+            report["tests"].append({"id": "REQ-2", "argv": ["node", ".factory-qa/test_req1.py"], "requirement_ids": ["REQ-2"]})
+            return report
+        _, first = self.qa_round_with(lambda: self.qa_for("REQ-1"))  # no test for REQ-2
+        qa, second = self.qa_round_with(refused)  # a test for REQ-2, refused: a new reason
+        self.assertFalse(second["stop"], second["reason"])
+        self.assertIn("executable node is not allowed", " ".join(qa["problems"]))
+        _, third = self.qa_round_with(refused)  # the same again
+        self.assertTrue(third["stop"])
+
     def test_max_qa_retries_is_validated(self):
         for bad in (-1, 5, "2"):
             with self.assertRaises(ValueError):
