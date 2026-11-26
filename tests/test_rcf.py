@@ -3139,6 +3139,21 @@ class RadioTests(Repo):
         self.assertIn("PASS (radio)", body)
         self.assertIn("Physical radio", body)
 
+    def test_the_specification_gate_stops_for_the_port_of_a_radio_the_order_uses(self):
+        """Issue #63: only an order that verifies with a radio needs its port variable, before any code is written."""
+        self.start(radio=self.radio_policy(), allow_device_access=False)
+        reqs = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:radio-read"}]
+        with patch.dict(os.environ, {"RCF_TEST_PORT": "not-a-device"}):
+            result = self.spec(requirements=reqs)
+        self.assertEqual((result["status"], result["owner"]), ("STOP", True))  # the agent cannot fix it
+        self.assertIn("RCF_TEST_PORT is not set to a serial device", " ".join(result["problems"]))
+
+    def test_an_order_without_a_radio_check_needs_no_port(self):
+        self.start(radio=self.radio_policy(), allow_device_access=False)
+        with patch.dict(os.environ, {"RCF_TEST_PORT": "not-a-device"}):
+            result = self.spec()
+        self.assertEqual(result["status"], "READY", result)
+
     def test_the_radio_port_variable_is_checked_before_the_session(self):
         self.approve_radio()
         self.validated_round()
@@ -3147,7 +3162,7 @@ class RadioTests(Repo):
             plan = self.gates.radio_plan({})
         self.assertFalse(plan["ready"])
         self.assertIn("RCF_TEST_PORT is not set to a serial device", plan["reason"])
-        self.assertEqual(rcf.radio_port_problems(self.gates.policy()), [])  # preflight uses the same rule
+        self.assertEqual(rcf.radio_port_problems(self.gates.policy()), [])  # the specification gate uses the same rule
         self.assertTrue(self.gates.radio_plan({})["ready"])
 
     def test_no_session_when_the_target_advanced(self):
@@ -3517,6 +3532,13 @@ class PreflightTests(Repo):
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
                          ["Archon 0.14.x or 0.15.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
+
+    def test_preflight_needs_no_radio_port(self):
+        """Issue #63: a project with a radio runs orders that use none while no radio is attached."""
+        radio = {"port_env": "RCF_TEST_PORT", "setup": "Connect it.", "lock_wait_seconds": 0,
+                 "checks": [{"id": "radio-read", "argv": ["tool", "{port}"], "timeout_seconds": 60}]}
+        with patch.dict(os.environ, {"RCF_TEST_PORT": "not-a-device"}):
+            self.assertTrue(self.preflight(radio=radio, allow_device_access=False)["ready"])
 
     def test_invalid_or_missing_policy(self):
         self.write(".archon/radio-cps-factory.json", json.dumps({**policy(), "schema_version": 2}))
