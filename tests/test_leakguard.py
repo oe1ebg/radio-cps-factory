@@ -80,6 +80,14 @@ class FilterTests(unittest.TestCase):
         self.assertIn("path", self.withheld(answer(note="/Users/someone/x")))
         self.assertIn("data_file", self.withheld(answer(note="see read3.bin")))
 
+    def test_windows_paths_need_a_drive_and_a_directory(self):
+        """Issue #110: a regex class or an escape after a colon in source code is no Windows path."""
+        for text in (r"C:\Users\someone\x", r"C:\\Users\\someone", r"see d:\Program Files\Tool\x"):
+            self.assertEqual(leakguard.scan_text(text, [], ("path",)), ["path"], text)
+        for text in (r"re.findall(r'contents:\s*write', text)", "'fix first:\\n  ' + bad",
+                     r"r'^\s*-?\s*uses:\s*(.+?)\s*$'", r"'x:\n  \n'", r"C:\x"):
+            self.assertEqual(leakguard.scan_text(text, [], ("path",)), [], text)
+
     def test_shape_violations_withhold(self):
         self.assertIn("shape", self.withheld(answer(extra="x")))
         self.assertIn("note_length", self.withheld(answer(note="x" * 201)))

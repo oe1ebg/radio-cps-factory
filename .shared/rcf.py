@@ -3232,8 +3232,8 @@ class Gates:
             _, state = self.state.get()
         except ValueError:
             state = {}
+        # publish runs after finish: publication.json records the publication, not this file.
         result = {"stage": state.get("stage"), "removed": removed, "clean": not changed(self.cwd),
-                  "publication": state.get("publication"),
                   "failed_nodes": [str(n.get("node_id")) for n in failed_nodes()]}
         self.save("finish.json", result)
         self.fail_for_failed_node(state)

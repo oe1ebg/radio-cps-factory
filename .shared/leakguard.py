@@ -16,7 +16,10 @@ HEX_DUMP = re.compile(r"(?:\b[0-9A-Fa-f]{2}[\s:,.-]?){24,}")
 HEX_RUN = re.compile(r"\b(?:0x)?[0-9A-Fa-f]{48,}\b")
 BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 # Machine and file references.
-HOME_PATH = re.compile(r"(?:/Users/|/home/|/private/|/tmp/|~/|[A-Za-z]:\\)")
+# A Windows path needs a lone drive letter and a whole directory name: `C:\Users\`, also escaped as `C:\\Users\\`.
+# A regex class or an escape after a word (`contents:\s*`, `first:\n  `) is no path.
+HOME_PATH = re.compile(r"(?:/Users/|/home/|/private/|/tmp/|~/|(?<![A-Za-z0-9_\\])[A-Za-z]:\\{1,2}"
+                       r"[A-Za-z0-9_$.~-][A-Za-z0-9_ $.~-]*[A-Za-z0-9_$.~-]\\)")
 DATA_FILE = re.compile(r"\b[\w.-]+\.(?:pcapng|pcap|bin|dat|img|dmp|log|csv|exe|dll|sys|hex|raw|rdt|icf|cap)\b", re.I)
 # Personal data.
 EMAIL_ADDRESS = re.compile(r"\b[\w.+-]+@([\w-]+\.[\w.-]+)\b")
