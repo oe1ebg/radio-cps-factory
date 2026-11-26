@@ -1062,7 +1062,7 @@ class Gates:
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
-            problems += radio_port_problems(policy)
+            # Radio port variables are checked by the specification gate, only for the radios the order uses.
         problems += self.capacity(policy)
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
@@ -1475,6 +1475,10 @@ class Gates:
         if report.get("dependencies"):
             reasons.append("New dependencies: " + ", ".join(str(d) for d in report["dependencies"]))
         radio_used = radio_checks_for(reqs, policy)
+        # Only the radios this order verifies with need their port variable, before any code is written. The
+        # specification agent cannot set a variable: the owner sees this stop at once.
+        ports = radio_port_problems(policy, {c["radio"] for c in radio_used})
+        problems += ports
         if radio_used:
             # The radio must be connected by hand and sometimes operated during a transfer: always plan it with the owner.
             reasons.append("Needs a radio session with you, after every check, oracle check and independent QA passed. "
@@ -1509,7 +1513,7 @@ class Gates:
         # The owner is asked to approve, or to answer questions. Gate problems alone go back to the specification
         # agent without the owner while reworks are left; the last stop is shown to the owner.
         last = self.state.get()[1].get("spec_round", 1) > SPEC_REWORKS
-        owner = approval or (status == "STOP" and (bool(questions) or last))
+        owner = approval or (status == "STOP" and (bool(questions) or last or bool(ports)))
         check = {"status": status, "approval_required": approval, "owner": owner, "questions": questions,
                  "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety,
                  "carried_reason": carried_reason}
