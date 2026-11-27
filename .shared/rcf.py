@@ -2483,6 +2483,8 @@ class Gates:
                 # from the test's folder (cwd), as the command reads them.
                 paths = self.qa_paths(argv, folder)
                 files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
+                if not files and self.qa_home(folder):
+                    files = [folder]  # QA's own project folder: the tool finds QA's files from there (issue #137)
                 same = passed_before.get(str(test.get("id"))) or {}
                 if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
                         and all(self.inside_qa(a) for a in paths)):
@@ -2583,7 +2585,10 @@ class Gates:
             # QA paths in argv may also name a folder or a test name filter; one saved file is enough, as in qa().
             needed = self.qa_paths(argv, folder)
             sources = [saved / Path(n).relative_to(QA_DIR) for n in needed]
-            if not saved.is_dir() or not any(s.is_file() for s in sources):
+            # A test in QA's own project folder may name no file; its saved folder is enough (issue #137).
+            home = folder == QA_DIR or folder.startswith(QA_DIR + "/")
+            if not saved.is_dir() or not (any(s.is_file() for s in sources) or home and any(
+                    f.is_file() for f in (saved / Path(folder).relative_to(QA_DIR)).rglob("*"))):
                 continue
             if any(s.is_file() and (self.cwd / n).is_file() and (self.cwd / n).read_bytes() != s.read_bytes()
                    for n, s in zip(needed, sources)):
@@ -2594,7 +2599,8 @@ class Gates:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
             # Checked after the restore: a cwd inside QA_DIR exists only once the saved files are back (issue #116).
-            if not all(self.inside_qa(n) for n in needed) or (folder and not (self.cwd / folder).is_dir()):
+            if (not all(self.inside_qa(n) for n in needed) or (folder and not (self.cwd / folder).is_dir())
+                    or home and not self.qa_home(folder)):
                 continue
             result = self.run({"id": str(test["id"]), "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300)},
                               self.cwd / folder)
@@ -2638,6 +2644,13 @@ class Gates:
             elif QA_DIR in Path(joined).parts:
                 found.append(joined)  # names QA_DIR but leads out of it: inside_qa refuses it
         return found
+
+    def qa_home(self, folder: str) -> bool:
+        """The test's folder is QA's own project inside QA_DIR (a test crate, a package) and holds a regular file QA
+        wrote. A tool run there without a file argument (cargo test, go test, unittest discover) finds QA's files."""
+        if not folder or not (folder == QA_DIR or folder.startswith(QA_DIR + "/")) or not self.inside_qa(folder):
+            return False
+        return any(f.is_file() and not f.is_symlink() for f in (self.cwd / folder).rglob("*"))
 
     def inside_qa(self, path: str) -> bool:
         """The path, with every symlink resolved, stays in QA_DIR."""

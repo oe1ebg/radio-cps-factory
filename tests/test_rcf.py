@@ -2372,6 +2372,36 @@ class RoundTests(Repo):
         self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
         self.assertEqual([(t["id"], t.get("rerun"), t["cwd"]) for t in qa["tests"]], [("t1", True, ".factory-qa/ui")])
 
+    def test_a_test_in_qas_own_project_folder_needs_no_file_argument(self):
+        """Issue #137: cargo test in QA's crate under .factory-qa/rust named no file and was refused."""
+        def report(expected=8):
+            self.write(".factory-qa/py/test_width.py", "import sys, unittest\nsys.path.insert(0, '../..')\n"
+                       "from src.channels import width\n\n\nclass W(unittest.TestCase):\n    def test_w(self):\n"
+                       "        self.assertEqual(width(), %d)\n" % expected)
+            return {"status": "PASS", "defects": [], "tests": [
+                {"id": "t1", "argv": [PY, "-m", "unittest", "discover"], "cwd": ".factory-qa/py", "requirement_ids": ["REQ-1"]}]}
+        self.qa_report = report
+        qa = self.second_round(8, {"status": "PASS", "tests": [], "defects": []})  # runs in round 1, again in round 2
+        self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
+        self.assertEqual([(t["id"], t.get("rerun"), t["cwd"]) for t in qa["tests"]], [("t1", True, ".factory-qa/py")])
+
+    def test_a_qa_project_folder_test_that_leads_out_of_qa_is_refused(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/py/test_x.py", "assert True\n")
+        for argv, cwd in (([PY, "-m", "unittest", "discover", "../../tests"], ".factory-qa/py"),
+                          ([PY, "-m", "unittest", "discover"], ".factory-qa/empty")):
+            with self.subTest(argv=argv, cwd=cwd):
+                (self.repo / ".factory-qa/empty").mkdir(parents=True, exist_ok=True)
+                result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": [
+                    {"id": "t1", "argv": argv, "cwd": cwd, "requirement_ids": ["REQ-1"]}]}})
+                self.assertIn("t1: must run a file QA wrote under .factory-qa/", result["problems"])
+                self.gates.qa_prepare({})
+                self.write(".factory-qa/py/test_x.py", "assert True\n")
+
     def test_a_failing_rerun_fails_its_requirement(self):
         qa = self.second_round(9, {"status": "PASS", "tests": [], "defects": []})
         self.assertEqual((qa["status"], qa["coverage"]), ("FAIL", {"REQ-1": "FAIL"}))
