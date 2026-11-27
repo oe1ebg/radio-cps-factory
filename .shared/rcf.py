@@ -1768,8 +1768,9 @@ class Gates:
                  "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
                                       for x in (state.get("qa_passed") or {}).get("tests", [])],
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
+                 # qa_failures comes last: the brief is cut at its size limit, and the output tails matter least.
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
-                              "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes")} if last else None}
+                              "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes", "qa_failures")} if last else None}
         if approval:
             # The owner approved extra paths. Files a round already changed: validate the same work again (the
             # implementer only resolves merge conflicts). Paths a blocked implementer needed: it works now. Either way
@@ -2915,6 +2916,9 @@ class Gates:
                   "radio_pending": ready and radio_needed,
                   "failing_checks": [{"id": c["id"], "log": c["log"], "digest": c["digest"]} for c in failing],
                   "failing_tests": [t["id"] for t in (qa or {}).get("tests", []) if t["exit_code"] != 0],
+                  # What failed, without QA's files (issue #133): the implementer cannot see .factory-qa/.
+                  "qa_failures": [{"id": t["id"], "requirement_ids": t["requirement_ids"], "output": tail(t.get("output", ""), 800)}
+                                  for t in (qa or {}).get("tests", []) if t["exit_code"] != 0][:6],
                   "uncovered": [k for k, v in (qa or {}).get("coverage", {}).items() if v != "PASS"],
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
@@ -2927,6 +2931,7 @@ class Gates:
                                            "reverted", "fixtures_unchanged", "qa_retry", "target_moved", "outside_scope",
                                            "blocked", "commit_rejected")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
+        compact["qa_failures"] = result["qa_failures"]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": ends(c["digest"], 40)} for c in failing]
         compact["radio_pending"] = result["radio_pending"]
         compact["markers"] = point["markers"]
