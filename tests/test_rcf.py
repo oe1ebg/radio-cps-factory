@@ -1396,7 +1396,7 @@ class RoundTests(Repo):
                "identity_public": self.gates.identity()}
         return self.gates.init({"preflight": pre, "target_ref": ref})
 
-    def publish_with_fake_gh(self, listed="[]", listed_exit=0):
+    def publish_with_fake_gh(self, listed="[]", listed_exit=0, ready_exit=0):
         self.gh_calls, real = [], rcf.execute
 
         def fake(argv, *args, **kwargs):
@@ -1404,6 +1404,8 @@ class RoundTests(Repo):
                 self.gh_calls.append(argv)
                 if argv[1:3] == ["pr", "list"]:
                     return {"argv": argv, "exit_code": listed_exit, "stdout": listed, "stderr": "", "timed_out": False}
+                if argv[1:3] == ["pr", "ready"] and ready_exit:
+                    return {"argv": argv, "exit_code": ready_exit, "stdout": "", "stderr": "no permission", "timed_out": False}
                 return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
             return real(argv, *args, **kwargs)
         with patch.object(rcf, "execute", fake):
@@ -1430,6 +1432,58 @@ class RoundTests(Repo):
         self.assertEqual(comment[0][3], "52")
         self.assertIn(branch, self.remote_refs())  # pushed, without force
         self.assertEqual(json.loads((self.gates.artifacts / "publication.json").read_text())["status"], "PR_UPDATED")
+
+    def readied(self):
+        return [a[3:] for a in self.gh_calls if a[1:3] == ["pr", "ready"]]
+
+    def test_a_pr_to_the_target_branch_opens_as_a_draft_and_is_marked_ready(self):
+        """Issue #119: a PR stays a draft until the operator can merge it."""
+        self.continue_open_pr()
+        published, base, body = self.publish_with_fake_gh()
+        created = [a for a in self.gh_calls if a[1:3] == ["pr", "create"]][0]
+        self.assertIn("--draft", created)
+        self.assertEqual(self.readied(), [["https://example.invalid/pull/1"]])
+        self.assertEqual((published["status"], base, published["draft"]), ("PR_OPEN", "main", False))
+        self.assertNotIn("stays a draft", body)
+        self.assertFalse(self.gates.state.get()[1]["publication"]["draft"])
+
+    def test_a_pr_to_a_stack_parent_branch_stays_a_draft(self):
+        self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
+        self.gates.approve({"check": self.spec()})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        published, base, body = self.publish_with_fake_gh()
+        self.assertIn("--draft", [a for a in self.gh_calls if a[1:3] == ["pr", "create"]][0])
+        self.assertEqual(self.readied(), [])
+        self.assertEqual((base, published["draft"]), ("archon/task-earlier", True))
+        self.assertIn("stays a draft: its base `archon/task-earlier` is not `main`", body)
+
+    def test_a_pr_that_gh_cannot_mark_ready_stays_a_draft_and_says_why(self):
+        self.continue_open_pr()
+        published, _, _ = self.publish_with_fake_gh(ready_exit=1)
+        self.assertEqual((published["status"], published["draft"], published["draft_error"]), ("PR_OPEN", True, "no permission"))
+        saved = json.loads((self.gates.artifacts / "publication.json").read_text())
+        self.assertEqual((saved["draft"], saved["draft_error"]), (True, "no permission"))
+
+    def test_an_updated_pr_gets_the_draft_state_of_its_base(self):
+        self.continue_open_pr()
+        for is_draft, expected in ((True, [["https://example.invalid/pull/52"]]), (False, [])):
+            with self.subTest(is_draft=is_draft):
+                listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
+                                      "isCrossRepository": False, "isDraft": is_draft}])
+                published, _, _ = self.publish_with_fake_gh(listed=listed)
+                self.assertEqual((published["status"], published["draft"], self.readied()), ("PR_UPDATED", False, expected))
+
+    def test_an_updated_ready_pr_to_a_stack_parent_branch_goes_back_to_draft(self):
+        self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
+        self.gates.approve({"check": self.spec()})
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        listed = json.dumps([{"number": 7, "url": "https://example.invalid/pull/7", "baseRefName": "archon/task-earlier",
+                              "isCrossRepository": False, "isDraft": False}])
+        published, _, _ = self.publish_with_fake_gh(listed=listed)
+        self.assertEqual((published["status"], published["draft"]), ("PR_UPDATED", True))
+        self.assertEqual(self.readied(), [["https://example.invalid/pull/7", "--undo"]])
 
     def test_an_open_pr_to_another_base_or_an_unreadable_pr_list_stops_before_the_push(self):
         branch = self.continue_open_pr()
