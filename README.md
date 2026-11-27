@@ -9,7 +9,7 @@ An [Archon](https://github.com/coleam00/Archon) 0.14 or 0.15 workflow pack that 
 3. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies, radio-safety changes and large orders.
 4. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
 5. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
-6. **Publication**: a push without force and a pull request, after a leak check of the PR text.
+6. **Publication**: a push without force and a pull request, after a leak check of the PR text. The PR stays a draft until the operator can merge it.
 
 Details: [docs/architecture.md](docs/architecture.md).
 

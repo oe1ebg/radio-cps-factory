@@ -3063,16 +3063,33 @@ class Gates:
                 raise ValueError("Pushed, but commenting on PR #" + str(existing["number"]) + " failed: "
                                  + note["stderr"][:300])
             result["status"] = "PR_UPDATED"
+            self.set_draft(result, existing.get("isDraft"), base != policy.get("target_branch", "main"))
         elif mode == "pull-request":
-            pr = execute(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title,
+            # Every PR opens as a draft; only a PR the operator can merge now leaves it (issue #119).
+            pr = execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
                           "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if pr["exit_code"] != 0:
                 self.save("publication.json", result)
                 raise ValueError("Pushed, but opening the PR failed: " + pr["stderr"][:300])
             result.update(status="PR_OPEN", pr_url=pr["stdout"].strip().splitlines()[-1])
+            self.set_draft(result, True, base != policy.get("target_branch", "main"))
         self.save("publication.json", result)
-        self.update(stage="PUBLISHED", publication={k: result[k] for k in ("status", "branch", "base", "commit", "pr_url")})
+        self.update(stage="PUBLISHED", publication={k: result.get(k) for k in ("status", "branch", "base", "commit", "pr_url",
+                                                                             "draft")})
         return result
+
+    def set_draft(self, result: dict[str, Any], current: Any, draft: bool) -> None:
+        """A PR stays a draft until the operator can merge it: its base is the target branch. A PR to another base,
+        such as a stack parent's branch, waits for that base to be merged. When gh cannot change the state, the PR
+        keeps it and publication.json records the error; a draft that could be ready is the safe side."""
+        result["draft"] = draft
+        if current is draft:
+            return
+        changed_state = execute(["gh", "pr", "ready", str(result["pr_url"])] + (["--undo"] if draft else []),
+                                self.cwd, timeout=120)
+        if changed_state["exit_code"] != 0:
+            result.update(draft=bool(current) if isinstance(current, bool) else None,
+                          draft_error=changed_state["stderr"][:300])
 
     def ahead(self, base: str) -> int:
         """The candidate's commits that the base does not have. A merge commit does not count by itself: a merge of
@@ -3095,7 +3112,7 @@ class Gates:
     def open_pr(self, branch: str) -> dict[str, Any] | None:
         """The open PR whose head is this branch, if any. Fails closed when the PR list cannot be read."""
         listed = execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
-                          "isCrossRepository"], self.cwd, timeout=120)
+                          "isCrossRepository,isDraft"], self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
         except ValueError:
@@ -3135,6 +3152,10 @@ class Gates:
         parent = context.get("stack_parent") or {}
         if parent.get("status") == "STACKED" and base == parent.get("branch"):
             lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
+        target_branch = self.policy().get("target_branch", "main")
+        if base != target_branch:
+            lines += ["", "This PR stays a draft: its base `" + base + "` is not `" + target_branch + "`. Mark it "
+                      "ready for review when `" + base + "` is merged and GitHub shows `" + target_branch + "` as its base."]
         seed = context.get("seed")
         if seed:
             # Commit and file count only: the seed project's name may be on a deny list of this project.
