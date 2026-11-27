@@ -1190,7 +1190,7 @@ class Gates:
             target_ref = data["target_ref"]
         else:
             parent = self.stack_parent(policy)
-            target_ref = parent.get("ref") if parent.get("status") == "STACKED" else None
+            target_ref = parent.get("ref") if parent.get("status") in ("STACKED", "CONTINUES") else None
         reuse = str(data["reuse_spec"]).strip() if data.get("reuse_spec") else None
         if reuse and not data.get("target_ref"):
             raise ValueError("reuse_spec continues an earlier run's work: it needs target_ref, the earlier run's branch")
@@ -3203,6 +3203,18 @@ class Gates:
             return {"status": "SKIPPED", "reason": "Open PRs unavailable"}
         target = policy.get("target_branch", "main")
         current = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        own = [p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository") and p.get("headRefName") == current]
+        if own:
+            # A run on the branch of an open PR continues that PR, for example an adopted run that merges the target
+            # into it (issue #131). It keeps its checkout and builds against that PR's base, never on another stack.
+            base = str(own[0].get("baseRefName") or target)
+            found = {"status": "CONTINUES", "number": own[0].get("number"), "url": own[0].get("url"), "branch": base}
+            if base == target:
+                return found
+            remote = policy.get("target_remote", "origin")
+            ref = "refs/remotes/" + remote + "/" + base
+            git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + base + ":" + ref)
+            return found | {"ref": ref, "sha": git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")}
         ours = {p["headRefName"]: p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")
                 and RUN_MARKER.search(str(p.get("body") or "")) and p.get("headRefName") and p["headRefName"] != current}
         bases = {p["baseRefName"] for p in ours.values()}

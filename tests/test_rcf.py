@@ -3981,7 +3981,6 @@ class StackTests(Repo):
             "another workflow": [self.pr(1, "archon/task-other-flow-1700000000001", body="Another workflow's PR"),
                                  self.pr(2, "feature/tone", body=None)],
             "a fork": [self.pr(1, a, isCrossRepository=True)],
-            "this run's own PR": [self.pr(1, self.RUN)],
             "a base that is not the target": [self.pr(1, a, base="release")],
             "a cycle": [self.pr(1, a, base=b), self.pr(2, b, base=a)],
             "not PR objects": ["text", 3],
@@ -3990,6 +3989,24 @@ class StackTests(Repo):
             with self.subTest(name):
                 result, _ = self.stack(prs)
                 self.assertEqual(result, {"status": "NONE", "reason": "No open radio-cps-factory PR for main"})
+
+    def test_a_run_on_an_open_prs_branch_continues_that_pr_and_never_stacks(self):
+        """Issue #131: an adopted run on PR #5's branch stacked on another open PR and reset its checkout to it."""
+        own, own_sha = self.published(1700000000005)
+        other, _ = self.published(1700000000006)
+        result, _ = self.stack([self.pr(5, own), self.pr(6, other, day=2)], branch=own)
+        self.assertEqual(result, {"status": "CONTINUES", "number": 5, "url": "https://example.invalid/pull/5", "branch": "main"})
+        self.assertEqual(self.git("rev-parse", "HEAD"), own_sha)
+
+    def test_a_run_on_a_stacked_prs_branch_builds_against_its_parent_branch(self):
+        parent, parent_sha = self.published(1700000000001)
+        child, child_sha = self.published(1700000000002, base=parent)
+        other, _ = self.published(1700000000003)
+        result, _ = self.stack([self.pr(1, parent), self.pr(2, child, base=parent, day=2), self.pr(3, other, day=3)],
+                               branch=child)
+        self.assertEqual(result, {"status": "CONTINUES", "number": 2, "url": "https://example.invalid/pull/2",
+                                  "branch": parent, "ref": "refs/remotes/origin/" + parent, "sha": parent_sha})
+        self.assertEqual(self.git("rev-parse", "HEAD"), child_sha)
 
     def test_stacks_on_a_pr_whose_branch_archon_named_after_its_run_id(self):
         """Archon 0.15 names run branches after the run id; stacking does not depend on the name."""
