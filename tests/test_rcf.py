@@ -1003,6 +1003,17 @@ class RoundTests(Repo):
             self.gates.qa({"report": self.qa_report(expected)})
         return start, point, self.gates.verdict({"start": start})
 
+    def test_the_brief_carries_the_output_of_a_failing_qa_test(self):
+        """Issue #133: the implementer got only the id of a failing QA test and cannot see QA's files."""
+        self.approved()
+        _, _, verdict = self.round(width=8, expected=9)
+        self.assertFalse(verdict["ready"])
+        brief = self.gates.round_start({})["brief"]
+        brief = json.loads(brief) if isinstance(brief, str) else brief
+        failure = brief["previous"]["qa_failures"][0]
+        self.assertEqual((failure["id"], failure["requirement_ids"]), ("t1", ["REQ-1"]))
+        self.assertIn("AssertionError: 8", failure["output"])
+
     def test_run_check_runs_a_policy_check_on_the_uncommitted_checkout(self):
         """Issue #124: the implementer runs a check outside its sandbox through the gate."""
         self.approved()
