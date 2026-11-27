@@ -201,7 +201,8 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(rcf.archon_supported("0.14.12"))
         self.assertTrue(rcf.archon_supported("Archon CLI v0.15.0"))
         self.assertFalse(rcf.archon_supported("Archon CLI v0.13.2"))
-        self.assertFalse(rcf.archon_supported("Archon CLI v0.16.0"))
+        self.assertTrue(rcf.archon_supported("Archon CLI v0.16.1"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.17.0"))
         self.assertFalse(rcf.archon_supported("v10.14.0"))
 
     def test_run_marker_of_a_pr_body(self):
@@ -3734,8 +3735,8 @@ class PreflightTests(Repo):
         self.assertEqual(self.gates.init({"preflight": result})["order_id"], "run1")
 
     def test_archon_version_rule(self):
-        self.assertEqual(self.problems(version="Archon CLI v0.16.0"), ["Archon 0.14.x or 0.15.x is required"])
-        self.assertEqual(self.problems(version="Archon CLI v0.14.0", exit_code=3), ["Archon 0.14.x or 0.15.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.17.0"), ["Archon 0.14.x, 0.15.x or 0.16.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.14.0", exit_code=3), ["Archon 0.14.x, 0.15.x or 0.16.x is required"])
         self.assertTrue(self.preflight(version="Archon CLI v0.14.7")["ready"])
         self.assertTrue(self.preflight(version="Archon CLI v0.15.0")["ready"])
 
@@ -3754,7 +3755,7 @@ class PreflightTests(Repo):
         self.git("push", "-q", "origin", "HEAD:main")
         self.write("src/dirty.py", "X = 1\n")
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
-                         ["Archon 0.14.x or 0.15.x is required", "The run checkout has uncommitted changes",
+                         ["Archon 0.14.x, 0.15.x or 0.16.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
 
     def test_preflight_needs_no_radio_port(self):
