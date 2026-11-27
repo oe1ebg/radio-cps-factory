@@ -2017,6 +2017,37 @@ class RoundTests(Repo):
         _, third = self.qa_round_with(refused)  # the same again
         self.assertTrue(third["stop"])
 
+    def test_a_product_failure_beats_an_invalid_qa_test(self):
+        """Issue #122: QA found a defect and also had a refused test; the next round only ran QA again."""
+        def failing_and_refused(defects):
+            report = self.qa_for("REQ-1", expected=99)  # a valid test that fails
+            report["tests"].append({"id": "REQ-2", "argv": ["node", ".factory-qa/test_req1.py"], "requirement_ids": ["REQ-2"]})
+            report["defects"] = defects
+            return report
+        for defects in ([], ["REQ-1: the width is not 99"]):
+            with self.subTest(defects=defects):
+                self.setUp()
+                self.two_test_requirements(count=2)
+                qa, verdict = self.qa_round_with(lambda: failing_and_refused(defects))
+                self.assertEqual(qa["status"], "FAIL")
+                self.assertIn("executable node is not allowed", " ".join(qa["problems"]))
+                self.assertNotIn("QA runs again", verdict["reason"])
+                self.assertTrue(self.gates.round_start({})["implement"])
+
+    def test_invalid_qa_tests_alone_or_a_stray_change_still_run_qa_again(self):
+        self.two_test_requirements(count=2)
+        qa, verdict = self.qa_round_with(lambda: self.qa_for("REQ-1"))  # REQ-2 untested, nothing failed
+        self.assertEqual(qa["status"], "QA_DEFECT")
+        self.assertFalse(self.gates.round_start({})["implement"])
+        self.setUp()
+        self.two_test_requirements(count=1)
+
+        def stray_and_failing():
+            self.write("src/stray.py", "X = 1\n")
+            return self.qa_for("REQ-1", expected=99)
+        qa, _ = self.qa_round_with(stray_and_failing)
+        self.assertEqual(qa["status"], "QA_DEFECT")
+
     def test_max_qa_retries_is_validated(self):
         for bad in (-1, 5, "2"):
             with self.assertRaises(ValueError):

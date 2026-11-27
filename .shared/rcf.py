@@ -2525,7 +2525,9 @@ class Gates:
             status = "FAIL"
         elif report.get("status") == "BLOCKED":
             status = "BLOCKED"
-        elif stray or problems:
+        elif stray or problems and not defects and all(t["exit_code"] == 0 for t in results):
+            # A product failure comes first (issue #122): the implementer repairs, and QA's problems reach QA in the
+            # next round's brief. A stray change stays QA's defect: its tests ran on a changed tree.
             status = "QA_DEFECT"
         else:
             status = "PASS" if all(v in ("PASS", "PENDING") for v in coverage.values()) and not defects else "FAIL"
