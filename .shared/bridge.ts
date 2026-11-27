@@ -1,7 +1,8 @@
 // Runs one gate action of rcf.py. Every INPUTS_<NAME> variable becomes data[<name>], parsed as JSON when it is JSON.
+// `extra` adds fields, for example a tool's input.
 import { join } from "node:path";
-export async function run(action: string) {
-  const data: Record<string, unknown> = {};
+export async function run(action: string, extra: Record<string, unknown> = {}) {
+  const data: Record<string, unknown> = { ...extra };
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.startsWith("INPUTS_") || value === undefined) continue;
     const name = key.slice(7).toLowerCase();

@@ -1016,6 +1016,26 @@ class Gates:
                          secrets=secrets_for(self.policy()))
         return {"id": item["id"], **result}
 
+    def run_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Run one of the policy's `checks` for an implementer, on the checkout as it is now, under the gate's sandbox:
+        no device access, no factory secrets. The agents' sandbox cannot run some project tools, for example a package
+        manager that locks a fixed folder outside the checkout (issue #124). Only `checks`: never an oracle check, a
+        generate or a radio command. The result only informs the agent; the checkpoint runs every check again."""
+        checks = {c["id"]: c for c in self.policy()["checks"]}
+        check_id = str(data.get("id") or "")
+        if check_id not in checks:
+            raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's checks are " + ", ".join(checks))
+        _, state = self.state.get()
+        result = self.run(checks[check_id])
+        folder = self.artifacts / "rounds" / str(state.get("round", 0)) / "agent-checks"
+        folder.mkdir(parents=True, exist_ok=True)
+        log = folder / (check_id + "-" + str(len(list(folder.glob(check_id + "-*.log"))) + 1) + ".log")
+        output = result["stdout"] + "\n" + result["stderr"]
+        log.write_text("$ " + " ".join(result["argv"]) + "\n" + result["stdout"] + "\n--- stderr\n" + result["stderr"],
+                       encoding="utf-8")
+        return {"id": check_id, "exit_code": result["exit_code"], "timed_out": result["timed_out"],
+                "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log)}
+
     # -- preflight and init
     def preflight(self, data: dict[str, Any]) -> dict[str, Any]:
         problems: list[str] = []
@@ -3443,7 +3463,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 
 ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
-           "handoff", "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
+           "run_check", "handoff", "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 
 def main() -> int:
