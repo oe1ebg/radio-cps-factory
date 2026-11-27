@@ -1003,6 +1003,32 @@ class RoundTests(Repo):
             self.gates.qa({"report": self.qa_report(expected)})
         return start, point, self.gates.verdict({"start": start})
 
+    def test_run_check_runs_a_policy_check_on_the_uncommitted_checkout(self):
+        """Issue #124: the implementer runs a check outside its sandbox through the gate."""
+        self.approved()
+        self.gates.round_start({})
+        self.write("tests/test_width.py", "import unittest\nfrom src.channels import width\n\n\n"
+                   "class W(unittest.TestCase):\n    def test_width(self):\n        self.assertEqual(width(), 8)\n")
+        self.implement(15)  # not committed; another length than 8, so Python does not reuse its cached bytecode
+        failed = self.gates.run_check({"id": "unit"})
+        self.assertNotEqual(failed["exit_code"], 0)
+        self.assertTrue(failed["digest"])
+        self.implement(8)
+        passed = self.gates.run_check({"id": "unit"})
+        self.assertEqual((passed["exit_code"], passed["digest"]), (0, []))
+        logs = sorted(p.name for p in (self.gates.artifacts / "rounds/1/agent-checks").iterdir())
+        self.assertEqual(logs, ["unit-1.log", "unit-2.log"])
+        self.assertEqual(Path(passed["log"]).name, "unit-2.log")
+        self.assertIn("src/channels.py", self.git("status", "--porcelain"))  # the gate commits nothing here
+
+    def test_run_check_runs_only_the_policy_checks(self):
+        self.approved()
+        self.gates.round_start({})
+        for name in ("conformance", "", "../unit"):  # an oracle check, nothing, a path
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "the policy's checks are unit"):
+                self.gates.run_check({"id": name})
+        self.assertFalse((self.gates.artifacts / "rounds/1/agent-checks").exists())
+
     def test_ready_round_is_signed_and_published(self):
         self.approved()
         _, point, verdict = self.round()

@@ -381,6 +381,37 @@ nodes:
               tools: [Read, Grep, Glob, Bash]
           idle_timeout: 900000
           maxBudgetUsd: 8
+          tools:
+            run_check:
+              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. The gate runs every check again after you finish and decides."
+              script: run-check
+              input_schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: "The id of a check in the policy's checks"
+                required: [id]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  exit_code:
+                    type: integer
+                  timed_out:
+                    type: boolean
+                  digest:
+                    type: array
+                    items:
+                      type: string
+                  tail:
+                    type: string
+                  log:
+                    type: string
+                required: [id, exit_code, timed_out, digest, tail, log]
+              timeout: 3600000
           output_format:
             type: object
             properties:
@@ -436,6 +467,37 @@ nodes:
               tools: [Read, Grep, Glob, Bash]
           idle_timeout: 900000
           maxBudgetUsd: 25
+          tools:
+            run_check:
+              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. The gate runs every check again after you finish and decides."
+              script: run-check
+              input_schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: "The id of a check in the policy's checks"
+                required: [id]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  exit_code:
+                    type: integer
+                  timed_out:
+                    type: boolean
+                  digest:
+                    type: array
+                    items:
+                      type: string
+                  tail:
+                    type: string
+                  log:
+                    type: string
+                required: [id, exit_code, timed_out, digest, tail, log]
+              timeout: 3600000
           output_format:
             type: object
             properties:
