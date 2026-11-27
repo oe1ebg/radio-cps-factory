@@ -2557,20 +2557,21 @@ class Gates:
                 continue
             saved = self.artifacts / "rounds" / str(test["round"]) / "qa-tests"
             folder = test.get("cwd") or ""
-            if folder and not (self.cwd / folder).is_dir():
-                continue
+            # QA paths in argv may also name a folder or a test name filter; one saved file is enough, as in qa().
             needed = self.qa_paths(argv, folder)
             sources = [saved / Path(n).relative_to(QA_DIR) for n in needed]
-            if not saved.is_dir() or not all(s.is_file() for s in sources):
+            if not saved.is_dir() or not any(s.is_file() for s in sources):
                 continue
-            if any((self.cwd / n).is_file() and (self.cwd / n).read_bytes() != s.read_bytes() for n, s in zip(needed, sources)):
+            if any(s.is_file() and (self.cwd / n).is_file() and (self.cwd / n).read_bytes() != s.read_bytes()
+                   for n, s in zip(needed, sources)):
                 continue  # QA wrote this file again: its new test replaces the earlier one
             for source in saved.rglob("*"):
                 target = root / source.relative_to(saved)
                 if source.is_file() and not source.is_symlink() and not target.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
-            if not all(self.inside_qa(n) for n in needed):
+            # Checked after the restore: a cwd inside QA_DIR exists only once the saved files are back (issue #116).
+            if not all(self.inside_qa(n) for n in needed) or (folder and not (self.cwd / folder).is_dir()):
                 continue
             result = self.run({"id": str(test["id"]), "argv": argv, "timeout_seconds": test.get("timeout_seconds", 300)},
                               self.cwd / folder)
