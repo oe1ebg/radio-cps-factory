@@ -15,7 +15,8 @@ from typing import Any
 HEX_DUMP = re.compile(r"(?:\b[0-9A-Fa-f]{2}[\s:,.-]?){24,}")
 HEX_RUN = re.compile(r"\b(?:0x)?[0-9A-Fa-f]{48,}\b")
 # A run of hex digits only (a git commit SHA) is left to HEX_RUN: base64 needs one character outside hex.
-BASE64_RUN = re.compile(r"(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]*[G-Zg-z+/])[A-Za-z0-9+/]{40,}={0,2}")
+# Base64 of 30 or more bytes has both letter cases; a lowercase path or a hex run (a commit SHA) has not.
+BASE64_RUN = re.compile(r"(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{40,}={0,2}")
 # Machine and file references.
 # A Windows path needs a lone drive letter and a whole directory name: `C:\Users\`, also escaped as `C:\\Users\\`.
 # A regex class or an escape after a word (`contents:\s*`, `first:\n  `) is no path.
