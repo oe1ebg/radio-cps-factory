@@ -2385,6 +2385,20 @@ class RoundTests(Repo):
         self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
         self.assertEqual([(t["id"], t.get("rerun"), t["cwd"]) for t in qa["tests"]], [("t1", True, ".factory-qa/py")])
 
+    def test_a_qa_folder_as_argument_counts_like_a_qa_file(self):
+        """A live run: pytest .factory-qa/py named QA's folder, not a file, and was refused."""
+        def report(expected=8):
+            self.write(".factory-qa/py/test_width.py", "import sys, unittest\nsys.path.insert(0, '.')\n"
+                       "from src.channels import width\n\n\nclass W(unittest.TestCase):\n    def test_w(self):\n"
+                       "        self.assertEqual(width(), %d)\n" % expected)
+            return {"status": "PASS", "defects": [], "tests": [
+                {"id": "t1", "argv": [PY, "-m", "unittest", "discover", "-s", ".factory-qa/py"],
+                 "requirement_ids": ["REQ-1"]}]}
+        self.qa_report = report
+        qa = self.second_round(8, {"status": "PASS", "tests": [], "defects": []})
+        self.assertEqual((qa["status"], qa["coverage"]), ("PASS", {"REQ-1": "PASS"}))
+        self.assertEqual([(t["id"], t.get("rerun")) for t in qa["tests"]], [("t1", True)])
+
     def test_a_qa_project_folder_test_that_leads_out_of_qa_is_refused(self):
         self.approved()
         start = self.gates.round_start({})

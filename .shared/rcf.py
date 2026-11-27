@@ -2482,9 +2482,11 @@ class Gates:
                 # an output file that does not exist yet) may appear, but none may lead out of QA_DIR. Paths are read
                 # from the test's folder (cwd), as the command reads them.
                 paths = self.qa_paths(argv, folder)
-                files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink()]
+                # A QA file, or a QA folder that holds one (pytest .factory-qa/py, cargo test in QA's crate): the
+                # tool finds only QA's files there (issue #137).
+                files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink() or self.qa_home(a)]
                 if not files and self.qa_home(folder):
-                    files = [folder]  # QA's own project folder: the tool finds QA's files from there (issue #137)
+                    files = [folder]
                 same = passed_before.get(str(test.get("id"))) or {}
                 if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
                         and all(self.inside_qa(a) for a in paths)):
@@ -2587,8 +2589,9 @@ class Gates:
             sources = [saved / Path(n).relative_to(QA_DIR) for n in needed]
             # A test in QA's own project folder may name no file; its saved folder is enough (issue #137).
             home = folder == QA_DIR or folder.startswith(QA_DIR + "/")
-            if not saved.is_dir() or not (any(s.is_file() for s in sources) or home and any(
-                    f.is_file() for f in (saved / Path(folder).relative_to(QA_DIR)).rglob("*"))):
+            homes = sources + ([saved / Path(folder).relative_to(QA_DIR)] if home else [])
+            if not saved.is_dir() or not (any(s.is_file() for s in sources) or any(
+                    s.is_dir() and any(f.is_file() for f in s.rglob("*")) for s in homes)):
                 continue
             if any(s.is_file() and (self.cwd / n).is_file() and (self.cwd / n).read_bytes() != s.read_bytes()
                    for n, s in zip(needed, sources)):
