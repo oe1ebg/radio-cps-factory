@@ -2771,22 +2771,46 @@ class RoundTests(Repo):
         self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True))
         self.assertIn("blocked and needs the owner's answer: The spec names paths that do not exist.", verdict["reason"])
         for text in ("changed nothing", "The spec names paths that do not exist.", "- Looked in src and docs.",
-                     "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                     "Approve with text to give the implementer an answer or a decision; the next round works with it "
+                     "(an approval without text does not answer a question and is refused). "
                      "Reject to stop the run. Approval does not authorize merging."):
             self.assertIn(text, verdict["paths_review"])
         self.assertNotIn("affected_paths:\n", verdict["paths_review"])  # no paths in this question
 
-    def test_a_blocked_round_approved_without_text_is_a_plain_retry(self):
+    def test_a_blocked_question_approved_without_text_is_asked_again(self):
+        # Issue #162: a plain retry only repeated the same question. A question needs an answer.
         self.approved()
         self.blocked_round()
+        start = self.gates.round_start({"decision": {"decision": "approve", "text": "  "}})
+        self.assertEqual((start["allowed"], start["implement"], start["reask"], start["round"]), (True, False, True, 1))
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ask"], verdict["stop"]), (True, False))
+        self.assertIn("Your last text was not used: the implementer asked a question, and an approval without text "
+                      "does not answer it", verdict["paths_review"])
+        state = self.gates.state.get()[1]
+        self.assertEqual((state["answer_refusals"], state.get("blocked_answers", 0), state["round"]), (1, 0, 1))
+        again = self.gates.round_start({"decision": {"decision": "approve", "text": "Use the old name."}})
+        self.assertEqual((again["implement"], again["round"], json.loads(again["brief"])["owner_answer"]),
+                         (True, 2, "Use the old name."))
+
+    def test_empty_approvals_of_a_blocked_question_stop_the_run_after_the_limit(self):
+        self.approved()
+        self.blocked_round()
+        for _ in range(rcf.ANSWER_REFUSALS):
+            self.assertTrue(self.gates.round_start({"decision": {"decision": "approve"}})["reask"])
+        stopped = self.gates.round_start({"decision": {"decision": "approve"}})
+        self.assertEqual(stopped["allowed"], False)
+        self.assertIn("refused", stopped["reason"])
+
+    def test_a_blocked_path_request_approved_without_text_continues_with_the_paths(self):
+        self.approved()
+        self.gates.round_start({})
+        self.blocked_report(None, "Needs the test module.", needed_paths=["tests/test_channels.py"])
         again = self.gates.round_start({"decision": {"decision": "approve"}})
-        self.assertEqual((again["allowed"], again["implement"], again["round"]), (True, True, 2))
+        self.assertEqual((again["allowed"], again["implement"], again["reask"]), (True, True, False))
         brief = json.loads(again["brief"])
         self.assertNotIn("owner_answer", brief)
-        self.assertNotIn("paths_approved", brief)
-        self.assertIn("paths that do not exist", brief["previous"]["reason"])
-        self.assertEqual(self.gates.approved()["affected_paths"], ["src/channels.py"])
-        self.assertEqual(self.gates.state.get()[1]["blocked_answers"], 1)
+        self.assertEqual(brief["paths_approved"], ["tests/test_channels.py"])
 
     def test_a_blocked_round_approved_with_text_puts_owner_answer_in_the_next_brief(self):
         self.approved()
@@ -2802,7 +2826,8 @@ class RoundTests(Repo):
         self.assertEqual(self.gates.state.get()[1]["path_rounds"], 1)  # not counted against max_rounds
         # The text reaches one round only.
         self.blocked_report(again, "Still stuck.")
-        self.assertNotIn("owner_answer", json.loads(self.gates.round_start({"decision": {"decision": "approve"}})["brief"]))
+        brief = json.loads(self.gates.round_start({"decision": {"decision": "approve", "text": "Go on."}})["brief"])
+        self.assertEqual(brief["owner_answer"], "Go on.")
 
     def test_a_long_owner_answer_is_never_cut_in_the_brief(self):
         self.approved()

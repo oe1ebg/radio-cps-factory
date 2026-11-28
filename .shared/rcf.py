@@ -1889,7 +1889,8 @@ class Gates:
         implementer, or both. Approval adds the paths to the approved specification (its digest in the run state
         changes with it) and opens a round that does not count against max_rounds. For a blocked implementer, the
         approval text goes to the next round's brief, after the leak filter; a text that is too long or that the
-        filter withholds is refused and the owner is asked again. Anything else ends the run here. None when no
+        filter withholds is refused and the owner is asked again, as is an approval without text of a question that
+        needs no paths. Anything else ends the run here. None when no
         question is open."""
         revision, state = self.state.get()
         pending = state.get("pending_paths")
@@ -1903,7 +1904,11 @@ class Gates:
         approved = isinstance(decision, dict) and decision.get("decision") == "approve"
         text = str(decision.get("text") or "").strip() if approved and pending["kind"] == "blocked" else ""
         problem = ""
-        if len(text) > OWNER_TEXT_MAX:
+        if approved and pending["kind"] == "blocked" and not pending["paths"] and not text:
+            # A question without paths: a plain retry repeats the same question (issue #162), so it needs an answer.
+            problem = ("the implementer asked a question, and an approval without text does not answer it. Approve with "
+                       "the answer or decision as text, or reject to stop the run")
+        elif len(text) > OWNER_TEXT_MAX:
             problem = ("it has " + str(len(text)) + " characters, at most " + str(OWNER_TEXT_MAX)
                        + " are accepted. Send a shorter text")
         elif text:
@@ -3222,7 +3227,9 @@ class Gates:
                       if paths else "The implementer is blocked and needs the owner's answer: "
                       + str(report.get("summary") or "no reason given")[:300])
             review += ("\n\n" + ("Approving adds these paths to the order's affected_paths. " if paths else "")
-                       + "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                       + "Approve with text to give the implementer an answer or a decision; the next round works with it"
+                       + (". " if paths else " (an approval without text does not answer a question and is refused). ")
+                       + ""
                        "Reject to stop the run. Approval does not authorize merging.")
         return {"paths": paths, "kind": kind, "review": review, "reason": reason}
 
