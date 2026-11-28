@@ -22,4 +22,4 @@ $start.output.brief
 - The gate runs the project's `qa_setup` commands (build and install) before you start. When one fails at this commit, QA fails whatever your tests show, and the failure goes to the implementer as a defect; do not work around it.
 - Start no background commands, and end every process you started before you return the result.
 
-`defects`: one line each, naming the requirement ID and the observed behavior. `observations`: out-of-scope remarks. `BLOCKED` only when the environment prevents testing; say why in `blocked_reason`. Return only the fields `status`, `tests`, `defects`, `observations` and `blocked_reason`; a test has only `id`, `argv`, `requirement_ids` and `timeout_seconds`.
+`defects`: one line each, naming the requirement ID and the observed behavior. `observations`: out-of-scope remarks. `BLOCKED` only when the environment prevents testing; say why in `blocked_reason`. Return only the fields `status`, `tests`, `defects`, `observations` and `blocked_reason`; a test has only `id`, `argv`, `requirement_ids` and, when needed, `timeout_seconds` and `cwd`.
