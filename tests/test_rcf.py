@@ -2726,17 +2726,29 @@ class RoundTests(Repo):
         self.assertEqual(json.loads(start["brief"])["previous"]["outside_scope"], ["docs/new.md"])
         state = self.gates.state.get()[1]
         self.assertEqual(state["qa_retries"], 1)
-        # The implementer reverts the file: a new commit, which the checkpoint and QA test as usual.
-        self.git("rm", "-q", "-f", "docs/new.md")
-        self.git("commit", "-q", "-m", "revert docs/new.md")
+        # The implementer reverts the file: the checkpoint commits the revert, and QA tests the new commit as usual.
+        (self.repo / "docs/new.md").unlink()
         self.gates.checkpoint({"report": {"status": "DONE", "summary": "reverted"}})
         self.gates.qa_prepare({})
         result = self.gates.qa({"report": self.qa_for("REQ-2")})
         self.assertEqual(result["status"], "PASS")
         saved = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
         self.assertEqual(saved.get("commit"), self.git("rev-parse", "HEAD"))
-        self.gates.verdict({"start": start})
+        verdict = self.gates.verdict({"start": start})
         self.assertEqual(self.gates.state.get()[1]["qa_retries"], 1)  # the round did not count twice
+        # Issue #165: the reverted file no longer counts, so the round is ready without asking the owner.
+        self.assertEqual((verdict["ready"], verdict.get("ask", False)), (True, False))
+        self.assertEqual(json.loads((self.gates.artifacts / "rounds/2/verdict.json").read_text())["outside_scope"], [])
+
+    def test_a_file_changed_and_reverted_by_the_run_is_not_out_of_scope(self):
+        """Issue #165: own_files counts only files the candidate still changes."""
+        self.drifted_round()
+        (self.repo / "docs/new.md").unlink()
+        self.implement()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "reverted"}})
+        target = self.gates.target()[1]
+        self.assertNotIn("docs/new.md", self.gates.own_files(target))
+        self.assertIn("src/channels.py", self.gates.own_files(target))
 
     def test_a_qa_retry_without_out_of_scope_files_does_not_run_the_implementer(self):
         self.qa_retry_round(outside=False)

@@ -3157,7 +3157,8 @@ class Gates:
 
     def own_files(self, target: str) -> list[str]:
         """The files this run changed, over its own commits: the commits after base_sha that the target does not
-        have. A commit with one parent changed the files in which it differs from that parent. A merge commit of the
+        have, and only files the candidate still changes against its merge base with the target. A commit with one
+        parent changed the files in which it differs from that parent. A merge commit of the
         run merges the target, and the checkpoint commits the implementer's work of that round inside it. So the gate
         merges the two parents again, without a checkout. The merge commit changed every file in which it differs
         from that plain merge, and every file that the plain merge leaves in conflict. A file that only the target
@@ -3182,7 +3183,13 @@ class Gates:
                 if diff["exit_code"] != 0:
                     raise ValueError("The scope of the commit " + commit[:12] + " cannot be checked: git diff failed")
                 names.update(x for x in diff["stdout"].split("\0") if x)
-        return sorted(names)
+        # Only files the candidate still changes count: a later commit of the run may have reverted one (issue #165).
+        # The three-dot diff runs from the merge base of the target and HEAD, as the PR shows it; a reverted file equals
+        # its merge-base version there.
+        still = execute(["git", "diff", "--name-only", "--no-renames", "-z", target + "...HEAD"], self.cwd)
+        if still["exit_code"] != 0:
+            raise ValueError("The scope cannot be checked: git diff against the merge base with the target failed")
+        return sorted(names & {x for x in still["stdout"].split("\0") if x})
 
     def scope_drift(self) -> list[str]:
         """Files the run's own commits changed outside the approved affected_paths, in a round that is not ready. Empty
