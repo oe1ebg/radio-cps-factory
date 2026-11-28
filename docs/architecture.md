@@ -191,7 +191,7 @@ archon workflow approve RUN_ID "decision"   # specification gate, when asked
 archon workflow abandon RUN_ID              # after an escalation, to remove the worktree
 ```
 
-Follow runs with `archon workflow attention --notices --since 24h`. Besides the waits (specification review, path review, radio session, escalation), each run posts one notice per event, labelled `stage`, `status` and, for rounds, `round`:
+Follow runs with `archon workflow attention --notices --since 24h`, run in the project's checkout. From elsewhere, add `--project <owner/name>`, or `--all` for every project: without either, the command lists only the current directory's project. Besides the waits (specification review, path review, radio session, escalation), each run posts one notice per event, labelled `stage`, `status` and, for rounds, `round`:
 - the specification decision;
 - each round's verdict;
 - the publication, with the PR link;
