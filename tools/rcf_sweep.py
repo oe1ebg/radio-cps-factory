@@ -98,7 +98,7 @@ def archon(repo: Path, *args: str) -> str:
 def run_worktree_paths(repo: Path) -> set[Path]:
     """Paths of the environments Archon created and still records as active, for all projects.
 
-    `archon isolation list` has no JSON output in Archon 0.14, so this reads its `Path:` lines.
+    `archon isolation list` has no JSON output, so this reads its `Path:` lines.
     If that format changes, no path matches and every worktree is kept.
     """
     out = archon(repo, "isolation", "list")

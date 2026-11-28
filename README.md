@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.14, 0.15 or 0.16 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
+An [Archon](https://github.com/coleam00/Archon) 0.17 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
 
 ## What a run does
 
@@ -30,7 +30,7 @@ tests/                  gate, filter, contract and tool tests
 
 ## Install
 
-1. Archon 0.14.x, 0.15.x or 0.16.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. The implementers' `run_check` tool needs 0.15 or newer. After an upgrade, run `archon provider add claude` again and restart `archon serve` while no run is active. From 0.16.1 on, the engine may write record fields that 0.16.0 and older refuse: once 0.16.1 has opened the database, do not run an older binary against it.
+1. Archon 0.17.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. After an upgrade, run `archon provider add claude` again and restart `archon serve` while no run is active. Do not run an older binary against the database afterwards: newer versions write record fields that older ones refuse.
    macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 2. Install a release, or link a checkout for development:
 
