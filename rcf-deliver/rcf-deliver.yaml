@@ -232,6 +232,7 @@ nodes:
     display:
       label: "Oracle questions"
       text: "An agent lists the protocol questions the change needs answered from the oracle."
+    mutates_checkout: false
     depends_on: [init]
     when: "$init.output.oracle == true"
     command: oracle-questions
@@ -266,6 +267,7 @@ nodes:
     display:
       label: "Question gate"
       text: "Checks the questions and groups them for the oracle desk."
+    mutates_checkout: false
     depends_on: [oracle-questions]
     script: oracle-questions
     runtime: bun
@@ -300,6 +302,7 @@ nodes:
     display:
       label: "Answer gate"
       text: "Collects the filtered answers for the specification."
+    mutates_checkout: false
     depends_on: [init, questions, oracle]
     trigger_rule: none_failed_min_one_success
     script: oracle-answers
@@ -344,6 +347,7 @@ nodes:
           display:
             label: "Review decision"
             text: "Reads the owner's decision on the previous specification."
+          mutates_checkout: false
           script: approve
           runtime: bun
           timeout: 60000
@@ -370,6 +374,7 @@ nodes:
           display:
             label: "Specification"
             text: "An agent writes requirements traced to the project spec, with acceptance criteria and affected paths."
+          mutates_checkout: false
           depends_on: [spec-decide]
           when: "$spec-decide.output.specify == true"
           command: specification
@@ -439,6 +444,7 @@ nodes:
           display:
             label: "Specification gate"
             text: "Checks the specification against the policy and decides whether the owner must review it."
+          mutates_checkout: false
           depends_on: [specification]
           script: spec
           runtime: bun
@@ -473,6 +479,7 @@ nodes:
     display:
       label: "Specification result"
       text: "Passes only an approved specification that passed the gate."
+    mutates_checkout: false
     depends_on: [specify]
     script: spec-result
     runtime: bun
@@ -822,6 +829,7 @@ nodes:
           display:
             label: "Verdict"
             text: "Decides READY, another round or a stop, from evidence bound to the commit."
+          mutates_checkout: false
           depends_on: [start, checkpoint, qa-run]
           trigger_rule: none_failed_min_one_success
           script: verdict
@@ -864,6 +872,7 @@ nodes:
     display:
       label: "Radio plan"
       text: "Plans the policy's fixed radio checks for a ready candidate."
+    mutates_checkout: false
     depends_on: [rounds]
     script: radio-plan
     runtime: bun
@@ -929,6 +938,7 @@ nodes:
     display:
       label: "Result"
       text: "Decides whether the candidate is ready to publish."
+    mutates_checkout: false
     depends_on: [finish]
     trigger_rule: all_done
     script: result

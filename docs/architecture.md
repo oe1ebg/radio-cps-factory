@@ -6,6 +6,8 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 
 Archon's Console draws the pack from the `display:` words in each workflow: the phases and cards of a run, and a label and a line per node. The engine never reads them.
 
+The nodes that must not change the checkout declare `mutates_checkout: false`. These are the read-only agents `oracle-questions` and `specification`, and the gate nodes `questions`, `answers`, `spec-decide`, `spec-check`, `spec-result`, `verdict`, `result` and `radio-plan`. Archon compares the checkout's git-visible state before and after each of these nodes, and fails the node, naming the changed paths. Writes to the run's artifacts and inside `.git` (`git fetch`, `git merge-tree`) do not count.
+
 ## What a run does
 
 `rcf-deliver` takes one request:
