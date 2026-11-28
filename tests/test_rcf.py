@@ -2704,6 +2704,48 @@ class RoundTests(Repo):
         brief = json.loads(brief) if isinstance(brief, str) else brief
         self.assertEqual(brief["previous"]["outside_scope"], ["docs/new.md"])
 
+    def qa_retry_round(self, outside):
+        """Round 1 is a QA retry (REQ-2 has no test); with `outside`, it also changed a file outside the scope."""
+        self.two_test_requirements(count=2)
+        start = self.gates.round_start({})
+        self.implement()
+        if outside:
+            self.write("docs/new.md", "X = 1\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        return self.gates.verdict({"start": start})
+
+    def test_a_qa_retry_with_out_of_scope_files_runs_the_implementer_and_counts_as_a_qa_retry(self):
+        """Issue #163: only the implementer can revert the files or explain that it needs them."""
+        self.qa_retry_round(outside=True)
+        last = self.gates.state.get()[1]["verdict"]
+        self.assertEqual((last["qa_retry"], last["outside_scope"]), (True, ["docs/new.md"]))
+        start = self.gates.round_start({})
+        self.assertTrue(start["implement"])
+        self.assertEqual(json.loads(start["brief"])["previous"]["outside_scope"], ["docs/new.md"])
+        state = self.gates.state.get()[1]
+        self.assertEqual(state["qa_retries"], 1)
+        # The implementer reverts the file: a new commit, which the checkpoint and QA test as usual.
+        self.git("rm", "-q", "-f", "docs/new.md")
+        self.git("commit", "-q", "-m", "revert docs/new.md")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "reverted"}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_for("REQ-2")})
+        self.assertEqual(result["status"], "PASS")
+        saved = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+        self.assertEqual(saved.get("commit"), self.git("rev-parse", "HEAD"))
+        self.gates.verdict({"start": start})
+        self.assertEqual(self.gates.state.get()[1]["qa_retries"], 1)  # the round did not count twice
+
+    def test_a_qa_retry_without_out_of_scope_files_does_not_run_the_implementer(self):
+        self.qa_retry_round(outside=False)
+        last = self.gates.state.get()[1]["verdict"]
+        self.assertEqual((last["qa_retry"], last["outside_scope"]), (True, []))
+        start = self.gates.round_start({})
+        self.assertFalse(start["implement"])
+        self.assertEqual(self.gates.state.get()[1]["qa_retries"], 1)
+
     def test_a_blocked_request_includes_the_out_of_scope_files_of_earlier_rounds(self):
         self.drifted_round()
         start = self.gates.round_start({})

@@ -1882,9 +1882,12 @@ class Gates:
             # only when the merge has conflicts.
             implement, counter = bool(merge.get("conflicts")) or merge.get("status") == "REJECTED", "sync_rounds"
         else:
-            # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
-            implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
-            counter = None if implement else "qa_retries"
+            # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer. The
+            # exception: the previous verdict lists files outside the scope. Only the implementer can revert them or
+            # explain that it needs them, so it runs. The round is still a QA retry and uses no max_rounds.
+            retry = bool(last.get("qa_retry")) and not merge.get("conflicts") and merge.get("status") == "CURRENT"
+            implement = not retry or bool(last.get("outside_scope"))
+            counter = "qa_retries" if retry else None
         if counter and not reopened:
             state.update({counter: state.get(counter, 0) + 1, "path_round": None, "path_answer": None})
         self.put_state(revision, state)
