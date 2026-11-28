@@ -450,8 +450,8 @@ def ends(items: list[Any], limit: int) -> list[Any]:
 
 
 def archon_supported(version_text: str) -> bool:
-    """Archon 0.14.x, 0.15.x or 0.16.x; the CLI prints for example "Archon CLI v0.16.1"."""
-    return re.search(r"(?<![\d.])0\.1[456]\.\d+(?![\d])", version_text) is not None
+    """Archon 0.17.x; the CLI prints for example "Archon CLI v0.17.1"."""
+    return re.search(r"(?<![\d.])0\.17\.\d+(?![\d])", version_text) is not None
 
 
 class CommitRejected(ValueError):
@@ -697,7 +697,7 @@ def safe_argv(argv: Any) -> None:
 
 
 # Every PR this pack opens names its run in the body (see pr_body). Stacking finds its sibling PRs by that line, not by
-# branch names: Archon 0.14 names a run branch after its start time, 0.15 and 0.16 after its run id.
+# branch names, which Archon may change between versions.
 RUN_MARKER = re.compile(r"^radio-cps-factory run `[^`\s]+`", re.M)
 
 
@@ -1041,7 +1041,7 @@ class Gates:
         problems: list[str] = []
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
-            problems.append("Archon 0.14.x, 0.15.x or 0.16.x is required")
+            problems.append("Archon 0.17.x is required")
         # The scope check of a merge round runs `git merge-tree --write-tree`, new in git 2.38.
         found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
         if not found or (int(found[1]), int(found[2])) < (2, 38):

@@ -1,6 +1,6 @@
 # Agent instructions: radio-cps-factory
 
-This repository holds one Archon workflow pack (0.14, 0.15 or 0.16): a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
+This repository holds one Archon workflow pack (Archon 0.17): a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
 
 ## Keep project, machine and oracle details out
 
@@ -25,6 +25,7 @@ This repository holds one Archon workflow pack (0.14, 0.15 or 0.16): a delivery 
 - Keep authoritative state in native `archon state` documents and reports in run artifacts. Do not add a second database or scheduler.
 - Prefer Archon features over custom code. Check behavior against the installed Archon version and its documentation, not examples from memory.
 - Role prompts (`commands/*.md`) must match what the gates accept. Every `$node.output.field` a prompt uses must be declared in that node's `output_format` (`tests/test_rcf_contracts.py` checks this).
+- Every node has `display:` words (`label`, `text`), and each step is on exactly one card of its workflow's `display.phases` (a loop body node as `<group>.<node>`). Archon's Console shows them; the engine never reads them. `tests/test_rcf_contracts.py` checks both.
 - Write prompts and docs in plain technical English: short, active sentences, one term per thing.
 
 ## Before you commit
@@ -32,7 +33,7 @@ This repository holds one Archon workflow pack (0.14, 0.15 or 0.16): a delivery 
 ```sh
 python3 -m unittest discover -s tests
 archon validate workflows rcf-deliver && archon validate workflows rcf-oracle   # with this checkout linked (tools/rcf_release.py --dev)
-# Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml). Run them on a copy: Archon 0.14.0 finds no fixtures behind the --dev link.
+# Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml). Run them on a copy of the pack, not behind the --dev link.
 copy=$(mktemp -d) && git -C "$copy" init -q && mkdir -p "$copy/.archon/workflows/rcf" \
   && cp -R archon-plugin.json .shared rcf-deliver rcf-oracle "$copy/.archon/workflows/rcf/" \
   && archon --cwd "$copy" workflow test; rm -rf "$copy"
