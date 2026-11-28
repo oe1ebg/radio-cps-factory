@@ -285,6 +285,121 @@ class PromptReferenceTests(unittest.TestCase):
         self.assertEqual(references(declared, text), [("start", "round", True), ("start", "bogus", False)])
 
 
+LIMIT = re.compile(r"(?i:at) most ([0-9]+)(?: ([a-z]+))?")
+FIELD = re.compile(r"`([a-z_]+)`")
+
+
+def prompt_limits(text):
+    """(fields, kind, number) for each "at most N characters" or "at most N items" a prompt names. The fields are
+    the plain names in backticks since the line start or the previous limit, or the counted noun when the schema
+    has a property of that name. No fields means the limit names none."""
+    found = []
+    for line in text.splitlines():
+        start = 0
+        for match in LIMIT.finditer(line):
+            names = FIELD.findall(line[start:match.start()])
+            start = match.end()
+            unit = match.group(2)
+            kind = "maxLength" if unit == "characters" else "maxItems"
+            found.append((names, unit, kind, int(match.group(1))))
+    return found
+
+
+def schema_limits(schema, kind, found=None, name=None):
+    """{property name: [limit, ...]} for every `kind` limit anywhere in an output_format schema."""
+    found = {} if found is None else found
+    if isinstance(schema, dict):
+        if name and kind in schema:
+            found.setdefault(name, []).append(schema[kind])
+        for key, value in (schema.get("properties") or {}).items():
+            schema_limits(value, kind, found, key)
+        schema_limits(schema.get("items"), kind, found, name)
+    return found
+
+
+def limit_problems(text, schema):
+    """What a prompt promises beyond its schema, and how many limits were compared."""
+    problems, checked = [], 0
+    for names, unit, kind, number in prompt_limits(text):
+        limits = schema_limits(schema, kind)
+        wanted = [n for n in names + [unit or ""] if n in limits]
+        if wanted:
+            compared = {n: min(limits[n]) for n in wanted}
+        elif not names and kind == "maxLength" and limits:
+            compared = {"(any field)": max(v for values in limits.values() for v in values)}
+        else:
+            continue
+        for field, limit in compared.items():
+            checked += 1
+            if number > limit:
+                problems.append("%s: the prompt allows %d, the schema %d (%s)" % (field, number, limit, kind))
+    return problems, checked
+
+
+class LimitTests(unittest.TestCase):
+    """A length a prompt allows must fit the node's output_format, or the node fails on a valid-looking answer."""
+    def test_prompt_limits_fit_the_schema(self):
+        checked_by_command = {}
+        for workflow in workflows():
+            for node in nodes(load(workflow)["nodes"]):
+                command = node.get("command")
+                if not command:
+                    continue
+                text = (workflow.parent / "commands" / (command + ".md")).read_text(encoding="utf-8")
+                problems, checked = limit_problems(text, node.get("output_format") or {})
+                self.assertEqual(problems, [], workflow.name + ": " + node["id"])
+                checked_by_command[command] = checked_by_command.get(command, 0) + checked
+        for command in ("oracle", "oracle-questions", "specification", "implement"):
+            self.assertGreater(checked_by_command.get(command, 0), 0, command + ": no limit was compared")
+
+    def test_a_limit_above_the_schema_is_found(self):
+        schema = {"properties": {"summary": {"type": "string", "maxLength": 2000},
+                                 "answers": {"type": "array", "maxItems": 12, "items": {"properties": {
+                                     "note": {"type": "string", "maxLength": 200}}}}}}
+        self.assertEqual(limit_problems("`summary`: at most 2000 characters. At most 12 answers.", schema), ([], 2))
+        text = "`summary`: at most 2001 characters. At most 13 answers. `note` at most 201 characters."
+        self.assertEqual(len(limit_problems(text, schema)[0]), 3)
+
+
+INPUT = re.compile(r"\$INPUTS\.([A-Za-z_][A-Za-z0-9_-]*)")
+
+
+def input_problems(text, node):
+    """Archon fails a command node at run time when its prompt reads $INPUTS.<name> and the node binds no such name."""
+    used, bound = set(INPUT.findall(text)), set((node.get("with") or {}).keys())
+    return sorted("unbound " + n for n in used - bound) + sorted("unused " + n for n in bound - used)
+
+
+class CommandInputTests(unittest.TestCase):
+    """A command prompt is shared by the nodes that name it; each node passes the inputs the prompt reads through
+    with:. `archon validate` does not check this."""
+    def test_every_node_binds_the_inputs_its_prompt_reads(self):
+        seen = set()
+        for workflow in workflows():
+            for node in nodes(load(workflow)["nodes"]):
+                if node.get("command"):
+                    text = (workflow.parent / "commands" / (node["command"] + ".md")).read_text(encoding="utf-8")
+                    self.assertEqual(input_problems(text, node), [], workflow.name + ": " + node["id"])
+                    seen.add(node["command"])
+        self.assertIn("implement", seen)
+
+    def test_the_two_implementer_nodes_share_one_prompt(self):
+        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
+        self.assertEqual(by_id["implement"]["command"], "implement")
+        self.assertEqual(by_id["implement-opus"]["command"], "implement")
+        self.assertFalse((ROOT / "rcf-deliver" / "commands" / "implement-safety.md").exists())
+        self.assertEqual(by_id["implement-opus"]["with"]["part"], "safety")
+        self.assertEqual(by_id["implement"]["with"]["part"], "all")
+
+    def test_a_missing_or_unused_binding_is_found(self):
+        text = "Part `$INPUTS.part`, report $INPUTS.first_report."
+        self.assertEqual(input_problems(text, {"with": {"part": "all", "first_report": "none"}}), [])
+        self.assertEqual(input_problems(text, {"with": {"part": "all"}}), ["unbound first_report"])
+        self.assertEqual(input_problems(text, {"with": {"part": "all", "first_report": "x", "extra": "y"}}),
+                         ["unused extra"])
+        self.assertEqual(input_problems(text, {}), ["unbound first_report", "unbound part"])
+
+
 def step_ids(items, group=None):
     """The ids Archon records a run's steps under: a loop group's body node is <group>.<node>."""
     for node in items:
@@ -330,19 +445,38 @@ class ReadOnlyNodeTests(unittest.TestCase):
 
 class NodeTimeoutTests(unittest.TestCase):
     """rcf.py validates a policy's check timeouts against the timeouts of the gate nodes. It cannot read the
-    workflow file, so it holds the numbers; this test ties them to the workflow."""
-    def test_gate_node_timeouts_match_the_workflow(self):
+    workflow file, so it holds the numbers; this test ties them to the workflow that holds each node."""
+    @staticmethod
+    def rcf():
         import importlib.util
         import sys
         sys.path.insert(0, str(ROOT / ".shared"))
         spec = importlib.util.spec_from_file_location("rcf", ROOT / ".shared" / "rcf.py")
         rcf = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rcf)
-        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
-        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "radio"})
+        return rcf
+
+    @staticmethod
+    def timeouts(*names):
+        found = {}
+        for name in names:
+            for node in nodes(load(ROOT / name / (name + ".yaml"))["nodes"]):
+                if "timeout" in node:
+                    found.setdefault(node["id"], []).append(node["timeout"])
+        return found
+
+    def test_gate_node_timeouts_match_the_workflow(self):
+        rcf = self.rcf()
+        by_id = self.timeouts("rcf-deliver", "rcf-oracle")
+        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "qa-run", "radio", "locate"})
         for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
-            self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)  # the workflow counts milliseconds
+            self.assertEqual(by_id.get(node), [seconds * 1000], node)  # one node of that id; milliseconds
             self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)
+
+    def test_locate_timeout_covers_the_clone_limits(self):
+        rcf = self.rcf()
+        needed = rcf.ORACLE_CLONE_WAIT + rcf.ORACLE_CLONE_SECONDS + rcf.ORACLE_FETCH_SECONDS + rcf.GATE_MARGIN_SECONDS
+        self.assertGreaterEqual(rcf.NODE_TIMEOUT_SECONDS["locate"], needed)
 
 
 class LayoutTests(unittest.TestCase):

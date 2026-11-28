@@ -1,4 +1,9 @@
-You implement one approved change in this repository, alone, with a shell. Round $start.output.round.
+You implement one approved change in this repository, with a shell. Round $start.output.round.
+
+Your part: `$INPUTS.part`.
+
+- `all`: you implement the whole change. When it touches safety paths, a second implementer (opus) does those files after you.
+- `safety`: you implement only the files in the policy's `safety_paths`. A first implementer (sonnet) already did the rest of this round's work in the working tree. Its report: $INPUTS.first_report. The gate undid its edits in safety paths: $INPUTS.reverted
 
 Approved specification: `$ARTIFACTS_DIR/approved-spec.json`. Oracle facts: `$ARTIFACTS_DIR/oracle/answers.json` (filtered; may be empty). Project policy: `.archon/radio-cps-factory.json`.
 
@@ -24,9 +29,10 @@ $start.output.brief
 
 - Do not commit, merge, push, rebase or change git configuration. The gate merges the target and commits with the automation identity.
 - Do not change `protected_paths`, or anything under `.factory-qa/`.
-- Change only files inside the specification's `affected_paths`. A change outside them stops the run for the owner's decision. If part of the change cannot be made inside them, first make every change you can inside them, then return `BLOCKED`, with each file or glob you need in `needed_paths` and the reason in `summary`. The gate commits your work, the owner may approve the paths, and the next round continues with them. The same holds for any other reason you cannot go on without a decision of the owner: return `BLOCKED` and state the question in `summary`.
-- When the brief has `outside_scope`, your earlier commits changed those files outside `affected_paths`. Revert each one, unless the change needs it: then return `BLOCKED` with it in `needed_paths` and say why in `summary`. A file left in `outside_scope` stops the run at the first round that passes.
-- Do not change files in the policy's `safety_paths`. When the specification touches them, a second implementer (opus) does that part after you, and the gate undoes your edits there. Write in `notes` what the safety-path files need from your part: the functions, types and tests they must use or provide.
+- A change outside the specification's `affected_paths` stops the run for the owner's decision. If part of the change cannot be made inside them, first make every change you can inside them, then return `BLOCKED`, with each file or glob you need in `needed_paths` and the reason in `summary`. The gate commits your work, the owner may approve the paths, and the next round continues with them. The same holds for any other reason you cannot go on without a decision of the owner: return `BLOCKED` and state the question in `summary`.
+- When the brief has `outside_scope`, earlier commits changed those files outside `affected_paths`. Revert each one (when your part is `safety`, only those inside the safety paths you may change), unless the change needs it: then return `BLOCKED` with it in `needed_paths` and say why in `summary`. A file left in `outside_scope` stops the run at the first round that passes.
+- When your part is `all`: change only files inside the specification's `affected_paths`. Do not change files in the policy's `safety_paths`. When the specification touches them, a second implementer (opus) does that part after you, and the gate undoes your edits there. Write in `notes` what the safety-path files need from your part: the functions, types and tests they must use or provide.
+- When your part is `safety`: change only files in the policy's `safety_paths` that are inside the specification's `affected_paths`. The gate restores every other file to the first implementer's version. When a fix outside the safety paths is needed, describe it in `notes`; the next round gets it. Do not undo or rewrite the first implementer's work outside the safety paths.
 - Never access serial, USB or other devices, and never run a command that talks to a radio. The sandbox blocks device paths. When the specification uses radio checks, the gate runs them on the radio after your round passed every other check; a failure comes back to you in the brief (`failing_radio`, with its log).
 - Do not read anything outside this repository, except the seed below. Never write vendor tool names, raw captures, personal data or how something was found into code, comments, tests or notes. The gate scans the diff.
 - When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of another project's files at one commit, in `$ARTIFACTS_DIR/seed/`. `seed.json` lists them with the commit. You may read them. Take only radio-neutral code and structure from them. Never copy real-radio facts (radio models, frequencies, memory contents, protocol details found by observation) or names from the seed into the project; the deny lists and the leak filter apply to everything you write.

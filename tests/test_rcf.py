@@ -1946,6 +1946,65 @@ class RoundTests(Repo):
         self.assertEqual(result["status"], "QA_DEFECT")
         self.assertEqual(result["coverage"], {"REQ-1": "FAIL"})
 
+    def qa_tests_of(self, seconds):
+        """One passing QA test per entry; None leaves out timeout_seconds (the gate counts the default)."""
+        report = self.qa_report()
+        test = report["tests"][0]
+        report["tests"] = [{**test, "id": "t%d" % i, **({} if s is None else {"timeout_seconds": s})}
+                           for i, s in enumerate(seconds)]
+        return report
+
+    def test_qa_tests_at_the_node_limit_run(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-run"] - rcf.GATE_MARGIN_SECONDS
+        # Three tests of 1800 s, one without timeout_seconds (300 s), and one test for the rest.
+        seconds = [1800, 1800, 1800, None, limit - 5700]
+        result = self.gates.qa({"report": self.qa_tests_of(seconds)})
+        self.assertEqual(result["status"], "PASS", result["problems"])
+        self.assertEqual(result["problems"], [])
+
+    def test_qa_tests_over_the_node_limit_are_refused_before_any_test_runs(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-run"] - rcf.GATE_MARGIN_SECONDS
+        seconds = [1800, 1800, 1800, None, limit - 5700 + 1]
+        ran = []
+        run = self.gates.run
+        self.gates.run = lambda command, *args, **kwargs: (ran.append(command["id"]), run(command, *args, **kwargs))[1]
+        result = self.gates.qa({"report": self.qa_tests_of(seconds)})
+        self.assertEqual(ran, [])  # no test ran
+        self.assertEqual(result["status"], "QA_DEFECT")
+        self.assertEqual(len(result["problems"]), 1, result["problems"])
+        self.assertIn("QA_DEFECT: the tests can take %d s together" % (limit + 1), result["problems"][0])
+        self.assertIn("the QA run allows %d s" % limit, result["problems"][0])
+        self.assertIn("Lower timeout_seconds by 1 s in total", result["problems"][0])
+        self.assertEqual(self.gates.read("rounds/1/qa.json")["tests"], [])
+
+    def test_qa_tests_without_timeout_count_the_default_and_the_cap(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-run"] - rcf.GATE_MARGIN_SECONDS
+        # 23 tests without timeout_seconds are 6900 s, within the limit; the 24th makes 7200 s.
+        self.assertIsNone(self.gates.qa_budget(self.qa_tests_of([None] * (limit // 300))["tests"], {}, None))
+        message = self.gates.qa_budget(self.qa_tests_of([None] * (limit // 300 + 1))["tests"], {}, None)
+        self.assertIn("can take %d s together" % (limit + 300), message)
+        # A timeout above the cap counts as the cap.
+        self.assertIn("t0 1800", self.gates.qa_budget(self.qa_tests_of([99999] * 4)["tests"], {}, None))
+        # A negative timeout counts as 1 s: it cannot make room for other tests.
+        message = self.gates.qa_budget(self.qa_tests_of([1800] * 4 + [-100000])["tests"], {}, None)
+        self.assertIn("t4 1,", message.replace(" 1)", " 1,"))
+        self.assertIn("can take 7201 s together", message)
+
     def test_invalid_qa_tests_repeat_qa_without_the_implementer(self):
         self.approved()
         start = self.gates.round_start({})
@@ -2108,6 +2167,110 @@ class RoundTests(Repo):
         saved = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
         self.assertEqual([(t["id"], t["round"]) for t in saved["carried_tests"]], [("REQ-1", 1)])
         self.assertTrue(self.gates.verdict({"start": start})["ready"])
+
+    def count_checks(self):
+        """Every command the gate runs from now on, by id."""
+        ran, original = [], self.gates.run
+
+        def recording(entry, *args, **kwargs):
+            ran.append(entry["id"])
+            return original(entry, *args, **kwargs)
+        self.gates.run = recording
+        return ran
+
+    def checkpoint_twice(self, between=lambda: None):
+        """Round 1 implements; round 2 is a QA retry on the same commit. Returns the checks run, per round."""
+        self.two_test_requirements()
+        ran = self.count_checks()
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        first = list(ran)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        self.gates.verdict({"start": start})
+        self.assertFalse(self.gates.round_start({})["implement"])
+        del ran[:]
+        between()
+        point = self.gates.checkpoint({"report": {}})
+        return first, list(ran), point
+
+    def test_a_qa_retry_reuses_the_checks_of_the_passed_checkpoint_at_the_same_commit(self):
+        first, second, point = self.checkpoint_twice()
+        self.assertEqual(sorted(first), ["conformance", "unit"])
+        self.assertEqual(second, [])
+        self.assertEqual((point["round"], point["failing"], point["qa"]), (2, [], True))
+        one = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        two = json.loads((self.gates.artifacts / "rounds/2/checkpoint.json").read_text())
+        self.assertEqual(two["reused_from"], 1)
+        self.assertNotIn("reused_from", one)
+        self.assertEqual(two["checks"], one["checks"])  # same ids, exit codes and log paths
+        self.assertEqual(self.gates.state.value["checkpoint"]["policy_digest"], one["policy_digest"])
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_for("REQ-2")})
+        self.assertEqual(result["status"], "PASS")
+        self.assertTrue(self.gates.verdict({"start": {}})["ready"])
+
+    def test_no_reuse_when_the_policy_changed(self):
+        def change():
+            real = self.gates.policy
+            self.gates.policy = lambda: {**real(), "max_rounds": 2}
+        _, second, _ = self.checkpoint_twice(change)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_no_reuse_when_the_fixtures_changed(self):
+        def change():  # the checkpoint puts protected fixtures back, so the earlier record is the one that differs
+            path = self.gates.artifacts / "rounds/1/checkpoint.json"
+            record = json.loads(path.read_text())
+            record["fixture_digest"] = "0" * 64
+            path.write_text(json.dumps(record))
+        _, second, _ = self.checkpoint_twice(change)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_no_reuse_when_the_commit_differs(self):
+        def commit():
+            self.write("src/other.py", "X = 1\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "other")
+        _, second, _ = self.checkpoint_twice(commit)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_no_reuse_when_this_round_commits(self):
+        def edit():
+            self.write("src/other.py", "X = 1\n")
+        _, second, _ = self.checkpoint_twice(edit)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_a_failed_checkpoint_is_never_reused(self):
+        self.two_test_requirements()
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("tests/test_fail.py", "import unittest\nclass T(unittest.TestCase):\n    def test(self):\n        self.fail('x')\n")
+        self.assertEqual(self.gates.checkpoint({"report": {}})["failing"], ["unit"])
+        ran = self.count_checks()
+        self.gates.verdict({"start": start})
+        self.assertTrue(self.gates.round_start({})["implement"])  # a failure needs a repair round
+        again = self.gates.checkpoint({"report": {}})
+        self.assertEqual(sorted(ran), ["conformance", "unit"])
+        self.assertEqual(again["failing"], ["unit"])
+        self.assertNotIn("reused_from", json.loads((self.gates.artifacts / "rounds/2/checkpoint.json").read_text()))
+
+    def test_a_generate_command_that_writes_stops_the_reuse(self):
+        script = "import os; n = len(open('src/lock.txt').read()) if os.path.exists('src/lock.txt') else 0; open('src/lock.txt','w').write('x' * (n + 1))"
+        self.start(generate=[{"id": "lock", "argv": [PY, "-c", script], "timeout_seconds": 60, "outputs": ["src/lock.txt"]}])
+        reqs = [{"id": "REQ-%d" % i, "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"} for i in (1, 2)]
+        self.gates.approve({"check": self.spec(requirements=reqs, affected_paths=["src/channels.py", "src/lock.txt"])})
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        self.gates.verdict({"start": start})
+        self.assertFalse(self.gates.round_start({})["implement"])
+        ran = self.count_checks()
+        self.gates.checkpoint({"report": {}})
+        self.assertEqual(sorted(ran), ["conformance", "generate-lock", "unit"])
+        self.assertNotIn("reused_from", json.loads((self.gates.artifacts / "rounds/2/checkpoint.json").read_text()))
 
     def test_on_a_new_commit_earlier_tests_run_again_and_never_cover_a_failure(self):
         self.two_test_requirements()
@@ -3115,6 +3278,15 @@ class OracleTests(Repo):
         result = self.gates.oracle_answers({"questions": questions,
                                             "answers": [{"archon_failed": True, "error": "x", "status": "failed"}]})
         self.assertEqual((result["answers"], result["unanswered"]), ([], ["Q1"]))
+        self.assertEqual(result["failed"], [questions["groups"][0]["oracle"]])
+
+    def test_answered_child_is_not_listed_as_failed(self):
+        self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"})
+        questions = self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "Width?"}]}})
+        oracle = questions["groups"][0]["oracle"]
+        result = self.gates.oracle_answers({"questions": questions, "answers": [
+            {"oracle": oracle, "answers": [], "withheld": [], "unanswered": ["Q1"]}]})
+        self.assertEqual((result["failed"], result["unanswered"]), ([], ["Q1"]))
 
 
 class MultiOracleTests(Repo):

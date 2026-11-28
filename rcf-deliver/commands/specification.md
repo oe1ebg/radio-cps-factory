@@ -6,7 +6,7 @@ $ARGUMENTS
 
 Run context: $init.output
 
-Oracle facts, each tagged with its oracle (already filtered; answers that failed the leak filter are listed as withheld, without content):
+Oracle facts, each tagged with its oracle (already filtered; answers that failed the leak filter are listed as withheld, without content). `unanswered` lists questions without an answer. `failed` lists the oracles whose desk run failed or returned nothing: their questions are unanswered for that reason, not because the oracle has no answer. Treat them as open questions for the owner:
 
 $answers.output
 
