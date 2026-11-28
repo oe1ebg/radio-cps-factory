@@ -330,19 +330,38 @@ class ReadOnlyNodeTests(unittest.TestCase):
 
 class NodeTimeoutTests(unittest.TestCase):
     """rcf.py validates a policy's check timeouts against the timeouts of the gate nodes. It cannot read the
-    workflow file, so it holds the numbers; this test ties them to the workflow."""
-    def test_gate_node_timeouts_match_the_workflow(self):
+    workflow file, so it holds the numbers; this test ties them to the workflow that holds each node."""
+    @staticmethod
+    def rcf():
         import importlib.util
         import sys
         sys.path.insert(0, str(ROOT / ".shared"))
         spec = importlib.util.spec_from_file_location("rcf", ROOT / ".shared" / "rcf.py")
         rcf = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rcf)
-        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
-        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "radio"})
+        return rcf
+
+    @staticmethod
+    def timeouts(*names):
+        found = {}
+        for name in names:
+            for node in nodes(load(ROOT / name / (name + ".yaml"))["nodes"]):
+                if "timeout" in node:
+                    found.setdefault(node["id"], []).append(node["timeout"])
+        return found
+
+    def test_gate_node_timeouts_match_the_workflow(self):
+        rcf = self.rcf()
+        by_id = self.timeouts("rcf-deliver", "rcf-oracle")
+        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "radio", "locate"})
         for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
-            self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)  # the workflow counts milliseconds
+            self.assertEqual(by_id.get(node), [seconds * 1000], node)  # one node of that id; milliseconds
             self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)
+
+    def test_locate_timeout_covers_the_clone_limits(self):
+        rcf = self.rcf()
+        needed = rcf.ORACLE_CLONE_WAIT + rcf.ORACLE_CLONE_SECONDS + rcf.ORACLE_FETCH_SECONDS + rcf.GATE_MARGIN_SECONDS
+        self.assertGreaterEqual(rcf.NODE_TIMEOUT_SECONDS["locate"], needed)
 
 
 class LayoutTests(unittest.TestCase):

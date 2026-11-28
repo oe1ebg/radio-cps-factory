@@ -3115,6 +3115,15 @@ class OracleTests(Repo):
         result = self.gates.oracle_answers({"questions": questions,
                                             "answers": [{"archon_failed": True, "error": "x", "status": "failed"}]})
         self.assertEqual((result["answers"], result["unanswered"]), ([], ["Q1"]))
+        self.assertEqual(result["failed"], [questions["groups"][0]["oracle"]])
+
+    def test_answered_child_is_not_listed_as_failed(self):
+        self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"})
+        questions = self.gates.oracle_questions({"report": {"questions": [{"id": "Q1", "question": "Width?"}]}})
+        oracle = questions["groups"][0]["oracle"]
+        result = self.gates.oracle_answers({"questions": questions, "answers": [
+            {"oracle": oracle, "answers": [], "withheld": [], "unanswered": ["Q1"]}]})
+        self.assertEqual((result["failed"], result["unanswered"]), ([], ["Q1"]))
 
 
 class MultiOracleTests(Repo):

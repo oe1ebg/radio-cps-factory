@@ -18,7 +18,7 @@ nodes:
       text: "Resolves the oracle path and commit for this question group."
     script: locate
     runtime: bun
-    timeout: 60000
+    timeout: 2400000  # NODE_TIMEOUT_SECONDS["locate"] in .shared/rcf.py: clone lock wait, clone, fetch, margin
     with:
       group: $INPUTS.group
     output_format:

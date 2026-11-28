@@ -44,8 +44,12 @@ APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 15, 40
 # Timeouts of the gate nodes that run policy commands, as in rcf-deliver.yaml (tests/test_rcf_contracts.py ties
 # them to the workflow). The commands of one node must end before Archon ends the node; the margin covers the
 # gate's own work.
-NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600}
 GATE_MARGIN_SECONDS = 300
+# oracle_checkout may wait for the clone lock, then clone, then fetch.
+ORACLE_CLONE_WAIT, ORACLE_CLONE_SECONDS, ORACLE_FETCH_SECONDS = 900, 600, 600
+# "locate" is a node of rcf-oracle.yaml; it must outlast the three waits above plus the margin.
+NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600,
+                        "locate": ORACLE_CLONE_WAIT + ORACLE_CLONE_SECONDS + ORACLE_FETCH_SECONDS + GATE_MARGIN_SECONDS}
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 # Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
 PATH_APPROVALS = 2
@@ -1402,15 +1406,16 @@ class Gates:
 
     def oracle_answers(self, data: dict[str, Any]) -> dict[str, Any]:
         """Receives the children's filtered results and filters each again with its own oracle's questions,
-        since nothing unfiltered may enter this run. A failed or missing child leaves its questions unanswered."""
+        since nothing unfiltered may enter this run. A failed or missing child leaves its questions unanswered and its oracle in `failed`."""
         groups = (data.get("questions") or {}).get("groups", [])
         children = data.get("answers") if isinstance(data.get("answers"), list) else []
-        answers, withheld, unanswered = [], [], []
+        answers, withheld, unanswered, failed = [], [], [], []
         for group in groups:
             oracle = group["oracle"]
             child = next((c for c in children if isinstance(c, dict) and not c.get("archon_failed")
                           and c.get("oracle") == oracle), None)
             if child is None:
+                failed.append(oracle)
                 unanswered += [q["id"] for q in group["questions"]]
                 continue
             again = leakguard.filter_answers(group["questions"], child.get("answers", []), self.terms(),
@@ -1419,7 +1424,8 @@ class Gates:
             answers += [{**a, "oracle": oracle} for a in again["answers"]]
             withheld += [{**w, "oracle": oracle} for w in again["withheld"] + earlier]
             unanswered += sorted(set(again["unanswered"]) - {w["question_id"] for w in earlier})
-        result = {"schema_version": 1, "answers": answers, "withheld": withheld, "unanswered": sorted(unanswered)}
+        result = {"schema_version": 1, "answers": answers, "withheld": withheld, "unanswered": sorted(unanswered),
+                  "failed": sorted(set(failed))}
         self.save("oracle/answers.json", result)
         self.update(oracle={"answered": len(answers), "withheld": len(withheld)})
         return result
@@ -3477,9 +3483,6 @@ def parse_oracle_source(value: str) -> dict[str, str]:
     return {"kind": "repo", "repo": match.group("repo"), "ref": match.group("ref") or ""}
 
 
-ORACLE_CLONE_WAIT = 900
-
-
 def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:
     """A private clone per oracle repository under the Archon home, outside every project. Updated in place,
     checked out detached at the reference; never a worktree of a project repository."""
@@ -3515,11 +3518,11 @@ def _update_oracle_clone(url: str, repo: str, ref: str, target: Path) -> tuple[P
         shutil.rmtree(partial, ignore_errors=True)
         clone = execute(["gh", "repo", "clone", repo, str(partial), "--", "--quiet", "--no-checkout"]
                         if url.startswith("https://github.com/") and "://" not in repo else
-                        ["git", "clone", "--quiet", "--no-checkout", url, str(partial)], target.parent, timeout=600)
+                        ["git", "clone", "--quiet", "--no-checkout", url, str(partial)], target.parent, timeout=ORACLE_CLONE_SECONDS)
         if clone["exit_code"] != 0:
             raise ValueError("Cloning the oracle repository failed: " + clone["stderr"][:300])
         partial.rename(target)
-    fetched = execute(["git", "fetch", "--quiet", "--tags", "origin"], target, timeout=600)
+    fetched = execute(["git", "fetch", "--quiet", "--tags", "origin"], target, timeout=ORACLE_FETCH_SECONDS)
     if fetched["exit_code"] != 0:
         raise ValueError("Fetching the oracle repository failed: " + fetched["stderr"][:300])
     if not ref:
