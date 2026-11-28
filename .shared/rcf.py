@@ -1799,7 +1799,8 @@ class Gates:
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
                  # qa_failures comes last: the brief is cut at its size limit, and the output tails matter least.
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
-                              "reverted", "leaks", "qa_defects", "qa_problems", "implementer_notes", "qa_failures")} if last else None}
+                              "reverted", "outside_scope", "leaks", "qa_defects", "qa_problems", "implementer_notes",
+                              "qa_failures")} if last else None}
         if approval:
             # The owner approved extra paths. Files a round already changed: validate the same work again (the
             # implementer only resolves merge conflicts). Paths a blocked implementer needed: it works now. Either way
@@ -2895,6 +2896,10 @@ class Gates:
         # the gates never rewrite history.
         unsigned = self.unverified(target) if ready and not moved else []
         ready = ready and not moved and not outside and not unchanged and not unsigned
+        # Out-of-scope files of a round that is not ready (issue #155): the next round's brief names them and a blocked
+        # request includes them, so the implementer reverts them or the owner decides about every extra path at once.
+        # Only a ready round asks the owner about them and stops for them.
+        drift = outside or ([] if ready else self.scope_drift())
         blocked_now = bool(point.get("blocked"))
         blocked_again = blocked_now and bool((state.get("verdict") or {}).get("blocked"))
         why = str((point.get("report") or {}).get("summary") or "no reason given")[:600]
@@ -2926,7 +2931,7 @@ class Gates:
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
-        ask = self.path_request(state, outside, point, unsigned) if not ready and not blocked else None
+        ask = self.path_request(state, outside, point, unsigned, drift) if not ready and not blocked else None
         if ask:
             # The owner decides about the extra paths at the next wait; the work stays. Nothing else stops this round.
             exhausted = repeated = blocked_again = False
@@ -2969,7 +2974,7 @@ class Gates:
                   "uncovered": [k for k, v in (qa or {}).get("coverage", {}).items() if v != "PASS"],
                   "qa_defects": (qa or {}).get("defects", [])[:10], "qa_problems": (qa or {}).get("problems", []),
                   "reverted": point["reverted"], "leaks": point["leaks"],
-                  "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": outside, "blocked": blocked_now,
+                  "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": drift, "blocked": blocked_now,
                   "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected,
                   "ask": bool(ask), "ask_paths": ask["paths"] if ask else []}
         self.save("rounds/" + str(number) + "/verdict.json", result)
@@ -3031,8 +3036,17 @@ class Gates:
                 names.update(x for x in diff["stdout"].split("\0") if x)
         return sorted(names)
 
+    def scope_drift(self) -> list[str]:
+        """Files the run's own commits changed outside the approved affected_paths, in a round that is not ready. Empty
+        when they cannot be computed: only a ready round must fail closed on them."""
+        try:
+            own = self.own_files(self.target()[1])
+        except (ValueError, subprocess.SubprocessError):
+            return []
+        return sorted(n for n in own if not matches(n, self.approved().get("affected_paths", [])))
+
     def path_request(self, state: dict[str, Any], outside: list[str], point: dict[str, Any],
-                     unsigned: list[str]) -> dict[str, Any] | None:
+                     unsigned: list[str], drift: list[str] | None = None) -> dict[str, Any] | None:
         """Paths outside the approved scope that the owner may approve, so the run continues with its work: files a
         round changed (everything else passed), or paths a blocked implementer named. None when the owner cannot
         approve them here: protected paths, safety paths of an order without them, or the approvals are used up."""
@@ -3045,7 +3059,12 @@ class Gates:
             # it; without them it is a question that the owner answers with text.
             needed = (sorted({str(p).strip() for p in report["needed_paths"] if str(p).strip()})
                       if isinstance(report.get("needed_paths"), list) else [])
-            paths, kind = [p for p in needed if not matches(p, spec.get("affected_paths", []))], "blocked"
+            # Files earlier rounds already changed outside the scope join the request (issue #155), when the owner may
+            # approve them here; the others stay in the brief and stop the run at the first ready round.
+            approvable = [p for p in drift or [] if not overlapping([p], policy.get("protected_paths", []))
+                          and (spec.get("safety") or not overlapping([p], policy.get("safety_paths", [])))]
+            paths = sorted({p for p in needed if not matches(p, spec.get("affected_paths", []))} | set(approvable))
+            kind = "blocked"
         else:
             return None
         if kind == "blocked" and not paths:

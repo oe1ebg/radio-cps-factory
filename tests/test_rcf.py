@@ -2520,6 +2520,46 @@ class RoundTests(Repo):
         self.assertIn("its work so far is committed at " + self.git("rev-parse", "HEAD")[:12], verdict["paths_review"])
         self.assertIn("- src/cli.py", verdict["paths_review"])
 
+    def drifted_round(self):
+        """Round 1 changes docs/new.md outside the scope, and QA fails, so the round is not ready."""
+        self.approved()  # affected_paths: src/channels.py
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("docs/new.md", "X = 1\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report(expected=9)})
+        return self.gates.verdict({"start": start})
+
+    def test_out_of_scope_files_of_a_failing_round_reach_the_next_brief_without_asking(self):
+        """Issue #155: a live run learned about out-of-scope files from round 1 only in round 5, its first ready round."""
+        verdict = self.drifted_round()
+        self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, False))
+        saved = json.loads((self.gates.artifacts / "rounds/1/verdict.json").read_text())
+        self.assertEqual(saved["outside_scope"], ["docs/new.md"])
+        brief = self.gates.round_start({})["brief"]
+        brief = json.loads(brief) if isinstance(brief, str) else brief
+        self.assertEqual(brief["previous"]["outside_scope"], ["docs/new.md"])
+
+    def test_a_blocked_request_includes_the_out_of_scope_files_of_earlier_rounds(self):
+        self.drifted_round()
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "The CLI library must change too.",
+                                          "needed_paths": ["src/cli.py"]}})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["stop"], verdict["ask"]), (False, True))
+        self.assertIn("- docs/new.md\n- src/cli.py", verdict["paths_review"])
+
+    def test_a_blocked_request_leaves_out_protected_files_of_earlier_rounds(self):
+        verdict = self.drifted_round()
+        with patch.object(self.gates, "scope_drift", return_value=["docs/new.md", "src/gate.py"]):
+            start = self.gates.round_start({})
+            self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "s", "needed_paths": ["src/cli.py"]}})
+            verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ask"], verdict)
+        self.assertIn("- docs/new.md\n- src/cli.py", verdict["paths_review"])
+        self.assertNotIn("src/gate.py", verdict["paths_review"])
+
     def test_blocked_with_already_approved_paths_after_some_work_runs_the_checks(self):
         self.approved()
         self.gates.round_start({})
