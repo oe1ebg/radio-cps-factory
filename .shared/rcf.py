@@ -2997,11 +2997,12 @@ class Gates:
                      pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"], "review": ask["review"],
                                     "why": why} if ask else None)
         self.state.put(revision, state)
-        status = "ready" if ready else "stop" if stop else "paths" if ask else "repair"
+        status = "ready" if ready else "stop" if stop else "paths" if ask else "sync" if moved else "repair"
         self.notice("verdict-" + str(number) + "-" + result["commit"][:12] + "-" + status, "Round " + str(number) + ": " + (
             "candidate ready" + ("; the radio session comes next" if result["radio_pending"] else "") if ready else
             "stopped without a ready candidate" if stop else
             "paths outside the specification need the owner's approval" if ask else
+            "validated, but the target advanced; the next round merges it" if moved else
             "repair needed (" + str(len(failing)) + " failing checks, " + str(len(result["failing_tests"]))
             + " failing QA tests)"), stage="round", round=number, status=status)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {

@@ -312,6 +312,22 @@ class DisplayTests(unittest.TestCase):
         self.assertNotIn("implement", list(step_ids(doc["nodes"])))
 
 
+class ReadOnlyNodeTests(unittest.TestCase):
+    """Archon fails a node that declares mutates_checkout: false and changes the checkout (issue #157). Only nodes that
+    write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
+    READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
+                 "spec-result", "verdict", "result", "radio-plan"}
+    WRITES = {"init", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
+              "finish", "publish"}
+
+    def test_exactly_the_read_only_nodes_are_guarded(self):
+        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
+        guarded = {i for i, n in by_id.items() if n.get("mutates_checkout") is False}
+        self.assertEqual(guarded, self.READ_ONLY)
+        self.assertFalse(guarded & self.WRITES)
+        self.assertLessEqual(self.READ_ONLY | self.WRITES, set(by_id))
+
+
 class NodeTimeoutTests(unittest.TestCase):
     """rcf.py validates a policy's check timeouts against the timeouts of the gate nodes. It cannot read the
     workflow file, so it holds the numbers; this test ties them to the workflow."""

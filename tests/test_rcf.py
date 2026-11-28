@@ -3022,6 +3022,7 @@ class NoticeTests(Repo):
                 "sys.exit(int(os.environ.get('RCF_NOTICE_EXIT', '0')))\n")
     implement, qa_report, round = RoundTests.implement, RoundTests.qa_report, RoundTests.round
     publish_with_fake_gh = RoundTests.publish_with_fake_gh
+    advance_target, validated_then_target_moves = RoundTests.advance_target, RoundTests.validated_then_target_moves
 
     def setUp(self):
         super().setUp()
@@ -3058,6 +3059,14 @@ class NoticeTests(Repo):
             ("Round 1: repair needed (0 failing checks, 1 failing QA tests)", {"stage": "round", "round": "1", "status": "repair"}),
             ("Round 2: candidate ready", {"stage": "round", "round": "2", "status": "ready"}),
             ("Opened PR https://example.invalid/pull/1", {"stage": "publish", "status": "pr_open"})])
+
+    def test_a_round_validated_on_a_moved_target_is_reported_as_a_sync(self):
+        """Issue #158: a live run reported such a round as "repair needed (0 failing checks, 0 failing QA tests)"."""
+        self.approved()
+        _, verdict = self.validated_then_target_moves()
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertEqual(self.notices()[-1], ("Round 1: validated, but the target advanced; the next round merges it",
+                                              {"stage": "round", "round": "1", "status": "sync"}))
 
     def test_a_run_without_a_ready_candidate_sends_the_escalation(self):
         self.approved()
