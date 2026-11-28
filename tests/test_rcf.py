@@ -1946,6 +1946,65 @@ class RoundTests(Repo):
         self.assertEqual(result["status"], "QA_DEFECT")
         self.assertEqual(result["coverage"], {"REQ-1": "FAIL"})
 
+    def qa_tests_of(self, seconds):
+        """One passing QA test per entry; None leaves out timeout_seconds (the gate counts the default)."""
+        report = self.qa_report()
+        test = report["tests"][0]
+        report["tests"] = [{**test, "id": "t%d" % i, **({} if s is None else {"timeout_seconds": s})}
+                           for i, s in enumerate(seconds)]
+        return report
+
+    def test_qa_tests_at_the_node_limit_run(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-run"] - rcf.GATE_MARGIN_SECONDS
+        # Three tests of 1800 s, one without timeout_seconds (300 s), and one test for the rest.
+        seconds = [1800, 1800, 1800, None, limit - 5700]
+        result = self.gates.qa({"report": self.qa_tests_of(seconds)})
+        self.assertEqual(result["status"], "PASS", result["problems"])
+        self.assertEqual(result["problems"], [])
+
+    def test_qa_tests_over_the_node_limit_are_refused_before_any_test_runs(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-run"] - rcf.GATE_MARGIN_SECONDS
+        seconds = [1800, 1800, 1800, None, limit - 5700 + 1]
+        ran = []
+        run = self.gates.run
+        self.gates.run = lambda command, *args, **kwargs: (ran.append(command["id"]), run(command, *args, **kwargs))[1]
+        result = self.gates.qa({"report": self.qa_tests_of(seconds)})
+        self.assertEqual(ran, [])  # no test ran
+        self.assertEqual(result["status"], "QA_DEFECT")
+        self.assertEqual(len(result["problems"]), 1, result["problems"])
+        self.assertIn("QA_DEFECT: the tests can take %d s together" % (limit + 1), result["problems"][0])
+        self.assertIn("the QA run allows %d s" % limit, result["problems"][0])
+        self.assertIn("Lower timeout_seconds by 1 s in total", result["problems"][0])
+        self.assertEqual(self.gates.read("rounds/1/qa.json")["tests"], [])
+
+    def test_qa_tests_without_timeout_count_the_default_and_the_cap(self):
+        self.approved()
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        limit = rcf.NODE_TIMEOUT_SECONDS["qa-run"] - rcf.GATE_MARGIN_SECONDS
+        # 23 tests without timeout_seconds are 6900 s, within the limit; the 24th makes 7200 s.
+        self.assertIsNone(self.gates.qa_budget(self.qa_tests_of([None] * (limit // 300))["tests"], {}, None))
+        message = self.gates.qa_budget(self.qa_tests_of([None] * (limit // 300 + 1))["tests"], {}, None)
+        self.assertIn("can take %d s together" % (limit + 300), message)
+        # A timeout above the cap counts as the cap.
+        self.assertIn("t0 1800", self.gates.qa_budget(self.qa_tests_of([99999] * 4)["tests"], {}, None))
+        # A negative timeout counts as 1 s: it cannot make room for other tests.
+        message = self.gates.qa_budget(self.qa_tests_of([1800] * 4 + [-100000])["tests"], {}, None)
+        self.assertIn("t4 1,", message.replace(" 1)", " 1,"))
+        self.assertIn("can take 7201 s together", message)
+
     def test_invalid_qa_tests_repeat_qa_without_the_implementer(self):
         self.approved()
         start = self.gates.round_start({})

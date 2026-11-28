@@ -353,7 +353,7 @@ class NodeTimeoutTests(unittest.TestCase):
     def test_gate_node_timeouts_match_the_workflow(self):
         rcf = self.rcf()
         by_id = self.timeouts("rcf-deliver", "rcf-oracle")
-        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "radio", "locate"})
+        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "qa-run", "radio", "locate"})
         for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id.get(node), [seconds * 1000], node)  # one node of that id; milliseconds
             self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)

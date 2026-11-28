@@ -45,10 +45,12 @@ APPROVE_OVER_REQUIREMENTS, APPROVE_OVER_AFFECTED_PATHS = 15, 40
 # them to the workflow). The commands of one node must end before Archon ends the node; the margin covers the
 # gate's own work.
 GATE_MARGIN_SECONDS = 300
+QA_TEST_TIMEOUT_DEFAULT, QA_TEST_TIMEOUT_MAX = 300, 1800  # seconds of one QA test: without timeout_seconds, and the cap
 # oracle_checkout may wait for the clone lock, then clone, then fetch.
 ORACLE_CLONE_WAIT, ORACLE_CLONE_SECONDS, ORACLE_FETCH_SECONDS = 900, 600, 600
-# "locate" is a node of rcf-oracle.yaml; it must outlast the three waits above plus the margin.
-NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "radio": 21600,
+# "locate" is a node of rcf-oracle.yaml; it must outlast the three waits above plus the margin. "qa-run" runs every
+# QA test, so the timeouts of one test list must add up to less than its limit.
+NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "qa-run": 7200, "radio": 21600,
                         "locate": ORACLE_CLONE_WAIT + ORACLE_CLONE_SECONDS + ORACLE_FETCH_SECONDS + GATE_MARGIN_SECONDS}
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 # Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
@@ -2495,7 +2497,13 @@ class Gates:
             passed_before = {str(t.get("id")): t for t in (state.get("qa_passed") or {}).get("tests", [])
                              if isinstance(t, dict)}
             restated = set()
-            for test in tests if isinstance(tests, list) else []:
+            # QA tests run one after another in one node. A list that cannot end before the node ends is refused
+            # before any test runs, so a hang cannot cost the whole node.
+            budget = self.qa_budget(tests, state, commit)
+            refused = budget is not None
+            if refused:
+                problems.append(budget)
+            for test in (tests if isinstance(tests, list) and not refused else []):
                 argv = test.get("argv")
                 try:
                     safe_argv(argv)
@@ -2536,14 +2544,14 @@ class Gates:
                     problems.append(str(test.get("id")) + ": names no approved requirement")
                     continue
                 result = self.run({"id": str(test.get("id")), "argv": argv,
-                                   "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))},
+                                   "timeout_seconds": self.qa_timeout(test)},
                                   self.cwd / folder)
                 results.append({"id": result["id"], "requirement_ids": refs, "exit_code": result["exit_code"],
                                 "timed_out": result["timed_out"], "output": tail(result["stdout"] + result["stderr"], 3000),
-                                "argv": argv, "cwd": folder,
-                                "timeout_seconds": min(1800, int(test.get("timeout_seconds", 300)))})
-            results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)} - restated,
-                                     requirements)
+                                "argv": argv, "cwd": folder, "timeout_seconds": self.qa_timeout(test)})
+            if not refused:
+                results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)}
+                                         - restated, requirements)
             stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
             saved = self.artifacts / "rounds" / str(number) / "qa-tests"
             if (self.cwd / QA_DIR).is_dir():
@@ -2581,7 +2589,7 @@ class Gates:
         untested = sorted(rid for rid, req in requirements.items()
                           if req["verification"] == "test" and not any(rid in t["requirement_ids"] for t in evidence))
         problems += ["no test for " + rid + "; write one from its acceptance criteria" for rid in untested
-                     if not any(rid in str(d) for d in defects)]
+                     if not refused and not any(rid in str(d) for d in defects)]
         if setup_failed:
             status = "FAIL"
         elif report.get("status") == "BLOCKED":
@@ -2604,6 +2612,34 @@ class Gates:
                          for t in results if t["exit_code"] == 0]})
         self.state.put(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    @staticmethod
+    def qa_timeout(test: dict[str, Any]) -> int:
+        """The seconds a QA test may run: its timeout_seconds, or the default, at least 1 and never more than the cap. A
+        negative value would otherwise lower the sum that qa_budget checks."""
+        return max(1, min(QA_TEST_TIMEOUT_MAX, int(test.get("timeout_seconds", QA_TEST_TIMEOUT_DEFAULT))))
+
+    def qa_budget(self, tests: Any, state: dict[str, Any], commit: str | None) -> str | None:
+        """None when the tests QA lists, plus the earlier tests that run again at a new commit, can end within the
+        qa-run node. Otherwise the problem that tells QA what to cut. Each test counts with its timeout_seconds, the
+        default when it has none, and never more than the cap, as it runs."""
+        listed = [t for t in tests if isinstance(t, dict)] if isinstance(tests, list) else []
+        ids = {str(t.get("id")) for t in listed}
+        earlier = state.get("qa_passed") or {}
+        again = [t for t in earlier.get("tests", []) if isinstance(t, dict) and str(t.get("id")) not in ids] \
+            if earlier.get("commit") != commit else []
+        try:
+            items = [(str(t.get("id")), self.qa_timeout(t)) for t in listed + again]
+        except (TypeError, ValueError):
+            return None  # a malformed timeout_seconds is refused with its test, as before
+        limit = NODE_TIMEOUT_SECONDS["qa-run"] - GATE_MARGIN_SECONDS
+        seconds = sum(s for _, s in items)
+        if seconds <= limit:
+            return None
+        return ("QA_DEFECT: the tests can take " + str(seconds) + " s together (" + ", ".join(n + " " + str(s) for n, s in items)
+                + "); the QA run allows " + str(limit) + " s. No test ran. Lower timeout_seconds by " + str(seconds - limit)
+                + " s in total, or write fewer tests; a test without timeout_seconds counts "
+                + str(QA_TEST_TIMEOUT_DEFAULT) + " s")
 
     def rerun_qa(self, state: dict[str, Any], commit: str, new_ids: set[str],
                  requirements: dict[str, Any]) -> list[dict[str, Any]]:
