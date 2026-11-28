@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Iterable
 
 # Raw data: byte dumps and encoded blobs.
 HEX_DUMP = re.compile(r"(?:\b[0-9A-Fa-f]{2}[\s:,.-]?){24,}")
@@ -151,13 +151,31 @@ def deny_terms(env_names: list[str] | None = None, extra: list[str] | None = Non
     return sorted(set(patterns))
 
 
-def scan_text(text: str, terms: list[str], codes: tuple[str, ...]) -> list[str]:
-    """Reason codes for one text. Never returns the matched content."""
+def callsign_found(text: str, allow: Iterable[str] = (), fold: bool = False) -> bool:
+    """True when text has a callsign-shaped word that is not in the allow list (compared without case when fold)."""
+    allowed = {a.lower() for a in allow} if fold else set(allow)
+    for m in (CALLSIGN_ANY if fold else CALLSIGN).finditer(text):
+        word = m.group(0)
+        if (word.lower() if fold else word) in allowed or (fold and word.lower() in NOT_CALLSIGN):
+            continue
+        return True
+    return False
+
+
+def scan_text(text: str, terms: list[str], codes: tuple[str, ...], allow: Iterable[str] = ()) -> list[str]:
+    """Reason codes for one text. Never returns the matched content. The allow list (policy leak_allow) lets a
+    whole-word match of the callsign detectors pass; every other detector and the deny terms still apply."""
     found = []
+    allow = tuple(allow)
     if "deny_term" in codes and any(re.search(term, text, re.I) for term in terms):
         found.append("deny_term")
     for code in codes:
-        if code != "deny_term" and DETECTORS[code].search(text):
+        if code == "deny_term":
+            continue
+        if allow and code in ("callsign", "callsign_any"):
+            if callsign_found(text, allow, fold=code == "callsign_any"):
+                found.append(code)
+        elif DETECTORS[code].search(text):
             found.append(code)
     return found
 
@@ -304,7 +322,7 @@ def scan_diff(changes: list[tuple[str, str | bytes | None, bool]], terms: list[s
     return [{"file": name, "reasons": sorted(codes)} for name, codes in sorted(findings.items())]
 
 
-def scan_outbound(fields: dict[str, str], terms: list[str]) -> list[dict[str, Any]]:
+def scan_outbound(fields: dict[str, str], terms: list[str], allow: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Findings for text that leaves the machine: commit messages, PR title and body."""
     return [{"field": name, "reasons": found} for name, text in fields.items()
-            if (found := scan_text(text, terms, OUTBOUND_CODES))]
+            if (found := scan_text(text, terms, OUTBOUND_CODES, allow))]

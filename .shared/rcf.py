@@ -72,6 +72,7 @@ UNSIGNED = "Commits of this run carry no valid signature of the automation ident
 UNCHANGED = "The candidate has no commit of its own ahead of its base"
 COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "build", "ci")
 COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+LEAK_ALLOW_MAX = 50
 # Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
@@ -79,7 +80,7 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools"))
+    "required_tools", "leak_allow"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -605,6 +606,11 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         value = policy.get(key, [])
         if not isinstance(value, list) or any(not isinstance(x, str) or not x for x in value):
             raise ValueError("Policy " + key + " must be a list of strings")
+    allow = policy.get("leak_allow", [])
+    if (not isinstance(allow, list) or len(allow) > LEAK_ALLOW_MAX
+            or any(not isinstance(x, str) or len(x) > 16 or not leakguard.CALLSIGN_ANY.fullmatch(x) for x in allow)):
+        raise ValueError("Policy leak_allow must be a list of at most " + str(LEAK_ALLOW_MAX)
+                         + " callsign-shaped tokens of at most 16 characters")
     if not policy.get("qa_allowed_executables"):
         raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
     if set(policy["qa_allowed_executables"]) & SHELLS:
@@ -1091,6 +1097,10 @@ class Gates:
     def terms(self) -> list[str]:
         return leakguard.deny_terms(deny_envs(self.policy()))
 
+    def allow(self) -> list[str]:
+        """Policy leak_allow: callsign-shaped tokens that owner text and outbound text may hold."""
+        return list(self.policy().get("leak_allow") or [])
+
     def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
         safe_argv(item["argv"])
         result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
@@ -1517,7 +1527,7 @@ class Gates:
         for found in leakguard.scan_outbound({"title": str(report.get("title") or ""),
                                               "commit_message": str(report.get("commit_message") or ""),
                                               "summary": str(report.get("summary") or ""),
-                                              "requirements (id, spec_refs, verification)": table}, self.terms()):
+                                              "requirements (id, spec_refs, verification)": table}, self.terms(), self.allow()):
             problems.append(found["field"] + " fails the outbound leak filter (" + "/".join(found["reasons"])
                             + "). Publish would refuse it: write it without that content")
         known, ids = set(context["spec_ids"]), set()
@@ -1665,7 +1675,8 @@ class Gates:
             paths = entry.get("paths") if isinstance(entry, dict) else None
             if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
                 raise fail("paths the owner approved later are malformed or protected in the current policy")
-        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES)
+        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES,
+                                   self.allow())
         if leaks:
             raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
         check = self.spec({"report": {**report, "status": "READY", "questions": []}})
@@ -1787,7 +1798,7 @@ class Gates:
             # The owner's text settles the specification's decisions, so it becomes part of the approved
             # specification (and its digest), where the implementer and QA read it. The leak filter withholds it like
             # any other text; then the owner is asked again, with the reason codes.
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow())
             if leaks:
                 return rework({"withheld_owner_text": leaks, "owner_text_refused": "Your last text was not used: the "
                                "leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content.",
@@ -1912,7 +1923,7 @@ class Gates:
             problem = ("it has " + str(len(text)) + " characters, at most " + str(OWNER_TEXT_MAX)
                        + " are accepted. Send a shorter text")
         elif text:
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow())
             if leaks:
                 problem = "the leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content"
         if problem and state.get("answer_refusals", 0) < ANSWER_REFUSALS:
@@ -3272,7 +3283,7 @@ class Gates:
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
-        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms())
+        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms(), self.allow())
         result = {"status": "NOT_PUBLISHED", "mode": mode, "branch": branch, "base": base, "commit": self.head(),
                   "target_sha": target, "pr_url": None, "leaks": leaks}
         if leaks:

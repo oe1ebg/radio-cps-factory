@@ -2836,6 +2836,15 @@ class RoundTests(Repo):
         again = self.gates.round_start({"decision": {"decision": "approve", "text": text}})
         self.assertEqual(json.loads(again["brief"])["owner_answer"], text)
 
+    def test_owner_text_with_an_allowed_callsign_token_is_used_and_another_is_refused(self):
+        self.start(leak_allow=["T3ST"])
+        self.spec(decisions=["Which call sign?"])
+        refused = self.gates.approve({"decision": {"decision": "approve", "text": "Use T3ST and Q9XYZ"}})
+        self.assertEqual(refused["status"], "REWORK")
+        self.assertIn("callsign", refused["reason"])
+        self.spec(decisions=["Which call sign?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "Use T3ST"}})["status"], "PASS")
+
     def test_a_blocked_round_answer_that_leaks_is_refused_and_asked_again(self):
         self.approved()
         self.blocked_round()
