@@ -172,6 +172,33 @@ class OutboundTests(unittest.TestCase):
         self.assertEqual(leakguard.scan_outbound({"body": "Implements R10, R22 and REQ-3 for FT3185 and FTX1"}, []), [])
 
 
+class LeakAllowTests(unittest.TestCase):
+    CODES = leakguard.OUTBOUND_CODES
+
+    def test_an_allowed_token_passes_in_outbound_text(self):
+        self.assertEqual(leakguard.scan_text("Use T3ST here", [], self.CODES), ["callsign"])
+        self.assertEqual(leakguard.scan_text("Use T3ST here", [], self.CODES, ["T3ST"]), [])
+        self.assertEqual(leakguard.scan_outbound({"body": "Use T3ST here"}, [], ["T3ST"]), [])
+
+    def test_another_callsign_next_to_it_still_fails(self):
+        self.assertEqual(leakguard.scan_text("T3ST and Q9XYZ", [], self.CODES, ["T3ST"]), ["callsign"])
+        self.assertEqual(leakguard.scan_text("T3ST and T3STA", [], self.CODES, ["T3ST"]), ["callsign"])
+
+    def test_other_detectors_and_deny_terms_still_apply(self):
+        self.assertEqual(leakguard.scan_text("T3ST /Users/x/a", [], self.CODES, ["T3ST"]), ["path"])
+        self.assertEqual(leakguard.scan_text("T3ST", ["T3ST"], self.CODES, ["T3ST"]), ["deny_term"])
+
+    def test_the_callsign_match_is_case_sensitive_and_callsign_any_is_not(self):
+        self.assertEqual(leakguard.scan_text("t3st", [], ("callsign_any",), ["T3ST"]), [])
+        self.assertEqual(leakguard.scan_text("t3st q9xyz", [], ("callsign_any",), ["T3ST"]), ["callsign_any"])
+        self.assertEqual(leakguard.scan_text("T3ST", [], ("callsign",), ["t3st"]), ["callsign"])
+
+    def test_oracle_answers_do_not_honour_the_list(self):
+        answer = {"question_id": QUESTIONS[0]["id"], "status": "answered", "facts": ["Use T3ST here"],
+                  "fixture_ids": [], "note": ""}
+        self.assertTrue(leakguard.filter_answers(QUESTIONS, [answer], [])["withheld"])
+
+
 class DenyListTests(unittest.TestCase):
     def test_reads_files_and_requires_variables(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -2704,6 +2704,60 @@ class RoundTests(Repo):
         brief = json.loads(brief) if isinstance(brief, str) else brief
         self.assertEqual(brief["previous"]["outside_scope"], ["docs/new.md"])
 
+    def qa_retry_round(self, outside):
+        """Round 1 is a QA retry (REQ-2 has no test); with `outside`, it also changed a file outside the scope."""
+        self.two_test_requirements(count=2)
+        start = self.gates.round_start({})
+        self.implement()
+        if outside:
+            self.write("docs/new.md", "X = 1\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        return self.gates.verdict({"start": start})
+
+    def test_a_qa_retry_with_out_of_scope_files_runs_the_implementer_and_counts_as_a_qa_retry(self):
+        """Issue #163: only the implementer can revert the files or explain that it needs them."""
+        self.qa_retry_round(outside=True)
+        last = self.gates.state.get()[1]["verdict"]
+        self.assertEqual((last["qa_retry"], last["outside_scope"]), (True, ["docs/new.md"]))
+        start = self.gates.round_start({})
+        self.assertTrue(start["implement"])
+        self.assertEqual(json.loads(start["brief"])["previous"]["outside_scope"], ["docs/new.md"])
+        state = self.gates.state.get()[1]
+        self.assertEqual(state["qa_retries"], 1)
+        # The implementer reverts the file: the checkpoint commits the revert, and QA tests the new commit as usual.
+        (self.repo / "docs/new.md").unlink()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "reverted"}})
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_for("REQ-2")})
+        self.assertEqual(result["status"], "PASS")
+        saved = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+        self.assertEqual(saved.get("commit"), self.git("rev-parse", "HEAD"))
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual(self.gates.state.get()[1]["qa_retries"], 1)  # the round did not count twice
+        # Issue #165: the reverted file no longer counts, so the round is ready without asking the owner.
+        self.assertEqual((verdict["ready"], verdict.get("ask", False)), (True, False))
+        self.assertEqual(json.loads((self.gates.artifacts / "rounds/2/verdict.json").read_text())["outside_scope"], [])
+
+    def test_a_file_changed_and_reverted_by_the_run_is_not_out_of_scope(self):
+        """Issue #165: own_files counts only files the candidate still changes."""
+        self.drifted_round()
+        (self.repo / "docs/new.md").unlink()
+        self.implement()
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "reverted"}})
+        target = self.gates.target()[1]
+        self.assertNotIn("docs/new.md", self.gates.own_files(target))
+        self.assertIn("src/channels.py", self.gates.own_files(target))
+
+    def test_a_qa_retry_without_out_of_scope_files_does_not_run_the_implementer(self):
+        self.qa_retry_round(outside=False)
+        last = self.gates.state.get()[1]["verdict"]
+        self.assertEqual((last["qa_retry"], last["outside_scope"]), (True, []))
+        start = self.gates.round_start({})
+        self.assertFalse(start["implement"])
+        self.assertEqual(self.gates.state.get()[1]["qa_retries"], 1)
+
     def test_a_blocked_request_includes_the_out_of_scope_files_of_earlier_rounds(self):
         self.drifted_round()
         start = self.gates.round_start({})
@@ -2771,22 +2825,46 @@ class RoundTests(Repo):
         self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True))
         self.assertIn("blocked and needs the owner's answer: The spec names paths that do not exist.", verdict["reason"])
         for text in ("changed nothing", "The spec names paths that do not exist.", "- Looked in src and docs.",
-                     "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                     "Approve with text to give the implementer an answer or a decision; the next round works with it "
+                     "(an approval without text does not answer a question and is refused). "
                      "Reject to stop the run. Approval does not authorize merging."):
             self.assertIn(text, verdict["paths_review"])
         self.assertNotIn("affected_paths:\n", verdict["paths_review"])  # no paths in this question
 
-    def test_a_blocked_round_approved_without_text_is_a_plain_retry(self):
+    def test_a_blocked_question_approved_without_text_is_asked_again(self):
+        # Issue #162: a plain retry only repeated the same question. A question needs an answer.
         self.approved()
         self.blocked_round()
+        start = self.gates.round_start({"decision": {"decision": "approve", "text": "  "}})
+        self.assertEqual((start["allowed"], start["implement"], start["reask"], start["round"]), (True, False, True, 1))
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ask"], verdict["stop"]), (True, False))
+        self.assertIn("Your last text was not used: the implementer asked a question, and an approval without text "
+                      "does not answer it", verdict["paths_review"])
+        state = self.gates.state.get()[1]
+        self.assertEqual((state["answer_refusals"], state.get("blocked_answers", 0), state["round"]), (1, 0, 1))
+        again = self.gates.round_start({"decision": {"decision": "approve", "text": "Use the old name."}})
+        self.assertEqual((again["implement"], again["round"], json.loads(again["brief"])["owner_answer"]),
+                         (True, 2, "Use the old name."))
+
+    def test_empty_approvals_of_a_blocked_question_stop_the_run_after_the_limit(self):
+        self.approved()
+        self.blocked_round()
+        for _ in range(rcf.ANSWER_REFUSALS):
+            self.assertTrue(self.gates.round_start({"decision": {"decision": "approve"}})["reask"])
+        stopped = self.gates.round_start({"decision": {"decision": "approve"}})
+        self.assertEqual(stopped["allowed"], False)
+        self.assertIn("refused", stopped["reason"])
+
+    def test_a_blocked_path_request_approved_without_text_continues_with_the_paths(self):
+        self.approved()
+        self.gates.round_start({})
+        self.blocked_report(None, "Needs the test module.", needed_paths=["tests/test_channels.py"])
         again = self.gates.round_start({"decision": {"decision": "approve"}})
-        self.assertEqual((again["allowed"], again["implement"], again["round"]), (True, True, 2))
+        self.assertEqual((again["allowed"], again["implement"], again["reask"]), (True, True, False))
         brief = json.loads(again["brief"])
         self.assertNotIn("owner_answer", brief)
-        self.assertNotIn("paths_approved", brief)
-        self.assertIn("paths that do not exist", brief["previous"]["reason"])
-        self.assertEqual(self.gates.approved()["affected_paths"], ["src/channels.py"])
-        self.assertEqual(self.gates.state.get()[1]["blocked_answers"], 1)
+        self.assertEqual(brief["paths_approved"], ["tests/test_channels.py"])
 
     def test_a_blocked_round_approved_with_text_puts_owner_answer_in_the_next_brief(self):
         self.approved()
@@ -2802,7 +2880,8 @@ class RoundTests(Repo):
         self.assertEqual(self.gates.state.get()[1]["path_rounds"], 1)  # not counted against max_rounds
         # The text reaches one round only.
         self.blocked_report(again, "Still stuck.")
-        self.assertNotIn("owner_answer", json.loads(self.gates.round_start({"decision": {"decision": "approve"}})["brief"]))
+        brief = json.loads(self.gates.round_start({"decision": {"decision": "approve", "text": "Go on."}})["brief"])
+        self.assertEqual(brief["owner_answer"], "Go on.")
 
     def test_a_long_owner_answer_is_never_cut_in_the_brief(self):
         self.approved()
@@ -2810,6 +2889,15 @@ class RoundTests(Repo):
         text = ("Use width 8. " * rcf.OWNER_TEXT_MAX)[:rcf.OWNER_TEXT_MAX - 4] + "end."
         again = self.gates.round_start({"decision": {"decision": "approve", "text": text}})
         self.assertEqual(json.loads(again["brief"])["owner_answer"], text)
+
+    def test_owner_text_with_an_allowed_callsign_token_is_used_and_another_is_refused(self):
+        self.start(leak_allow=["T3ST"])
+        self.spec(decisions=["Which call sign?"])
+        refused = self.gates.approve({"decision": {"decision": "approve", "text": "Use T3ST and Q9XYZ"}})
+        self.assertEqual(refused["status"], "REWORK")
+        self.assertIn("callsign", refused["reason"])
+        self.spec(decisions=["Which call sign?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "Use T3ST"}})["status"], "PASS")
 
     def test_a_blocked_round_answer_that_leaks_is_refused_and_asked_again(self):
         self.approved()

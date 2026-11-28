@@ -71,6 +71,11 @@ class PolicyTypeTests(unittest.TestCase):
         self.assertGreater(len(read), 20)
         self.assertEqual(read - set(rcf.POLICY_KEYS), set())
 
+    def test_leak_allow_takes_callsign_shaped_tokens_only(self):
+        rcf.validate_policy(policy(leak_allow=["T3ST", "dl0abc", "T3ST/P"]))
+        for value in ("T3ST", [5], ["hello"], ["T3ST "], ["T3ST", "x" * 17], ["A1B"] * 51, [""], [None], {"a": 1}):
+            self.refused("leak_allow", leak_allow=value)
+
     def test_requirement_pattern_with_a_capture_group_is_refused(self):
         self.refused("requirement_pattern must not have capture groups", requirement_pattern=r"(R|S)\d+")
         self.refused("requirement_pattern must not have capture groups", requirement_pattern=r"(?P<kind>R)\d+")

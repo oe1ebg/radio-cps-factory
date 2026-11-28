@@ -72,6 +72,7 @@ UNSIGNED = "Commits of this run carry no valid signature of the automation ident
 UNCHANGED = "The candidate has no commit of its own ahead of its base"
 COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "build", "ci")
 COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
+LEAK_ALLOW_MAX = 50
 # Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
@@ -79,7 +80,7 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools"))
+    "required_tools", "leak_allow"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -605,6 +606,11 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         value = policy.get(key, [])
         if not isinstance(value, list) or any(not isinstance(x, str) or not x for x in value):
             raise ValueError("Policy " + key + " must be a list of strings")
+    allow = policy.get("leak_allow", [])
+    if (not isinstance(allow, list) or len(allow) > LEAK_ALLOW_MAX
+            or any(not isinstance(x, str) or len(x) > 16 or not leakguard.CALLSIGN_ANY.fullmatch(x) for x in allow)):
+        raise ValueError("Policy leak_allow must be a list of at most " + str(LEAK_ALLOW_MAX)
+                         + " callsign-shaped tokens of at most 16 characters")
     if not policy.get("qa_allowed_executables"):
         raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
     if set(policy["qa_allowed_executables"]) & SHELLS:
@@ -1091,6 +1097,10 @@ class Gates:
     def terms(self) -> list[str]:
         return leakguard.deny_terms(deny_envs(self.policy()))
 
+    def allow(self) -> list[str]:
+        """Policy leak_allow: callsign-shaped tokens that owner text and outbound text may hold."""
+        return list(self.policy().get("leak_allow") or [])
+
     def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
         safe_argv(item["argv"])
         result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
@@ -1517,7 +1527,7 @@ class Gates:
         for found in leakguard.scan_outbound({"title": str(report.get("title") or ""),
                                               "commit_message": str(report.get("commit_message") or ""),
                                               "summary": str(report.get("summary") or ""),
-                                              "requirements (id, spec_refs, verification)": table}, self.terms()):
+                                              "requirements (id, spec_refs, verification)": table}, self.terms(), self.allow()):
             problems.append(found["field"] + " fails the outbound leak filter (" + "/".join(found["reasons"])
                             + "). Publish would refuse it: write it without that content")
         known, ids = set(context["spec_ids"]), set()
@@ -1665,7 +1675,8 @@ class Gates:
             paths = entry.get("paths") if isinstance(entry, dict) else None
             if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
                 raise fail("paths the owner approved later are malformed or protected in the current policy")
-        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES)
+        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES,
+                                   self.allow())
         if leaks:
             raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
         check = self.spec({"report": {**report, "status": "READY", "questions": []}})
@@ -1787,7 +1798,7 @@ class Gates:
             # The owner's text settles the specification's decisions, so it becomes part of the approved
             # specification (and its digest), where the implementer and QA read it. The leak filter withholds it like
             # any other text; then the owner is asked again, with the reason codes.
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow())
             if leaks:
                 return rework({"withheld_owner_text": leaks, "owner_text_refused": "Your last text was not used: the "
                                "leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content.",
@@ -1871,9 +1882,12 @@ class Gates:
             # only when the merge has conflicts.
             implement, counter = bool(merge.get("conflicts")) or merge.get("status") == "REJECTED", "sync_rounds"
         else:
-            # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer.
-            implement = not (last.get("qa_retry") and not merge.get("conflicts") and merge.get("status") == "CURRENT")
-            counter = None if implement else "qa_retries"
+            # Only QA's own tests were wrong and the candidate is unchanged: run QA again, not the implementer. The
+            # exception: the previous verdict lists files outside the scope. Only the implementer can revert them or
+            # explain that it needs them, so it runs. The round is still a QA retry and uses no max_rounds.
+            retry = bool(last.get("qa_retry")) and not merge.get("conflicts") and merge.get("status") == "CURRENT"
+            implement = not retry or bool(last.get("outside_scope"))
+            counter = "qa_retries" if retry else None
         if counter and not reopened:
             state.update({counter: state.get(counter, 0) + 1, "path_round": None, "path_answer": None})
         self.put_state(revision, state)
@@ -1889,7 +1903,8 @@ class Gates:
         implementer, or both. Approval adds the paths to the approved specification (its digest in the run state
         changes with it) and opens a round that does not count against max_rounds. For a blocked implementer, the
         approval text goes to the next round's brief, after the leak filter; a text that is too long or that the
-        filter withholds is refused and the owner is asked again. Anything else ends the run here. None when no
+        filter withholds is refused and the owner is asked again, as is an approval without text of a question that
+        needs no paths. Anything else ends the run here. None when no
         question is open."""
         revision, state = self.state.get()
         pending = state.get("pending_paths")
@@ -1903,11 +1918,15 @@ class Gates:
         approved = isinstance(decision, dict) and decision.get("decision") == "approve"
         text = str(decision.get("text") or "").strip() if approved and pending["kind"] == "blocked" else ""
         problem = ""
-        if len(text) > OWNER_TEXT_MAX:
+        if approved and pending["kind"] == "blocked" and not pending["paths"] and not text:
+            # A question without paths: a plain retry repeats the same question (issue #162), so it needs an answer.
+            problem = ("the implementer asked a question, and an approval without text does not answer it. Approve with "
+                       "the answer or decision as text, or reject to stop the run")
+        elif len(text) > OWNER_TEXT_MAX:
             problem = ("it has " + str(len(text)) + " characters, at most " + str(OWNER_TEXT_MAX)
                        + " are accepted. Send a shorter text")
         elif text:
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES)
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow())
             if leaks:
                 problem = "the leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content"
         if problem and state.get("answer_refusals", 0) < ANSWER_REFUSALS:
@@ -3138,7 +3157,8 @@ class Gates:
 
     def own_files(self, target: str) -> list[str]:
         """The files this run changed, over its own commits: the commits after base_sha that the target does not
-        have. A commit with one parent changed the files in which it differs from that parent. A merge commit of the
+        have, and only files the candidate still changes against its merge base with the target. A commit with one
+        parent changed the files in which it differs from that parent. A merge commit of the
         run merges the target, and the checkpoint commits the implementer's work of that round inside it. So the gate
         merges the two parents again, without a checkout. The merge commit changed every file in which it differs
         from that plain merge, and every file that the plain merge leaves in conflict. A file that only the target
@@ -3163,7 +3183,13 @@ class Gates:
                 if diff["exit_code"] != 0:
                     raise ValueError("The scope of the commit " + commit[:12] + " cannot be checked: git diff failed")
                 names.update(x for x in diff["stdout"].split("\0") if x)
-        return sorted(names)
+        # Only files the candidate still changes count: a later commit of the run may have reverted one (issue #165).
+        # The three-dot diff runs from the merge base of the target and HEAD, as the PR shows it; a reverted file equals
+        # its merge-base version there.
+        still = execute(["git", "diff", "--name-only", "--no-renames", "-z", target + "...HEAD"], self.cwd)
+        if still["exit_code"] != 0:
+            raise ValueError("The scope cannot be checked: git diff against the merge base with the target failed")
+        return sorted(names & {x for x in still["stdout"].split("\0") if x})
 
     def scope_drift(self) -> list[str]:
         """Files the run's own commits changed outside the approved affected_paths, in a round that is not ready. Empty
@@ -3222,7 +3248,9 @@ class Gates:
                       if paths else "The implementer is blocked and needs the owner's answer: "
                       + str(report.get("summary") or "no reason given")[:300])
             review += ("\n\n" + ("Approving adds these paths to the order's affected_paths. " if paths else "")
-                       + "Approve with text to give the implementer an answer or a decision; the next round works with it. "
+                       + "Approve with text to give the implementer an answer or a decision; the next round works with it"
+                       + (". " if paths else " (an approval without text does not answer a question and is refused). ")
+                       + ""
                        "Reject to stop the run. Approval does not authorize merging.")
         return {"paths": paths, "kind": kind, "review": review, "reason": reason}
 
@@ -3265,7 +3293,7 @@ class Gates:
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
-        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms())
+        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms(), self.allow())
         result = {"status": "NOT_PUBLISHED", "mode": mode, "branch": branch, "base": base, "commit": self.head(),
                   "target_sha": target, "pr_url": None, "leaks": leaks}
         if leaks:
