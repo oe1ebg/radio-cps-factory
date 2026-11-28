@@ -30,7 +30,7 @@ tests/                  gate, filter, contract and tool tests
 
 ## Install
 
-1. Archon 0.17.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. After an upgrade, run `archon provider add claude` again and restart `archon serve` while no run is active. Do not run an older binary against the database afterwards: newer versions write record fields that older ones refuse.
+1. Archon 0.17.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
    macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 2. Install a release, or link a checkout for development:
 
@@ -84,6 +84,22 @@ python3 tools/rcf_release.py --dev      # once: link this checkout
 ```
 
 Run the checks in [AGENTS.md](AGENTS.md#before-you-commit) before each commit.
+
+### Update Archon or the pack
+
+Update only while no run is active. A hold keeps new runs from starting, from any source, while running and paused runs go on:
+
+```sh
+archon hold set
+archon workflow runs --all --status running   # repeat for pending and paused; wait until all three are empty
+brew upgrade coleam00/archon/archon           # or the install method you used
+archon provider add claude                    # again after every Archon upgrade
+# restart archon serve
+git pull --ff-only                            # in a linked checkout, to update the pack
+archon hold lift                              # starts what the hold kept, in arrival order
+```
+
+Do not run an older Archon binary against the database afterwards: newer versions write record fields that older ones refuse.
 
 ## License
 
