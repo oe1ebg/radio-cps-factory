@@ -2168,6 +2168,110 @@ class RoundTests(Repo):
         self.assertEqual([(t["id"], t["round"]) for t in saved["carried_tests"]], [("REQ-1", 1)])
         self.assertTrue(self.gates.verdict({"start": start})["ready"])
 
+    def count_checks(self):
+        """Every command the gate runs from now on, by id."""
+        ran, original = [], self.gates.run
+
+        def recording(entry, *args, **kwargs):
+            ran.append(entry["id"])
+            return original(entry, *args, **kwargs)
+        self.gates.run = recording
+        return ran
+
+    def checkpoint_twice(self, between=lambda: None):
+        """Round 1 implements; round 2 is a QA retry on the same commit. Returns the checks run, per round."""
+        self.two_test_requirements()
+        ran = self.count_checks()
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        first = list(ran)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        self.gates.verdict({"start": start})
+        self.assertFalse(self.gates.round_start({})["implement"])
+        del ran[:]
+        between()
+        point = self.gates.checkpoint({"report": {}})
+        return first, list(ran), point
+
+    def test_a_qa_retry_reuses_the_checks_of_the_passed_checkpoint_at_the_same_commit(self):
+        first, second, point = self.checkpoint_twice()
+        self.assertEqual(sorted(first), ["conformance", "unit"])
+        self.assertEqual(second, [])
+        self.assertEqual((point["round"], point["failing"], point["qa"]), (2, [], True))
+        one = json.loads((self.gates.artifacts / "rounds/1/checkpoint.json").read_text())
+        two = json.loads((self.gates.artifacts / "rounds/2/checkpoint.json").read_text())
+        self.assertEqual(two["reused_from"], 1)
+        self.assertNotIn("reused_from", one)
+        self.assertEqual(two["checks"], one["checks"])  # same ids, exit codes and log paths
+        self.assertEqual(self.gates.state.value["checkpoint"]["policy_digest"], one["policy_digest"])
+        self.gates.qa_prepare({})
+        result = self.gates.qa({"report": self.qa_for("REQ-2")})
+        self.assertEqual(result["status"], "PASS")
+        self.assertTrue(self.gates.verdict({"start": {}})["ready"])
+
+    def test_no_reuse_when_the_policy_changed(self):
+        def change():
+            real = self.gates.policy
+            self.gates.policy = lambda: {**real(), "max_rounds": 2}
+        _, second, _ = self.checkpoint_twice(change)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_no_reuse_when_the_fixtures_changed(self):
+        def change():  # the checkpoint puts protected fixtures back, so the earlier record is the one that differs
+            path = self.gates.artifacts / "rounds/1/checkpoint.json"
+            record = json.loads(path.read_text())
+            record["fixture_digest"] = "0" * 64
+            path.write_text(json.dumps(record))
+        _, second, _ = self.checkpoint_twice(change)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_no_reuse_when_the_commit_differs(self):
+        def commit():
+            self.write("src/other.py", "X = 1\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "other")
+        _, second, _ = self.checkpoint_twice(commit)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_no_reuse_when_this_round_commits(self):
+        def edit():
+            self.write("src/other.py", "X = 1\n")
+        _, second, _ = self.checkpoint_twice(edit)
+        self.assertEqual(sorted(second), ["conformance", "unit"])
+
+    def test_a_failed_checkpoint_is_never_reused(self):
+        self.two_test_requirements()
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("tests/test_fail.py", "import unittest\nclass T(unittest.TestCase):\n    def test(self):\n        self.fail('x')\n")
+        self.assertEqual(self.gates.checkpoint({"report": {}})["failing"], ["unit"])
+        ran = self.count_checks()
+        self.gates.verdict({"start": start})
+        self.assertTrue(self.gates.round_start({})["implement"])  # a failure needs a repair round
+        again = self.gates.checkpoint({"report": {}})
+        self.assertEqual(sorted(ran), ["conformance", "unit"])
+        self.assertEqual(again["failing"], ["unit"])
+        self.assertNotIn("reused_from", json.loads((self.gates.artifacts / "rounds/2/checkpoint.json").read_text()))
+
+    def test_a_generate_command_that_writes_stops_the_reuse(self):
+        script = "import os; n = len(open('src/lock.txt').read()) if os.path.exists('src/lock.txt') else 0; open('src/lock.txt','w').write('x' * (n + 1))"
+        self.start(generate=[{"id": "lock", "argv": [PY, "-c", script], "timeout_seconds": 60, "outputs": ["src/lock.txt"]}])
+        reqs = [{"id": "REQ-%d" % i, "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test"} for i in (1, 2)]
+        self.gates.approve({"check": self.spec(requirements=reqs, affected_paths=["src/channels.py", "src/lock.txt"])})
+        start = self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_for("REQ-1")})
+        self.gates.verdict({"start": start})
+        self.assertFalse(self.gates.round_start({})["implement"])
+        ran = self.count_checks()
+        self.gates.checkpoint({"report": {}})
+        self.assertEqual(sorted(ran), ["conformance", "generate-lock", "unit"])
+        self.assertNotIn("reused_from", json.loads((self.gates.artifacts / "rounds/2/checkpoint.json").read_text()))
+
     def test_on_a_new_commit_earlier_tests_run_again_and_never_cover_a_failure(self):
         self.two_test_requirements()
         start = self.gates.round_start({})

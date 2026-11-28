@@ -2181,14 +2181,23 @@ class Gates:
         # checks cannot pass without those paths, so none runs and the verdict asks the owner about the paths.
         needs = [p for p in report.get("needed_paths") or [] if not matches(p, spec.get("affected_paths", []))]
         blocked = report.get("status") == "BLOCKED" and not rejected and (not committed or bool(needs))
-        checks = [] if blocked or rejected else [self.run(c) for c in policy["checks"]]
-        oracle = [] if blocked or rejected else [self.run_oracle_check(c) for c in oracle_checks(policy)]
-        fixtures_ok = self.fixture_digest(policy) == self.context()["fixtures"]
+        fixtures = self.fixture_digest(policy)
+        fixtures_ok = fixtures == self.context()["fixtures"]
+        digests = {"policy_digest": sha(policy), "fixture_digest": sha(fixtures)}
+        # A round that changed nothing at a commit whose checks all passed (a QA retry, a path approval) does not
+        # run them again. Any difference, a failed earlier result or a generate command that wrote runs them all.
+        earlier = None
+        if (not blocked and not rejected and not leaks and not leaks_or_markers and not committed and fixtures_ok
+                and all(not g["ran"] or (g["exit_code"] == 0 and not g["wrote"]) for g in generated)):
+            earlier = self.reusable_checkpoint(state, policy, digests)
+        reuse = earlier is not None
+        checks = [] if blocked or rejected or reuse else [self.run(c) for c in policy["checks"]]
+        oracle = [] if blocked or rejected or reuse else [self.run_oracle_check(c) for c in oracle_checks(policy)]
         checks = [g for g in generated if g["ran"]] + checks  # a failed generate command fails like a check
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
-                  "blocked": blocked, "commit_rejected": rejected,
+                  "blocked": blocked, "commit_rejected": rejected, **digests,
                   "generated": [{k: g[k] for k in ("id", "ran", "exit_code", "wrote", "undone")} for g in generated],
                   "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
         stored = []
@@ -2198,15 +2207,38 @@ class Gates:
             write_command_log(path, c["argv"], c["stdout"], c["stderr"])
             stored.append({"id": c["id"], "exit_code": c["exit_code"], "timed_out": c["timed_out"], "log": str(path),
                            "oracle": c.get("oracle"), "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
+        if reuse:
+            # The earlier entries as they were: same ids, exit codes and log paths. This round's own generate commands stay.
+            stored += [c for c in earlier["checks"] if not c["id"].startswith("generate-")]
+            record["reused_from"] = earlier.get("reused_from", earlier["round"])
         record["checks"] = stored
         self.save("rounds/" + str(number) + "/checkpoint.json", record)
-        state.update(checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers")}
+        state.update(checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers",
+                                                        "policy_digest", "fixture_digest")}
                      | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
         self.put_state(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
                 "leaks": len(leaks), "commit_rejected": bool(rejected),
                 "qa": not blocked and not rejected and not failing and not leaks
                 and not leaks_or_markers and fixtures_ok}
+
+    def reusable_checkpoint(self, state: dict[str, Any], policy: dict[str, Any], digests: dict[str, str]) -> dict[str, Any] | None:
+        """The record of the run's last checkpoint when its check results still hold for this commit: it passed
+        everything, ran every check, and the commit, the policy and the fixtures are the same. Otherwise None.
+        Fails closed: a missing or odd record is no reason to skip a check."""
+        last = state.get("checkpoint") or {}
+        try:
+            record = self.read("rounds/" + str(last["round"]) + "/checkpoint.json")
+            ran = {c["id"] for c in record["checks"]}
+            return record if (
+                record["round"] == last["round"] and record["commit"] == self.head() == last.get("commit")
+                and record["policy_digest"] == digests["policy_digest"] and record["fixture_digest"] == digests["fixture_digest"]
+                and record["fixtures_unchanged"] is True and not record["leaks"] and not record["markers"]
+                and not record["blocked"] and not record["commit_rejected"] and not last.get("failing")
+                and all(c["exit_code"] == 0 and not c["timed_out"] for c in record["checks"])
+                and all(c["id"] in ran for c in [*policy["checks"], *oracle_checks(policy)])) else None
+        except (KeyError, TypeError, OSError, ValueError):
+            return None
 
     def generate(self, policy: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
         """Run the policy's generate commands in the checkout, without device access unless the policy allows it. A
