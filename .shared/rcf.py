@@ -8,6 +8,7 @@ devices unless the project policy allows it. Nothing confidential from an oracle
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import functools
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import leakguard  # noqa: E402
@@ -186,6 +187,51 @@ def child_env(secrets: Secrets) -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in secrets.env}
 
 
+def stop_timed_out(process: subprocess.Popen[str]) -> tuple[str, str]:
+    """End the process group of a command that ran out of time: SIGTERM, then SIGKILL. Returns what it wrote."""
+    stdout, stderr = "", ""
+    for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(process.pid, sent)
+        except (ProcessLookupError, PermissionError):
+            pass  # the group is gone, or only a zombie is left; the check still counts as timed out
+        try:
+            stdout, stderr = process.communicate(timeout=wait)
+            break
+        except subprocess.TimeoutExpired as error:
+            # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
+            stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+                              for text in (error.stdout, error.stderr))
+    else:
+        for pipe in (process.stdout, process.stderr):
+            if pipe:
+                pipe.close()
+    return stdout, stderr
+
+
+def write_command_log(path: Path, argv: list[str], stdout: str, stderr: str) -> None:
+    """The log of one command: its argv, its output, then its error output."""
+    path.write_text("$ " + " ".join(argv) + "\n" + stdout + "\n--- stderr\n" + stderr, encoding="utf-8")
+
+
+def wait_for_flock(handle: Any, seconds: float, interval: float) -> bool:
+    """Take an exclusive lock on an open file, trying every interval seconds for up to seconds. False when it stays taken."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+
+
+def read_identity(path: str) -> dict[str, Any]:
+    """The automation identity file (FACTORY_SIGNING_CONFIG): name, email and the paths of its keys."""
+    return json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+
+
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
             isolate: bool | None = None, device: str | None = None, hooks: bool = False,
             secrets: Secrets | None = None) -> dict[str, Any]:
@@ -226,23 +272,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            stdout, stderr = "", ""
-            for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-                try:
-                    os.killpg(process.pid, sent)
-                except (ProcessLookupError, PermissionError):
-                    pass  # the group is gone, or only a zombie is left; the check still counts as timed out
-                try:
-                    stdout, stderr = process.communicate(timeout=wait)
-                    break
-                except subprocess.TimeoutExpired as error:
-                    # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
-                    stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
-                                      for text in (error.stdout, error.stderr))
-            else:
-                for pipe in (process.stdout, process.stderr):
-                    if pipe:
-                        pipe.close()
+            stdout, stderr = stop_timed_out(process)
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -775,22 +805,7 @@ def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, kee
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        for sent, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-            try:
-                os.killpg(process.pid, sent)
-            except (ProcessLookupError, PermissionError):
-                pass  # the group is gone, or only a zombie is left; the check still counts as timed out
-            try:
-                stdout, stderr = process.communicate(timeout=wait)
-                break
-            except subprocess.TimeoutExpired as error:
-                # A detached grandchild can still hold the output. Keep what was read; the check failed anyway.
-                stdout, stderr = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
-                                  for text in (error.stdout, error.stderr))
-        else:
-            for pipe in (process.stdout, process.stderr):
-                if pipe:
-                    pipe.close()
+        stdout, stderr = stop_timed_out(process)
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
             "stdout": stdout, "stderr": stderr}
@@ -841,15 +856,7 @@ class radio_lock:
     def __enter__(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(self.path, "w")
-        deadline = time.monotonic() + self.wait
-        while True:
-            try:
-                fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(2)
+        return wait_for_flock(self.handle, self.wait, 2)
 
     def __exit__(self, *exc: Any) -> None:
         self.handle.close()
@@ -890,7 +897,7 @@ def signing_paths() -> list[str]:
         return []
     config_path = Path(config).expanduser()
     try:
-        key = Path(json.loads(config_path.read_text(encoding="utf-8"))["private_key"]).expanduser()
+        key = Path(read_identity(config)["private_key"]).expanduser()
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError("The signing identity cannot be read, so its folder cannot be denied to commands") from None
     paths = [str(config_path), str(key)]
@@ -975,7 +982,31 @@ class Gates:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.order_id):
             raise ValueError("Invalid workflow ID")
         self.state = state or NativeState(self.cwd, self.order_id)
-        self._policy: dict[str, Any] | None = None
+        # Values read once per gate action (one action is one process): see gate_action() and cached().
+        self._cache: dict[str, Any] = {}
+        self._depth = 0
+
+    def cached(self, key: str, read: Callable[[], Any]) -> Any:
+        """read() once per gate action. Outside an action (a direct call) it reads every time. Never across actions."""
+        if self._depth == 0:
+            return read()
+        if key not in self._cache:
+            self._cache[key] = read()
+        return self._cache[key]
+
+    def put_state(self, revision: int, value: dict[str, Any]) -> None:
+        """Write the run state. The values this action keeps from the state follow the written value. Every revision
+        still comes from a fresh state.get(): the state document itself is never kept."""
+        try:
+            self.state.put(revision, value)
+        except BaseException:
+            for key in ("context", "approved_digest", "round_base"):
+                self._cache.pop(key, None)
+            raise
+        if self._depth:  # a copy: the caller may change its value after the write
+            kept = copy.deepcopy(value)
+            self._cache.update(context=kept.get("context"), approved_digest=kept.get("approved_spec_digest"),
+                               round_base=self.base_of(kept))
 
     # -- storage
     def save(self, name: str, value: Any) -> Path:
@@ -990,7 +1021,7 @@ class Gates:
     def update(self, **fields: Any) -> dict[str, Any]:
         revision, value = self.state.get()
         value.update(fields)
-        self.state.put(revision, value)
+        self.put_state(revision, value)
         return value
 
     def notice(self, key: str, text: str, **labels: Any) -> None:
@@ -1012,31 +1043,50 @@ class Gates:
                     argv += ["--label", name + "=" + str(value)]
             if execute(argv, self.cwd, timeout=30)["exit_code"] == 0:
                 state["notices"] = (sent + [key])[-NOTICES_KEPT:]
-                self.state.put(revision, state)
+                self.put_state(revision, state)
         except Exception:  # noqa: BLE001 - see the docstring
             pass
 
     def context(self) -> dict[str, Any]:
-        context = self.state.get()[1].get("context")
+        # Only init writes the context (and the policy in it): an action reads it from the state once.
+        context = self.cached("context", lambda: self.state.get()[1].get("context"))
         if not isinstance(context, dict):
+            self._cache.pop("context", None)
             raise ValueError("Run is not initialized")
         return context
 
     def policy(self) -> dict[str, Any]:
-        # Only init writes the policy, and one gate action is one process: read it from the state once.
-        # The context and every revision for a put still come from a fresh read.
-        if self._policy is None:
-            self._policy = self.context()["policy"]
-        return self._policy
+        return self.context()["policy"]
 
     def approved(self) -> dict[str, Any]:
+        """The approved specification. approved-spec.json is read on every call and must match approved_spec_digest.
+        The digest is kept for the action and follows every state write (put_state); a file that does not match it
+        is compared with a fresh read of the state, and a mismatch there raises, every time."""
         spec = self.read("approved-spec.json")
-        if sha(spec) != self.state.get()[1].get("approved_spec_digest"):
-            raise ValueError("Approved specification changed or was never approved")
+        digest = sha(spec)
+        if self._depth == 0 or digest != self._cache.get("approved_digest"):
+            self._cache.pop("approved_digest", None)
+            if digest != self.cached("approved_digest", lambda: self.state.get()[1].get("approved_spec_digest")):
+                raise ValueError("Approved specification changed or was never approved")
         return spec
 
     def head(self) -> str:
         return git(self.cwd, "rev-parse", "HEAD")
+
+    def fetch_branch(self, remote: str, branch: str, ref: str, timeout: int = 300, check: bool = False) -> dict[str, Any]:
+        """Fetch one branch of the remote into ref. check=True raises as git() does. Within one gate action a fetch
+        that succeeded is not repeated: no step of an action changes the remote's branches between two fetches of
+        the same branch (publish pushes only the run's own branch, after its last fetch). A wait, such as the radio
+        session, is a node of its own, so the next action fetches again. A failed fetch is tried again."""
+        key = "fetch " + "\0".join((remote, branch, ref))
+        fetched = self._cache.get(key) if self._depth else None
+        if fetched is None:
+            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, timeout)
+            if fetched["exit_code"] == 0 and self._depth:
+                self._cache[key] = fetched
+        if check and fetched["exit_code"] != 0:
+            raise ValueError("git fetch failed: " + fetched["stderr"].strip()[:500])
+        return fetched
 
     def terms(self) -> list[str]:
         return leakguard.deny_terms(deny_envs(self.policy()))
@@ -1063,8 +1113,7 @@ class Gates:
         folder.mkdir(parents=True, exist_ok=True)
         log = folder / (check_id + "-" + str(len(list(folder.glob(check_id + "-*.log"))) + 1) + ".log")
         output = result["stdout"] + "\n" + result["stderr"]
-        log.write_text("$ " + " ".join(result["argv"]) + "\n" + result["stdout"] + "\n--- stderr\n" + result["stderr"],
-                       encoding="utf-8")
+        write_command_log(log, result["argv"], result["stdout"], result["stderr"])
         return {"id": check_id, "exit_code": result["exit_code"], "timed_out": result["timed_out"],
                 "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log)}
 
@@ -1140,7 +1189,7 @@ class Gates:
                 raise ValueError("Invalid target_remote or target_branch")
         if execute(["git", "remote", "get-url", remote], self.cwd)["exit_code"] == 0:
             ref = "refs/remotes/" + remote + "/" + branch
-            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, 120)
+            fetched = self.fetch_branch(remote, branch, ref, 120)
             if fetched["exit_code"] != 0:
                 raise ValueError("Fetching " + branch + " from " + remote + " failed: " + fetched["stderr"].strip()[:200])
         else:
@@ -1170,7 +1219,7 @@ class Gates:
         path = os.environ.get("FACTORY_SIGNING_CONFIG")
         if not path:
             raise ValueError("FACTORY_SIGNING_CONFIG is not set")
-        identity = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        identity = read_identity(path)
         key = Path(identity["private_key"]).expanduser()
         if key.stat().st_mode & 0o777 != 0o600:
             raise ValueError("The automation key must have mode 0600")
@@ -1184,7 +1233,7 @@ class Gates:
     def prove_signing(self) -> None:
         """Sign a throwaway payload with the automation key and verify it against the allowed signers, the way git
         verifies a commit. Everything happens in a temporary directory outside the repository."""
-        identity = json.loads(Path(os.environ["FACTORY_SIGNING_CONFIG"]).expanduser().read_text(encoding="utf-8"))
+        identity = read_identity(os.environ["FACTORY_SIGNING_CONFIG"])
         key = str(Path(identity["private_key"]).expanduser().resolve())
         allowed = str(Path(identity["allowed_signers"]).expanduser().resolve())
         if key_fingerprint(key) != key_fingerprint(str(Path(identity["public_key"]).expanduser().resolve())):
@@ -1239,7 +1288,7 @@ class Gates:
             "target_ref": target_ref, "stack_parent": parent,
             "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
-        self.state.put(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
+        self.put_state(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
                                   **({"reuse": {"run": reuse}} if reuse else {})})
         if reuse:
             self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
@@ -1370,7 +1419,7 @@ class Gates:
             return git(self.cwd, "rev-parse", "--verify", target_ref + "^{commit}")
         branch = target_ref.removeprefix("refs/remotes/" + remote + "/").removeprefix("refs/heads/")
         tracking = "refs/remotes/" + remote + "/" + branch
-        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + tracking)
+        self.fetch_branch(remote, branch, tracking, check=True)
         return git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
 
     def fixture_digest(self, policy: dict[str, Any]) -> dict[str, str]:
@@ -1827,7 +1876,7 @@ class Gates:
             counter = None if implement else "qa_retries"
         if counter and not reopened:
             state.update({counter: state.get(counter, 0) + 1, "path_round": None, "path_answer": None})
-        self.state.put(revision, state)
+        self.put_state(revision, state)
         self.save("rounds/" + str(number) + "/brief.json", brief)
         return {"allowed": True, "round": number, "model": "sonnet", "implement": implement,
                 "safety": bool(self.approved().get("safety")),
@@ -1865,13 +1914,13 @@ class Gates:
             # A cut answer reads as a complete one, so the text is never cut: the owner is asked again.
             pending = {**pending, "refused": "Your last text was not used: " + problem + "."}
             state.update(pending_paths=pending, answer_refusals=state.get("answer_refusals", 0) + 1)
-            self.state.put(revision, state)
+            self.put_state(revision, state)
             return {"allowed": True, "round": state.get("round", 0), "implement": False, "reask": True,
                     "model": state.get("model"), "reason": pending["refused"], "brief": ""}
         state["pending_paths"] = None
         if problem or not approved:
             state.update(stage="ESCALATED")
-            self.state.put(revision, state)
+            self.put_state(revision, state)
             what = ", ".join(pending["paths"][:10])
             if problem:
                 reason = "The owner's text was refused " + str(ANSWER_REFUSALS) + " times: " + problem
@@ -1894,7 +1943,7 @@ class Gates:
             state.update(blocked_answers=state.get("blocked_answers", 0) + 1)
         state.update(path_round=pending["kind"], path_answer={"text": text, "paths": pending["paths"]})
         try:
-            self.state.put(revision, state)
+            self.put_state(revision, state)
         except BaseException:
             # The state still holds the old digest and the open request. Put the old specification back: the file
             # and the digest stay a pair, and the next start asks the same question again.
@@ -1918,9 +1967,8 @@ class Gates:
             found = ref
         elif ref:
             branch = ref.removeprefix("refs/remotes/" + remote + "/")
-            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd)
-            found = ref if fetched["exit_code"] == 0 else None
-        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + main + ":" + tracking)
+            found = ref if self.fetch_branch(remote, branch, ref)["exit_code"] == 0 else None
+        self.fetch_branch(remote, main, tracking, check=True)
         main_tip = git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
         if found:
             tip = git(self.cwd, "rev-parse", "--verify", found + "^{commit}")
@@ -1986,7 +2034,7 @@ class Gates:
 
     def signed_commit(self, message: str) -> str:
         """Commit with the automation identity. A signature proves who committed, not that anyone approved."""
-        identity = json.loads(Path(os.environ["FACTORY_SIGNING_CONFIG"]).expanduser().read_text(encoding="utf-8"))
+        identity = read_identity(os.environ["FACTORY_SIGNING_CONFIG"])
         key = Path(identity["private_key"]).expanduser().resolve()
         public = self.context()["identity_public"]
         if identity["name"] != public["name"] or identity["email"] != public["email"]:
@@ -2147,14 +2195,14 @@ class Gates:
         for c in checks + oracle:
             path = self.artifacts / "rounds" / str(number) / "checks" / (c["id"] + ".log")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("$ " + " ".join(c["argv"]) + "\n" + c["stdout"] + "\n--- stderr\n" + c["stderr"], encoding="utf-8")
+            write_command_log(path, c["argv"], c["stdout"], c["stderr"])
             stored.append({"id": c["id"], "exit_code": c["exit_code"], "timed_out": c["timed_out"], "log": str(path),
                            "oracle": c.get("oracle"), "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
         record["checks"] = stored
         self.save("rounds/" + str(number) + "/checkpoint.json", record)
         state.update(checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers")}
                      | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
-        self.state.put(revision, state)
+        self.put_state(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
                 "leaks": len(leaks), "commit_rejected": bool(rejected),
                 "qa": not blocked and not rejected and not failing and not leaks
@@ -2208,10 +2256,18 @@ class Gates:
                 return True
         return False
 
-    def base_files(self) -> dict[str, Any]:
-        _, state = self.state.get()
+    @staticmethod
+    def base_of(state: dict[str, Any]) -> dict[str, Any]:
+        """The round base of the state's current round, or {} when it has none."""
         base = state.get("round_base") or {}
-        return base.get("files", {}) if base.get("round") == state.get("round") else {}
+        return base if base.get("round") == state.get("round") else {}
+
+    def round_base(self) -> dict[str, Any]:
+        # Read once per action, not once per file: only round_start writes it, and put_state follows every write.
+        return self.cached("round_base", lambda: self.base_of(self.state.get()[1]))
+
+    def base_files(self) -> dict[str, Any]:
+        return self.round_base().get("files", {})
 
     def base_version(self, name: str, base: dict[str, Any]) -> str | None:
         """The file's version before the implementers worked: the round base, else HEAD."""
@@ -2257,9 +2313,8 @@ class Gates:
         round base, else at HEAD."""
         if recorded and recorded.get(name):
             return recorded[name]
-        _, state = self.state.get()
-        base = state.get("round_base") or {}
-        if base.get("round") == state.get("round") and name in base.get("files", {}):
+        base = self.round_base()
+        if name in base.get("files", {}):
             return (base.get("modes") or {}).get(name) or "100644"
         entry = execute(["git", "ls-tree", "HEAD", "--", name], self.cwd)["stdout"].split()
         return entry[0] if entry else "100644"
@@ -2457,7 +2512,7 @@ class Gates:
         for s in setup:
             path = self.artifacts / "rounds" / str(state["round"]) / "qa-setup" / (s["id"] + ".log")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("$ " + " ".join(s["argv"]) + "\n" + s["stdout"] + "\n--- stderr\n" + s["stderr"], encoding="utf-8")
+            write_command_log(path, s["argv"], s["stdout"], s["stderr"])
             logs[s["id"]] = str(path)
         self.save("rounds/" + str(state["round"]) + "/qa-setup.json", {
             "round": state["round"], "commit": self.head(), "failed": failed, "logs": logs,
@@ -2610,7 +2665,7 @@ class Gates:
                          {"id": t["id"], "round": number, "requirement_ids": t["requirement_ids"], "exit_code": 0,
                           "argv": t.get("argv"), "cwd": t.get("cwd") or "", "timeout_seconds": t.get("timeout_seconds", 300)}
                          for t in results if t["exit_code"] == 0]})
-        self.state.put(revision, state)
+        self.put_state(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
 
     @staticmethod
@@ -2839,7 +2894,7 @@ class Gates:
                     if result.get("status") != "BLOCKED":
                         revision, state = self.state.get()
                         state.update(radio_session=True)
-                        self.state.put(revision, state)
+                        self.put_state(revision, state)
                         result.update(status="PASS", reason="Radio checks passed")
                         keep = tuple(lock.handle.fileno() for lock in locks.values())
                         with deferred_signals() as cancel:
@@ -2855,8 +2910,7 @@ class Gates:
                                     run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep,
                                                             secrets_for(policy, own))
                                     log = out / "log.txt"
-                                    log.write_text("$ " + " ".join(check["argv"]) + "\n" + run["stdout"] + "\n--- stderr\n" + run["stderr"],
-                                                   encoding="utf-8")
+                                    write_command_log(log, check["argv"], run["stdout"], run["stderr"])
                                     result["checks"].append({"id": check["id"], "radio": radio_id, "exit_code": run["exit_code"],
                                                              "timed_out": run["timed_out"], "writes": bool(check.get("writes")), "log": str(log),
                                                              "digest": digest_lines(run["stdout"] + "\n" + run["stderr"]) if run["exit_code"] else []})
@@ -2885,7 +2939,7 @@ class Gates:
                        failing_radio=[{"id": c["id"], "log": c["log"], "digest": ends(c["digest"], 40)}
                                       for c in result["checks"] if c["exit_code"] != 0])
         state.update(verdict=verdict, stage="READY" if verdict["ready"] else "ESCALATED")
-        self.state.put(revision, state)
+        self.put_state(revision, state)
         if result["status"] == "CANCELLED":
             raise ValueError(result["reason"])
         return {k: result[k] for k in ("round", "status", "reason")}
@@ -2897,7 +2951,7 @@ class Gates:
         if not start.get("allowed", True):
             result = {"round": number, "ready": False, "stop": True, "reason": start.get("reason", "Round limit exhausted")}
             state.update(stage="ESCALATED", verdict=result)
-            self.state.put(revision, state)
+            self.put_state(revision, state)
             self.notice("verdict-" + str(number) + "-limit", "Round " + str(number) + ": stopped at the round limit",
                         stage="round", round=number, status="stop")
             return result
@@ -2905,7 +2959,7 @@ class Gates:
             # The owner's text was refused: ask again, with the reason. No checkpoint ran in this iteration.
             pending = state.get("pending_paths") or {}
             state.update(stage="PATHS")
-            self.state.put(revision, state)
+            self.put_state(revision, state)
             return {"round": number, "ready": False, "stop": False, "reason": str(start.get("reason") or "")[:600],
                     "ask": True, "paths_review": str(pending.get("refused") or "") + "\n\n" + str(pending.get("review") or "")}
         point = self.read("rounds/" + str(number) + "/checkpoint.json")
@@ -3038,7 +3092,7 @@ class Gates:
                      last_signature=signature, last_withheld=withheld,
                      pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"], "review": ask["review"],
                                     "why": why} if ask else None)
-        self.state.put(revision, state)
+        self.put_state(revision, state)
         status = "ready" if ready else "stop" if stop else "paths" if ask else "sync" if moved else "repair"
         self.notice("verdict-" + str(number) + "-" + result["commit"][:12] + "-" + status, "Round " + str(number) + ": " + (
             "candidate ready" + ("; the radio session comes next" if result["radio_pending"] else "") if ready else
@@ -3161,14 +3215,16 @@ class Gates:
             fallback = policy.get("target_branch", "main")
             if not self.on_remote(remote, fallback):
                 raise ValueError("Neither " + base + " nor " + fallback + " is on " + remote + "; nothing was pushed")
-            fetched = execute(["git", "fetch", "--no-tags", remote, fallback], self.cwd, timeout=120)
+            # target() fetched the target branch into this ref in this action already; the same fetch is not repeated.
+            tracking = "refs/remotes/" + remote + "/" + fallback
+            fetched = self.fetch_branch(remote, fallback, tracking, 120)
             if fetched["exit_code"] != 0:
                 raise ValueError("Fetching " + fallback + " failed: " + fetched["stderr"][:300])
             planned = self.context().get("pr_base") or {}
             if planned.get("branch") == base and not planned.get("carried"):
                 # Planned as the PR base at the start, so it was on the remote then: merged since, or stop.
-                self.parent_merged(ref, base, "FETCH_HEAD")
-            base, target = fallback, git(self.cwd, "rev-parse", "FETCH_HEAD")
+                self.parent_merged(ref, base, tracking)
+            base, target = fallback, git(self.cwd, "rev-parse", "--verify", tracking + "^{commit}")
         if not self.ahead(target if mode == "pull-request" else self.publication_base(target)):
             raise ValueError(UNCHANGED + "; nothing was pushed")
         unsigned = self.unverified(target)
@@ -3337,7 +3393,7 @@ class Gates:
                 return found
             remote = policy.get("target_remote", "origin")
             ref = "refs/remotes/" + remote + "/" + base
-            git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + base + ":" + ref)
+            self.fetch_branch(remote, base, ref, check=True)
             return found | {"ref": ref, "sha": git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")}
         ours = {p["headRefName"]: p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")
                 and RUN_MARKER.search(str(p.get("body") or "")) and p.get("headRefName") and p["headRefName"] != current}
@@ -3362,7 +3418,7 @@ class Gates:
         tip = tips[0]
         remote = policy.get("target_remote", "origin")
         ref = "refs/remotes/" + remote + "/" + tip["headRefName"]
-        git(self.cwd, "fetch", "--no-tags", remote, "+refs/heads/" + tip["headRefName"] + ":" + ref)
+        self.fetch_branch(remote, tip["headRefName"], ref, check=True)
         head = git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
         git(self.cwd, "reset", "-q", "--keep", head)
         return {"status": "STACKED", "number": tip["number"], "url": tip.get("url"),
@@ -3536,15 +3592,8 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[
     target.parent.mkdir(parents=True, exist_ok=True)
     # Runs on the same reference take turns while the clone is cloned, fetched and checked out.
     with open(target.with_name(target.name + ".lock"), "w") as lock:
-        deadline = time.monotonic() + ORACLE_CLONE_WAIT
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise ValueError("Another run is updating the oracle clone; try again later") from None
-                time.sleep(1)
+        if not wait_for_flock(lock, ORACLE_CLONE_WAIT, 1):
+            raise ValueError("Another run is updating the oracle clone; try again later")
         return _update_oracle_clone(url, repo, ref, target)
 
 
@@ -3602,6 +3651,27 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "run_check", "handoff", "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
+
+
+def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """One gate action is one process. Values the action keeps (Gates.cached, Gates.fetch_branch) start empty when the
+    action is called from outside (main, or a test), live while it runs, actions it calls included, and end with it."""
+    @functools.wraps(method)
+    def run(self: Gates, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if self._depth == 0:
+            self._cache.clear()
+        self._depth += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self._cache.clear()
+    return run
+
+
+for _action in ACTIONS:
+    setattr(Gates, _action, gate_action(getattr(Gates, _action)))
 
 
 def main() -> int:
