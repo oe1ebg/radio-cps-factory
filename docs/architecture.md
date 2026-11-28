@@ -44,7 +44,7 @@ The earlier Factory pack split each order into up to three parallel workers in s
 v2 has one implementer per run. Parallelism is still available in two places:
 
 - **Inside a run**: the implementer starts several `explorer` subagents in the same checkout. Nothing has to be merged.
-- **Across runs**: different projects run at the same time. Keep one run per repository, and about three runs per machine: heavy parallel builds made timing-sensitive tests fail.
+- **Across runs**: different projects run at the same time. Keep one run per repository. Heavy parallel builds made timing-sensitive tests fail, so `rcf-deliver` declares the resource `rcf-build` with 3 slots: a run holds a slot while it runs nodes, not while it waits for the owner, and a run above the limit waits for a free slot. An installation changes the number in its `config.yaml` (`concurrency: {resources: {rcf-build: N}}`). A run that the owner answers while every slot is taken continues through `archon serve` (or `archon workflow wake`) when a slot frees.
 
 ## Oracle desk and confidentiality
 
