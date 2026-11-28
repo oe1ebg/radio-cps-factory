@@ -285,6 +285,33 @@ class PromptReferenceTests(unittest.TestCase):
         self.assertEqual(references(declared, text), [("start", "round", True), ("start", "bogus", False)])
 
 
+def step_ids(items, group=None):
+    """The ids Archon records a run's steps under: a loop group's body node is <group>.<node>."""
+    for node in items:
+        yield (group + "." if group else "") + node["id"]
+        yield from step_ids((node.get("loop_group") or {}).get("nodes", []), node["id"])
+
+
+class DisplayTests(unittest.TestCase):
+    """The Console reads the words in display: blocks. Archon only warns on missing or wrong words, so this test
+    keeps them complete: every node has a label, and the phases' cards cover every step exactly once."""
+    def test_every_node_has_words_and_every_step_is_on_one_card(self):
+        for workflow in workflows():
+            doc = load(workflow)
+            self.assertTrue(doc["display"]["label"], workflow.name)
+            for node in nodes(doc["nodes"]):
+                self.assertTrue((node.get("display") or {}).get("label"), workflow.name + ": " + node["id"])
+            covered = [step for phase in doc["display"].get("phases", []) for card in phase["cards"]
+                       for step in card["covers"]]
+            if covered:
+                self.assertEqual(sorted(covered), sorted(step_ids(doc["nodes"])), workflow.name)
+
+    def test_a_missing_step_is_found(self):
+        doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+        self.assertIn("rounds.implement", list(step_ids(doc["nodes"])))
+        self.assertNotIn("implement", list(step_ids(doc["nodes"])))
+
+
 class NodeTimeoutTests(unittest.TestCase):
     """rcf.py validates a policy's check timeouts against the timeouts of the gate nodes. It cannot read the
     workflow file, so it holds the numbers; this test ties them to the workflow."""

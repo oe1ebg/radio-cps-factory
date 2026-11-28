@@ -2,6 +2,10 @@ name: rcf-oracle
 description: "Oracle desk: answer a delivery run's protocol questions from one local reverse-engineering oracle. Read-only, no shell, no network. Only answers that pass the deterministic leak filter leave this run; everything else is withheld with a reason code."
 provider: claude
 mutates_checkout: false
+display:
+  label: Oracle desk
+  short: Oracle
+  blurb: "Answers one question group from the local oracle, read-only. Only answers that pass the leak filter leave the run."
 inputs:
   group:
     default: "{}"
@@ -9,6 +13,9 @@ inputs:
 returns: filter
 nodes:
   - id: locate
+    display:
+      label: "Locate"
+      text: "Resolves the oracle path and commit for this question group."
     script: locate
     runtime: bun
     timeout: 60000
@@ -34,6 +41,9 @@ nodes:
         - fixture_ids
       additionalProperties: false
   - id: answer
+    display:
+      label: "Answer"
+      text: "An agent answers the questions from the oracle, read-only."
     depends_on:
       - locate
     command: oracle
@@ -98,6 +108,9 @@ nodes:
         - answers
       additionalProperties: false
   - id: filter
+    display:
+      label: "Leak filter"
+      text: "Withholds every answer that fails the leak filter, with a reason code."
     depends_on:
       - locate
       - answer

@@ -41,6 +41,135 @@ sandbox:
       - files.pythonhosted.org
       - github.com
       - objects.githubusercontent.com
+display:
+  label: Deliver one change
+  short: Deliver
+  blurb: "One request to a signed branch and a draft PR: oracle answers, an approved specification, gated build rounds with independent QA, the radio checks with the operator, then publish. Never merges."
+  phases:
+    - label: "Preflight"
+      cards:
+        - title: "Machine and policy"
+          text: "Checks the machine and the policy, then stacks on open PRs."
+          icon: check
+          kind: gate
+          covers:
+            - preflight
+            - init
+    - label: "Oracle"
+      cards:
+        - title: "Questions"
+          text: "An agent lists what the change needs to know from the oracle."
+          icon: question
+          kind: agent
+          covers:
+            - oracle-questions
+        - title: "Oracle desk"
+          text: "The oracle desk answers; the leak filter withholds what may not leave."
+          icon: shield
+          kind: gate
+          covers:
+            - questions
+            - oracle
+            - answers
+    - label: "Specification"
+      cards:
+        - title: "Write"
+          text: "An agent writes requirements traced to the project spec."
+          icon: document
+          kind: agent
+          covers:
+            - specify.specification
+        - title: "Check"
+          text: "The gate checks the specification and stops after four attempts."
+          icon: check
+          kind: gate
+          covers:
+            - specify
+            - specify.spec-decide
+            - specify.spec-check
+            - spec-result
+            - spec-stopped
+        - title: "Review"
+          text: "The owner approves the specification or sends it back."
+          icon: person
+          kind: owner
+          covers:
+            - specify.spec-review
+    - label: "Build rounds"
+      cards:
+        - title: "Implement"
+          text: "The implementer changes code in its sandbox; opus handles radio-safety code."
+          icon: code
+          kind: agent
+          covers:
+            - rounds.implement
+            - rounds.safety-handoff
+            - rounds.implement-opus
+        - title: "Checkpoint"
+          text: "A signed commit per round, with the project and oracle checks on it."
+          icon: check
+          kind: gate
+          covers:
+            - rounds
+            - rounds.start
+            - rounds.checkpoint
+            - rounds.qa-prepare
+        - title: "QA"
+          text: "An independent agent writes acceptance tests for the specification."
+          icon: test
+          kind: agent
+          covers:
+            - rounds.qa
+        - title: "Verdict"
+          text: "Runs the QA tests and decides READY, another round or a stop."
+          icon: check
+          kind: gate
+          covers:
+            - rounds.qa-run
+            - rounds.verdict
+        - title: "Path review"
+          text: "The owner approves paths outside the specification's scope."
+          icon: person
+          kind: owner
+          covers:
+            - rounds.path-review
+    - label: "Radio"
+      cards:
+        - title: "Plan"
+          text: "Plans the policy's fixed radio checks for a ready candidate."
+          icon: radio
+          kind: gate
+          covers:
+            - radio-plan
+        - title: "Session"
+          text: "The operator connects the radio and approves the session."
+          icon: person
+          kind: operator
+          covers:
+            - radio-session
+        - title: "Checks"
+          text: "Runs the fixed radio checks on the physical radio."
+          icon: radio
+          kind: gate
+          covers:
+            - radio
+    - label: "Publish"
+      cards:
+        - title: "Publish"
+          text: "Pushes the signed branch and opens or updates the draft PR."
+          icon: upload
+          kind: gate
+          covers:
+            - finish
+            - result
+            - publish
+        - title: "Escalation"
+          text: "The owner acknowledges a run that ended without a ready candidate."
+          icon: person
+          kind: owner
+          covers:
+            - escalation
+            - escalated-stop
 inputs:
   target_ref:
     default: ""
@@ -56,6 +185,9 @@ inputs:
     description: "Paths or globs of the seed project, separated by commas or newlines. Each must match at least one regular file at the seed commit."
 nodes:
   - id: preflight
+    display:
+      label: "Preflight"
+      text: "Checks Archon, git, the policy, the signing identity, device isolation and disk before an agent starts."
     script: preflight
     runtime: bun
     timeout: 300000
@@ -68,6 +200,9 @@ nodes:
       additionalProperties: true
 
   - id: init
+    display:
+      label: "Init"
+      text: "Records the policy and oracle digests and stacks on the open PR stack."
     depends_on: [preflight]
     script: init
     runtime: bun
@@ -94,6 +229,9 @@ nodes:
 
   # ---------------------------------------------------------------- oracle desk
   - id: oracle-questions
+    display:
+      label: "Oracle questions"
+      text: "An agent lists the protocol questions the change needs answered from the oracle."
     depends_on: [init]
     when: "$init.output.oracle == true"
     command: oracle-questions
@@ -125,6 +263,9 @@ nodes:
       additionalProperties: false
 
   - id: questions
+    display:
+      label: "Question gate"
+      text: "Checks the questions and groups them for the oracle desk."
     depends_on: [oracle-questions]
     script: oracle-questions
     runtime: bun
@@ -144,6 +285,9 @@ nodes:
       additionalProperties: true
 
   - id: oracle
+    display:
+      label: "Oracle desk"
+      text: "Answers each question group from the oracle; the leak filter withholds what may not leave."
     depends_on: [questions]
     when: "$questions.output.ask == true"
     workflow: rcf-oracle
@@ -153,6 +297,9 @@ nodes:
       max_parallel: 3
 
   - id: answers
+    display:
+      label: "Answer gate"
+      text: "Collects the filtered answers for the specification."
     depends_on: [init, questions, oracle]
     trigger_rule: none_failed_min_one_success
     script: oracle-answers
@@ -181,6 +328,9 @@ nodes:
   # One loop: specify, check, ask the owner when needed, decide. Gate problems go back to the specification agent;
   # the owner's answers or feedback start a rework too. Every rework is checked and approved again.
   - id: specify
+    display:
+      label: "Specification rounds"
+      text: "Writes, checks and reviews the specification, at most four times."
     depends_on: [answers]
     loop_group:
       # Each iteration first decides about the previous one (Archon: the wait must end the body). Specification
@@ -191,6 +341,9 @@ nodes:
       until_bash: "specify=$spec-decide.output.specify; test \"$specify\" != \"true\""
       nodes:
         - id: spec-decide
+          display:
+            label: "Review decision"
+            text: "Reads the owner's decision on the previous specification."
           script: approve
           runtime: bun
           timeout: 60000
@@ -214,6 +367,9 @@ nodes:
             additionalProperties: false
 
         - id: specification
+          display:
+            label: "Specification"
+            text: "An agent writes requirements traced to the project spec, with acceptance criteria and affected paths."
           depends_on: [spec-decide]
           when: "$spec-decide.output.specify == true"
           command: specification
@@ -280,6 +436,9 @@ nodes:
             additionalProperties: false
 
         - id: spec-check
+          display:
+            label: "Specification gate"
+            text: "Checks the specification against the policy and decides whether the owner must review it."
           depends_on: [specification]
           script: spec
           runtime: bun
@@ -301,6 +460,9 @@ nodes:
             additionalProperties: true
 
         - id: spec-review
+          display:
+            label: "Specification review"
+            text: "The owner approves the specification or sends it back with text."
           depends_on: [spec-check]
           when: "$spec-check.output.owner == true"
           wait:
@@ -308,6 +470,9 @@ nodes:
             form: approval
 
   - id: spec-result
+    display:
+      label: "Specification result"
+      text: "Passes only an approved specification that passed the gate."
     depends_on: [specify]
     script: spec-result
     runtime: bun
@@ -324,12 +489,18 @@ nodes:
       additionalProperties: false
 
   - id: spec-stopped
+    display:
+      label: "Stopped at specification"
+      text: "Ends the run when no specification passed."
     depends_on: [spec-result]
     when: "$spec-result.output.status != 'PASS'"
     cancel: "Stopped at the specification: $spec-result.output.reason"
 
   # ---------------------------------------------------------------- rounds
   - id: rounds
+    display:
+      label: "Build rounds"
+      text: "Implement, check and QA until the verdict stops the loop."
     depends_on: [spec-result]
     when: "$spec-result.output.status == 'PASS'"
     loop_group:
@@ -339,6 +510,9 @@ nodes:
       until_bash: "stop=$verdict.output.stop; test \"$stop\" = \"true\""
       nodes:
         - id: start
+          display:
+            label: "Round start"
+            text: "Decides what this round does: build, rework, sync with the base or ask again."
           script: round-start
           runtime: bun
           timeout: 1800000
@@ -367,6 +541,9 @@ nodes:
             additionalProperties: true
 
         - id: implement
+          display:
+            label: "Implement"
+            text: "The implementer changes the code in its sandbox and runs policy checks through run_check."
           depends_on: [start]
           when: "$start.output.allowed == true && $start.output.implement == true"
           command: implement
@@ -435,6 +612,9 @@ nodes:
         # A safety order: sonnet did everything outside the safety paths; the gate undoes its safety-path edits and
         # records the rest; opus then works in the safety paths only.
         - id: safety-handoff
+          display:
+            label: "Safety handoff"
+            text: "Hands radio-safety work to the opus implementer."
           depends_on: [implement]
           when: "$start.output.allowed == true && $start.output.implement == true && $start.output.safety == true"
           script: handoff
@@ -453,6 +633,9 @@ nodes:
             additionalProperties: false
 
         - id: implement-opus
+          display:
+            label: "Implement (safety)"
+            text: "The opus implementer handles radio-safety code."
           depends_on: [safety-handoff]
           when: "$start.output.allowed == true && $start.output.implement == true && $start.output.safety == true"
           command: implement-safety
@@ -519,6 +702,9 @@ nodes:
             additionalProperties: false
 
         - id: checkpoint
+          display:
+            label: "Checkpoint"
+            text: "Commits the round signed and runs the project and oracle checks on that commit."
           depends_on: [start, implement, safety-handoff, implement-opus]
           when: "$start.output.allowed == true && $start.output.reask != true"
           trigger_rule: none_failed_min_one_success
@@ -543,6 +729,9 @@ nodes:
             additionalProperties: true
 
         - id: qa-prepare
+          display:
+            label: "QA prepare"
+            text: "Clears the QA folder and checks that the candidate checkout is clean."
           depends_on: [checkpoint]
           when: "$checkpoint.output.qa == true"
           script: qa-prepare
@@ -561,6 +750,9 @@ nodes:
             additionalProperties: true
 
         - id: qa
+          display:
+            label: "QA"
+            text: "An independent agent writes acceptance tests for the specification."
           depends_on: [qa-prepare]
           command: qa
           model: sonnet
@@ -609,6 +801,9 @@ nodes:
             additionalProperties: false
 
         - id: qa-run
+          display:
+            label: "QA gate"
+            text: "Runs the QA tests on the candidate commit and records failures by requirement."
           depends_on: [qa]
           script: qa
           runtime: bun
@@ -624,6 +819,9 @@ nodes:
             additionalProperties: true
 
         - id: verdict
+          display:
+            label: "Verdict"
+            text: "Decides READY, another round or a stop, from evidence bound to the commit."
           depends_on: [start, checkpoint, qa-run]
           trigger_rule: none_failed_min_one_success
           script: verdict
@@ -652,6 +850,9 @@ nodes:
         # goes to the next round's brief. A refused text asks again (start returns reask, checkpoint is skipped).
         # Archon: the wait must end the body; the next round's start reads the answer.
         - id: path-review
+          display:
+            label: "Path review"
+            text: "The owner approves paths outside the specification's scope."
           depends_on: [verdict]
           when: "$verdict.output.ask == true"
           wait:
@@ -660,6 +861,9 @@ nodes:
 
   # ---------------------------------------------------------------- physical radio, with the operator
   - id: radio-plan
+    display:
+      label: "Radio plan"
+      text: "Plans the policy's fixed radio checks for a ready candidate."
     depends_on: [rounds]
     script: radio-plan
     runtime: bun
@@ -677,6 +881,9 @@ nodes:
       additionalProperties: false
 
   - id: radio-session
+    display:
+      label: "Radio session"
+      text: "The operator connects the radio and approves the session."
     depends_on: [radio-plan]
     when: "$radio-plan.output.ready == true"
     wait:
@@ -684,6 +891,9 @@ nodes:
       form: approval
 
   - id: radio
+    display:
+      label: "Radio checks"
+      text: "Runs the policy's fixed radio checks on the physical radio."
     depends_on: [radio-plan, radio-session]
     when: "$radio-plan.output.ready == true"
     trigger_rule: none_failed_min_one_success
@@ -706,6 +916,9 @@ nodes:
 
   # ---------------------------------------------------------------- end
   - id: finish
+    display:
+      label: "Finish"
+      text: "Runs after success and failure: removes what the run left in the checkout."
     depends_on: [rounds, radio-plan, radio-session, radio]
     trigger_rule: all_done
     script: finish
@@ -713,6 +926,9 @@ nodes:
     timeout: 120000
 
   - id: result
+    display:
+      label: "Result"
+      text: "Decides whether the candidate is ready to publish."
     depends_on: [finish]
     trigger_rule: all_done
     script: result
@@ -729,6 +945,9 @@ nodes:
       additionalProperties: true
 
   - id: publish
+    display:
+      label: "Publish"
+      text: "Pushes the signed branch and opens or updates the draft PR."
     depends_on: [result]
     when: "$result.output.ready == true"
     script: publish
@@ -743,6 +962,9 @@ nodes:
       additionalProperties: true
 
   - id: escalation
+    display:
+      label: "Escalation"
+      text: "The owner acknowledges a run that ended without a ready candidate."
     depends_on: [result]
     when: "$result.output.ready != true"
     wait:
@@ -750,5 +972,8 @@ nodes:
       form: approval
 
   - id: escalated-stop
+    display:
+      label: "Escalated stop"
+      text: "Ends the run after the escalation; nothing was pushed."
     depends_on: [escalation]
     cancel: "Escalated: no ready candidate."

@@ -25,6 +25,7 @@ This repository holds one Archon workflow pack (Archon 0.17): a delivery process
 - Keep authoritative state in native `archon state` documents and reports in run artifacts. Do not add a second database or scheduler.
 - Prefer Archon features over custom code. Check behavior against the installed Archon version and its documentation, not examples from memory.
 - Role prompts (`commands/*.md`) must match what the gates accept. Every `$node.output.field` a prompt uses must be declared in that node's `output_format` (`tests/test_rcf_contracts.py` checks this).
+- Every node has `display:` words (`label`, `text`), and each step is on exactly one card of its workflow's `display.phases` (a loop body node as `<group>.<node>`). Archon's Console shows them; the engine never reads them. `tests/test_rcf_contracts.py` checks both.
 - Write prompts and docs in plain technical English: short, active sentences, one term per thing.
 
 ## Before you commit

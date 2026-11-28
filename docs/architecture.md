@@ -4,6 +4,7 @@
 
 It replaces the earlier generic Factory pack for these projects. That pack stays in its own repository until a side-by-side comparison on real orders is done.
 
+Archon's Console draws the pack from the `display:` words in each workflow: the phases and cards of a run, and a label and a line per node. The engine never reads them.
 
 ## What a run does
 
