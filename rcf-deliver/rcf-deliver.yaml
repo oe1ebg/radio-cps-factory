@@ -1,11 +1,6 @@
 name: rcf-deliver
 description: "Deliver one change to a radio CPS project: oracle questions through the leak-filtered oracle desk, a specification traced to the project spec, one implementer with a sandboxed shell (opus for radio-safety code), signed commits, project and oracle checks, independent QA, then the policy's fixed radio checks on the physical radio only after all of that passed, then a signed branch and a PR. Agents never access a device. Never merges, never force-pushes."
 provider: claude
-# Runs that execute nodes share the machine; a run that waits for the owner holds no slot. An installation sets its
-# own number in config.yaml (concurrency.resources.rcf-build), which replaces this default.
-resource:
-  name: rcf-build
-  capacity: 3
 worktree:
   enabled: true
 sandbox:

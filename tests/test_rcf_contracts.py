@@ -502,15 +502,6 @@ class LayoutTests(unittest.TestCase):
         self.assertTrue((ROOT / document).is_file(), document)
 
 
-class ResourceTests(unittest.TestCase):
-    """Heavy parallel builds made timing-sensitive checks fail: the delivery workflow takes a machine slot while it
-    runs nodes. The oracle desk takes none (a child of a run that holds the slot needs no slot of its own)."""
-    def test_delivery_runs_share_a_machine_resource(self):
-        resource = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["resource"]
-        self.assertEqual(resource, {"name": "rcf-build", "capacity": 3})
-        self.assertNotIn("resource", load(ROOT / "rcf-oracle" / "rcf-oracle.yaml"))
-
-
 class SandboxTests(unittest.TestCase):
     """Agents may write the tool caches they build with, never devices, the signing key or the whole home."""
     def test_agent_sandbox(self):
