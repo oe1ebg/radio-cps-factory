@@ -926,6 +926,9 @@ def desk_ids(policy: dict[str, Any]) -> list[str]:
 
 # ---------------------------------------------------------------- state
 
+NOTICES_KEPT = 50  # keys of sent notices kept in the run state, so a resume does not repeat them
+
+
 class NativeState:
     """Authoritative run state in Archon's revision-checked state documents (64 KiB each)."""
     def __init__(self, cwd: Path, order_id: str):
@@ -983,6 +986,29 @@ class Gates:
         value.update(fields)
         self.state.put(revision, value)
         return value
+
+    def notice(self, key: str, text: str, **labels: Any) -> None:
+        """One Archon notice for the operator (`archon workflow attention --notices`), at most once per key, so a
+        resumed node does not repeat it. Status words, counts and the PR link only: never oracle content or file
+        contents. Only native state sends them (it knows the Archon command). A notice is a convenience: failing to
+        send one never fails the gate."""
+        command = getattr(self.state, "command", None)
+        if not command:
+            return
+        try:
+            revision, state = self.state.get()
+            sent = state.get("notices") or []
+            if key in sent:
+                return
+            argv = [*command, "workflow", "notice", text]
+            for name, value in labels.items():
+                if value is not None:
+                    argv += ["--label", name + "=" + str(value)]
+            if execute(argv, self.cwd, timeout=30)["exit_code"] == 0:
+                state["notices"] = (sent + [key])[-NOTICES_KEPT:]
+                self.state.put(revision, state)
+        except Exception:  # noqa: BLE001 - see the docstring
+            pass
 
     def context(self) -> dict[str, Any]:
         context = self.state.get()[1].get("context")
@@ -1653,6 +1679,9 @@ class Gates:
         status = result.get("status") if result.get("status") in ("PASS", "REJECTED", "STOPPED") else "STOPPED"
         if status != "PASS":
             self.remove_seed()  # a stopped run is cancelled and skips finish
+        self.notice("specification", {"PASS": "Specification approved", "REJECTED": "Specification rejected by the owner",
+                                      "STOPPED": "Stopped at the specification"}[status],
+                    stage="specification", status=status.lower())
         return {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
 
     def decide_spec(self, check: dict[str, Any], decision: Any) -> dict[str, Any]:
@@ -2826,6 +2855,8 @@ class Gates:
             result = {"round": number, "ready": False, "stop": True, "reason": start.get("reason", "Round limit exhausted")}
             state.update(stage="ESCALATED", verdict=result)
             self.state.put(revision, state)
+            self.notice("verdict-" + str(number) + "-limit", "Round " + str(number) + ": stopped at the round limit",
+                        stage="round", round=number, status="stop")
             return result
         if start.get("reask"):
             # The owner's text was refused: ask again, with the reason. No checkpoint ran in this iteration.
@@ -2961,6 +2992,13 @@ class Gates:
                      pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"], "review": ask["review"],
                                     "why": why} if ask else None)
         self.state.put(revision, state)
+        status = "ready" if ready else "stop" if stop else "paths" if ask else "repair"
+        self.notice("verdict-" + str(number) + "-" + result["commit"][:12] + "-" + status, "Round " + str(number) + ": " + (
+            "candidate ready" + ("; the radio session comes next" if result["radio_pending"] else "") if ready else
+            "stopped without a ready candidate" if stop else
+            "paths outside the specification need the owner's approval" if ask else
+            "repair needed (" + str(len(failing)) + " failing checks, " + str(len(result["failing_tests"]))
+            + " failing QA tests)"), stage="round", round=number, status=status)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
             "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
 
@@ -3119,6 +3157,9 @@ class Gates:
         self.save("publication.json", result)
         self.update(stage="PUBLISHED", publication={k: result.get(k) for k in ("status", "branch", "base", "commit", "pr_url",
                                                                              "draft")})
+        self.notice("published", {"PR_OPEN": "Opened ", "PR_UPDATED": "Updated "}.get(result["status"], "Pushed ")
+                    + ("draft PR " if result.get("draft") else "PR " if result.get("pr_url") else "branch ")
+                    + str(result.get("pr_url") or result["branch"]), stage="publish", status=result["status"].lower())
         return result
 
     def set_draft(self, result: dict[str, Any], current: Any, draft: bool) -> None:
@@ -3276,6 +3317,8 @@ class Gates:
         if state.get("round", 0) > verdict.get("round", 0):
             # A node of the round failed before the verdict (an agent error, a provider usage limit, a gate error).
             # No gate judged this round, so the verdict of an earlier round would mislead.
+            self.notice("escalated", "Escalated: round " + str(state["round"]) + " did not reach a verdict; nothing was "
+                        "pushed", stage="escalation", status="node-failed")
             return {"ready": False, "stage": state.get("stage"), "detail": (
                 "Round " + str(state["round"]) + " did not reach a verdict: a node failed (" + str(state.get("stage"))
                 + "), for example the agent provider's usage limit. The error is in the transcript: archon workflow logs "
@@ -3299,6 +3342,9 @@ class Gates:
                if verdict.get("failing_radio") else [])
             + (["Requirements not verified: " + (uncovered or "none")] if uncovered or not kept_out else [])
             + ["Evidence: " + str(self.artifacts / "rounds")])
+        if not ready:
+            self.notice("escalated", "Escalated: no ready candidate after round " + str(verdict.get("round", state.get("round", 0)))
+                        + "; nothing was pushed", stage="escalation", status=str(state.get("stage") or "unknown").lower())
         return {"ready": ready, "stage": state.get("stage"), "detail": detail}
 
     # -- end of run
