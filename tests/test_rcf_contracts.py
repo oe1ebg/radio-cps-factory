@@ -345,6 +345,12 @@ class LayoutTests(unittest.TestCase):
         for folder in ("tests", "docs", "tools", ".shared"):
             self.assertEqual([str(p) for p in (ROOT / folder).rglob("*.y*ml")], [], folder)
 
+    def test_the_manifest_names_a_document_the_pack_holds(self):
+        """Archon refuses to install a pack whose manifest names a document it does not hold."""
+        document = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))["document"]
+        self.assertTrue(document.endswith(".md") and not document.startswith(("/", "..")), document)
+        self.assertTrue((ROOT / document).is_file(), document)
+
 
 class SandboxTests(unittest.TestCase):
     """Agents may write the tool caches they build with, never devices, the signing key or the whole home."""

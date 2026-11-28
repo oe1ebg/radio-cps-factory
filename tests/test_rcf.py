@@ -2974,6 +2974,79 @@ class RoundTests(Repo):
         self.assertEqual(self.gates.finish({})["removed"], [".factory-qa"])
 
 
+class NoticeTests(Repo):
+    """Issue #150: gates tell the operator what happened through Archon notices. A stand-in command records them."""
+    RECORDER = ("import json, os, sys\n"
+                "with open(os.environ['RCF_NOTICE_LOG'], 'a') as log:\n"
+                "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(int(os.environ.get('RCF_NOTICE_EXIT', '0')))\n")
+    implement, qa_report, round = RoundTests.implement, RoundTests.qa_report, RoundTests.round
+    publish_with_fake_gh = RoundTests.publish_with_fake_gh
+
+    def setUp(self):
+        super().setUp()
+        recorder = self.root / "archon.py"
+        recorder.write_text(self.RECORDER, encoding="utf-8")
+        self.log = self.root / "notices.log"
+        env = patch.dict(os.environ, {"RCF_NOTICE_LOG": str(self.log)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.gates.state.command = [PY, str(recorder)]
+
+    def notices(self):
+        """(text, labels) of every notice sent, in order."""
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        sent = []
+        for argv in calls:
+            self.assertEqual(argv[:2], ["workflow", "notice"])
+            labels = dict(argv[i + 1].split("=", 1) for i in range(3, len(argv), 2) if argv[i] == "--label")
+            sent.append((argv[2], labels))
+        return sent
+
+    def test_a_run_sends_one_notice_per_event(self):
+        self.start(publication="pull-request")
+        self.assertEqual(self.gates.approve({"check": self.spec()})["status"], "PASS")
+        self.assertEqual(self.gates.spec_result({})["status"], "PASS")
+        self.round(width=8, expected=9)
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        published, _, _ = self.publish_with_fake_gh()
+        self.assertEqual(published["status"], "PR_OPEN")
+        self.gates.spec_result({})  # a resumed node sends nothing again
+        self.assertEqual(self.notices(), [
+            ("Specification approved", {"stage": "specification", "status": "pass"}),
+            ("Round 1: repair needed (0 failing checks, 1 failing QA tests)", {"stage": "round", "round": "1", "status": "repair"}),
+            ("Round 2: candidate ready", {"stage": "round", "round": "2", "status": "ready"}),
+            ("Opened PR https://example.invalid/pull/1", {"stage": "publish", "status": "pr_open"})])
+
+    def test_a_run_without_a_ready_candidate_sends_the_escalation(self):
+        self.approved()
+        self.round(width=8, expected=9)
+        self.assertFalse(self.gates.result({})["ready"])
+        self.assertEqual(self.notices()[-1], ("Escalated: no ready candidate after round 1; nothing was pushed",
+                                              {"stage": "escalation", "status": "repair"}))
+
+    def test_a_failing_notice_never_fails_the_gate_and_is_sent_on_the_next_try(self):
+        self.approved()
+        with patch.dict(os.environ, {"RCF_NOTICE_EXIT": "1"}):
+            self.assertEqual(self.gates.spec_result({})["status"], "PASS")
+        self.assertNotIn("notices", self.gates.state.value)
+        self.gates.spec_result({})
+        self.assertEqual([text for text, _ in self.notices()], ["Specification approved", "Specification approved"])
+        self.assertEqual(self.gates.state.value["notices"], ["specification"])
+
+    def test_a_missing_archon_command_never_fails_the_gate(self):
+        self.gates.state.command = [str(self.root / "no-such-archon")]
+        self.approved()
+        self.assertEqual(self.gates.spec_result({})["status"], "PASS")
+
+    def test_state_without_an_archon_command_sends_no_notice(self):
+        del self.gates.state.command
+        self.approved()
+        self.gates.spec_result({})
+        self.assertEqual(self.notices(), [])
+
+
 class OracleTests(Repo):
     def test_answers_are_filtered_again_in_the_parent(self):
         self.start(oracle={"enabled": True, "source_env": "RCF_TEST_ORACLE"})

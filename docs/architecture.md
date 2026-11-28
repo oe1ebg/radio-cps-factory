@@ -191,6 +191,14 @@ archon workflow approve RUN_ID "decision"   # specification gate, when asked
 archon workflow abandon RUN_ID              # after an escalation, to remove the worktree
 ```
 
+Follow runs with `archon workflow attention --notices --since 24h`. Besides the waits (specification review, path review, radio session, escalation), each run posts one notice per event, labelled `stage`, `status` and, for rounds, `round`:
+- the specification decision;
+- each round's verdict;
+- the publication, with the PR link;
+- the escalation.
+
+A notice says what happened in status words and counts. It never carries oracle content or file contents. A resumed node does not repeat a notice, and a notice that cannot be sent never fails a gate.
+
 To continue an escalated run, start a new run from its kept branch: `--input target_ref=refs/heads/<branch>`. Init checks that the ref exists and decides the PR base. If the branch is on the remote, the PR goes to it. If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths. The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits. The leak filter scans every commit the PR carries.
 
 **Reuse of an approved specification (`reuse_spec=<run ID>`, with `target_ref`).** Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:

@@ -3,6 +3,7 @@
   "kind": "workflow-pack",
   "name": "radio-cps-factory",
   "description": "Gated delivery for radio CPS projects built from a reverse-engineering oracle.",
+  "document": "docs/architecture.md",
   "compatibility": {
     "archon": ">=0.17.0 <0.18.0"
   },
