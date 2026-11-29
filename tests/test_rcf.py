@@ -4184,6 +4184,29 @@ class PreflightTests(Repo):
                          ["Archon 0.17.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
 
+    def test_preflight_marks_a_merged_parents_stacked_pr_ready_and_never_stops_on_gh(self):
+        """Issue #169: a stacked PR whose parent was merged since the last run leaves draft state."""
+        stacked = json.dumps([ReadyStackedPrTests.pr(5)])
+        for listed, ready_exit, ready, errors in ((stacked, 0, ["https://example.invalid/pull/5"], 0),
+                                                  ("not json", 0, [], 1), (stacked, 1, [], 1)):
+            with self.subTest(listed=listed[:8], ready_exit=ready_exit):
+                calls, real = [], rcf.execute
+
+                def fake(argv, *args, **kwargs):
+                    if argv[0] != "gh":
+                        return real(argv, *args, **kwargs)
+                    calls.append(argv)
+                    out, code = {"list": (listed, 0), "ready": ("", ready_exit)}.get(argv[2], ("", 0))
+                    return {"argv": argv, "exit_code": code, "stdout": out, "stderr": "denied" if code else "",
+                            "timed_out": False}
+                with patch.object(rcf, "execute", fake):
+                    result = self.preflight(publication="pull-request")
+                self.assertTrue(result["ready"], result["problems"])
+                self.assertEqual(result["stacked_drafts"]["ready"], ready)
+                self.assertEqual(len(result["stacked_drafts"]["errors"]), errors)
+                self.assertIn(["gh", "auth", "status"], calls)
+        self.assertIsNone(self.preflight(publication="push")["stacked_drafts"])  # no PRs, no gh call
+
     def test_preflight_needs_no_radio_port(self):
         """Issue #63: a project with a radio runs orders that use none while no radio is attached."""
         radio = {"port_env": "RCF_TEST_PORT", "setup": "Connect it.", "lock_wait_seconds": 0,
@@ -4326,7 +4349,8 @@ class PreflightTests(Repo):
         found, calls = self.with_gh(1, publication="pull-request")
         self.assertEqual(found, ["gh is not logged in; publication pull-request needs it"])
         self.assertEqual(calls, [["gh", "auth", "status"]])
-        self.assertEqual(self.with_gh(0, publication="pull-request"), ([], [["gh", "auth", "status"]]))
+        found, calls = self.with_gh(0, publication="pull-request")  # logged in: it also lists stacked drafts (#169)
+        self.assertEqual((found, calls[0], calls[1][:3], len(calls)), ([], ["gh", "auth", "status"], ["gh", "pr", "list"], 2))
         self.assertEqual(self.with_gh(1, publication="push"), ([], []))
         self.assertEqual(self.with_gh(1, publication="none"), ([], []))
 
@@ -4470,3 +4494,59 @@ class StackTests(Repo):
         with self.assertRaisesRegex(ValueError, "git fetch failed"):
             self.stack([self.pr(7, "archon/task-rcf-deliver-1700000000001")])
         self.assertFalse(self.moved)
+
+
+class ReadyStackedPrTests(unittest.TestCase):
+    """Issue #169: only a draft that publish left for a stack parent, and whose base is now the target, gets ready."""
+    @staticmethod
+    def pr(number, **changes):
+        base = {"number": number, "url": "https://example.invalid/pull/%d" % number, "isDraft": True,
+                "headRefName": "archon/task-rcf-deliver-%d" % number, "baseRefName": "main", "isCrossRepository": False,
+                "body": "Summary.\n\n" + rcf.DRAFT_NOTE + "archon/task-rcf-deliver-1` is not `main`. ..."}
+        base.update(changes)
+        return base
+
+    def sweep(self, prs, listed_exit=0, ready_exit=0, apply=True, raw=None):
+        self.calls = []
+
+        def fake(argv, *args, **kwargs):
+            self.calls.append(argv)
+            if argv[1:3] == ["pr", "list"]:
+                return {"exit_code": listed_exit, "stdout": raw if raw is not None else json.dumps(prs),
+                        "stderr": "gh: no access" if listed_exit else ""}
+            return {"exit_code": ready_exit, "stdout": "", "stderr": "gh: denied" if ready_exit else ""}
+        with patch.object(rcf, "execute", fake):
+            return rcf.ready_stacked_prs(Path("."), "main", apply=apply)
+
+    def readied(self):
+        return [a[3] for a in self.calls if a[1:3] == ["pr", "ready"]]
+
+    def test_only_a_factory_stack_draft_to_the_target_is_marked_ready(self):
+        prs = [self.pr(1), self.pr(2, isCrossRepository=True), self.pr(3, headRefName="feature/x"),
+               self.pr(4, baseRefName="archon/task-rcf-deliver-1"), self.pr(5, body="An owner's draft."),
+               self.pr(6, isDraft=False), self.pr(7, body=None), self.pr(8, isCrossRepository=None), "not a PR"]
+        found = self.sweep(prs)
+        self.assertEqual(self.readied(), ["https://example.invalid/pull/1"])
+        self.assertEqual(found, {"candidates": ["https://example.invalid/pull/1"],
+                                 "ready": ["https://example.invalid/pull/1"], "errors": []})
+        listed = self.calls[0]
+        self.assertEqual(listed[listed.index("--base") + 1], "main")
+        self.assertIn("--draft", listed)
+
+    def test_the_draft_note_is_the_one_publish_writes(self):
+        self.assertIn(rcf.DRAFT_NOTE, "This PR stays a draft: its base `x` is not `main`.")
+
+    def test_a_dry_run_marks_nothing(self):
+        found = self.sweep([self.pr(1)], apply=False)
+        self.assertEqual((found["candidates"], found["ready"], self.readied()), (["https://example.invalid/pull/1"], [], []))
+
+    def test_an_unreadable_list_or_a_refused_ready_leaves_the_draft_and_says_why(self):
+        for kwargs, message in (({"listed_exit": 1}, "could not be listed: gh: no access"),
+                                ({"raw": "not json"}, "could not be listed"), ({"raw": "{}"}, "could not be listed"),
+                                ({"ready_exit": 1}, "PR #1 could not be marked ready: gh: denied")):
+            with self.subTest(**kwargs):
+                found = self.sweep([self.pr(1)], **kwargs)
+                self.assertEqual(found["ready"], [])
+                self.assertEqual(len(found["errors"]), 1)
+                self.assertIn(message, found["errors"][0])
+

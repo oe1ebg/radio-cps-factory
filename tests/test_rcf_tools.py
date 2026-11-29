@@ -1,4 +1,5 @@
-"""rcf_sweep removes only run worktrees, after it saves their work; rcf_release only moves its own symlink."""
+"""rcf_sweep removes only run worktrees, after it saves their work; rcf_release only moves its own symlink; rcf_ready
+marks only stacked factory drafts ready."""
 import json
 import os
 from pathlib import Path
@@ -246,6 +247,72 @@ class ReleaseTests(unittest.TestCase):
                          env={**os.environ, "ARCHON_HOME": tmp}, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((Path(tmp) / "workflows" / "radio-cps-factory").exists())
+
+
+GH_STUB = r"""
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["GH_STUB_HOME"])
+args = sys.argv[1:]
+with open(home / "gh.log", "a") as log:
+    log.write(" ".join(args) + "\n")
+if args[:2] == ["pr", "list"]:
+    sys.stdout.write((home / "prs.json").read_text())
+elif args[:2] != ["pr", "ready"] or (home / "refuse").exists():
+    sys.stderr.write("refused\n")
+    sys.exit(1)
+"""
+
+
+class ReadyTests(unittest.TestCase):
+    """Issue #169. The gh command is a stub on PATH: it lists PRs from a file and logs every call."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="rcf-ready-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text("#!" + sys.executable + "\n" + GH_STUB)
+        gh.chmod(0o755)
+        self.project = self.root / "project"
+        (self.project / ".archon").mkdir(parents=True)
+        self.policy({"publication": "pull-request", "target_branch": "trunk"})
+        note = "This PR stays a draft: its base `archon/task-rcf-deliver-1` is not `trunk`."
+        prs = [{"number": n, "url": "https://example.invalid/pull/%d" % n, "isDraft": True, "isCrossRepository": False,
+                "headRefName": head, "baseRefName": "trunk", "body": body}
+               for n, head, body in ((2, "archon/task-rcf-deliver-2", note), (3, "feature/mine", note),
+                                     (4, "archon/task-rcf-deliver-4", "An owner's draft."))]
+        (self.root / "prs.json").write_text(json.dumps(prs))
+        self.env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(self.root)}
+
+    def policy(self, value):
+        (self.project / ".archon" / "radio-cps-factory.json").write_text(json.dumps(value))
+
+    def ready(self, *extra, check=True):
+        return run(sys.executable, str(ROOT / "tools/rcf_ready.py"), str(self.project), *extra, env=self.env, check=check)
+
+    def calls(self):
+        log = self.root / "gh.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_a_dry_run_lists_and_apply_marks_only_the_stacked_factory_draft(self):
+        self.assertEqual(self.ready().stdout, "would mark ready: https://example.invalid/pull/2\n")
+        self.assertFalse([c for c in self.calls() if c.startswith("pr ready")])
+        self.assertIn("--base trunk", self.calls()[0])
+        self.assertEqual(self.ready("--apply").stdout, "ready: https://example.invalid/pull/2\n")
+        self.assertEqual([c for c in self.calls() if c.startswith("pr ready")], ["pr ready https://example.invalid/pull/2"])
+
+    def test_a_refused_ready_exits_with_one_and_a_push_project_calls_no_gh(self):
+        (self.root / "refuse").write_text("")
+        failed = self.ready("--apply", check=False)
+        self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+        self.assertIn("PR #2 could not be marked ready: refused", failed.stderr)
+        (self.root / "gh.log").unlink()
+        self.policy({"publication": "push"})
+        self.assertIn("nothing to do", self.ready("--apply").stdout)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

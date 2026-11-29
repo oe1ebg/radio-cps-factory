@@ -974,6 +974,43 @@ class NativeState:
             raise ValueError("State update failed: " + result.stderr[:300])
 
 
+RUN_BRANCH_PREFIX = "archon/task-rcf-deliver-"
+DRAFT_NOTE = "This PR stays a draft: its base `"  # written by Gates.pr_body; ready_stacked_prs looks for it
+
+
+def ready_stacked_prs(cwd: Path, target_branch: str, apply: bool = True) -> dict[str, Any]:
+    """The open PRs that publish left as drafts because their base was a stack parent's branch, and that now go to
+    the target branch: GitHub retargets a PR when its base branch is merged and deleted. With apply, each one is marked
+    ready for review (issue #169). Any other draft stays a draft. This never raises: a PR that cannot be listed or
+    changed stays a draft, and the returned errors say why."""
+    found: dict[str, Any] = {"candidates": [], "ready": [], "errors": []}
+    listed = execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
+                      "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository,body"], cwd, timeout=120)
+    try:
+        prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
+    except ValueError:
+        prs = None
+    if not isinstance(prs, list):
+        found["errors"].append("Open draft PRs could not be listed: " + listed["stderr"].strip()[:200])
+        return found
+    for pr in prs:
+        if not (isinstance(pr, dict) and pr.get("isDraft") is True and pr.get("isCrossRepository") is False
+                and str(pr.get("headRefName", "")).startswith(RUN_BRANCH_PREFIX)
+                and pr.get("baseRefName") == target_branch and DRAFT_NOTE in str(pr.get("body") or "")):
+            continue
+        url = str(pr.get("url"))
+        found["candidates"].append(url)
+        if not apply:
+            continue
+        marked = execute(["gh", "pr", "ready", url], cwd, timeout=120)
+        if marked["exit_code"] == 0:
+            found["ready"].append(url)
+        else:
+            found["errors"].append("PR #" + str(pr.get("number")) + " could not be marked ready: "
+                                   + marked["stderr"].strip()[:200])
+    return found
+
+
 # ---------------------------------------------------------------- gates
 
 class Gates:
@@ -1139,6 +1176,7 @@ class Gates:
             problems.append("git 2.38 or newer is required")
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
+        stacked_drafts: dict[str, Any] | None = None
         try:
             policy, source = self.target_policy()
         except (OSError, ValueError) as exc:
@@ -1170,6 +1208,9 @@ class Gates:
             if policy.get("publication", "pull-request") == "pull-request":
                 if execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
+                else:
+                    # Stacked PRs whose parent was merged since the last run leave draft state (issue #169).
+                    stacked_drafts = ready_stacked_prs(self.cwd, policy.get("target_branch", "main"))
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
@@ -1178,7 +1219,8 @@ class Gates:
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
-            "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "checked_at": now()}
+            "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "stacked_drafts": stacked_drafts,
+            "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
             raise ValueError("Preflight failed: " + "; ".join(problems))
@@ -3416,8 +3458,9 @@ class Gates:
             lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
         target_branch = self.policy().get("target_branch", "main")
         if base != target_branch:
-            lines += ["", "This PR stays a draft: its base `" + base + "` is not `" + target_branch + "`. Mark it "
-                      "ready for review when `" + base + "` is merged and GitHub shows `" + target_branch + "` as its base."]
+            lines += ["", DRAFT_NOTE + base + "` is not `" + target_branch + "`. When `" + base + "` is merged and "
+                      "GitHub shows `" + target_branch + "` as its base, the next run of this project marks it ready "
+                      "for review, or run `tools/rcf_ready.py`."]
         seed = context.get("seed")
         if seed:
             # Commit and file count only: the seed project's name may be on a deny list of this project.
