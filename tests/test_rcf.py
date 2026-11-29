@@ -214,9 +214,9 @@ class PolicyTests(unittest.TestCase):
     def test_digest_skips_passing_tests_whose_names_say_error(self):
         output = "\n".join(["test a_failed_command_is_an_error ... ok", "PASSED tests/test_x.py::test_error_text",
                             "  ✓ reports an error", "", "FAIL tests/radio.test.ts > identify",
-                            "RigpackError: disconnected", "next"])
+                            "ToolkitError: disconnected", "next"])
         self.assertEqual(rcf.digest_lines(output), ["FAIL tests/radio.test.ts > identify",
-                                                    "RigpackError: disconnected", "next"])
+                                                    "ToolkitError: disconnected", "next"])
 
     def test_digest_keeps_the_start_and_the_end(self):
         output = "\n".join("error %d" % i for i in range(100))
@@ -4059,7 +4059,7 @@ class LiveOracleCheckTests(Repo):
         super().setUp()
         self.write("conformance/live.py", "import sys\nsys.path.insert(0, '.')\nfrom src.channels import width\n"
                    "oracle = int(open(sys.argv[1] + '/width.txt').read())\nprint('oracle at', sys.argv[1])\n"
-                   "sys.exit(0 if width() == oracle else 'jayt %d, oracle %d' % (width(), oracle))\n")
+                   "sys.exit(0 if width() == oracle else 'tool %d, oracle %d' % (width(), oracle))\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "live oracle check")
         env = patch.dict(os.environ, {"RCF_LIVE_ORACLE": self.make_oracle(), "ARCHON_HOME": str(self.root / "home")})
@@ -4099,7 +4099,7 @@ class LiveOracleCheckTests(Repo):
         self.assertIn("oracle-live", point["failing"])
         self.assertFalse(point["qa"])
         live = next(c for c in record["checks"] if c["id"] == "oracle-live")
-        self.assertIn("jayt 7, oracle 8", "\n".join(live["digest"]) + Path(live["log"]).read_text())
+        self.assertIn("tool 7, oracle 8", "\n".join(live["digest"]) + Path(live["log"]).read_text())
 
     def test_unavailable_oracle_fails_closed(self):
         with patch.dict(os.environ, {"RCF_LIVE_ORACLE": "file://" + str(self.root / "missing.git")}):
