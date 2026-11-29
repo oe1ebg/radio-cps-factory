@@ -91,7 +91,7 @@ class FilterTests(unittest.TestCase):
     def test_a_long_lowercase_path_is_no_base64(self):
         """Issue #141: an owner's answer that named a test file by its path was refused as base64."""
         text = ("Owner approves products/testkit/py/tests/integration/test_conformance_protocol.py and "
-                "packages/rigpack-js/tests/integration/write.test.ts")
+                "packages/toolkit-js/tests/integration/write.test.ts")
         self.assertEqual(leakguard.scan_text(text, [], leakguard.OUTBOUND_CODES), [])
         self.assertEqual(leakguard.scan_text("crates/somecrate/tests/integration/longername/x9", [], ("base64",)), [])
         self.assertEqual(leakguard.scan_text("U29tZSBiaW5hcnkgZGF0YSBlbmNvZGVkIGFzIGJhc2U2NA==", [], ("base64",)),
