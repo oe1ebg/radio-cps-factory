@@ -1900,6 +1900,22 @@ class RoundTests(Repo):
         second, third = self.failing_then(lambda: next(edits)())
         self.assertEqual((second["stop"], third["stop"], third["reason"]), (False, True, "No progress since the previous round"))
 
+    def test_the_same_failure_with_noisy_output_at_the_same_commit_is_no_progress(self):
+        """Issue #176: build-cache lines and parallel jobs change a check's output from run to run, not its failure."""
+        noisy = [PY, "-c", "import uuid; print('Compiling thiserror', uuid.uuid4()); print('error: width is wrong');"
+                 " raise SystemExit(1)"]
+        self.start(max_rounds=6, checks=[{"id": "noisy", "argv": noisy, "timeout_seconds": 60}])
+        self.gates.approve({"check": self.spec()})
+        _, point, first = self.round()
+        self.assertEqual((point["failing"], first["stop"]), (["noisy"], False))
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})  # the implementer changed nothing
+        second = self.gates.verdict({"start": start})
+        digests = [json.loads((self.gates.artifacts / ("rounds/%d/verdict.json" % n)).read_text())["failing_checks"][0]["digest"]
+                   for n in (1, 2)]
+        self.assertNotEqual(digests[0], digests[1])
+        self.assertEqual((second["stop"], second["reason"]), (True, "No progress since the previous round"))
+
     def test_result_names_what_the_gate_withheld_and_reverted(self):
         self.approved()
         start = self.gates.round_start({})
@@ -3169,6 +3185,26 @@ class RoundTests(Repo):
         self.gates.qa({"report": self.qa_report()})
         self.advance_target("docs/notes-%d.md" % start["round"])
         return start, self.gates.verdict({"start": start})
+
+    def test_files_out_of_scope_when_the_target_advanced_are_named_and_the_implementer_runs(self):
+        """Issue #175: the round was not validated, and only the implementer can revert the files or ask for them."""
+        self.start(max_rounds=1)
+        self.gates.approve({"check": self.spec()})
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("docs/new.md", "X = 1\n")
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.advance_target("docs/notes-1.md")
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertNotIn("Validated", verdict["reason"])
+        self.assertIn("files outside the approved affected_paths changed: docs/new.md", verdict["reason"])
+        start = self.gates.round_start({})  # a sync round: max_rounds=1 does not stop it
+        self.assertEqual((start["allowed"], start["implement"]), (True, True))
+        self.assertEqual(json.loads(start["brief"])["previous"]["outside_scope"], ["docs/new.md"])
+        self.assertEqual(self.gates.state.get()[1]["sync_rounds"], 1)
 
     def test_target_that_advanced_after_a_ready_round_gets_a_sync_round(self):
         self.start(max_rounds=1)

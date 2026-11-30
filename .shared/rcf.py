@@ -2031,8 +2031,11 @@ class Gates:
                 brief["paths_approved"] = answer["paths"]
         elif last.get("target_moved"):
             # The candidate was ready, then the target advanced: merge it and validate again. The implementer works
-            # only when the merge has conflicts.
-            implement, counter = bool(merge.get("conflicts")) or merge.get("status") == "REJECTED", "sync_rounds"
+            # only when the merge has conflicts, or when the previous verdict lists files outside the scope: only it
+            # can revert them or ask for them (issue #175).
+            implement = (bool(merge.get("conflicts")) or merge.get("status") == "REJECTED"
+                         or bool(last.get("outside_scope")))
+            counter = "sync_rounds"
         else:
             # Only QA's own tests were wrong: run QA again, not the implementer. A target merged without conflicts
             # changes nothing for the implementer either (issue #171); QA tests the new commit. The exception: the
@@ -3210,8 +3213,10 @@ class Gates:
         syncs = state.get("sync_rounds", 0)
         rejected = point.get("commit_rejected")
         # QA's problems count too: a QA retry that fails for a new reason (a test now refused instead of missing) is
-        # progress, and the next retry gets that reason. The same problems again are no progress.
-        signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing), "commit_rejected": rejected,
+        # progress, and the next retry gets that reason. The same problems again are no progress. The signature only
+        # counts at the same commit, so a failing check counts by id and exit code: its output can differ there by
+        # build-cache lines or the order of parallel jobs only (issue #176).
+        signature = sha({"checks": sorted((c["id"], c["exit_code"]) for c in failing), "commit_rejected": rejected,
                          "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", [])),
                          "qa_problems": sorted(str(p) for p in (qa or {}).get("problems", []))})
         # What the checkpoint kept out of the commit: files the leak filter withheld (with reason codes) and files the
@@ -3260,7 +3265,13 @@ class Gates:
                   + (". The gate reverted the same files again: " + ", ".join(point["reverted"][:10]) if point["reverted"] else "")
                   if repeated else
                   ("The target kept advancing after " + str(syncs) + " sync rounds; start a new run from this branch"
-                   if exhausted else "Validated at " + self.head()[:12] + ", but the target advanced; the next round "
+                   if exhausted else
+                   # Files outside the scope: the round is not validated, and the implementer must act (issue #175).
+                   ("Checks and QA passed at " + self.head()[:12] + ", but files outside the approved affected_paths "
+                    "changed: " + ", ".join(drift[:10]) + (" and " + str(len(drift) - 10) + " more" if len(drift) > 10 else "")
+                    + ". The target advanced: the next round merges it, and the implementer reverts the files or asks "
+                    "for them") if drift else
+                   "Validated at " + self.head()[:12] + ", but the target advanced; the next round "
                    "merges it and validates again") if moved else
                   ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
                   "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
