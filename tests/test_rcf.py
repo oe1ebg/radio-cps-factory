@@ -401,8 +401,9 @@ class IsolationTests(unittest.TestCase):
 
 
 class NestedSandboxEnvTests(unittest.TestCase):
-    """Issue #178: Firefox cannot set up its own sandbox inside sandbox-exec. A command under the gate's macOS
-    sandbox gets Firefox's switches that turn its inner sandbox off; any other command does not."""
+    """Issues #178, #180: browsers cannot set up their own sandbox inside sandbox-exec. A command under the gate's macOS
+    sandbox gets Firefox's switches that turn its inner sandbox off, and RCF_NESTED_SANDBOX for a test that passes
+    --no-sandbox to Chrome; any other command gets neither."""
     PROBE = [PY, "-c", "import os; print(os.environ.get('MOZ_DISABLE_CONTENT_SANDBOX', '-'))"]
 
     def test_only_a_sandbox_exec_prefix_adds_the_firefox_switches(self):
@@ -419,6 +420,20 @@ class NestedSandboxEnvTests(unittest.TestCase):
     @unittest.skipUnless(DARWIN and Path("/usr/bin/sandbox-exec").exists(), "needs macOS sandbox-exec")
     def test_an_isolated_command_on_macos_gets_the_switches(self):
         self.assertEqual(rcf.execute(self.PROBE, Path.cwd(), isolate=True)["stdout"].strip(), "1")
+
+    MARKER = [PY, "-c", "import os; print(os.environ.get('RCF_NESTED_SANDBOX', '-'))"]
+
+    def test_an_unisolated_command_is_not_told_it_runs_in_the_sandbox(self):
+        """Issue #180: Chrome has no variable for its sandbox; a test passes --no-sandbox only under the gate's."""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RCF_NESTED_SANDBOX", None)
+            self.assertEqual(rcf.execute(self.MARKER, Path.cwd())["stdout"].strip(), "-")
+        self.assertNotIn("RCF_NESTED_SANDBOX", rcf.sandbox_env([]))
+
+    @unittest.skipUnless(DARWIN and Path("/usr/bin/sandbox-exec").exists(), "needs macOS sandbox-exec")
+    def test_an_isolated_command_on_macos_is_told_it_runs_in_the_sandbox(self):
+        self.assertEqual(rcf.sandbox_env(["/usr/bin/sandbox-exec", "-p", "(version 1)"])["RCF_NESTED_SANDBOX"], "1")
+        self.assertEqual(rcf.execute(self.MARKER, Path.cwd(), isolate=True)["stdout"].strip(), "1")
 
 
 class LinuxIsolationTests(unittest.TestCase):
