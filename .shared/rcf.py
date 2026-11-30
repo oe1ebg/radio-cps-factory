@@ -3097,8 +3097,10 @@ class Gates:
         syncs = state.get("sync_rounds", 0)
         rejected = point.get("commit_rejected")
         # QA's problems count too: a QA retry that fails for a new reason (a test now refused instead of missing) is
-        # progress, and the next retry gets that reason. The same problems again are no progress.
-        signature = sha({"checks": sorted((c["id"], tuple(c["digest"][:20])) for c in failing), "commit_rejected": rejected,
+        # progress, and the next retry gets that reason. The same problems again are no progress. The signature only
+        # counts at the same commit, so a failing check counts by id and exit code: its output can differ there by
+        # build-cache lines or the order of parallel jobs only (issue #176).
+        signature = sha({"checks": sorted((c["id"], c["exit_code"]) for c in failing), "commit_rejected": rejected,
                          "qa": sorted((qa or {}).get("coverage", {}).items()), "defects": len((qa or {}).get("defects", [])),
                          "qa_problems": sorted(str(p) for p in (qa or {}).get("problems", []))})
         # What the checkpoint kept out of the commit: files the leak filter withheld (with reason codes) and files the

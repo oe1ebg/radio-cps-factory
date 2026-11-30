@@ -1879,6 +1879,22 @@ class RoundTests(Repo):
         second, third = self.failing_then(lambda: next(edits)())
         self.assertEqual((second["stop"], third["stop"], third["reason"]), (False, True, "No progress since the previous round"))
 
+    def test_the_same_failure_with_noisy_output_at_the_same_commit_is_no_progress(self):
+        """Issue #176: build-cache lines and parallel jobs change a check's output from run to run, not its failure."""
+        noisy = [PY, "-c", "import uuid; print('Compiling thiserror', uuid.uuid4()); print('error: width is wrong');"
+                 " raise SystemExit(1)"]
+        self.start(max_rounds=6, checks=[{"id": "noisy", "argv": noisy, "timeout_seconds": 60}])
+        self.gates.approve({"check": self.spec()})
+        _, point, first = self.round()
+        self.assertEqual((point["failing"], first["stop"]), (["noisy"], False))
+        start = self.gates.round_start({})
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})  # the implementer changed nothing
+        second = self.gates.verdict({"start": start})
+        digests = [json.loads((self.gates.artifacts / ("rounds/%d/verdict.json" % n)).read_text())["failing_checks"][0]["digest"]
+                   for n in (1, 2)]
+        self.assertNotEqual(digests[0], digests[1])
+        self.assertEqual((second["stop"], second["reason"]), (True, "No progress since the previous round"))
+
     def test_result_names_what_the_gate_withheld_and_reverted(self):
         self.approved()
         start = self.gates.round_start({})
