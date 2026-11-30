@@ -26,6 +26,7 @@ rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per ora
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's stacked PRs ready once their parent is merged
+tools/rcf_refresh.py    merge the target into one project's open factory PRs that it left behind
 tests/                  gate, filter, contract and tool tests
 ```
 

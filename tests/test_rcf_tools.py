@@ -1,5 +1,5 @@
 """rcf_sweep removes only run worktrees, after it saves their work; rcf_release only moves its own symlink; rcf_ready
-marks only stacked factory drafts ready."""
+marks only stacked factory drafts ready; rcf_refresh merges the target into a factory PR that it left behind."""
 import json
 import os
 from pathlib import Path
@@ -313,6 +313,71 @@ class ReadyTests(unittest.TestCase):
         self.policy({"publication": "push"})
         self.assertIn("nothing to do", self.ready("--apply").stdout)
         self.assertEqual(self.calls(), [])
+
+
+class RefreshTests(unittest.TestCase):
+    """Issue #173. A real remote and project checkout; gh is the stub of ReadyTests and lists one factory PR."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="rcf-refresh-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text("#!" + sys.executable + "\n" + GH_STUB)
+        gh.chmod(0o755)
+        self.origin, self.project = self.root / "origin.git", self.root / "project"
+        run("git", "init", "-q", "--bare", "-b", "main", str(self.origin))
+        run("git", "clone", "-q", str(self.origin), str(self.project))
+        (self.project / ".archon").mkdir()
+        (self.project / ".archon" / "radio-cps-factory.json").write_text(json.dumps({"publication": "pull-request"}))
+        (self.project / "notes.md").write_text("a\n")
+        self.commit("base")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", "archon/task-rcf-deliver-9")
+        (self.project / "notes.md").write_text("a\nbranch line\n")
+        self.commit("branch")
+        self.git("push", "-q", "origin", "HEAD:archon/task-rcf-deliver-9")
+        self.git("switch", "-q", "main")
+        (self.project / ".gitattributes").write_text("notes.md merge=union\n")
+        (self.project / "notes.md").write_text("a\nmain line\n")
+        self.commit("main")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.head = self.remote("archon/task-rcf-deliver-9")
+        (self.root / "prs.json").write_text(json.dumps([{
+            "number": 9, "url": "https://example.invalid/pull/9", "headRefName": "archon/task-rcf-deliver-9",
+            "headRefOid": self.head, "isCrossRepository": False, "mergeStateStatus": "DIRTY", "mergeable": "CONFLICTING"}]))
+        key = self.root / "automation"
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+        (self.root / "allowed").write_text("auto@localhost " + key.with_suffix(".pub").read_text())
+        identity = self.root / "identity.json"
+        identity.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
+                                        "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(self.root / "allowed")}))
+        self.env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(self.root),
+                    "FACTORY_SIGNING_CONFIG": str(identity)}
+
+    def git(self, *args):
+        return run("git", *args, cwd=self.project).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("-c", "user.name=O", "-c", "user.email=o@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", message)
+
+    def remote(self, branch):
+        return run("git", "rev-parse", "refs/heads/" + branch, cwd=self.origin).stdout.strip()
+
+    def refresh(self, *extra):
+        return run(sys.executable, str(ROOT / "tools/rcf_refresh.py"), str(self.project), *extra, env=self.env)
+
+    def test_a_dry_run_lists_and_apply_merges_signs_and_pushes(self):
+        self.assertEqual(self.refresh().stdout, "would merge main into: https://example.invalid/pull/9\n")
+        self.assertEqual(self.remote("archon/task-rcf-deliver-9"), self.head)
+        self.assertEqual(self.refresh("--apply").stdout, "merged main into: https://example.invalid/pull/9\n")
+        new = self.remote("archon/task-rcf-deliver-9")
+        self.assertEqual(run("git", "log", "-1", "--format=%P", new, cwd=self.origin).stdout.split(),
+                         [self.head, self.remote("main")])
+        self.assertEqual(run("git", "show", new + ":notes.md", cwd=self.origin).stdout, "a\nbranch line\nmain line\n")
 
 
 if __name__ == "__main__":
