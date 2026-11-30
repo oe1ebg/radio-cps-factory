@@ -2758,6 +2758,29 @@ class RoundTests(Repo):
         self.assertFalse(start["implement"])
         self.assertEqual(self.gates.state.get()[1]["qa_retries"], 1)
 
+    def test_a_qa_retry_after_a_clean_target_merge_stays_a_qa_retry(self):
+        """Issue #171: the target advanced between the rounds and merged without conflicts."""
+        self.qa_retry_round(outside=False)
+        before = self.git("rev-parse", "HEAD")
+        self.advance_target()
+        start = self.gates.round_start({})
+        state = self.gates.state.get()[1]
+        self.assertEqual((start["implement"], state["sync"]["status"], state["qa_retries"]), (False, "MERGED", 1))
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), before)  # QA tests the merge commit, not the old one
+
+    def test_a_qa_retry_runs_the_implementer_when_the_merge_needs_it(self):
+        for merge, implement, retries in (({"status": "CONFLICT", "conflicts": ["src/channels.py"]}, True, 0),
+                                          ({"status": "REJECTED", "conflicts": []}, True, 0),
+                                          ({"status": "DEFERRED", "conflicts": []}, True, 0),
+                                          ({"status": "MERGED", "conflicts": []}, False, 1),
+                                          ({"status": "CURRENT"}, False, 1)):
+            with self.subTest(merge["status"]):
+                self.setUp()
+                self.qa_retry_round(outside=False)
+                with patch.object(self.gates, "sync", return_value=merge):
+                    start = self.gates.round_start({})
+                self.assertEqual((start["implement"], self.gates.state.get()[1].get("qa_retries", 0)), (implement, retries))
+
     def test_a_blocked_request_includes_the_out_of_scope_files_of_earlier_rounds(self):
         self.drifted_round()
         start = self.gates.round_start({})
