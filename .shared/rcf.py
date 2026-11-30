@@ -184,10 +184,13 @@ def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: 
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
-# Firefox sets up its own macOS sandbox for its child processes, and that fails inside sandbox-exec: the browser hangs
-# or its pages crash (issue #178). Under the gate's sandbox, which still denies the devices and the factory's secrets,
-# a command gets Firefox's documented switches that turn its inner sandbox off.
+# Browsers set up their own macOS sandbox for their child processes, and that fails inside sandbox-exec: the browser
+# hangs or crashes (issues #178, #180). Under the gate's sandbox, which still denies the devices and the factory's
+# secrets, a command gets Firefox's documented switches that turn its inner sandbox off. Chrome has no such variable on
+# macOS, only the --no-sandbox switch, so the command also gets RCF_NESTED_SANDBOX: a project test passes --no-sandbox
+# to a Chromium-based browser when it is set.
 NESTED_SANDBOX_ENV = {name: "1" for name in (
+    "RCF_NESTED_SANDBOX",
     "MOZ_DISABLE_CONTENT_SANDBOX", "MOZ_DISABLE_GMP_SANDBOX", "MOZ_DISABLE_RDD_SANDBOX",
     "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "MOZ_DISABLE_UTILITY_SANDBOX", "MOZ_DISABLE_GPU_SANDBOX")}
 
