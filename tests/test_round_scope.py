@@ -139,7 +139,7 @@ class MergeRoundScopeTests(Rounds):
         execute = rcf.execute
 
         def old_git(argv, *args, **kwargs):
-            if argv[:2] == ["git", "merge-tree"]:
+            if argv[0] == "git" and "merge-tree" in argv:
                 return {"exit_code": 129, "stdout": "", "stderr": "usage: git merge-tree"}
             return execute(argv, *args, **kwargs)
         with patch.object(rcf, "execute", old_git):

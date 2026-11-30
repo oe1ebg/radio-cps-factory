@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -80,7 +81,7 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools", "leak_allow"))
+    "required_tools", "leak_allow", "refresh_prs"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -183,6 +184,19 @@ def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: 
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
+# Firefox sets up its own macOS sandbox for its child processes, and that fails inside sandbox-exec: the browser hangs
+# or its pages crash (issue #178). Under the gate's sandbox, which still denies the devices and the factory's secrets,
+# a command gets Firefox's documented switches that turn its inner sandbox off.
+NESTED_SANDBOX_ENV = {name: "1" for name in (
+    "MOZ_DISABLE_CONTENT_SANDBOX", "MOZ_DISABLE_GMP_SANDBOX", "MOZ_DISABLE_RDD_SANDBOX",
+    "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "MOZ_DISABLE_UTILITY_SANDBOX", "MOZ_DISABLE_GPU_SANDBOX")}
+
+
+def sandbox_env(prefix: list[str]) -> dict[str, str]:
+    """The variables a command needs because it runs under the given isolation prefix."""
+    return dict(NESTED_SANDBOX_ENV) if prefix[:1] == ["/usr/bin/sandbox-exec"] else {}
+
+
 def child_env(secrets: Secrets) -> dict[str, str]:
     """The process environment without the variables of secrets. PATH, HOME, LANG and the rest stay: builds need them."""
     return {k: v for k, v in os.environ.items() if k not in secrets.env}
@@ -266,7 +280,8 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False
     try:
-        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix), **(env or {}),
+                                                                "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
@@ -524,7 +539,7 @@ def validate_policy(policy: Any) -> dict[str, Any]:
 def validate_types(policy: dict[str, Any]) -> None:
     """The type of every plain value the gates read. A wrong type must not pass as its default or as true: the string
     "false" for allow_device_access would switch device isolation off."""
-    for key in ("allow_device_access", "approve_safety_changes", "stack"):
+    for key in ("allow_device_access", "approve_safety_changes", "stack", "refresh_prs"):
         if key in policy and type(policy[key]) is not bool:
             raise ValueError("Policy " + key + " must be true or false")
     for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
@@ -803,7 +818,8 @@ def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, kee
     secrets = secrets or Secrets()
     prefix = isolation_prefix(False, device, secrets.paths)
     started = now()
-    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), "GIT_TERMINAL_PROMPT": "0"},
+    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix),
+                                                                "GIT_TERMINAL_PROMPT": "0"},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace", start_new_session=True, pass_fds=keep_fds)
     timed_out = False
@@ -1011,6 +1027,91 @@ def ready_stacked_prs(cwd: Path, target_branch: str, apply: bool = True) -> dict
     return found
 
 
+REFRESH_STATES = ("BEHIND", "DIRTY")
+
+
+def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True) -> dict[str, Any]:
+    """Merge the target into each open factory PR that is behind it or conflicts with it (issue #173). The merge is
+    computed without a checkout, with the target's .gitattributes (a decision log marked merge=union merges without a
+    conflict), committed with the automation identity, verified against the allowed signers and pushed without force.
+    A merge that still conflicts is not pushed: its files are returned for the owner. Only an open PR on a factory run
+    branch, not from a fork, with base target_branch is touched. This never raises; errors are returned."""
+    found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "errors": []}
+    listed = execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
+                      "number,url,headRefName,headRefOid,isCrossRepository,mergeStateStatus,mergeable"], cwd, timeout=120)
+    try:
+        prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
+    except ValueError:
+        prs = None
+    if not isinstance(prs, list):
+        found["errors"].append("Open PRs could not be listed: " + listed["stderr"].strip()[:200])
+        return found
+    prs = [p for p in prs if isinstance(p, dict) and p.get("isCrossRepository") is False
+           and isinstance(p.get("number"), int) and re.fullmatch(r"[A-Za-z0-9._/-]+", str(p.get("headRefName", "")))
+           and ".." not in p["headRefName"] and p["headRefName"].startswith(RUN_BRANCH_PREFIX)
+           and (p.get("mergeStateStatus") in REFRESH_STATES or p.get("mergeable") == "CONFLICTING")]
+    if not prs:
+        return found
+    space = "refs/rcf-refresh/" + uuid.uuid4().hex  # the fetched heads; removed again below
+    try:
+        fetched = execute(["git", "fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + target_branch + ":" + space
+                           + "/target"] + ["+refs/heads/" + p["headRefName"] + ":" + space + "/" + str(p["number"])
+                                           for p in prs], cwd, timeout=300)
+        if fetched["exit_code"] != 0:
+            found["errors"].append("Fetching the PR branches failed: " + fetched["stderr"].strip()[:200])
+            return found
+        target = git(cwd, "rev-parse", space + "/target")
+        for pr in prs:
+            url, head = str(pr.get("url")), git(cwd, "rev-parse", space + "/" + str(pr["number"]))
+            if head != pr.get("headRefOid"):
+                found["errors"].append("PR #" + str(pr["number"]) + " changed while it was checked; left as it is")
+                continue
+            if execute(["git", "merge-base", "--is-ancestor", target, head], cwd)["exit_code"] == 0:
+                continue  # GitHub's state was older than the branch
+            found["candidates"].append(url)
+            # The branch is the first parent, as in the gate's own merge, so own_files computes the same tree again.
+            merged = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--name-only",
+                              "--no-messages", "-z", head, target], cwd)
+            tree, *conflicted = merged["stdout"].split("\0")
+            if merged["exit_code"] == 1:
+                found["conflicts"].append({"pr": url, "files": sorted(x for x in conflicted if x)})
+                continue
+            if merged["exit_code"] != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+                found["errors"].append("PR #" + str(pr["number"]) + ": git merge-tree failed")
+                continue
+            if not apply:
+                continue
+            try:
+                identity = read_identity(os.environ["FACTORY_SIGNING_CONFIG"])
+                key = str(Path(identity["private_key"]).expanduser().resolve())
+                allowed = str(Path(identity["allowed_signers"]).expanduser().resolve())
+                who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
+            except (OSError, ValueError, KeyError, TypeError):
+                found["errors"].append("The automation identity cannot be read; nothing was pushed")
+                return found
+            made = execute(["git", *who, "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c",
+                            "user.signingkey=" + key, "commit-tree", "-S", "-p", head, "-p", target, "-m",
+                            "chore: merge " + target_branch + " into the candidate", tree], cwd)
+            commit = made["stdout"].strip()
+            if made["exit_code"] != 0 or execute(["git", "-c", "gpg.ssh.allowedSignersFile=" + allowed, "verify-commit",
+                                                  commit], cwd)["exit_code"] != 0:
+                found["errors"].append("PR #" + str(pr["number"]) + ": the merge commit could not be signed and verified")
+                continue
+            pushed = execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
+                             timeout=300)
+            if pushed["exit_code"] != 0:
+                found["errors"].append("PR #" + str(pr["number"]) + ": push failed: " + pushed["stderr"].strip()[:200])
+                continue
+            found["refreshed"].append(url)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        found["errors"].append("Refreshing open PRs failed: " + str(exc)[:200])
+    finally:
+        listed_refs = execute(["git", "for-each-ref", "--format=%(refname)", space], cwd)
+        for ref in listed_refs["stdout"].split():
+            execute(["git", "update-ref", "-d", ref], cwd)
+    return found
+
+
 # ---------------------------------------------------------------- gates
 
 class Gates:
@@ -1170,13 +1271,16 @@ class Gates:
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
             problems.append("Archon 0.17.x is required")
-        # The scope check of a merge round runs `git merge-tree --write-tree`, new in git 2.38.
+        # The scope check of a merge round runs `git merge-tree --write-tree` (git 2.38), and every merge of the target
+        # reads the target's .gitattributes with `git --attr-source` (git 2.40).
         found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
-        if not found or (int(found[1]), int(found[2])) < (2, 38):
-            problems.append("git 2.38 or newer is required")
+        if not found or (int(found[1]), int(found[2])) < (2, 40):
+            problems.append("git 2.40 or newer is required")
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
         stacked_drafts: dict[str, Any] | None = None
+        refreshed_prs: dict[str, Any] | None = None
+        signing = False
         try:
             policy, source = self.target_policy()
         except (OSError, ValueError) as exc:
@@ -1187,6 +1291,7 @@ class Gates:
         try:
             identity = self.identity()
             self.prove_signing()
+            signing = True
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             problems.append("Signing identity: " + str(exc))
         if policy:
@@ -1211,6 +1316,10 @@ class Gates:
                 else:
                     # Stacked PRs whose parent was merged since the last run leave draft state (issue #169).
                     stacked_drafts = ready_stacked_prs(self.cwd, policy.get("target_branch", "main"))
+                    if policy.get("refresh_prs") and signing:
+                        # Open factory PRs that the target left behind get the target merged in (issue #173).
+                        refreshed_prs = refresh_open_prs(self.cwd, policy.get("target_remote", "origin"),
+                                                         policy.get("target_branch", "main"))
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
@@ -1220,6 +1329,7 @@ class Gates:
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "stacked_drafts": stacked_drafts,
+            "refreshed_prs": refreshed_prs,
             "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
@@ -2078,7 +2188,10 @@ class Gates:
         ref, target = self.target()
         if execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] == 0:
             return {"status": "CURRENT", "target_ref": ref, "target_sha": target}
-        merged = execute(["git", "-c", "rerere.enabled=true", "merge", "--no-ff", "--no-commit", target], self.cwd)
+        # The target's .gitattributes decide how files merge (for example a decision log marked merge=union), also on
+        # a branch cut before the project added them. own_files and refresh_open_prs merge the same way.
+        merged = execute(["git", "--attr-source=" + target, "-c", "rerere.enabled=true", "merge", "--no-ff", "--no-commit",
+                          target], self.cwd)
         if merged["exit_code"] != 0 and not self.merging():
             raise ValueError("Merging the target failed: " + merged["stderr"][:300])
         conflicts = self.conflicts()
@@ -3223,12 +3336,12 @@ class Gates:
         names: set[str] = set()
         for commit, *parents in (line.split() for line in log.splitlines() if line.strip()):
             if len(parents) == 2:
-                again = execute(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", *parents],
-                                self.cwd)
+                again = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--name-only",
+                                 "--no-messages", "-z", *parents], self.cwd)
                 tree, *conflicted = again["stdout"].split("\0")
                 if again["exit_code"] not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
                     raise ValueError("The scope of the merge commit " + commit[:12] + " cannot be checked: git merge-tree "
-                                     "--write-tree failed (it needs git 2.38 or newer)")
+                                     "--write-tree failed (it needs git 2.40 or newer)")
                 names.update(x for x in conflicted if x)
                 parents = [tree]
             # A commit with more than two parents is not a merge the gates make: every file that differs from any

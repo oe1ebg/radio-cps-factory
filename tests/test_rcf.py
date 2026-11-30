@@ -400,6 +400,27 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(rcf.execute([PY, "-c", "print(1)"], Path.cwd(), isolate=True)["exit_code"], 0)
 
 
+class NestedSandboxEnvTests(unittest.TestCase):
+    """Issue #178: Firefox cannot set up its own sandbox inside sandbox-exec. A command under the gate's macOS
+    sandbox gets Firefox's switches that turn its inner sandbox off; any other command does not."""
+    PROBE = [PY, "-c", "import os; print(os.environ.get('MOZ_DISABLE_CONTENT_SANDBOX', '-'))"]
+
+    def test_only_a_sandbox_exec_prefix_adds_the_firefox_switches(self):
+        self.assertEqual(rcf.sandbox_env(["/usr/bin/sandbox-exec", "-p", "(version 1)"]), rcf.NESTED_SANDBOX_ENV)
+        self.assertEqual(rcf.sandbox_env([]), {})
+        self.assertEqual(rcf.sandbox_env(["/usr/bin/bwrap", "--bind", "/", "/", "--"]), {})
+        self.assertEqual(set(rcf.NESTED_SANDBOX_ENV.values()), {"1"})
+
+    def test_an_unisolated_command_keeps_firefox_s_sandbox(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MOZ_DISABLE_CONTENT_SANDBOX", None)
+            self.assertEqual(rcf.execute(self.PROBE, Path.cwd())["stdout"].strip(), "-")
+
+    @unittest.skipUnless(DARWIN and Path("/usr/bin/sandbox-exec").exists(), "needs macOS sandbox-exec")
+    def test_an_isolated_command_on_macos_gets_the_switches(self):
+        self.assertEqual(rcf.execute(self.PROBE, Path.cwd(), isolate=True)["stdout"].strip(), "1")
+
+
 class LinuxIsolationTests(unittest.TestCase):
     """On Linux, bubblewrap gives gate commands an empty /dev; only the radio port is bound in. Fails closed."""
     def linux(self, which="/usr/bin/bwrap", probe=""):
@@ -4201,11 +4222,11 @@ class PreflightTests(Repo):
 
         def fake(argv, *args, **kwargs):
             if argv[:2] == ["git", "--version"]:
-                return {"exit_code": 0, "stdout": "git version 2.37.1\n", "stderr": ""}
+                return {"exit_code": 0, "stdout": "git version 2.39.5\n", "stderr": ""}
             return real(argv, *args, **kwargs)
         with patch.object(rcf, "execute", fake):
-            self.one_problem("git 2.38 or newer is required")
-        with patch.object(rcf, "execute", lambda argv, *a, **k: {**real(argv, *a, **k), "stdout": "git version 2.38.0\n"}
+            self.one_problem("git 2.40 or newer is required")
+        with patch.object(rcf, "execute", lambda argv, *a, **k: {**real(argv, *a, **k), "stdout": "git version 2.40.0\n"}
                           if argv[:2] == ["git", "--version"] else real(argv, *a, **k)):
             self.assertEqual(self.preflight()["problems"], [])
 
@@ -4608,4 +4629,148 @@ class ReadyStackedPrTests(unittest.TestCase):
                 self.assertEqual(found["ready"], [])
                 self.assertEqual(len(found["errors"]), 1)
                 self.assertIn(message, found["errors"][0])
+
+
+class RefreshOpenPrTests(Repo):
+    """Issue #173: open factory PRs that the target left behind get it merged in, with the target's .gitattributes.
+    gh is faked; git, the remote, the signature and the push are real."""
+    BRANCH = "archon/task-rcf-deliver-7"
+
+    def setUp(self):
+        super().setUp()
+        self.git("switch", "-q", "main")
+        self.write("docs/notes.md", "a\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "notes")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "-c", self.BRANCH)
+        self.write("docs/notes.md", "a\nbranch line\n")
+        self.git("commit", "-qam", "branch note")
+        self.git("push", "-q", "origin", self.BRANCH)
+        self.git("switch", "-q", "main")
+
+    def advance_main(self, attributes=True):
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(self.root / "origin.git"), str(other)], check=True)
+        if attributes:
+            (other / ".gitattributes").write_text("docs/notes.md merge=union\n", encoding="utf-8")
+        (other / "docs/notes.md").write_text("a\nmain line\n", encoding="utf-8")
+        for args in (["add", "-A"], ["-c", "user.name=O", "-c", "user.email=o@localhost", "-c", "commit.gpgsign=false",
+                                     "commit", "-qm", "main note"], ["push", "-q", "origin", "HEAD:main"]):
+            subprocess.run(["git", *args], cwd=other, check=True)
+
+    def remote_head(self, branch=None):
+        return subprocess.run(["git", "rev-parse", "refs/heads/" + (branch or self.BRANCH)], cwd=self.root / "origin.git",
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def pr(self, **changes):
+        base = {"number": 7, "url": "https://example.invalid/pull/7", "headRefName": self.BRANCH,
+                "headRefOid": self.remote_head(), "isCrossRepository": False, "mergeStateStatus": "DIRTY",
+                "mergeable": "CONFLICTING"}
+        base.update(changes)
+        return base
+
+    def refresh(self, prs, apply=True, listed_exit=0):
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                return {"argv": argv, "exit_code": listed_exit, "stdout": json.dumps(prs),
+                        "stderr": "gh: no access" if listed_exit else "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            return rcf.refresh_open_prs(self.repo, "origin", "main", apply=apply)
+
+    def show(self, rev, path):
+        return subprocess.run(["git", "show", rev + ":" + path], cwd=self.root / "origin.git", check=True,
+                              capture_output=True, text=True).stdout
+
+    def test_a_union_decision_log_conflict_is_merged_signed_and_pushed(self):
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh([self.pr()])
+        self.assertEqual(found, {"candidates": ["https://example.invalid/pull/7"],
+                                 "refreshed": ["https://example.invalid/pull/7"], "conflicts": [], "errors": []})
+        head = self.remote_head()
+        parents = subprocess.run(["git", "log", "-1", "--format=%P", head], cwd=self.root / "origin.git", check=True,
+                                 capture_output=True, text=True).stdout.split()
+        self.assertEqual(parents, [before, self.remote_head("main")])  # a merge on top: a push without force
+        self.assertEqual(self.show(head, "docs/notes.md"), "a\nbranch line\nmain line\n")
+        self.git("fetch", "-q", "origin")
+        self.assertEqual(self.git("-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"),
+                                  "log", "-1", "--format=%G? %an", head), "G Automation")
+        self.assertEqual(self.git("for-each-ref", "refs/rcf-refresh"), "")  # the fetched heads are gone again
+
+    def test_a_real_conflict_is_not_pushed_and_names_its_files(self):
+        before = self.remote_head()
+        self.advance_main(attributes=False)
+        found = self.refresh([self.pr()])
+        self.assertEqual((found["refreshed"], found["errors"]), ([], []))
+        self.assertEqual(found["conflicts"], [{"pr": "https://example.invalid/pull/7", "files": ["docs/notes.md"]}])
+        self.assertEqual(self.remote_head(), before)
+
+    def test_a_dry_run_pushes_nothing(self):
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh([self.pr()], apply=False)
+        self.assertEqual((found["candidates"], found["refreshed"]), (["https://example.invalid/pull/7"], []))
+        self.assertEqual(self.remote_head(), before)
+
+    def test_only_a_factory_pr_that_is_behind_or_conflicting_is_touched(self):
+        before = self.remote_head()
+        self.advance_main()
+        for pr in (self.pr(isCrossRepository=True), self.pr(headRefName="feature/x"),
+                   self.pr(mergeStateStatus="CLEAN", mergeable="MERGEABLE"), self.pr(headRefName="archon/task-rcf-deliver-..x"),
+                   self.pr(number="7")):
+            with self.subTest(pr=pr):
+                self.assertEqual(self.refresh([pr]), {"candidates": [], "refreshed": [], "conflicts": [], "errors": []})
+        self.assertEqual(self.remote_head(), before)
+
+    def test_a_branch_that_moved_or_an_unreadable_list_is_left_alone(self):
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh([self.pr(headRefOid="0" * 40)])
+        self.assertIn("changed while it was checked", found["errors"][0])
+        found = self.refresh([], listed_exit=1)
+        self.assertIn("could not be listed: gh: no access", found["errors"][0])
+        self.assertEqual(self.remote_head(), before)
+
+    def test_without_the_identity_nothing_is_pushed(self):
+        before = self.remote_head()
+        self.advance_main()
+        with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.root / "missing.json")}):
+            found = self.refresh([self.pr()])
+        self.assertIn("identity cannot be read", found["errors"][0])
+        self.assertEqual((found["refreshed"], self.remote_head()), ([], before))
+
+    def test_the_gate_merges_the_target_with_its_attributes(self):
+        """The run's own merge and the scope check use the target's .gitattributes, also on an older branch."""
+        self.git("switch", "-q", self.BRANCH)
+        self.gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", MemoryState())
+        self.start()
+        self.advance_main()
+        merged = self.gates.sync()
+        self.assertEqual((merged["status"], merged["conflicts"]), ("MERGED", []))
+        self.assertEqual((self.repo / "docs/notes.md").read_text(), "a\nbranch line\nmain line\n")
+        self.assertNotIn("docs/notes.md", self.gates.own_files(self.gates.target()[1]))
+        (self.repo / ".gitattributes").unlink()  # without --attr-source, git would read the checkout's copy only
+        self.assertNotIn("docs/notes.md", self.gates.own_files(self.gates.target()[1]))
+
+    def test_preflight_refreshes_only_when_the_policy_asks(self):
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                return {"argv": argv, "exit_code": 0, "stdout": "[]", "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        cli = [PY, "-c", "print('Archon CLI v0.17.1')"]
+        for refresh, expected in ((True, {"candidates": [], "refreshed": [], "conflicts": [], "errors": []}), (False, None)):
+            with self.subTest(refresh=refresh):
+                self.write(".archon/radio-cps-factory.json", json.dumps(policy(publication="pull-request", refresh_prs=refresh)))
+                self.git("commit", "-qam", "policy")
+                self.git("push", "-q", "origin", "HEAD:main")
+                with patch.object(rcf, "execute", fake), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
+                    self.assertEqual(self.gates.preflight({})["refreshed_prs"], expected)
+        with self.assertRaisesRegex(ValueError, "refresh_prs must be true or false"):
+            rcf.validate_policy(policy(refresh_prs="yes"))
 
