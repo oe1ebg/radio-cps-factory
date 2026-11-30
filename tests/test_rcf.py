@@ -3165,6 +3165,26 @@ class RoundTests(Repo):
         self.advance_target("docs/notes-%d.md" % start["round"])
         return start, self.gates.verdict({"start": start})
 
+    def test_files_out_of_scope_when_the_target_advanced_are_named_and_the_implementer_runs(self):
+        """Issue #175: the round was not validated, and only the implementer can revert the files or ask for them."""
+        self.start(max_rounds=1)
+        self.gates.approve({"check": self.spec()})
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("docs/new.md", "X = 1\n")
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.advance_target("docs/notes-1.md")
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertNotIn("Validated", verdict["reason"])
+        self.assertIn("files outside the approved affected_paths changed: docs/new.md", verdict["reason"])
+        start = self.gates.round_start({})  # a sync round: max_rounds=1 does not stop it
+        self.assertEqual((start["allowed"], start["implement"]), (True, True))
+        self.assertEqual(json.loads(start["brief"])["previous"]["outside_scope"], ["docs/new.md"])
+        self.assertEqual(self.gates.state.get()[1]["sync_rounds"], 1)
+
     def test_target_that_advanced_after_a_ready_round_gets_a_sync_round(self):
         self.start(max_rounds=1)
         self.gates.approve({"check": self.spec()})
