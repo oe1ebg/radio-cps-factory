@@ -400,6 +400,27 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(rcf.execute([PY, "-c", "print(1)"], Path.cwd(), isolate=True)["exit_code"], 0)
 
 
+class NestedSandboxEnvTests(unittest.TestCase):
+    """Issue #178: Firefox cannot set up its own sandbox inside sandbox-exec. A command under the gate's macOS
+    sandbox gets Firefox's switches that turn its inner sandbox off; any other command does not."""
+    PROBE = [PY, "-c", "import os; print(os.environ.get('MOZ_DISABLE_CONTENT_SANDBOX', '-'))"]
+
+    def test_only_a_sandbox_exec_prefix_adds_the_firefox_switches(self):
+        self.assertEqual(rcf.sandbox_env(["/usr/bin/sandbox-exec", "-p", "(version 1)"]), rcf.NESTED_SANDBOX_ENV)
+        self.assertEqual(rcf.sandbox_env([]), {})
+        self.assertEqual(rcf.sandbox_env(["/usr/bin/bwrap", "--bind", "/", "/", "--"]), {})
+        self.assertEqual(set(rcf.NESTED_SANDBOX_ENV.values()), {"1"})
+
+    def test_an_unisolated_command_keeps_firefox_s_sandbox(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MOZ_DISABLE_CONTENT_SANDBOX", None)
+            self.assertEqual(rcf.execute(self.PROBE, Path.cwd())["stdout"].strip(), "-")
+
+    @unittest.skipUnless(DARWIN and Path("/usr/bin/sandbox-exec").exists(), "needs macOS sandbox-exec")
+    def test_an_isolated_command_on_macos_gets_the_switches(self):
+        self.assertEqual(rcf.execute(self.PROBE, Path.cwd(), isolate=True)["stdout"].strip(), "1")
+
+
 class LinuxIsolationTests(unittest.TestCase):
     """On Linux, bubblewrap gives gate commands an empty /dev; only the radio port is bound in. Fails closed."""
     def linux(self, which="/usr/bin/bwrap", probe=""):

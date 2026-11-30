@@ -184,6 +184,19 @@ def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: 
     raise ValueError("No device isolation on this platform; set allow_device_access only if no radio can be attached")
 
 
+# Firefox sets up its own macOS sandbox for its child processes, and that fails inside sandbox-exec: the browser hangs
+# or its pages crash (issue #178). Under the gate's sandbox, which still denies the devices and the factory's secrets,
+# a command gets Firefox's documented switches that turn its inner sandbox off.
+NESTED_SANDBOX_ENV = {name: "1" for name in (
+    "MOZ_DISABLE_CONTENT_SANDBOX", "MOZ_DISABLE_GMP_SANDBOX", "MOZ_DISABLE_RDD_SANDBOX",
+    "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "MOZ_DISABLE_UTILITY_SANDBOX", "MOZ_DISABLE_GPU_SANDBOX")}
+
+
+def sandbox_env(prefix: list[str]) -> dict[str, str]:
+    """The variables a command needs because it runs under the given isolation prefix."""
+    return dict(NESTED_SANDBOX_ENV) if prefix[:1] == ["/usr/bin/sandbox-exec"] else {}
+
+
 def child_env(secrets: Secrets) -> dict[str, str]:
     """The process environment without the variables of secrets. PATH, HOME, LANG and the rest stay: builds need them."""
     return {k: v for k, v in os.environ.items() if k not in secrets.env}
@@ -267,7 +280,8 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
     timed_out = False
     try:
-        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **(env or {}), "GIT_TERMINAL_PROMPT": "0"},
+        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix), **(env or {}),
+                                                                "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
@@ -804,7 +818,8 @@ def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, kee
     secrets = secrets or Secrets()
     prefix = isolation_prefix(False, device, secrets.paths)
     started = now()
-    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), "GIT_TERMINAL_PROMPT": "0"},
+    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix),
+                                                                "GIT_TERMINAL_PROMPT": "0"},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace", start_new_session=True, pass_fds=keep_fds)
     timed_out = False
