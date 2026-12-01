@@ -837,6 +837,48 @@ class SpecificationTests(Repo):
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
 
 
+class CoChangeTests(Repo):
+    """Issue #186: the specification missed files that change together with the listed ones."""
+
+    def history(self):
+        for n in range(5):  # the version file changes with every change of the channels; so does a file removed later
+            self.write("src/channels.py", "def width():\n    return %d\n" % (5 + n))
+            self.write("docs/version.txt", str(n))
+            self.write("old.txt", str(n))
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "change %d" % n)
+        self.git("rm", "-q", "old.txt")
+        self.git("commit", "-q", "-m", "drop old")
+        for n in range(301):  # a bulk commit counts for nothing
+            self.write("bulk/f%d.txt" % n, "x")
+        self.write("src/channels.py", "def width():\n    return 10\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "bulk")
+
+    def test_co_changes_lists_the_files_that_usually_change_with_the_paths(self):
+        self.history()
+        self.start()
+        found = self.gates.co_changes({"paths": ["src/channels.py"]})["companions"]
+        self.assertEqual(found, [{"path": "docs/version.txt", "with": "src/channels.py", "together": 5, "of": 6}])
+        self.assertEqual(self.gates.co_changes({"paths": ["src/*.py"]})["companions"][0]["with"], "src/*.py")
+        self.assertEqual(self.gates.co_changes({"paths": ["src/channels.py", "docs/*"]})["companions"], [])
+
+    def test_co_changes_refuses_anything_but_a_list_of_paths(self):
+        self.start()
+        for bad in (None, [], "src/channels.py", [""], [1]):
+            with self.subTest(paths=bad), self.assertRaisesRegex(ValueError, "paths must be"):
+                self.gates.co_changes({"paths": bad})
+
+    def test_the_owner_review_names_the_companions_that_are_still_missing(self):
+        self.history()
+        self.start()
+        check = self.spec()
+        self.assertIn("Often changed together with the affected paths, but not listed: docs/version.txt "
+                      "(5 of 6 commits with src/channels.py)", check["review"])
+        self.assertEqual(check["status"], "READY")  # information only
+        self.assertNotIn("Often changed", self.spec(affected_paths=["src/channels.py", "docs/version.txt"])["review"])
+
+
 class ReuseSpecTests(Repo):
     """Issue #82 item 3: a continuation run reuses the approved specification of an earlier run of the project. The
     earlier run's state and artifacts come through Archon; here a stand-in command serves them from a directory."""

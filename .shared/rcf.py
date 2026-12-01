@@ -61,6 +61,15 @@ BLOCKED_QUESTIONS = 2  # questions per run to the owner about a blocked implemen
 ANSWER_REFUSALS = 3  # owner texts per run that the gate refuses (too long, leak filter) before the run stops
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
+# Files that change together (issue #186): the recent commits read, the largest commit that still counts (a wider one
+# is a bulk change such as a rename or a formatter run; a feature commit can touch a hundred files), and the rules for
+# a companion: changed together with a listed path in at least CO_CHANGE_MIN commits, and in at least CO_CHANGE_SHARE
+# of the commits that changed that path.
+CO_CHANGE_COMMITS = 400
+CO_CHANGE_WIDEST = 300
+CO_CHANGE_MIN = 3
+CO_CHANGE_SHARE = 0.75
+CO_CHANGE_LIMIT = 20
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
 # limit (workflows.autoResumeOnQuotaReset, on by default). These are its node error texts for those two classes.
 PROVIDER_LIMIT_ERRORS = ("the provider's usage or credit limit is used up", "provider reported rate_limited")
@@ -1686,6 +1695,45 @@ class Gates:
         return ids
 
     # -- specification
+    def companions(self, paths: list[str], limit: int = CO_CHANGE_LIMIT) -> list[dict[str, Any]]:
+        """Files that the recent history changed together with the given paths or globs and that none of them matches
+        (issue #186). Each with the listed path it goes with most often: changed together in `together` of the `of`
+        commits that changed that path. Only files that exist now. Merge commits and bulk commits do not count."""
+        log = execute(["git", "log", "--no-merges", "-n", str(CO_CHANGE_COMMITS), "--format=%x00", "--name-only", "HEAD"],
+                      self.cwd)["stdout"]
+        commits = [names for names in ({n for n in chunk.split("\n") if n} for chunk in log.split("\0")[1:])
+                   if 0 < len(names) <= CO_CHANGE_WIDEST]
+        existing = set(git(self.cwd, "ls-files", "-z").split("\0"))
+        patterns = list(dict.fromkeys(paths))
+        regexes = [glob_regex(p) for p in patterns]
+        # Each name is matched once against every pattern: a commit can name hundreds of files.
+        hits = {name: {k for k, r in enumerate(regexes) if r.fullmatch(name)} for name in set().union(*commits)}
+        touching = [0] * len(patterns)
+        counts: list[dict[str, int]] = [{} for _ in patterns]
+        for names in commits:
+            listed = set().union(*(hits[n] for n in names))
+            others = [n for n in names if not hits[n] and n in existing]
+            for k in listed:
+                touching[k] += 1
+                for name in others:
+                    counts[k][name] = counts[k].get(name, 0) + 1
+        best: dict[str, tuple[float, int, int, str]] = {}
+        for k, pattern in enumerate(patterns):
+            for name, together in counts[k].items():
+                share = together / touching[k]
+                if together >= CO_CHANGE_MIN and share >= CO_CHANGE_SHARE and (share, together) > best.get(name, (0, 0, 0, ""))[:2]:
+                    best[name] = (share, together, touching[k], pattern)
+        ranked = sorted(best.items(), key=lambda x: (-x[1][0], -x[1][1], x[0]))[:limit]
+        return [{"path": name, "with": pattern, "together": together, "of": of}
+                for name, (_, together, of, pattern) in ranked]
+
+    def co_changes(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The specification agent's tool (issue #186): companions of the paths it intends to list."""
+        paths = data.get("paths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths) or len(paths) > 200:
+            raise ValueError("paths must be the list of affected paths or globs, 1 to 200 of them")
+        return {"companions": self.companions(paths), "commits_read": CO_CHANGE_COMMITS}
+
     def spec(self, data: dict[str, Any]) -> dict[str, Any]:
         report, policy, context = data.get("report") or {}, self.policy(), self.context()
         problems, reasons = [], []
@@ -1782,6 +1830,8 @@ class Gates:
         spec = {"schema_version": 1, "radio_checks": [c["id"] for c in radio_used], "title": report.get("title"), "commit_message": report.get("commit_message"),
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
+        # Information for the owner only: it never stops the specification or changes it (issue #186).
+        companions = self.companions(affected, 10) if affected else []
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
         source = self.context().get("policy_source") or {}
         policy_note = ("This run uses the project policy of " + source["ref"].split("/")[-1] + " at "
@@ -1797,7 +1847,11 @@ class Gates:
             + ["| Requirement | Implements | Verification | Statement |", "|---|---|---|---|"]
             + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
-            + ["", "Affected: " + ", ".join(affected), "Model for implementation: " + ("opus" if safety else "sonnet"),
+            + ["", "Affected: " + ", ".join(affected)]
+            + (["Often changed together with the affected paths, but not listed: " + "; ".join(
+                c["path"] + " (" + str(c["together"]) + " of " + str(c["of"]) + " commits with " + c["with"] + ")"
+                for c in companions)] if companions else [])
+            + ["Model for implementation: " + ("opus" if safety else "sonnet"),
                "Oracle answers used: " + str(oracle.get("answered", 0)) + ", withheld by the leak filter: " + str(oracle.get("withheld", 0))])
         (self.artifacts / "00-specification.md").write_text(review + "\n", encoding="utf-8")
         self.save("spec.json", spec)
@@ -3958,7 +4012,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 
 ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
-           "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
+           "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 
 def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:

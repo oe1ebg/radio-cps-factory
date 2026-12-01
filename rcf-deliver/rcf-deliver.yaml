@@ -385,6 +385,41 @@ nodes:
           allowed_tools: [Read, Grep, Glob]
           idle_timeout: 600000
           maxBudgetUsd: 6
+          tools:
+            co_changes:
+              description: "List the files that the project's recent commits changed together with the given paths or globs and that none of them matches. Each companion names the listed path it goes with and how often: changed together in `together` of the `of` commits that changed that path. Merge commits and very wide commits do not count. Call it with your affected_paths before you return."
+              script: co-changes
+              input_schema:
+                type: object
+                properties:
+                  paths:
+                    type: array
+                    items:
+                      type: string
+                    description: "Your affected_paths: files or globs"
+                required: [paths]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  companions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        path:
+                          type: string
+                        with:
+                          type: string
+                        together:
+                          type: integer
+                        of:
+                          type: integer
+                      required: [path, with, together, of]
+                  commits_read:
+                    type: integer
+                required: [companions, commits_read]
+              timeout: 60000
           output_format:
             type: object
             properties:
