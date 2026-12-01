@@ -1069,6 +1069,35 @@ class RoundTests(Repo):
         self.assertEqual(Path(passed["log"]).name, "unit-2.log")
         self.assertIn("src/channels.py", self.git("status", "--porcelain"))  # the gate commits nothing here
 
+    def a_check_that_leaves_files(self):
+        """A project test that writes a report into the checkout and changes a tracked file, as a failing browser
+        test does with its screenshots."""
+        self.write("tests/test_report.py", "import pathlib\nimport unittest\n\n\nclass R(unittest.TestCase):\n"
+                   "    def test_report(self):\n        pathlib.Path('reports').mkdir(exist_ok=True)\n"
+                   "        pathlib.Path('reports/shot.png').write_bytes(b'x')\n"
+                   "        pathlib.Path('src/gate.py').write_text('ALLOWED = [1]\\n')\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "a test that leaves files")
+
+    def test_the_checkpoint_removes_what_its_checks_left(self):
+        """Issue #184: the next round committed the files a check wrote, outside the approved paths."""
+        self.a_check_that_leaves_files()
+        self.approved()
+        _, point, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(self.gates.read("rounds/1/checkpoint.json")["cleaned"], ["reports/shot.png", "src/gate.py"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual((self.repo / "src/gate.py").read_text(encoding="utf-8"), "ALLOWED = []\n")
+
+    def test_run_check_removes_what_the_check_left_and_keeps_the_implementers_work(self):
+        self.a_check_that_leaves_files()
+        self.approved()
+        self.gates.round_start({})
+        self.implement(8)
+        result = self.gates.run_check({"id": "unit"})
+        self.assertEqual(result["cleaned"], ["reports/shot.png", "src/gate.py"])
+        self.assertEqual(self.git("status", "--porcelain"), "M src/channels.py")
+
     def test_run_check_runs_only_the_policy_checks(self):
         self.approved()
         self.gates.round_start({})

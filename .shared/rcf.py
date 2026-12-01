@@ -1271,14 +1271,27 @@ class Gates:
         if check_id not in checks:
             raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's checks are " + ", ".join(checks))
         _, state = self.state.get()
+        before = set(changed(self.cwd))
         result = self.run(checks[check_id])
+        cleaned = self.remove_check_output(before)
         folder = self.artifacts / "rounds" / str(state.get("round", 0)) / "agent-checks"
         folder.mkdir(parents=True, exist_ok=True)
         log = folder / (check_id + "-" + str(len(list(folder.glob(check_id + "-*.log"))) + 1) + ".log")
         output = result["stdout"] + "\n" + result["stderr"]
         write_command_log(log, result["argv"], result["stdout"], result["stderr"])
         return {"id": check_id, "exit_code": result["exit_code"], "timed_out": result["timed_out"],
-                "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log)}
+                "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log),
+                "cleaned": cleaned[:50]}
+
+    def remove_check_output(self, before: set[str]) -> list[str]:
+        """Undo what a check left in the checkout (issue #184): a tracked file it changed goes back to HEAD, a file
+        it created goes. Otherwise the next commit takes a report or a failure screenshot that the project does not
+        ignore, and the scope check counts it against the implementer. Ignored files stay (build output, caches).
+        A file that was already changed before the check stays as it is. Returns the paths, relative."""
+        cleaned = [n for n in changed(self.cwd) if n not in before]
+        for name in cleaned:
+            self.restore(name)
+        return cleaned
 
     # -- preflight and init
     def preflight(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -2386,13 +2399,15 @@ class Gates:
                 and all(not g["ran"] or (g["exit_code"] == 0 and not g["wrote"]) for g in generated)):
             earlier = self.reusable_checkpoint(state, policy, digests)
         reuse = earlier is not None
+        before = set(changed(self.cwd))
         checks = [] if blocked or rejected or reuse else [self.run(c) for c in policy["checks"]]
         oracle = [] if blocked or rejected or reuse else [self.run_oracle_check(c) for c in oracle_checks(policy)]
+        cleaned = self.remove_check_output(before)
         checks = [g for g in generated if g["ran"]] + checks  # a failed generate command fails like a check
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
-                  "blocked": blocked, "commit_rejected": rejected, **digests,
+                  "blocked": blocked, "commit_rejected": rejected, "cleaned": cleaned, **digests,
                   "generated": [{k: g[k] for k in ("id", "ran", "exit_code", "wrote", "undone")} for g in generated],
                   "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
         stored = []

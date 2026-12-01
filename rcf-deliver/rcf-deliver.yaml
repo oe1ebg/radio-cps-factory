@@ -573,7 +573,7 @@ nodes:
           maxBudgetUsd: 8
           tools:
             run_check:
-              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. The gate runs every check again after you finish and decides."
+              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. Files the check writes that the project does not ignore are removed afterwards and listed in `cleaned`. The gate runs every check again after you finish and decides."
               script: run-check
               input_schema:
                 type: object
@@ -600,7 +600,11 @@ nodes:
                     type: string
                   log:
                     type: string
-                required: [id, exit_code, timed_out, digest, tail, log]
+                  cleaned:
+                    type: array
+                    items:
+                      type: string
+                required: [id, exit_code, timed_out, digest, tail, log, cleaned]
               timeout: 3600000
           output_format:
             type: object
@@ -669,7 +673,7 @@ nodes:
           maxBudgetUsd: 25
           tools:
             run_check:
-              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. The gate runs every check again after you finish and decides."
+              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. Files the check writes that the project does not ignore are removed afterwards and listed in `cleaned`. The gate runs every check again after you finish and decides."
               script: run-check
               input_schema:
                 type: object
@@ -696,7 +700,11 @@ nodes:
                     type: string
                   log:
                     type: string
-                required: [id, exit_code, timed_out, digest, tail, log]
+                  cleaned:
+                    type: array
+                    items:
+                      type: string
+                required: [id, exit_code, timed_out, digest, tail, log, cleaned]
               timeout: 3600000
           output_format:
             type: object
