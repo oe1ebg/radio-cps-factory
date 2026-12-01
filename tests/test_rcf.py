@@ -192,6 +192,12 @@ class PolicyTests(unittest.TestCase):
             rcf.validate_policy(policy(oracle={"enabled": True, "source_env": "ORACLE_DIR"}, deny_list_env=[]))
         rcf.validate_policy(policy(oracle={"enabled": True, "source_env": "ORACLE_DIR"}))
 
+    def test_commit_trailers_are_distinct_trailer_keys(self):
+        rcf.validate_policy(policy(commit_trailers=["Kit-Port", "Refs"]))
+        for bad in ("Kit-Port", ["kit-port"], ["Kit Port"], ["Kit-Port", "Kit-Port"], ["X"] * 11, [1]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "commit_trailers"):
+                rcf.validate_policy(policy(commit_trailers=bad))
+
     def test_oracle_fixtures_must_be_protected(self):
         with self.assertRaises(ValueError):
             rcf.validate_policy(policy(protected_paths=["src/gate.py"]))
@@ -837,6 +843,48 @@ class SpecificationTests(Repo):
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
 
 
+class CoChangeTests(Repo):
+    """Issue #186: the specification missed files that change together with the listed ones."""
+
+    def history(self):
+        for n in range(5):  # the version file changes with every change of the channels; so does a file removed later
+            self.write("src/channels.py", "def width():\n    return %d\n" % (5 + n))
+            self.write("docs/version.txt", str(n))
+            self.write("old.txt", str(n))
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "change %d" % n)
+        self.git("rm", "-q", "old.txt")
+        self.git("commit", "-q", "-m", "drop old")
+        for n in range(301):  # a bulk commit counts for nothing
+            self.write("bulk/f%d.txt" % n, "x")
+        self.write("src/channels.py", "def width():\n    return 10\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "bulk")
+
+    def test_co_changes_lists_the_files_that_usually_change_with_the_paths(self):
+        self.history()
+        self.start()
+        found = self.gates.co_changes({"paths": ["src/channels.py"]})["companions"]
+        self.assertEqual(found, [{"path": "docs/version.txt", "with": "src/channels.py", "together": 5, "of": 6}])
+        self.assertEqual(self.gates.co_changes({"paths": ["src/*.py"]})["companions"][0]["with"], "src/*.py")
+        self.assertEqual(self.gates.co_changes({"paths": ["src/channels.py", "docs/*"]})["companions"], [])
+
+    def test_co_changes_refuses_anything_but_a_list_of_paths(self):
+        self.start()
+        for bad in (None, [], "src/channels.py", [""], [1]):
+            with self.subTest(paths=bad), self.assertRaisesRegex(ValueError, "paths must be"):
+                self.gates.co_changes({"paths": bad})
+
+    def test_the_owner_review_names_the_companions_that_are_still_missing(self):
+        self.history()
+        self.start()
+        check = self.spec()
+        self.assertIn("Often changed together with the affected paths, but not listed: docs/version.txt "
+                      "(5 of 6 commits with src/channels.py)", check["review"])
+        self.assertEqual(check["status"], "READY")  # information only
+        self.assertNotIn("Often changed", self.spec(affected_paths=["src/channels.py", "docs/version.txt"])["review"])
+
+
 class ReuseSpecTests(Repo):
     """Issue #82 item 3: a continuation run reuses the approved specification of an earlier run of the project. The
     earlier run's state and artifacts come through Archon; here a stand-in command serves them from a directory."""
@@ -1068,6 +1116,35 @@ class RoundTests(Repo):
         self.assertEqual(logs, ["unit-1.log", "unit-2.log"])
         self.assertEqual(Path(passed["log"]).name, "unit-2.log")
         self.assertIn("src/channels.py", self.git("status", "--porcelain"))  # the gate commits nothing here
+
+    def a_check_that_leaves_files(self):
+        """A project test that writes a report into the checkout and changes a tracked file, as a failing browser
+        test does with its screenshots."""
+        self.write("tests/test_report.py", "import pathlib\nimport unittest\n\n\nclass R(unittest.TestCase):\n"
+                   "    def test_report(self):\n        pathlib.Path('reports').mkdir(exist_ok=True)\n"
+                   "        pathlib.Path('reports/shot.png').write_bytes(b'x')\n"
+                   "        pathlib.Path('src/gate.py').write_text('ALLOWED = [1]\\n')\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "a test that leaves files")
+
+    def test_the_checkpoint_removes_what_its_checks_left(self):
+        """Issue #184: the next round committed the files a check wrote, outside the approved paths."""
+        self.a_check_that_leaves_files()
+        self.approved()
+        _, point, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertEqual(self.gates.read("rounds/1/checkpoint.json")["cleaned"], ["reports/shot.png", "src/gate.py"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual((self.repo / "src/gate.py").read_text(encoding="utf-8"), "ALLOWED = []\n")
+
+    def test_run_check_removes_what_the_check_left_and_keeps_the_implementers_work(self):
+        self.a_check_that_leaves_files()
+        self.approved()
+        self.gates.round_start({})
+        self.implement(8)
+        result = self.gates.run_check({"id": "unit"})
+        self.assertEqual(result["cleaned"], ["reports/shot.png", "src/gate.py"])
+        self.assertEqual(self.git("status", "--porcelain"), "M src/channels.py")
 
     def test_run_check_runs_only_the_policy_checks(self):
         self.approved()
@@ -1347,6 +1424,46 @@ class RoundTests(Repo):
         self.gates.qa_prepare({})
         self.gates.qa({"report": self.qa_report()})
         self.assertTrue(self.gates.verdict({"start": again})["ready"])
+
+    def trailer_round(self, trailers):
+        self.start(commit_trailers=["Kit-Port"])
+        self.gates.approve({"check": self.spec()})
+        self.hook("commit-msg", 'grep -q "^Kit-Port: " "$1" || { echo "hook: no Kit-Port trailer" >&2; exit 1; }\n')
+        self.gates.round_start({})
+        self.implement()
+        return self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "commit_trailers": trailers}})
+
+    def test_the_commit_carries_the_trailers_the_policy_allows(self):
+        """Issue #188: a project hook required a trailer that only the gate could write."""
+        point = self.trailer_round([{"key": "Kit-Port", "value": "not-needed: test tooling only"},
+                                    {"key": "Signed-off-by", "value": "someone"}])
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertEqual(self.git("log", "-1", "--format=%B").strip(),
+                         "feat(channels): widen the field\n\nKit-Port: not-needed: test tooling only")
+        saved = self.gates.read("rounds/1/checkpoint.json")
+        self.assertEqual(saved["trailers"], ["Kit-Port: not-needed: test tooling only"])
+        self.assertEqual(saved["trailers_refused"], ["Signed-off-by: not a trailer key of the policy (Kit-Port)"])
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.gates.verdict({"start": {}})
+        brief = json.loads(self.gates.round_start({})["brief"])
+        self.assertEqual(brief["trailers_refused"], saved["trailers_refused"])
+
+    def test_a_trailer_that_fails_the_leak_filter_is_left_out_without_its_value(self):
+        point = self.trailer_round([{"key": "Kit-Port", "value": "ported from SecretVendorTool"}])
+        self.assertTrue(point["commit_rejected"])  # the hook still wants the trailer
+        refused = self.gates.read("rounds/1/checkpoint.json")["trailers_refused"]
+        self.assertEqual(len(refused), 1)
+        self.assertTrue(refused[0].startswith("Kit-Port: fails the outbound leak filter ("), refused)
+        self.assertNotIn("SecretVendorTool", refused[0])
+
+    def test_a_trailer_value_is_one_short_line(self):
+        for value in ("two\nlines", "", "x" * 201):
+            with self.subTest(value=value[:10]):
+                self.setUp()
+                point = self.trailer_round([{"key": "Kit-Port", "value": value}])
+                self.assertTrue(point["commit_rejected"])
+                self.assertIn("one line of printable text", self.gates.read("rounds/1/checkpoint.json")["trailers_refused"][0])
 
     def test_same_rejection_twice_stops_and_says_why(self):
         self.approved()
@@ -2166,6 +2283,38 @@ class RoundTests(Repo):
         self.assertEqual(result["problems"][:2], [
             "direct: executable ./node_modules/.bin/vitest is not allowed; use one of " + PY,
             "inline: inline code (-c, -e) is not allowed; run a file QA wrote"])
+
+    def test_qa_check_reports_what_the_qa_gate_would_refuse_without_running_a_test(self):
+        """Issue #185: QA learned about a refused test or an untested requirement only from the next round."""
+        self.two_test_requirements(count=3)
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/t.py", "open('.factory-qa/ran', 'w').write('x')\n")
+        tests = [{"id": "inline", "argv": [PY, "-c", "print(1)", ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]},
+                 {"id": "ok", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-2"]},
+                 {"id": "missing", "argv": [PY, ".factory-qa/not_written.py"], "requirement_ids": ["REQ-3"]}]
+        checked = self.gates.qa_check({"tests": tests})
+        self.assertEqual(checked["problems"], ["inline: inline code (-c, -e) is not allowed; run a file QA wrote",
+                                               "missing: must run a file QA wrote under .factory-qa/"])
+        self.assertEqual((checked["untested"], checked["ok"]), (["REQ-1", "REQ-3"], False))
+        self.assertFalse((self.repo / ".factory-qa/ran").exists())  # nothing ran
+        # The QA gate says the same about the same list.
+        result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": tests}})
+        self.assertEqual(result["problems"][:2], checked["problems"])
+        self.assertIn("no test for REQ-1; write one from its acceptance criteria", result["problems"])
+
+    def test_qa_check_counts_earlier_passing_tests(self):
+        self.two_test_requirements(count=2, max_qa_retries=2)
+        self.qa_round("REQ-1")  # REQ-1 passed; REQ-2 is untested, so QA runs again at the same commit
+        self.gates.round_start({})
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.assertEqual(self.gates.qa_check({"tests": []})["untested"], ["REQ-2"])
+        report = self.qa_for("REQ-2")
+        checked = self.gates.qa_check({"tests": report["tests"]})
+        self.assertEqual((checked["problems"], checked["untested"], checked["ok"]), ([], [], True))
 
     def test_a_qa_retry_that_fails_for_a_new_reason_is_progress(self):
         """A live run stopped after one QA retry: QA's test for a requirement went from missing to refused."""

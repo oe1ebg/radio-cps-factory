@@ -385,6 +385,41 @@ nodes:
           allowed_tools: [Read, Grep, Glob]
           idle_timeout: 600000
           maxBudgetUsd: 6
+          tools:
+            co_changes:
+              description: "List the files that the project's recent commits changed together with the given paths or globs and that none of them matches. Each companion names the listed path it goes with and how often: changed together in `together` of the `of` commits that changed that path. Merge commits and very wide commits do not count. Call it with your affected_paths before you return."
+              script: co-changes
+              input_schema:
+                type: object
+                properties:
+                  paths:
+                    type: array
+                    items:
+                      type: string
+                    description: "Your affected_paths: files or globs"
+                required: [paths]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  companions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        path:
+                          type: string
+                        with:
+                          type: string
+                        together:
+                          type: integer
+                        of:
+                          type: integer
+                      required: [path, with, together, of]
+                  commits_read:
+                    type: integer
+                required: [companions, commits_read]
+              timeout: 60000
           output_format:
             type: object
             properties:
@@ -573,7 +608,7 @@ nodes:
           maxBudgetUsd: 8
           tools:
             run_check:
-              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. The gate runs every check again after you finish and decides."
+              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. Files the check writes that the project does not ignore are removed afterwards and listed in `cleaned`. The gate runs every check again after you finish and decides."
               script: run-check
               input_schema:
                 type: object
@@ -600,7 +635,11 @@ nodes:
                     type: string
                   log:
                     type: string
-                required: [id, exit_code, timed_out, digest, tail, log]
+                  cleaned:
+                    type: array
+                    items:
+                      type: string
+                required: [id, exit_code, timed_out, digest, tail, log, cleaned]
               timeout: 3600000
           output_format:
             type: object
@@ -619,6 +658,19 @@ nodes:
                 type: array
                 items:
                   type: string
+              commit_trailers:
+                type: array
+                maxItems: 10
+                items:
+                  type: object
+                  properties:
+                    key:
+                      type: string
+                    value:
+                      type: string
+                      maxLength: 200
+                  required: [key, value]
+                  additionalProperties: false
             required: [status, summary]
             additionalProperties: false
 
@@ -669,7 +721,7 @@ nodes:
           maxBudgetUsd: 25
           tools:
             run_check:
-              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. The gate runs every check again after you finish and decides."
+              description: "Run one of the project's policy checks by its id on the checkout as it is now, outside your sandbox but without device access. Use it for a check that fails in your shell for a sandbox reason, for example a package manager that cannot take its lock. Files the check writes that the project does not ignore are removed afterwards and listed in `cleaned`. The gate runs every check again after you finish and decides."
               script: run-check
               input_schema:
                 type: object
@@ -696,7 +748,11 @@ nodes:
                     type: string
                   log:
                     type: string
-                required: [id, exit_code, timed_out, digest, tail, log]
+                  cleaned:
+                    type: array
+                    items:
+                      type: string
+                required: [id, exit_code, timed_out, digest, tail, log, cleaned]
               timeout: 3600000
           output_format:
             type: object
@@ -715,6 +771,19 @@ nodes:
                 type: array
                 items:
                   type: string
+              commit_trailers:
+                type: array
+                maxItems: 10
+                items:
+                  type: object
+                  properties:
+                    key:
+                      type: string
+                    value:
+                      type: string
+                      maxLength: 200
+                  required: [key, value]
+                  additionalProperties: false
             required: [status, summary]
             additionalProperties: false
 
@@ -777,6 +846,51 @@ nodes:
           allowed_tools: [Read, Grep, Glob, Write, Edit, Bash]
           idle_timeout: 900000
           maxBudgetUsd: 3
+          tools:
+            qa_check:
+              description: "Check the test list you intend to return, without running it. Returns the problems the QA gate would report for each test (inline code, a file outside .factory-qa/, an executable that is not allowed, no approved requirement, the time budget) and `untested`: the requirements with verification test that no valid test covers. Earlier passing tests count. Call it before you return and fix everything it reports; the QA gate still decides."
+              script: qa-check
+              input_schema:
+                type: object
+                properties:
+                  tests:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        argv:
+                          type: array
+                          items:
+                            type: string
+                        requirement_ids:
+                          type: array
+                          items:
+                            type: string
+                        timeout_seconds:
+                          type: integer
+                        cwd:
+                          type: string
+                      required: [id, argv, requirement_ids]
+                      additionalProperties: false
+                required: [tests]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  problems:
+                    type: array
+                    items:
+                      type: string
+                  untested:
+                    type: array
+                    items:
+                      type: string
+                  ok:
+                    type: boolean
+                required: [problems, untested, ok]
+              timeout: 60000
           output_format:
             type: object
             properties:

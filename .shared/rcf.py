@@ -61,6 +61,15 @@ BLOCKED_QUESTIONS = 2  # questions per run to the owner about a blocked implemen
 ANSWER_REFUSALS = 3  # owner texts per run that the gate refuses (too long, leak filter) before the run stops
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
+# Files that change together (issue #186): the recent commits read, the largest commit that still counts (a wider one
+# is a bulk change such as a rename or a formatter run; a feature commit can touch a hundred files), and the rules for
+# a companion: changed together with a listed path in at least CO_CHANGE_MIN commits, and in at least CO_CHANGE_SHARE
+# of the commits that changed that path.
+CO_CHANGE_COMMITS = 400
+CO_CHANGE_WIDEST = 300
+CO_CHANGE_MIN = 3
+CO_CHANGE_SHARE = 0.75
+CO_CHANGE_LIMIT = 20
 # Archon resumes a failed run at the provider's reset time when every failed node failed on a provider usage or rate
 # limit (workflows.autoResumeOnQuotaReset, on by default). These are its node error texts for those two classes.
 PROVIDER_LIMIT_ERRORS = ("the provider's usage or credit limit is used up", "provider reported rate_limited")
@@ -75,6 +84,10 @@ COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "bui
 COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
 LEAK_ALLOW_MAX = 50
 LEAK_LITERALS_MAX = 20
+# Commit trailers an implementer may fill (issue #188): the keys come from the policy, the values from the implementer.
+TRAILER_KEY = re.compile(r"[A-Z][A-Za-z0-9-]{0,39}")
+TRAILERS_MAX = 10
+TRAILER_VALUE_MAX = 200
 # Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
@@ -82,7 +95,8 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs"))
+    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs",
+    "commit_trailers"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -636,6 +650,11 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
                    or any(c.isspace() for c in x) for x in literals)):
         raise ValueError("Policy leak_allow_literals must be a list of at most " + str(LEAK_LITERALS_MAX)
                          + " exact strings of 8 to 200 printable characters, each with a / and without spaces")
+    trailers = policy.get("commit_trailers", [])
+    if (not isinstance(trailers, list) or len(trailers) > TRAILERS_MAX or len(set(map(str, trailers))) != len(trailers)
+            or any(not isinstance(x, str) or not TRAILER_KEY.fullmatch(x) for x in trailers)):
+        raise ValueError("Policy commit_trailers must be a list of at most " + str(TRAILERS_MAX) + " distinct trailer keys,"
+                         " each a letter A-Z and then up to 39 letters, digits or hyphens")
     if not policy.get("qa_allowed_executables"):
         raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
     if set(policy["qa_allowed_executables"]) & SHELLS:
@@ -1271,14 +1290,53 @@ class Gates:
         if check_id not in checks:
             raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's checks are " + ", ".join(checks))
         _, state = self.state.get()
+        before = set(changed(self.cwd))
         result = self.run(checks[check_id])
+        cleaned = self.remove_check_output(before)
         folder = self.artifacts / "rounds" / str(state.get("round", 0)) / "agent-checks"
         folder.mkdir(parents=True, exist_ok=True)
         log = folder / (check_id + "-" + str(len(list(folder.glob(check_id + "-*.log"))) + 1) + ".log")
         output = result["stdout"] + "\n" + result["stderr"]
         write_command_log(log, result["argv"], result["stdout"], result["stderr"])
         return {"id": check_id, "exit_code": result["exit_code"], "timed_out": result["timed_out"],
-                "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log)}
+                "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log),
+                "cleaned": cleaned[:50]}
+
+    def commit_trailers(self, reports: list[dict[str, Any]], policy: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """The trailers the implementers ask for (issue #188): a project hook may require one, and only the gate writes
+        the commit message. Only keys the policy names in commit_trailers, one value each, one line of printable text
+        within the length limit, through the outbound leak filter: the message leaves the machine. Returns the trailer
+        lines and, for each refused one, why (reason codes only, never the value)."""
+        allowed = policy.get("commit_trailers") or []
+        lines, refused, seen = [], [], set()
+        for item in [t for r in reports for t in (r.get("commit_trailers") or []) if isinstance(t, dict)][:TRAILERS_MAX]:
+            key, value = str(item.get("key", ""))[:40], item.get("value")
+            if key not in allowed:
+                refused.append(key + ": not a trailer key of the policy (" + (", ".join(allowed) or "none") + ")")
+            elif key in seen:
+                refused.append(key + ": given twice; the first value counts")
+            elif (not isinstance(value, str) or not value.strip() or len(value) > TRAILER_VALUE_MAX
+                  or not value.isprintable()):
+                refused.append(key + ": the value must be one line of printable text, 1 to " + str(TRAILER_VALUE_MAX)
+                               + " characters")
+            else:
+                found = leakguard.scan_outbound({key: value}, self.terms(), self.allow(), self.literals())
+                if found:
+                    refused.append(key + ": fails the outbound leak filter (" + "/".join(found[0]["reasons"]) + ")")
+                else:
+                    lines.append(key + ": " + value.strip())
+                seen.add(key)
+        return lines, refused
+
+    def remove_check_output(self, before: set[str]) -> list[str]:
+        """Undo what a check left in the checkout (issue #184): a tracked file it changed goes back to HEAD, a file
+        it created goes. Otherwise the next commit takes a report or a failure screenshot that the project does not
+        ignore, and the scope check counts it against the implementer. Ignored files stay (build output, caches).
+        A file that was already changed before the check stays as it is. Returns the paths, relative."""
+        cleaned = [n for n in changed(self.cwd) if n not in before]
+        for name in cleaned:
+            self.restore(name)
+        return cleaned
 
     # -- preflight and init
     def preflight(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1673,6 +1731,45 @@ class Gates:
         return ids
 
     # -- specification
+    def companions(self, paths: list[str], limit: int = CO_CHANGE_LIMIT) -> list[dict[str, Any]]:
+        """Files that the recent history changed together with the given paths or globs and that none of them matches
+        (issue #186). Each with the listed path it goes with most often: changed together in `together` of the `of`
+        commits that changed that path. Only files that exist now. Merge commits and bulk commits do not count."""
+        log = execute(["git", "log", "--no-merges", "-n", str(CO_CHANGE_COMMITS), "--format=%x00", "--name-only", "HEAD"],
+                      self.cwd)["stdout"]
+        commits = [names for names in ({n for n in chunk.split("\n") if n} for chunk in log.split("\0")[1:])
+                   if 0 < len(names) <= CO_CHANGE_WIDEST]
+        existing = set(git(self.cwd, "ls-files", "-z").split("\0"))
+        patterns = list(dict.fromkeys(paths))
+        regexes = [glob_regex(p) for p in patterns]
+        # Each name is matched once against every pattern: a commit can name hundreds of files.
+        hits = {name: {k for k, r in enumerate(regexes) if r.fullmatch(name)} for name in set().union(*commits)}
+        touching = [0] * len(patterns)
+        counts: list[dict[str, int]] = [{} for _ in patterns]
+        for names in commits:
+            listed = set().union(*(hits[n] for n in names))
+            others = [n for n in names if not hits[n] and n in existing]
+            for k in listed:
+                touching[k] += 1
+                for name in others:
+                    counts[k][name] = counts[k].get(name, 0) + 1
+        best: dict[str, tuple[float, int, int, str]] = {}
+        for k, pattern in enumerate(patterns):
+            for name, together in counts[k].items():
+                share = together / touching[k]
+                if together >= CO_CHANGE_MIN and share >= CO_CHANGE_SHARE and (share, together) > best.get(name, (0, 0, 0, ""))[:2]:
+                    best[name] = (share, together, touching[k], pattern)
+        ranked = sorted(best.items(), key=lambda x: (-x[1][0], -x[1][1], x[0]))[:limit]
+        return [{"path": name, "with": pattern, "together": together, "of": of}
+                for name, (_, together, of, pattern) in ranked]
+
+    def co_changes(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The specification agent's tool (issue #186): companions of the paths it intends to list."""
+        paths = data.get("paths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths) or len(paths) > 200:
+            raise ValueError("paths must be the list of affected paths or globs, 1 to 200 of them")
+        return {"companions": self.companions(paths), "commits_read": CO_CHANGE_COMMITS}
+
     def spec(self, data: dict[str, Any]) -> dict[str, Any]:
         report, policy, context = data.get("report") or {}, self.policy(), self.context()
         problems, reasons = [], []
@@ -1769,6 +1866,8 @@ class Gates:
         spec = {"schema_version": 1, "radio_checks": [c["id"] for c in radio_used], "title": report.get("title"), "commit_message": report.get("commit_message"),
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
+        # Information for the owner only: it never stops the specification or changes it (issue #186).
+        companions = self.companions(affected, 10) if affected else []
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
         source = self.context().get("policy_source") or {}
         policy_note = ("This run uses the project policy of " + source["ref"].split("/")[-1] + " at "
@@ -1784,7 +1883,11 @@ class Gates:
             + ["| Requirement | Implements | Verification | Statement |", "|---|---|---|---|"]
             + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
-            + ["", "Affected: " + ", ".join(affected), "Model for implementation: " + ("opus" if safety else "sonnet"),
+            + ["", "Affected: " + ", ".join(affected)]
+            + (["Often changed together with the affected paths, but not listed: " + "; ".join(
+                c["path"] + " (" + str(c["together"]) + " of " + str(c["of"]) + " commits with " + c["with"] + ")"
+                for c in companions)] if companions else [])
+            + ["Model for implementation: " + ("opus" if safety else "sonnet"),
                "Oracle answers used: " + str(oracle.get("answered", 0)) + ", withheld by the leak filter: " + str(oracle.get("withheld", 0))])
         (self.artifacts / "00-specification.md").write_text(review + "\n", encoding="utf-8")
         self.save("spec.json", spec)
@@ -2033,6 +2136,8 @@ class Gates:
                  "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
                                       for x in (state.get("qa_passed") or {}).get("tests", [])],
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
+                 # Trailers the last checkpoint did not add, with the reason (issue #188).
+                 "trailers_refused": (state.get("checkpoint") or {}).get("trailers_refused") or [],
                  # qa_failures comes last: the brief is cut at its size limit, and the output tails matter least.
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "outside_scope", "leaks", "qa_defects", "qa_problems", "implementer_notes",
@@ -2358,6 +2463,7 @@ class Gates:
             leaks_or_markers = "Conflict markers remain"
         else:
             leaks_or_markers = ""
+        trailers, trailers_refused = self.commit_trailers(reports, policy)
         if not leaks_or_markers:
             git(self.cwd, "add", "-A")
         # With conflict markers nothing is staged and nothing is reset: the merge stays open with its unmerged
@@ -2365,7 +2471,8 @@ class Gates:
         commit, committed, rejected = self.head(), False, None
         if not leaks_or_markers and (git(self.cwd, "diff", "--cached", "--name-only") or self.merging()):
             try:
-                commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")), True
+                commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")
+                                                       + ("\n\n" + "\n".join(trailers) if trailers else "")), True
             except CommitRejected as exc:
                 # Like a failed check. The work stays in the checkout, staged, and an open merge stays open: the next
                 # round continues from it. No check runs, since there is no commit to bind its result to.
@@ -2386,13 +2493,16 @@ class Gates:
                 and all(not g["ran"] or (g["exit_code"] == 0 and not g["wrote"]) for g in generated)):
             earlier = self.reusable_checkpoint(state, policy, digests)
         reuse = earlier is not None
+        before = set(changed(self.cwd))
         checks = [] if blocked or rejected or reuse else [self.run(c) for c in policy["checks"]]
         oracle = [] if blocked or rejected or reuse else [self.run_oracle_check(c) for c in oracle_checks(policy)]
+        cleaned = self.remove_check_output(before)
         checks = [g for g in generated if g["ran"]] + checks  # a failed generate command fails like a check
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
-                  "blocked": blocked, "commit_rejected": rejected, **digests,
+                  "blocked": blocked, "commit_rejected": rejected, "cleaned": cleaned, "trailers": trailers,
+                  "trailers_refused": trailers_refused, **digests,
                   "generated": [{k: g[k] for k in ("id", "ran", "exit_code", "wrote", "undone")} for g in generated],
                   "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
         stored = []
@@ -2410,7 +2520,7 @@ class Gates:
         self.save("rounds/" + str(number) + "/checkpoint.json", record)
         state.update(checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers",
                                                         "policy_digest", "fixture_digest")}
-                     | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
+                     | {"failing": failing, "leak_files": [x["file"] for x in leaks], "trailers_refused": trailers_refused})
         self.put_state(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
                 "leaks": len(leaks), "commit_rejected": bool(rejected),
@@ -2787,45 +2897,14 @@ class Gates:
             if refused:
                 problems.append(budget)
             for test in (tests if isinstance(tests, list) and not refused else []):
-                argv = test.get("argv")
-                try:
-                    safe_argv(argv)
-                except ValueError as exc:
-                    problems.append(str(test.get("id")) + ": " + str(exc))
+                verdict, value = self.qa_test_rules(test, policy, requirements, passed_before)
+                if verdict == "problem":
+                    problems.append(value)
                     continue
-                if argv[0] not in policy["qa_allowed_executables"]:
-                    problems.append(str(test.get("id")) + ": executable " + argv[0][:100] + " is not allowed; use one of "
-                                    + ", ".join(policy["qa_allowed_executables"]))
-                    continue
-                if "-c" in argv or "-e" in argv:
-                    problems.append(str(test.get("id")) + ": inline code (-c, -e) is not allowed; run a file QA wrote")
-                    continue
-                try:
-                    folder = self.qa_cwd(test)
-                except ValueError as exc:
-                    problems.append(str(test.get("id")) + ": " + str(exc))
-                    continue
-                # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory,
-                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR. Paths are read
-                # from the test's folder (cwd), as the command reads them.
-                paths = self.qa_paths(argv, folder)
-                # A QA file, or a QA folder that holds one (pytest .factory-qa/py, cargo test in QA's crate): the
-                # tool finds only QA's files there (issue #137).
-                files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink() or self.qa_home(a)]
-                if not files and self.qa_home(folder):
-                    files = [folder]
-                same = passed_before.get(str(test.get("id"))) or {}
-                if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
-                        and all(self.inside_qa(a) for a in paths)):
+                if verdict == "restated":
                     restated.add(str(test.get("id")))
                     continue
-                if not files or any(not self.inside_qa(a) for a in paths):
-                    problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
-                    continue
-                refs = [r for r in test.get("requirement_ids", []) if r in requirements]
-                if not refs:
-                    problems.append(str(test.get("id")) + ": names no approved requirement")
-                    continue
+                argv, folder, refs = value
                 result = self.run({"id": str(test.get("id")), "argv": argv,
                                    "timeout_seconds": self.qa_timeout(test)},
                                   self.cwd / folder)
@@ -2895,6 +2974,83 @@ class Gates:
                          for t in results if t["exit_code"] == 0]})
         self.put_state(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    def qa_test_rules(self, test: dict[str, Any], policy: dict[str, Any], requirements: dict[str, Any],
+                      passed_before: dict[str, Any]) -> tuple[str, Any]:
+        """The QA gate's rules for one listed test, without running it. ("problem", text) for a refused test,
+        ("restated", None) for an earlier passing test listed again unchanged, ("run", (argv, folder, refs)) for a
+        test the gate runs. The QA gate and QA's qa_check tool use the same rules (issue #185)."""
+        argv = test.get("argv")
+        name = str(test.get("id"))
+        try:
+            safe_argv(argv)
+        except ValueError as exc:
+            return "problem", name + ": " + str(exc)
+        if argv[0] not in policy["qa_allowed_executables"]:
+            return "problem", (name + ": executable " + argv[0][:100] + " is not allowed; use one of "
+                               + ", ".join(policy["qa_allowed_executables"]))
+        if "-c" in argv or "-e" in argv:
+            return "problem", name + ": inline code (-c, -e) is not allowed; run a file QA wrote"
+        try:
+            folder = self.qa_cwd(test)
+        except ValueError as exc:
+            return "problem", name + ": " + str(exc)
+        # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory, an output
+        # file that does not exist yet) may appear, but none may lead out of QA_DIR. Paths are read from the test's
+        # folder (cwd), as the command reads them.
+        paths = self.qa_paths(argv, folder)
+        # A QA file, or a QA folder that holds one (pytest .factory-qa/py, cargo test in QA's crate): the tool finds
+        # only QA's files there (issue #137).
+        files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink() or self.qa_home(a)]
+        if not files and self.qa_home(folder):
+            files = [folder]
+        same = passed_before.get(name) or {}
+        if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
+                and all(self.inside_qa(a) for a in paths)):
+            return "restated", None
+        if not files or any(not self.inside_qa(a) for a in paths):
+            return "problem", name + ": must run a file QA wrote under " + QA_DIR + "/"
+        refs = [r for r in test.get("requirement_ids", []) if r in requirements]
+        if not refs:
+            return "problem", name + ": names no approved requirement"
+        return "run", (argv, folder, refs)
+
+    def qa_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """QA's tool (issue #185): what the QA gate would say about this test list, before QA returns it. The problems
+        it would report for each test, and the requirements with `verification: test` that no valid test covers.
+        Earlier passing tests count: the gate carries them at the same commit and runs them again at a new one. Runs
+        no test; the QA gate still decides."""
+        spec, policy = self.approved(), self.policy()
+        _, state = self.state.get()
+        commit = state.get("checkpoint", {}).get("commit")
+        tests = data.get("tests")
+        if not isinstance(tests, list):
+            raise ValueError("tests must be the list of tests QA intends to return")
+        requirements = {r["id"]: r for r in spec["requirements"]}
+        earlier = [t for t in (state.get("qa_passed") or {}).get("tests", []) if isinstance(t, dict)]
+        passed_before = {str(t.get("id")): t for t in earlier}
+        problems, covered = [], set()
+        budget = self.qa_budget(tests, state, commit)
+        if budget:
+            problems.append(budget)
+        listed = set()
+        for test in tests:
+            if not isinstance(test, dict):
+                problems.append("each test is an object with id, argv and requirement_ids")
+                continue
+            listed.add(str(test.get("id")))
+            verdict, value = self.qa_test_rules(test, policy, requirements, passed_before)
+            if verdict == "problem":
+                problems.append(value)
+            elif verdict == "restated":
+                covered |= set(passed_before[str(test.get("id"))].get("requirement_ids") or [])
+            else:
+                covered |= set(value[2])
+        # An earlier test that QA does not list again still counts; one whose id QA used again is replaced.
+        covered |= {r for t in earlier if str(t.get("id")) not in listed for r in t.get("requirement_ids") or []}
+        untested = sorted(rid for rid, req in requirements.items() if req["verification"] == "test" and rid not in covered)
+        return {"problems": problems[:50], "untested": untested,
+                "ok": not problems and not untested}
 
     @staticmethod
     def qa_timeout(test: dict[str, Any]) -> int:
@@ -3897,7 +4053,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 
 ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
-           "run_check", "handoff", "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
+           "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 
 def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
