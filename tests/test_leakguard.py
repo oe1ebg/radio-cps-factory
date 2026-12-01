@@ -199,6 +199,40 @@ class LeakAllowTests(unittest.TestCase):
         self.assertTrue(leakguard.filter_answers(QUESTIONS, [answer], [])["withheld"])
 
 
+class LeakAllowLiteralTests(unittest.TestCase):
+    """Policy leak_allow_literals: exact strings that the scans mask, also when they hold a deny term."""
+    TERMS = ["SecretVendor"]
+    URL = "git.example.org/SecretVendor/kit"
+
+    def test_an_allowed_literal_passes_and_the_term_elsewhere_is_still_found(self):
+        line = 'kit = { git = "https://' + self.URL + '" }'
+        self.assertEqual(leakguard.scan_text(line, self.TERMS, leakguard.DIFF_CODES), ["deny_term"])
+        self.assertEqual(leakguard.scan_text(line, self.TERMS, leakguard.DIFF_CODES, literals=[self.URL]), [])
+        self.assertEqual(leakguard.scan_text(line + " # SecretVendor", self.TERMS, leakguard.DIFF_CODES,
+                                             literals=[self.URL]), ["deny_term"])
+        self.assertEqual(leakguard.scan_text("git.example.org/SecretVendor/other", self.TERMS, leakguard.DIFF_CODES,
+                                             literals=[self.URL]), ["deny_term"])
+
+    def test_the_match_is_exact_and_case_sensitive(self):
+        self.assertEqual(leakguard.scan_text(self.URL.lower(), self.TERMS, ("deny_term",), literals=[self.URL]),
+                         ["deny_term"])
+
+    def test_diffs_names_bytes_outbound_and_finding_lines_honour_the_literals(self):
+        added = "source = \"git+https://" + self.URL + "#abc\"\n"
+        changes = [("Cargo.lock", added, False), ("vendor/" + self.URL + ".txt", "x", True),
+                   ("blob.bin", b"\0" + self.URL.encode() + b"\0", False)]
+        self.assertEqual(len(leakguard.scan_diff(changes, self.TERMS)), 3)
+        self.assertEqual(leakguard.scan_diff(changes, self.TERMS, literals=[self.URL]), [])
+        self.assertEqual(leakguard.scan_outbound({"body": "Pins " + self.URL}, self.TERMS, literals=[self.URL]), [])
+        self.assertEqual(leakguard.finding_lines(b"", added.encode(), self.TERMS, literals=[self.URL]), [])
+        self.assertTrue(leakguard.finding_lines(b"", added.encode(), self.TERMS))
+
+    def test_oracle_answers_do_not_honour_the_literals(self):
+        answer = {"question_id": QUESTIONS[0]["id"], "status": "answered", "facts": ["See " + self.URL],
+                  "fixture_ids": [], "note": ""}
+        self.assertTrue(leakguard.filter_answers(QUESTIONS, [answer], self.TERMS)["withheld"])
+
+
 class DenyListTests(unittest.TestCase):
     def test_reads_files_and_requires_variables(self):
         with tempfile.TemporaryDirectory() as tmp:
