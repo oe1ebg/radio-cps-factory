@@ -785,6 +785,51 @@ nodes:
           allowed_tools: [Read, Grep, Glob, Write, Edit, Bash]
           idle_timeout: 900000
           maxBudgetUsd: 3
+          tools:
+            qa_check:
+              description: "Check the test list you intend to return, without running it. Returns the problems the QA gate would report for each test (inline code, a file outside .factory-qa/, an executable that is not allowed, no approved requirement, the time budget) and `untested`: the requirements with verification test that no valid test covers. Earlier passing tests count. Call it before you return and fix everything it reports; the QA gate still decides."
+              script: qa-check
+              input_schema:
+                type: object
+                properties:
+                  tests:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        argv:
+                          type: array
+                          items:
+                            type: string
+                        requirement_ids:
+                          type: array
+                          items:
+                            type: string
+                        timeout_seconds:
+                          type: integer
+                        cwd:
+                          type: string
+                      required: [id, argv, requirement_ids]
+                      additionalProperties: false
+                required: [tests]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  problems:
+                    type: array
+                    items:
+                      type: string
+                  untested:
+                    type: array
+                    items:
+                      type: string
+                  ok:
+                    type: boolean
+                required: [problems, untested, ok]
+              timeout: 60000
           output_format:
             type: object
             properties:

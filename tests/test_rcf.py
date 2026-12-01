@@ -2196,6 +2196,38 @@ class RoundTests(Repo):
             "direct: executable ./node_modules/.bin/vitest is not allowed; use one of " + PY,
             "inline: inline code (-c, -e) is not allowed; run a file QA wrote"])
 
+    def test_qa_check_reports_what_the_qa_gate_would_refuse_without_running_a_test(self):
+        """Issue #185: QA learned about a refused test or an untested requirement only from the next round."""
+        self.two_test_requirements(count=3)
+        self.gates.round_start({})
+        self.implement()
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.write(".factory-qa/t.py", "open('.factory-qa/ran', 'w').write('x')\n")
+        tests = [{"id": "inline", "argv": [PY, "-c", "print(1)", ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]},
+                 {"id": "ok", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-2"]},
+                 {"id": "missing", "argv": [PY, ".factory-qa/not_written.py"], "requirement_ids": ["REQ-3"]}]
+        checked = self.gates.qa_check({"tests": tests})
+        self.assertEqual(checked["problems"], ["inline: inline code (-c, -e) is not allowed; run a file QA wrote",
+                                               "missing: must run a file QA wrote under .factory-qa/"])
+        self.assertEqual((checked["untested"], checked["ok"]), (["REQ-1", "REQ-3"], False))
+        self.assertFalse((self.repo / ".factory-qa/ran").exists())  # nothing ran
+        # The QA gate says the same about the same list.
+        result = self.gates.qa({"report": {"status": "PASS", "defects": [], "tests": tests}})
+        self.assertEqual(result["problems"][:2], checked["problems"])
+        self.assertIn("no test for REQ-1; write one from its acceptance criteria", result["problems"])
+
+    def test_qa_check_counts_earlier_passing_tests(self):
+        self.two_test_requirements(count=2, max_qa_retries=2)
+        self.qa_round("REQ-1")  # REQ-1 passed; REQ-2 is untested, so QA runs again at the same commit
+        self.gates.round_start({})
+        self.gates.checkpoint({"report": {}})
+        self.gates.qa_prepare({})
+        self.assertEqual(self.gates.qa_check({"tests": []})["untested"], ["REQ-2"])
+        report = self.qa_for("REQ-2")
+        checked = self.gates.qa_check({"tests": report["tests"]})
+        self.assertEqual((checked["problems"], checked["untested"], checked["ok"]), ([], [], True))
+
     def test_a_qa_retry_that_fails_for_a_new_reason_is_progress(self):
         """A live run stopped after one QA retry: QA's test for a requirement went from missing to refused."""
         self.two_test_requirements(count=2, max_rounds=1, max_qa_retries=2)

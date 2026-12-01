@@ -8,7 +8,7 @@ $start.output.brief
 
 ## What to do
 
-- For each requirement with `verification: test`, write at least one test file under `.factory-qa/` that checks its acceptance criteria through the project's public interfaces. Use the project's real test tools. Before you return, check that every such requirement ID is in the `requirement_ids` of at least one of your tests. A missing one costs another QA round.
+- For each requirement with `verification: test`, write at least one test file under `.factory-qa/` that checks its acceptance criteria through the project's public interfaces. Use the project's real test tools.
 - When the approved specification has `owner_decision`, that is the owner's text at approval. It settles the specification's `decisions`: test the behavior it decides.
 - Run your tests yourself while you write them. Fix your tests, never the product. A test that fails because the product is wrong stays failing: report the defect.
 - The gate already runs the project's own checks and test suites. Do not list them as your tests.
@@ -21,5 +21,6 @@ $start.output.brief
 - When `$ARTIFACTS_DIR/seed.json` exists, `$ARTIFACTS_DIR/seed/` holds read-only reference files of another project. You may read them to understand the intent; your tests must not read or depend on them.
 - The gate runs the project's `qa_setup` commands (build and install) before you start. When one fails at this commit, QA fails whatever your tests show, and the failure goes to the implementer as a defect; do not work around it.
 - Start no background commands, and end every process you started before you return the result.
+- Before you return, call the `qa_check` tool with the exact test list you will return. It applies the QA gate's rules without running anything: it lists each test the gate would refuse, and in `untested` each requirement with `verification: test` that no valid test covers. Fix every problem, write the missing tests, and call it again until `ok` is true. Each problem it reports would otherwise cost another QA round.
 
 `defects`: one line each, naming the requirement ID and the observed behavior. `observations`: out-of-scope remarks. `BLOCKED` only when the environment prevents testing; say why in `blocked_reason`. Return only the fields `status`, `tests`, `defects`, `observations` and `blocked_reason`; a test has only `id`, `argv`, `requirement_ids` and, when needed, `timeout_seconds` and `cwd`.

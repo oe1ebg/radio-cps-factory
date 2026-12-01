@@ -2802,45 +2802,14 @@ class Gates:
             if refused:
                 problems.append(budget)
             for test in (tests if isinstance(tests, list) and not refused else []):
-                argv = test.get("argv")
-                try:
-                    safe_argv(argv)
-                except ValueError as exc:
-                    problems.append(str(test.get("id")) + ": " + str(exc))
+                verdict, value = self.qa_test_rules(test, policy, requirements, passed_before)
+                if verdict == "problem":
+                    problems.append(value)
                     continue
-                if argv[0] not in policy["qa_allowed_executables"]:
-                    problems.append(str(test.get("id")) + ": executable " + argv[0][:100] + " is not allowed; use one of "
-                                    + ", ".join(policy["qa_allowed_executables"]))
-                    continue
-                if "-c" in argv or "-e" in argv:
-                    problems.append(str(test.get("id")) + ": inline code (-c, -e) is not allowed; run a file QA wrote")
-                    continue
-                try:
-                    folder = self.qa_cwd(test)
-                except ValueError as exc:
-                    problems.append(str(test.get("id")) + ": " + str(exc))
-                    continue
-                # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory,
-                # an output file that does not exist yet) may appear, but none may lead out of QA_DIR. Paths are read
-                # from the test's folder (cwd), as the command reads them.
-                paths = self.qa_paths(argv, folder)
-                # A QA file, or a QA folder that holds one (pytest .factory-qa/py, cargo test in QA's crate): the
-                # tool finds only QA's files there (issue #137).
-                files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink() or self.qa_home(a)]
-                if not files and self.qa_home(folder):
-                    files = [folder]
-                same = passed_before.get(str(test.get("id"))) or {}
-                if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
-                        and all(self.inside_qa(a) for a in paths)):
+                if verdict == "restated":
                     restated.add(str(test.get("id")))
                     continue
-                if not files or any(not self.inside_qa(a) for a in paths):
-                    problems.append(str(test.get("id")) + ": must run a file QA wrote under " + QA_DIR + "/")
-                    continue
-                refs = [r for r in test.get("requirement_ids", []) if r in requirements]
-                if not refs:
-                    problems.append(str(test.get("id")) + ": names no approved requirement")
-                    continue
+                argv, folder, refs = value
                 result = self.run({"id": str(test.get("id")), "argv": argv,
                                    "timeout_seconds": self.qa_timeout(test)},
                                   self.cwd / folder)
@@ -2910,6 +2879,83 @@ class Gates:
                          for t in results if t["exit_code"] == 0]})
         self.put_state(revision, state)
         return {k: result[k] for k in ("round", "status", "coverage", "problems", "stray")}
+
+    def qa_test_rules(self, test: dict[str, Any], policy: dict[str, Any], requirements: dict[str, Any],
+                      passed_before: dict[str, Any]) -> tuple[str, Any]:
+        """The QA gate's rules for one listed test, without running it. ("problem", text) for a refused test,
+        ("restated", None) for an earlier passing test listed again unchanged, ("run", (argv, folder, refs)) for a
+        test the gate runs. The QA gate and QA's qa_check tool use the same rules (issue #185)."""
+        argv = test.get("argv")
+        name = str(test.get("id"))
+        try:
+            safe_argv(argv)
+        except ValueError as exc:
+            return "problem", name + ": " + str(exc)
+        if argv[0] not in policy["qa_allowed_executables"]:
+            return "problem", (name + ": executable " + argv[0][:100] + " is not allowed; use one of "
+                               + ", ".join(policy["qa_allowed_executables"]))
+        if "-c" in argv or "-e" in argv:
+            return "problem", name + ": inline code (-c, -e) is not allowed; run a file QA wrote"
+        try:
+            folder = self.qa_cwd(test)
+        except ValueError as exc:
+            return "problem", name + ": " + str(exc)
+        # A QA test runs at least one regular file QA wrote. Other QA paths (a build or target directory, an output
+        # file that does not exist yet) may appear, but none may lead out of QA_DIR. Paths are read from the test's
+        # folder (cwd), as the command reads them.
+        paths = self.qa_paths(argv, folder)
+        # A QA file, or a QA folder that holds one (pytest .factory-qa/py, cargo test in QA's crate): the tool finds
+        # only QA's files there (issue #137).
+        files = [a for a in paths if (self.cwd / a).is_file() and not (self.cwd / a).is_symlink() or self.qa_home(a)]
+        if not files and self.qa_home(folder):
+            files = [folder]
+        same = passed_before.get(name) or {}
+        if (not files and same.get("argv") == argv and (same.get("cwd") or "") == folder
+                and all(self.inside_qa(a) for a in paths)):
+            return "restated", None
+        if not files or any(not self.inside_qa(a) for a in paths):
+            return "problem", name + ": must run a file QA wrote under " + QA_DIR + "/"
+        refs = [r for r in test.get("requirement_ids", []) if r in requirements]
+        if not refs:
+            return "problem", name + ": names no approved requirement"
+        return "run", (argv, folder, refs)
+
+    def qa_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """QA's tool (issue #185): what the QA gate would say about this test list, before QA returns it. The problems
+        it would report for each test, and the requirements with `verification: test` that no valid test covers.
+        Earlier passing tests count: the gate carries them at the same commit and runs them again at a new one. Runs
+        no test; the QA gate still decides."""
+        spec, policy = self.approved(), self.policy()
+        _, state = self.state.get()
+        commit = state.get("checkpoint", {}).get("commit")
+        tests = data.get("tests")
+        if not isinstance(tests, list):
+            raise ValueError("tests must be the list of tests QA intends to return")
+        requirements = {r["id"]: r for r in spec["requirements"]}
+        earlier = [t for t in (state.get("qa_passed") or {}).get("tests", []) if isinstance(t, dict)]
+        passed_before = {str(t.get("id")): t for t in earlier}
+        problems, covered = [], set()
+        budget = self.qa_budget(tests, state, commit)
+        if budget:
+            problems.append(budget)
+        listed = set()
+        for test in tests:
+            if not isinstance(test, dict):
+                problems.append("each test is an object with id, argv and requirement_ids")
+                continue
+            listed.add(str(test.get("id")))
+            verdict, value = self.qa_test_rules(test, policy, requirements, passed_before)
+            if verdict == "problem":
+                problems.append(value)
+            elif verdict == "restated":
+                covered |= set(passed_before[str(test.get("id"))].get("requirement_ids") or [])
+            else:
+                covered |= set(value[2])
+        # An earlier test that QA does not list again still counts; one whose id QA used again is replaced.
+        covered |= {r for t in earlier if str(t.get("id")) not in listed for r in t.get("requirement_ids") or []}
+        untested = sorted(rid for rid, req in requirements.items() if req["verification"] == "test" and rid not in covered)
+        return {"problems": problems[:50], "untested": untested,
+                "ok": not problems and not untested}
 
     @staticmethod
     def qa_timeout(test: dict[str, Any]) -> int:
@@ -3912,7 +3958,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 
 ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
-           "run_check", "handoff", "checkpoint", "qa_prepare", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
+           "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 
 def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
