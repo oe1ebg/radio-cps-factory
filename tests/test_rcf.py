@@ -1853,6 +1853,21 @@ class RoundTests(Repo):
         self.assertNotIn("SecretVendorTool", self.git("show", "HEAD:src/channels.py"))
         self.assertFalse(point["qa"])
 
+    def test_an_allowed_literal_with_a_deny_term_is_committed_and_the_bare_term_is_not(self):
+        """Policy leak_allow_literals: a manifest that pins a repository URL holding a deny term is committed; the
+        same term elsewhere in the round is still withheld, and the PR text may name the URL."""
+        url = "git.example.org/SecretVendorTool/kit"
+        self.start(leak_allow_literals=[url])
+        self.spec()
+        self.gates.approve({"decision": {"decision": "approve"}})
+        self.gates.round_start({})
+        self.write("src/channels.py", '# from https://' + url + '\ndef width():\n    return 8\n')
+        self.write("src/notes.py", "# SecretVendorTool\n")
+        point = self.gates.checkpoint({"report": {}})
+        self.assertEqual(point["leaks"], 1)
+        self.assertIn(url, self.git("show", "HEAD:src/channels.py"))
+        self.assertNotIn("src/notes.py", self.git("ls-tree", "-r", "--name-only", "HEAD"))
+
     def test_next_round_learns_the_reason_a_file_was_withheld(self):
         self.approved()
         self.gates.round_start({})

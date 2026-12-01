@@ -76,6 +76,12 @@ class PolicyTypeTests(unittest.TestCase):
         for value in ("T3ST", [5], ["hello"], ["T3ST "], ["T3ST", "x" * 17], ["A1B"] * 51, [""], [None], {"a": 1}):
             self.refused("leak_allow", leak_allow=value)
 
+    def test_leak_allow_literals_need_a_slash_and_no_spaces(self):
+        rcf.validate_policy(policy(leak_allow_literals=["git.example.org/team/kit", "https://example.org/a/b.git"]))
+        for value in ("git.example.org/team/kit", ["SecretVendor"], ["a/b"], ["git.example.org/team kit"],
+                      ["x/" + "y" * 199], ["git.example.org/t\teamkit"], ["git.example.org/a/b"] * 21, [None], [5]):
+            self.refused("leak_allow_literals", leak_allow_literals=value)
+
     def test_requirement_pattern_with_a_capture_group_is_refused(self):
         self.refused("requirement_pattern must not have capture groups", requirement_pattern=r"(R|S)\d+")
         self.refused("requirement_pattern must not have capture groups", requirement_pattern=r"(?P<kind>R)\d+")

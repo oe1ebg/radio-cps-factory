@@ -162,11 +162,22 @@ def callsign_found(text: str, allow: Iterable[str] = (), fold: bool = False) -> 
     return False
 
 
-def scan_text(text: str, terms: list[str], codes: tuple[str, ...], allow: Iterable[str] = ()) -> list[str]:
+def mask_literals(text: str, literals: Iterable[str] = ()) -> str:
+    """The text with every exact, case-sensitive occurrence of an allowed literal (policy leak_allow_literals)
+    replaced by a space, so that no detector and no deny term sees it. The rest of the text is scanned as before."""
+    for literal in literals:
+        text = text.replace(literal, " ")
+    return text
+
+
+def scan_text(text: str, terms: list[str], codes: tuple[str, ...], allow: Iterable[str] = (),
+              literals: Iterable[str] = ()) -> list[str]:
     """Reason codes for one text. Never returns the matched content. The allow list (policy leak_allow) lets a
-    whole-word match of the callsign detectors pass; every other detector and the deny terms still apply."""
+    whole-word match of the callsign detectors pass; every other detector and the deny terms still apply. The
+    literals (policy leak_allow_literals) are masked before any detector runs."""
     found = []
     allow = tuple(allow)
+    text = mask_literals(text, literals)
     if "deny_term" in codes and any(re.search(term, text, re.I) for term in terms):
         found.append("deny_term")
     for code in codes:
@@ -266,7 +277,8 @@ def added_text(old: bytes, new: bytes) -> str | bytes:
     return "\n".join(added)
 
 
-def finding_lines(old: bytes, new: bytes, terms: list[str], limit: int = 50) -> list[dict[str, Any]]:
+def finding_lines(old: bytes, new: bytes, terms: list[str], limit: int = 50,
+                  literals: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Where scan_diff finds something in a text file: the numbers of the new content's added lines (1-based, as
     added_text counts them) with their codes, never the text. A file with a NUL byte has no lines: []."""
     if b"\0" in new:
@@ -278,19 +290,19 @@ def finding_lines(old: bytes, new: bytes, terms: list[str], limit: int = 50) -> 
     for number, line in enumerate(new.decode("utf-8", errors="replace").splitlines(), 1):
         if had.get(line):
             had[line] -= 1
-        elif codes := scan_text(line, terms, DIFF_CODES):
+        elif codes := scan_text(line, terms, DIFF_CODES, literals=literals):
             found.append({"line": number, "reasons": sorted(codes)})
             if len(found) == limit:
                 break
     return found
 
 
-def scan_bytes(content: bytes, terms: list[str]) -> list[str]:
+def scan_bytes(content: bytes, terms: list[str], literals: Iterable[str] = ()) -> list[str]:
     """Reason codes for content with a NUL byte: deny terms and paths. The content is read as latin-1, once as
     it is and once without its NUL bytes, so a term in a two-byte or four-byte encoding is found too."""
     found: set[str] = set()
     for data in (content, content.replace(b"\0", b"")):
-        text = data.decode("latin-1")
+        text = mask_literals(data.decode("latin-1"), literals)
         found.update(scan_text(text, terms, ("deny_term",)))
         if BINARY_PATH.search(text):
             found.add("path")
@@ -298,31 +310,35 @@ def scan_bytes(content: bytes, terms: list[str]) -> list[str]:
 
 
 def scan_diff(changes: list[tuple[str, str | bytes | None, bool]], terms: list[str],
-              exempt: list[str] | None = None) -> list[dict[str, Any]]:
+              exempt: list[str] | None = None, literals: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Findings for changed files: file and codes, never the text. A change is (name, added content, name is new).
     The name is the file's real name, as git lists it in machine form; it is never parsed from diff text. Added
     text is scanned line by line. Added bytes (a file with a NUL byte) are scanned whole, for deny terms and
     paths. A new name is scanned for deny terms; a relative name is no home path. Added content of None means
-    that the entry cannot be read: it is withheld with the code UNSCANNABLE."""
+    that the entry cannot be read: it is withheld with the code UNSCANNABLE. The literals (policy
+    leak_allow_literals) are masked in names and content."""
     import fnmatch
+    literals = tuple(literals)
     findings: dict[str, set[str]] = {}
     for name, added, new in changes:
         if any(fnmatch.fnmatchcase(name, pattern) for pattern in exempt or []):
             continue
-        codes = set(scan_text(name, terms, ("deny_term",))) if new else set()
+        codes = set(scan_text(name, terms, ("deny_term",), literals=literals)) if new else set()
         if added is None:
             codes.add(UNSCANNABLE)
         elif isinstance(added, bytes):
-            codes.update(scan_bytes(added, terms))
+            codes.update(scan_bytes(added, terms, literals))
         else:
             for line in added.splitlines():
-                codes.update(scan_text(line, terms, DIFF_CODES))
+                codes.update(scan_text(line, terms, DIFF_CODES, literals=literals))
         if codes:
             findings.setdefault(name, set()).update(codes)
     return [{"file": name, "reasons": sorted(codes)} for name, codes in sorted(findings.items())]
 
 
-def scan_outbound(fields: dict[str, str], terms: list[str], allow: Iterable[str] = ()) -> list[dict[str, Any]]:
+def scan_outbound(fields: dict[str, str], terms: list[str], allow: Iterable[str] = (),
+                  literals: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Findings for text that leaves the machine: commit messages, PR title and body."""
+    literals = tuple(literals)
     return [{"field": name, "reasons": found} for name, text in fields.items()
-            if (found := scan_text(text, terms, OUTBOUND_CODES, allow))]
+            if (found := scan_text(text, terms, OUTBOUND_CODES, allow, literals))]

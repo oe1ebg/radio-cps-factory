@@ -74,6 +74,7 @@ UNCHANGED = "The candidate has no commit of its own ahead of its base"
 COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "build", "ci")
 COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
 LEAK_ALLOW_MAX = 50
+LEAK_LITERALS_MAX = 20
 # Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
@@ -81,7 +82,7 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools", "leak_allow", "refresh_prs"))
+    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -629,6 +630,12 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
             or any(not isinstance(x, str) or len(x) > 16 or not leakguard.CALLSIGN_ANY.fullmatch(x) for x in allow)):
         raise ValueError("Policy leak_allow must be a list of at most " + str(LEAK_ALLOW_MAX)
                          + " callsign-shaped tokens of at most 16 characters")
+    literals = policy.get("leak_allow_literals", [])
+    if (not isinstance(literals, list) or len(literals) > LEAK_LITERALS_MAX
+            or any(not isinstance(x, str) or not 8 <= len(x) <= 200 or "/" not in x or not x.isprintable()
+                   or any(c.isspace() for c in x) for x in literals)):
+        raise ValueError("Policy leak_allow_literals must be a list of at most " + str(LEAK_LITERALS_MAX)
+                         + " exact strings of 8 to 200 printable characters, each with a / and without spaces")
     if not policy.get("qa_allowed_executables"):
         raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
     if set(policy["qa_allowed_executables"]) & SHELLS:
@@ -1242,6 +1249,11 @@ class Gates:
         """Policy leak_allow: callsign-shaped tokens that owner text and outbound text may hold."""
         return list(self.policy().get("leak_allow") or [])
 
+    def literals(self) -> list[str]:
+        """Policy leak_allow_literals: exact strings (a repository URL, say) that every scan except the oracle
+        answers' masks, also when they hold a deny term."""
+        return list(self.policy().get("leak_allow_literals") or [])
+
     def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
         safe_argv(item["argv"])
         result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
@@ -1682,7 +1694,8 @@ class Gates:
         for found in leakguard.scan_outbound({"title": str(report.get("title") or ""),
                                               "commit_message": str(report.get("commit_message") or ""),
                                               "summary": str(report.get("summary") or ""),
-                                              "requirements (id, spec_refs, verification)": table}, self.terms(), self.allow()):
+                                              "requirements (id, spec_refs, verification)": table}, self.terms(), self.allow(),
+                                             self.literals()):
             problems.append(found["field"] + " fails the outbound leak filter (" + "/".join(found["reasons"])
                             + "). Publish would refuse it: write it without that content")
         known, ids = set(context["spec_ids"]), set()
@@ -1831,7 +1844,7 @@ class Gates:
             if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
                 raise fail("paths the owner approved later are malformed or protected in the current policy")
         leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES,
-                                   self.allow())
+                                   self.allow(), self.literals())
         if leaks:
             raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
         check = self.spec({"report": {**report, "status": "READY", "questions": []}})
@@ -1953,7 +1966,7 @@ class Gates:
             # The owner's text settles the specification's decisions, so it becomes part of the approved
             # specification (and its digest), where the implementer and QA read it. The leak filter withholds it like
             # any other text; then the owner is asked again, with the reason codes.
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow())
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow(), self.literals())
             if leaks:
                 return rework({"withheld_owner_text": leaks, "owner_text_refused": "Your last text was not used: the "
                                "leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content.",
@@ -2086,7 +2099,7 @@ class Gates:
             problem = ("it has " + str(len(text)) + " characters, at most " + str(OWNER_TEXT_MAX)
                        + " are accepted. Send a shorter text")
         elif text:
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow())
+            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow(), self.literals())
             if leaks:
                 problem = "the leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content"
         if problem and state.get("answer_refusals", 0) < ANSWER_REFUSALS:
@@ -2288,7 +2301,7 @@ class Gates:
         """What the implementer learns from a rejecting hook: its output with the checkout path masked, cut to a
         sane size. Output that fails the leak filter is withheld as a whole; only the reason codes go on."""
         text = output.replace(str(self.cwd), ".").strip()
-        codes = leakguard.scan_text(text, self.terms(), leakguard.DIFF_CODES)
+        codes = leakguard.scan_text(text, self.terms(), leakguard.DIFF_CODES, literals=self.literals())
         return {"message": "" if codes else tail(text, 2000), "withheld": codes}
 
     def unverified(self, target: str) -> list[str]:
@@ -2332,7 +2345,7 @@ class Gates:
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
         # Against the round base: with an open merge that is the merge result, so the target's own lines are not
         # judged as the implementer's, and a withheld file goes back to it, keeping the target's change in the merge.
-        leaks = leakguard.scan_diff(self.round_changes(base), self.terms())
+        leaks = leakguard.scan_diff(self.round_changes(base), self.terms(), literals=self.literals())
         if leaks:
             self.keep_withheld(leaks, base, number)
             for name in sorted({x["file"] for x in leaks}):
@@ -2672,7 +2685,8 @@ class Gates:
             copy.parent.mkdir(parents=True, exist_ok=True)
             copy.write_bytes(content)
             leak["copy"] = str(copy)
-            leak["lines"] = leakguard.finding_lines(self.earlier_content(leak["file"], base)[0], content, self.terms())
+            leak["lines"] = leakguard.finding_lines(self.earlier_content(leak["file"], base)[0], content, self.terms(),
+                                                   literals=self.literals())
 
     def round_changes(self, base: dict[str, Any] | None = None) -> list[tuple[str, str | bytes | None, bool]]:
         """What the leak filter scans: (real name, added content, name is new) for every file that differs from HEAD,
@@ -3464,7 +3478,8 @@ class Gates:
         body = self.pr_body(spec, verdict, base)
         title = spec["commit_message"]
         commits = git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
-        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms(), self.allow())
+        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, self.terms(), self.allow(),
+                                         self.literals())
         result = {"status": "NOT_PUBLISHED", "mode": mode, "branch": branch, "base": base, "commit": self.head(),
                   "target_sha": target, "pr_url": None, "leaks": leaks}
         if leaks:
