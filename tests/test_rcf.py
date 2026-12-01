@@ -192,6 +192,12 @@ class PolicyTests(unittest.TestCase):
             rcf.validate_policy(policy(oracle={"enabled": True, "source_env": "ORACLE_DIR"}, deny_list_env=[]))
         rcf.validate_policy(policy(oracle={"enabled": True, "source_env": "ORACLE_DIR"}))
 
+    def test_commit_trailers_are_distinct_trailer_keys(self):
+        rcf.validate_policy(policy(commit_trailers=["Kit-Port", "Refs"]))
+        for bad in ("Kit-Port", ["kit-port"], ["Kit Port"], ["Kit-Port", "Kit-Port"], ["X"] * 11, [1]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "commit_trailers"):
+                rcf.validate_policy(policy(commit_trailers=bad))
+
     def test_oracle_fixtures_must_be_protected(self):
         with self.assertRaises(ValueError):
             rcf.validate_policy(policy(protected_paths=["src/gate.py"]))
@@ -1418,6 +1424,46 @@ class RoundTests(Repo):
         self.gates.qa_prepare({})
         self.gates.qa({"report": self.qa_report()})
         self.assertTrue(self.gates.verdict({"start": again})["ready"])
+
+    def trailer_round(self, trailers):
+        self.start(commit_trailers=["Kit-Port"])
+        self.gates.approve({"check": self.spec()})
+        self.hook("commit-msg", 'grep -q "^Kit-Port: " "$1" || { echo "hook: no Kit-Port trailer" >&2; exit 1; }\n')
+        self.gates.round_start({})
+        self.implement()
+        return self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "commit_trailers": trailers}})
+
+    def test_the_commit_carries_the_trailers_the_policy_allows(self):
+        """Issue #188: a project hook required a trailer that only the gate could write."""
+        point = self.trailer_round([{"key": "Kit-Port", "value": "not-needed: test tooling only"},
+                                    {"key": "Signed-off-by", "value": "someone"}])
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertEqual(self.git("log", "-1", "--format=%B").strip(),
+                         "feat(channels): widen the field\n\nKit-Port: not-needed: test tooling only")
+        saved = self.gates.read("rounds/1/checkpoint.json")
+        self.assertEqual(saved["trailers"], ["Kit-Port: not-needed: test tooling only"])
+        self.assertEqual(saved["trailers_refused"], ["Signed-off-by: not a trailer key of the policy (Kit-Port)"])
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.gates.verdict({"start": {}})
+        brief = json.loads(self.gates.round_start({})["brief"])
+        self.assertEqual(brief["trailers_refused"], saved["trailers_refused"])
+
+    def test_a_trailer_that_fails_the_leak_filter_is_left_out_without_its_value(self):
+        point = self.trailer_round([{"key": "Kit-Port", "value": "ported from SecretVendorTool"}])
+        self.assertTrue(point["commit_rejected"])  # the hook still wants the trailer
+        refused = self.gates.read("rounds/1/checkpoint.json")["trailers_refused"]
+        self.assertEqual(len(refused), 1)
+        self.assertTrue(refused[0].startswith("Kit-Port: fails the outbound leak filter ("), refused)
+        self.assertNotIn("SecretVendorTool", refused[0])
+
+    def test_a_trailer_value_is_one_short_line(self):
+        for value in ("two\nlines", "", "x" * 201):
+            with self.subTest(value=value[:10]):
+                self.setUp()
+                point = self.trailer_round([{"key": "Kit-Port", "value": value}])
+                self.assertTrue(point["commit_rejected"])
+                self.assertIn("one line of printable text", self.gates.read("rounds/1/checkpoint.json")["trailers_refused"][0])
 
     def test_same_rejection_twice_stops_and_says_why(self):
         self.approved()

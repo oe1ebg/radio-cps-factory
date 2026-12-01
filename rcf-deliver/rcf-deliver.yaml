@@ -658,6 +658,19 @@ nodes:
                 type: array
                 items:
                   type: string
+              commit_trailers:
+                type: array
+                maxItems: 10
+                items:
+                  type: object
+                  properties:
+                    key:
+                      type: string
+                    value:
+                      type: string
+                      maxLength: 200
+                  required: [key, value]
+                  additionalProperties: false
             required: [status, summary]
             additionalProperties: false
 
@@ -758,6 +771,19 @@ nodes:
                 type: array
                 items:
                   type: string
+              commit_trailers:
+                type: array
+                maxItems: 10
+                items:
+                  type: object
+                  properties:
+                    key:
+                      type: string
+                    value:
+                      type: string
+                      maxLength: 200
+                  required: [key, value]
+                  additionalProperties: false
             required: [status, summary]
             additionalProperties: false
 

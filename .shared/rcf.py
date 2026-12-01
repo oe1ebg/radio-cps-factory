@@ -84,6 +84,10 @@ COMMIT_TYPES = ("feat", "fix", "refactor", "test", "docs", "chore", "perf", "bui
 COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\))?!?: \S.{2,98}")
 LEAK_ALLOW_MAX = 50
 LEAK_LITERALS_MAX = 20
+# Commit trailers an implementer may fill (issue #188): the keys come from the policy, the values from the implementer.
+TRAILER_KEY = re.compile(r"[A-Z][A-Za-z0-9-]{0,39}")
+TRAILERS_MAX = 10
+TRAILER_VALUE_MAX = 200
 # Every key a policy may have. An unknown key is refused: a misspelled key would otherwise be ignored without notice.
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
@@ -91,7 +95,8 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs"))
+    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs",
+    "commit_trailers"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -645,6 +650,11 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
                    or any(c.isspace() for c in x) for x in literals)):
         raise ValueError("Policy leak_allow_literals must be a list of at most " + str(LEAK_LITERALS_MAX)
                          + " exact strings of 8 to 200 printable characters, each with a / and without spaces")
+    trailers = policy.get("commit_trailers", [])
+    if (not isinstance(trailers, list) or len(trailers) > TRAILERS_MAX or len(set(map(str, trailers))) != len(trailers)
+            or any(not isinstance(x, str) or not TRAILER_KEY.fullmatch(x) for x in trailers)):
+        raise ValueError("Policy commit_trailers must be a list of at most " + str(TRAILERS_MAX) + " distinct trailer keys,"
+                         " each a letter A-Z and then up to 39 letters, digits or hyphens")
     if not policy.get("qa_allowed_executables"):
         raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
     if set(policy["qa_allowed_executables"]) & SHELLS:
@@ -1291,6 +1301,32 @@ class Gates:
         return {"id": check_id, "exit_code": result["exit_code"], "timed_out": result["timed_out"],
                 "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log),
                 "cleaned": cleaned[:50]}
+
+    def commit_trailers(self, reports: list[dict[str, Any]], policy: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """The trailers the implementers ask for (issue #188): a project hook may require one, and only the gate writes
+        the commit message. Only keys the policy names in commit_trailers, one value each, one line of printable text
+        within the length limit, through the outbound leak filter: the message leaves the machine. Returns the trailer
+        lines and, for each refused one, why (reason codes only, never the value)."""
+        allowed = policy.get("commit_trailers") or []
+        lines, refused, seen = [], [], set()
+        for item in [t for r in reports for t in (r.get("commit_trailers") or []) if isinstance(t, dict)][:TRAILERS_MAX]:
+            key, value = str(item.get("key", ""))[:40], item.get("value")
+            if key not in allowed:
+                refused.append(key + ": not a trailer key of the policy (" + (", ".join(allowed) or "none") + ")")
+            elif key in seen:
+                refused.append(key + ": given twice; the first value counts")
+            elif (not isinstance(value, str) or not value.strip() or len(value) > TRAILER_VALUE_MAX
+                  or not value.isprintable()):
+                refused.append(key + ": the value must be one line of printable text, 1 to " + str(TRAILER_VALUE_MAX)
+                               + " characters")
+            else:
+                found = leakguard.scan_outbound({key: value}, self.terms(), self.allow(), self.literals())
+                if found:
+                    refused.append(key + ": fails the outbound leak filter (" + "/".join(found[0]["reasons"]) + ")")
+                else:
+                    lines.append(key + ": " + value.strip())
+                seen.add(key)
+        return lines, refused
 
     def remove_check_output(self, before: set[str]) -> list[str]:
         """Undo what a check left in the checkout (issue #184): a tracked file it changed goes back to HEAD, a file
@@ -2100,6 +2136,8 @@ class Gates:
                  "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
                                       for x in (state.get("qa_passed") or {}).get("tests", [])],
                  "commit_rejected": merge.get("commit_rejected") or last.get("commit_rejected"),
+                 # Trailers the last checkpoint did not add, with the reason (issue #188).
+                 "trailers_refused": (state.get("checkpoint") or {}).get("trailers_refused") or [],
                  # qa_failures comes last: the brief is cut at its size limit, and the output tails matter least.
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "outside_scope", "leaks", "qa_defects", "qa_problems", "implementer_notes",
@@ -2425,6 +2463,7 @@ class Gates:
             leaks_or_markers = "Conflict markers remain"
         else:
             leaks_or_markers = ""
+        trailers, trailers_refused = self.commit_trailers(reports, policy)
         if not leaks_or_markers:
             git(self.cwd, "add", "-A")
         # With conflict markers nothing is staged and nothing is reset: the merge stays open with its unmerged
@@ -2432,7 +2471,8 @@ class Gates:
         commit, committed, rejected = self.head(), False, None
         if not leaks_or_markers and (git(self.cwd, "diff", "--cached", "--name-only") or self.merging()):
             try:
-                commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")), True
+                commit, committed = self.signed_commit(spec["commit_message"] + ("" if number == 1 else " (round " + str(number) + ")")
+                                                       + ("\n\n" + "\n".join(trailers) if trailers else "")), True
             except CommitRejected as exc:
                 # Like a failed check. The work stays in the checkout, staged, and an open merge stays open: the next
                 # round continues from it. No check runs, since there is no commit to bind its result to.
@@ -2461,7 +2501,8 @@ class Gates:
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
-                  "blocked": blocked, "commit_rejected": rejected, "cleaned": cleaned, **digests,
+                  "blocked": blocked, "commit_rejected": rejected, "cleaned": cleaned, "trailers": trailers,
+                  "trailers_refused": trailers_refused, **digests,
                   "generated": [{k: g[k] for k in ("id", "ran", "exit_code", "wrote", "undone")} for g in generated],
                   "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
         stored = []
@@ -2479,7 +2520,7 @@ class Gates:
         self.save("rounds/" + str(number) + "/checkpoint.json", record)
         state.update(checkpoint={k: record[k] for k in ("round", "commit", "reverted", "fixtures_unchanged", "markers",
                                                         "policy_digest", "fixture_digest")}
-                     | {"failing": failing, "leak_files": [x["file"] for x in leaks]})
+                     | {"failing": failing, "leak_files": [x["file"] for x in leaks], "trailers_refused": trailers_refused})
         self.put_state(revision, state)
         return {"round": number, "commit": record["commit"], "failing": failing, "reverted": reverted,
                 "leaks": len(leaks), "commit_rejected": bool(rejected),
