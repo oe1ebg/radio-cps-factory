@@ -322,6 +322,22 @@ def git(cwd: Path, *args: str) -> str:
     return result["stdout"].strip()
 
 
+def valid_pattern(pattern: Any) -> bool:
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 200:
+        return False
+    try:
+        re.compile(pattern)
+    except re.error:
+        return False
+    return True
+
+
+def trailer_rules(policy: dict[str, Any]) -> dict[str, str | None]:
+    """Policy commit_trailers as key -> pattern; a bare key allows any one-line value (issues #187, #188)."""
+    return {x: None for x in policy.get("commit_trailers") or [] if isinstance(x, str)} | {
+        x["key"]: x["pattern"] for x in policy.get("commit_trailers") or [] if isinstance(x, dict)}
+
+
 def changed(cwd: Path) -> list[str]:
     """Tracked changes against HEAD plus untracked files, as repository-relative paths."""
     out = execute(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd)["stdout"]
@@ -651,10 +667,15 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Policy leak_allow_literals must be a list of at most " + str(LEAK_LITERALS_MAX)
                          + " exact strings of 8 to 200 printable characters, each with a / and without spaces")
     trailers = policy.get("commit_trailers", [])
-    if (not isinstance(trailers, list) or len(trailers) > TRAILERS_MAX or len(set(map(str, trailers))) != len(trailers)
-            or any(not isinstance(x, str) or not TRAILER_KEY.fullmatch(x) for x in trailers)):
-        raise ValueError("Policy commit_trailers must be a list of at most " + str(TRAILERS_MAX) + " distinct trailer keys,"
-                         " each a letter A-Z and then up to 39 letters, digits or hyphens")
+    keys = [x if isinstance(x, str) else x.get("key") if isinstance(x, dict) else None
+            for x in (trailers if isinstance(trailers, list) else [None])]
+    if (not isinstance(trailers, list) or len(trailers) > TRAILERS_MAX or len(set(map(str, keys))) != len(keys)
+            or any(not isinstance(k, str) or not TRAILER_KEY.fullmatch(k) for k in keys)
+            or any(isinstance(x, dict) and (set(x) - {"key", "pattern"} or not valid_pattern(x.get("pattern")))
+                   for x in trailers)):
+        raise ValueError("Policy commit_trailers must be a list of at most " + str(TRAILERS_MAX) + " entries with distinct"
+                         " trailer keys: a key (a letter A-Z and then up to 39 letters, digits or hyphens), or {key,"
+                         " pattern} with a regular expression of at most 200 characters that the whole value must match")
     if not policy.get("qa_allowed_executables"):
         raise ValueError("Policy qa_allowed_executables must name the executables QA tests may use")
     if set(policy["qa_allowed_executables"]) & SHELLS:
@@ -1302,29 +1323,52 @@ class Gates:
                 "digest": digest_lines(output) if result["exit_code"] else [], "tail": tail(output, 4000), "log": str(log),
                 "cleaned": cleaned[:50]}
 
-    def commit_trailers(self, reports: list[dict[str, Any]], policy: dict[str, Any]) -> tuple[list[str], list[str]]:
-        """The trailers the implementers ask for (issue #188): a project hook may require one, and only the gate writes
-        the commit message. Only keys the policy names in commit_trailers, one value each, one line of printable text
-        within the length limit, through the outbound leak filter: the message leaves the machine. Returns the trailer
-        lines and, for each refused one, why (reason codes only, never the value)."""
-        allowed = policy.get("commit_trailers") or []
+    def trailer_problem(self, key: str, value: Any, rules: dict[str, str | None]) -> str | None:
+        """Why a trailer cannot go into a commit message, or None. The message leaves the machine: one line of printable
+        text within the length limit, the policy's pattern for the key, and the outbound leak filter. The reason names
+        the key and reason codes, never the value."""
+        if key not in rules:
+            return key + ": not a trailer key of the policy (" + (", ".join(rules) or "none") + ")"
+        if not isinstance(value, str) or not value.strip() or len(value) > TRAILER_VALUE_MAX or not value.isprintable():
+            return key + ": the value must be one line of printable text, 1 to " + str(TRAILER_VALUE_MAX) + " characters"
+        if rules[key] is not None and not re.fullmatch(rules[key], value.strip()):
+            return key + ": the value does not match the policy's pattern " + rules[key]
+        found = leakguard.scan_outbound({key: value}, self.terms(), self.allow(), self.literals())
+        if found:
+            return key + ": fails the outbound leak filter (" + "/".join(found[0]["reasons"]) + ")"
+        return None
+
+    def commit_trailers(self, reports: list[dict[str, Any]], policy: dict[str, Any],
+                        spec: dict[str, Any] | None = None) -> tuple[list[str], list[str]]:
+        """The trailers of this round's commit. First those of the approved specification (issue #187): the owner saw
+        them, and spec-check validated them. Then those the implementers ask for (issue #188), for keys the
+        specification does not set. Returns the trailer lines and, for each refused one, why (never the value)."""
+        rules = trailer_rules(policy)
         lines, refused, seen = [], [], set()
+        for item in [t for t in (spec or {}).get("trailers") or [] if isinstance(t, dict)]:
+            key, value = str(item.get("key", ""))[:40], item.get("value")
+            problem = self.trailer_problem(key, value, rules)  # the policy may have changed since the approval
+            if problem:
+                refused.append("specification trailer " + problem)
+            else:
+                lines.append(key + ": " + value.strip())
+            seen.add(key)
+        from_spec = set(seen)
         for item in [t for r in reports for t in (r.get("commit_trailers") or []) if isinstance(t, dict)][:TRAILERS_MAX]:
             key, value = str(item.get("key", ""))[:40], item.get("value")
-            if key not in allowed:
-                refused.append(key + ": not a trailer key of the policy (" + (", ".join(allowed) or "none") + ")")
-            elif key in seen:
+            if key in from_spec:
+                refused.append(key + ": the approved specification sets this trailer")
+                continue
+            if key in seen:
                 refused.append(key + ": given twice; the first value counts")
-            elif (not isinstance(value, str) or not value.strip() or len(value) > TRAILER_VALUE_MAX
-                  or not value.isprintable()):
-                refused.append(key + ": the value must be one line of printable text, 1 to " + str(TRAILER_VALUE_MAX)
-                               + " characters")
+                continue
+            problem = self.trailer_problem(key, value, rules)
+            if problem:
+                refused.append(problem)
+                if key not in rules or "leak filter" in problem:
+                    seen.add(key)
             else:
-                found = leakguard.scan_outbound({key: value}, self.terms(), self.allow(), self.literals())
-                if found:
-                    refused.append(key + ": fails the outbound leak filter (" + "/".join(found[0]["reasons"]) + ")")
-                else:
-                    lines.append(key + ": " + value.strip())
+                lines.append(key + ": " + value.strip())
                 seen.add(key)
         return lines, refused
 
@@ -1819,6 +1863,17 @@ class Gates:
                                 "or check:<policy check id>")
             if method == "oracle" and not with_checks:
                 problems.append(str(rid) + " uses oracle verification but the policy has no oracle checks")
+        # Commit trailers the owner approves with the specification (issue #187): every round's commit carries them.
+        trailers = report.get("trailers") or []
+        rules = trailer_rules(policy)
+        if not isinstance(trailers, list) or len(trailers) > TRAILERS_MAX or not all(isinstance(t, dict) for t in trailers):
+            problems.append("trailers must be a list of at most " + str(TRAILERS_MAX) + " {key, value} objects")
+            trailers = []
+        trailers = [{"key": str(t.get("key", ""))[:40], "value": t.get("value")} for t in trailers]
+        keys = [t["key"] for t in trailers]
+        problems += ["trailers: " + k + " is given twice" for k in sorted({k for k in keys if keys.count(k) > 1})]
+        problems += ["trailers: " + x for x in (self.trailer_problem(t["key"], t["value"], rules) for t in trailers) if x]
+        trailers = [{"key": t["key"], "value": t["value"].strip()} for t in trailers if isinstance(t["value"], str)]
         affected = [p for p in report.get("affected_paths", []) if isinstance(p, str)]
         if not affected:
             problems.append("affected_paths must list the files or globs the change will touch")
@@ -1865,7 +1920,8 @@ class Gates:
         status = "READY" if report.get("status") == "READY" and not problems and not report.get("questions") else "STOP"
         spec = {"schema_version": 1, "radio_checks": [c["id"] for c in radio_used], "title": report.get("title"), "commit_message": report.get("commit_message"),
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
-                "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", [])}
+                "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", []),
+                **({"trailers": trailers} if trailers else {})}
         # Information for the owner only: it never stops the specification or changes it (issue #186).
         companions = self.companions(affected, 10) if affected else []
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
@@ -1884,6 +1940,8 @@ class Gates:
             + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
             + ["", "Affected: " + ", ".join(affected)]
+            + (["Commit trailers on every round's commit: " + "; ".join(t["key"] + ": " + t["value"] for t in trailers)]
+               if trailers else [])
             + (["Often changed together with the affected paths, but not listed: " + "; ".join(
                 c["path"] + " (" + str(c["together"]) + " of " + str(c["of"]) + " commits with " + c["with"] + ")"
                 for c in companions)] if companions else [])
@@ -1941,7 +1999,7 @@ class Gates:
         if not isinstance(approved.get("requirements"), list) or not isinstance(approved.get("affected_paths"), list):
             raise fail("its approved specification is malformed")
         report = {key: approved.get(key) for key in ("title", "commit_message", "summary", "requirements",
-                                                    "affected_paths", "dependencies", "decisions")}
+                                                    "affected_paths", "dependencies", "decisions", "trailers")}
         for entry in approved.get("path_approvals") or []:
             paths = entry.get("paths") if isinstance(entry, dict) else None
             if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
@@ -2463,7 +2521,7 @@ class Gates:
             leaks_or_markers = "Conflict markers remain"
         else:
             leaks_or_markers = ""
-        trailers, trailers_refused = self.commit_trailers(reports, policy)
+        trailers, trailers_refused = self.commit_trailers(reports, policy, spec)
         if not leaks_or_markers:
             git(self.cwd, "add", "-A")
         # With conflict markers nothing is staged and nothing is reset: the merge stays open with its unmerged
@@ -3734,6 +3792,14 @@ class Gates:
         context = self.context()
         qa = self.read("rounds/" + str(verdict["round"]) + "/qa.json")
         point = self.read("rounds/" + str(verdict["round"]) + "/checkpoint.json")
+        # The trailers the run's commits carry (issues #187, #188), from every round that committed.
+        trailers: list[str] = []
+        for number in range(1, verdict["round"] + 1):
+            try:
+                trailers += [t for t in self.read("rounds/" + str(number) + "/checkpoint.json").get("trailers") or []
+                             if t not in trailers]
+            except (OSError, ValueError):
+                continue
         lines = [str(spec.get("summary", "")), "", "| Requirement | Implements | Verified by | Result |", "|---|---|---|---|"]
         lines += ["| " + r["id"] + " | " + ", ".join(r["spec_refs"]) + " | " + r["verification"] + " | "
                   + coverage_after_radio(qa["coverage"].get(r["id"], "?"), r, verdict) + " |" for r in spec["requirements"]]
@@ -3747,7 +3813,8 @@ class Gates:
             "**Device access during checks:** " + ("allowed by policy" if self.policy().get("allow_device_access") else "blocked"),
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),
-            "**Rounds:** " + str(verdict["round"]) + (" · safety paths implemented by opus" if self.read("approved-spec.json").get("safety") else "")]
+            "**Rounds:** " + str(verdict["round"]) + (" · safety paths implemented by opus" if self.read("approved-spec.json").get("safety") else ""),
+            *(["**Commit trailers:** " + "; ".join("`" + t + "`" for t in trailers)] if trailers else [])]
         carried = (context.get("pr_base") or {}).get("carried")
         if carried and base != carried["branch"]:
             lines += ["", "**Earlier work included:** " + str(carried["commits"]) + " commits of the unpublished branch `"
