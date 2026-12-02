@@ -51,7 +51,9 @@ def main() -> int:
         print(("merged " + target + " into: " if args.apply else "would merge " + target + " into: ") + url)
     for item in found["conflicts"]:
         print("conflict, left for the owner: " + item["pr"] + " (" + ", ".join(item["files"]) + ")")
-    if not found["candidates"] and not found["errors"]:
+    if found.get("merge_queue"):
+        print(target + " has a merge queue: PRs that are only behind are left to it.")
+    elif not found["candidates"] and not found["errors"]:
         print("No open factory PR is behind " + target + ".")
     for error in found["errors"]:
         print("error: " + error, file=sys.stderr)
