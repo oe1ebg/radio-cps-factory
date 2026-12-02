@@ -1,5 +1,5 @@
 """rcf_sweep removes only run worktrees, after it saves their work; rcf_release only moves its own symlink; rcf_ready
-marks only stacked factory drafts ready; rcf_refresh merges the target into a factory PR that it left behind."""
+marks only green factory drafts ready; rcf_refresh merges the target into a factory PR that it left behind."""
 import json
 import os
 from pathlib import Path
@@ -258,6 +258,13 @@ with open(home / "gh.log", "a") as log:
     log.write(" ".join(args) + "\n")
 if args[:2] == ["pr", "list"]:
     sys.stdout.write((home / "prs.json").read_text())
+elif args[:2] == ["pr", "view"]:
+    views = home / "views.json"
+    answer = json.loads(views.read_text()).get(args[2]) if views.exists() else None
+    if answer is None:
+        sys.stderr.write("no view\n")
+        sys.exit(1)
+    sys.stdout.write(json.dumps(answer))
 elif args[:2] != ["pr", "ready"] or (home / "refuse").exists():
     sys.stderr.write("refused\n")
     sys.exit(1)
@@ -279,12 +286,19 @@ class ReadyTests(unittest.TestCase):
         self.project = self.root / "project"
         (self.project / ".archon").mkdir(parents=True)
         self.policy({"publication": "pull-request", "target_branch": "trunk"})
-        note = "This PR stays a draft: its base `archon/task-rcf-deliver-1` is not `trunk`."
         prs = [{"number": n, "url": "https://example.invalid/pull/%d" % n, "isDraft": True, "isCrossRepository": False,
-                "headRefName": head, "baseRefName": "trunk", "body": body}
-               for n, head, body in ((2, "archon/task-rcf-deliver-2", note), (3, "feature/mine", note),
-                                     (4, "archon/task-rcf-deliver-4", "An owner's draft."))]
+                "headRefName": head, "baseRefName": "trunk"}
+               for n, head in ((2, "archon/task-rcf-deliver-2"), (3, "feature/mine"), (4, "archon/task-rcf-deliver-4"),
+                               (5, "archon/task-rcf-deliver-5"))]
         (self.root / "prs.json").write_text(json.dumps(prs))
+        ok = {"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        views = {str(n): {"number": n, "url": "https://example.invalid/pull/%d" % n, "headRefName": "archon/task-rcf-deliver-%d" % n,
+                          "headRefOid": "a" * 40, "baseRefName": "trunk", "isDraft": True, "isCrossRepository": False,
+                          "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "statusCheckRollup": [ok]}
+                 for n in (2, 3, 4, 5)}
+        views["4"]["statusCheckRollup"] = [{**ok, "status": "IN_PROGRESS", "conclusion": ""}]  # checks still running
+        views["5"]["statusCheckRollup"] = [{**ok, "conclusion": "FAILURE"}]
+        (self.root / "views.json").write_text(json.dumps(views))
         self.env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(self.root)}
 
     def policy(self, value):
@@ -297,17 +311,25 @@ class ReadyTests(unittest.TestCase):
         log = self.root / "gh.log"
         return log.read_text().splitlines() if log.exists() else []
 
-    def test_a_dry_run_lists_and_apply_marks_only_the_stacked_factory_draft(self):
-        self.assertEqual(self.ready().stdout, "would mark ready: https://example.invalid/pull/2\n")
+    def test_a_dry_run_lists_and_apply_marks_only_the_green_factory_draft(self):
+        self.assertEqual(self.ready().stdout, "would mark ready: https://example.invalid/pull/2\n"
+                         "stays a draft: https://example.invalid/pull/4 (pending: checks-pending; unit)\n"
+                         "stays a draft: https://example.invalid/pull/5 (red: checks-failed; unit)\n")
         self.assertFalse([c for c in self.calls() if c.startswith("pr ready")])
         self.assertIn("--base trunk", self.calls()[0])
-        self.assertEqual(self.ready("--apply").stdout, "ready: https://example.invalid/pull/2\n")
+        self.assertTrue(self.ready("--apply").stdout.startswith("ready: https://example.invalid/pull/2\n"))
         self.assertEqual([c for c in self.calls() if c.startswith("pr ready")], ["pr ready https://example.invalid/pull/2"])
+
+    def test_a_project_without_ci_marks_its_drafts_ready_without_looking_at_checks(self):
+        self.policy({"publication": "pull-request", "target_branch": "trunk", "ci_checks": False})
+        self.assertEqual(self.ready("--apply").stdout, "ready: https://example.invalid/pull/2\n"
+                         "ready: https://example.invalid/pull/4\nready: https://example.invalid/pull/5\n")
 
     def test_a_refused_ready_exits_with_one_and_a_push_project_calls_no_gh(self):
         (self.root / "refuse").write_text("")
         failed = self.ready("--apply", check=False)
-        self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+        self.assertEqual(failed.returncode, 1)
+        self.assertNotIn("ready: ", failed.stdout.replace("stays a draft", ""))
         self.assertIn("PR #2 could not be marked ready: refused", failed.stderr)
         (self.root / "gh.log").unlink()
         self.policy({"publication": "push"})
@@ -378,6 +400,14 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(run("git", "log", "-1", "--format=%P", new, cwd=self.origin).stdout.split(),
                          [self.head, self.remote("main")])
         self.assertEqual(run("git", "show", new + ":notes.md", cwd=self.origin).stdout, "a\nbranch line\nmain line\n")
+
+    def test_a_ready_pr_goes_back_to_draft_before_the_push(self):
+        prs = json.loads((self.root / "prs.json").read_text())
+        prs[0]["isDraft"] = False
+        (self.root / "prs.json").write_text(json.dumps(prs))
+        self.assertEqual(self.refresh("--apply").stdout, "merged main into: https://example.invalid/pull/9\n"
+                         "put back to draft before the push: https://example.invalid/pull/9\n")
+        self.assertIn("pr ready https://example.invalid/pull/9 --undo", (self.root / "gh.log").read_text())
 
 
 if __name__ == "__main__":

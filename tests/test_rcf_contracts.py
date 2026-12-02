@@ -431,8 +431,8 @@ class ReadOnlyNodeTests(unittest.TestCase):
     """Archon fails a node that declares mutates_checkout: false and changes the checkout (issue #157). Only nodes that
     write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
-                 "spec-result", "verdict", "result", "radio-plan"}
-    WRITES = {"init", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
+                 "spec-result", "verdict", "result", "radio-plan", "ci"}
+    WRITES = {"init", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
               "finish", "publish"}
 
     def test_exactly_the_read_only_nodes_are_guarded(self):
@@ -441,6 +441,41 @@ class ReadOnlyNodeTests(unittest.TestCase):
         self.assertEqual(guarded, self.READ_ONLY)
         self.assertFalse(guarded & self.WRITES)
         self.assertLessEqual(self.READ_ONLY | self.WRITES, set(by_id))
+
+
+class BaselineOrderTests(unittest.TestCase):
+    """A dry run does not simulate the order of nodes, so a lost dependency on `baseline` would pass every fixture.
+    The baseline must finish before any node that follows init starts (issue #199)."""
+    def test_every_node_that_follows_init_waits_for_the_baseline(self):
+        top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
+        self.assertEqual(top["baseline"]["depends_on"], ["init"])
+        for name, node in top.items():
+            if "init" in (node.get("depends_on") or []) and name != "baseline":
+                self.assertIn("baseline", node["depends_on"], name)
+        # Everything else follows from those nodes: no other node may start from init or from preflight alone.
+        for name, node in top.items():
+            if name not in ("preflight", "init", "baseline"):
+                self.assertTrue(node.get("depends_on"), name)
+
+    def test_the_baseline_is_on_the_card_of_preflight_and_init(self):
+        doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+        cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "baseline" in c["covers"]]
+        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "baseline"]])
+
+
+class CiOrderTests(unittest.TestCase):
+    """A dry run does not simulate the order of nodes. The ci gate marks a PR ready, so it must follow publish and run
+    only when publish says a PR to the target branch is due (issue #203); nothing may mark a PR ready before it."""
+    def test_ci_follows_publish_and_runs_only_when_a_check_is_due(self):
+        top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
+        self.assertEqual(top["ci"]["depends_on"], ["publish"])
+        self.assertEqual(top["ci"]["when"], "$publish.output.ci_due == true")
+        self.assertIn("ci_due", top["publish"]["output_format"]["required"])
+
+    def test_the_ci_node_is_on_the_publication_card_only(self):
+        doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+        cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "ci" in c["covers"]]
+        self.assertEqual([c["title"] for c in cards], ["Publish"])
 
 
 class NodeTimeoutTests(unittest.TestCase):
@@ -468,7 +503,7 @@ class NodeTimeoutTests(unittest.TestCase):
     def test_gate_node_timeouts_match_the_workflow(self):
         rcf = self.rcf()
         by_id = self.timeouts("rcf-deliver", "rcf-oracle")
-        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "qa-run", "radio", "locate"})
+        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "qa-run", "radio", "ci", "locate"})
         for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id.get(node), [seconds * 1000], node)  # one node of that id; milliseconds
             self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)

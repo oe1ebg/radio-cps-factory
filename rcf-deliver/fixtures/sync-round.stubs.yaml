@@ -1,10 +1,12 @@
 # Sync round: the gate merges the target and no implementer runs. The checkpoint, QA and the verdict still run.
-# Neither implementer node has a stub.
+# Neither implementer node has a stub. `publish` says no checks are due (a PR to a stack parent), so `ci` has no stub
+# either: a dry run fails when it reaches `ci`.
 fixture:
   expect: completed
   reached: [start, checkpoint, qa, qa-run, verdict, publish]
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
+baseline: {status: PASS, failing: []}
 answers: {answers: [], withheld: [], unanswered: []}
 specification:
   status: READY
@@ -33,4 +35,4 @@ verdict: {ready: true, stop: true, reason: ready}
 radio-plan: {ready: false, reason: no radio requirement, session: ""}
 finish: {}
 result: {ready: true, detail: ready}
-publish: {status: PR_OPEN}
+publish: {status: PR_OPEN, ci_due: false}

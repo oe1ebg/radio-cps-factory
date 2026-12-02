@@ -5,11 +5,12 @@ An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers
 ## What a run does
 
 1. **Preflight**: Archon version, project policy, signing identity, deny lists, device isolation, oracle sources, disk space and worktree count.
-2. **Oracle desk**: protocol questions go to one read-only child run per oracle. Only answers that pass a deterministic leak filter come back.
-3. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies, radio-safety changes and large orders.
-4. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
-5. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
-6. **Publication**: a push without force and a pull request, after a leak check of the PR text. The PR stays a draft until the operator can merge it.
+2. **Baseline**: the project's checks and every oracle's checks run on the untouched base commit. A check that already fails stops the run before an agent starts. A pass is stored per project and reused for the same commit, policy and oracle fixtures.
+3. **Oracle desk**: protocol questions go to one read-only child run per oracle. Only answers that pass a deterministic leak filter come back.
+4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies, radio-safety changes and large orders.
+5. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
+6. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
+7. **Publication**: a push without force and a draft pull request, after a leak check of the PR text. A checks gate then waits for the project's checks of the published commit, and marks the PR ready only when they all passed, the PR has no conflict and its base is the target branch. Otherwise it stays a draft.
 
 Details: [docs/architecture.md](docs/architecture.md).
 
@@ -25,7 +26,7 @@ rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
-tools/rcf_ready.py      mark one project's stacked PRs ready once their parent is merged
+tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
 tools/rcf_refresh.py    merge the target into one project's open factory PRs that it left behind
 tests/                  gate, filter, contract and tool tests
 ```
@@ -69,6 +70,14 @@ archon --cwd /path/to/project workflow run rcf-deliver "Describe the change" \
 ```
 
 The seed project must be a registered Archon project, listed in the policy's `seed_sources`. Both the input and the list may name it by its full key or by its name alone; a name must fit exactly one registered project. Before any agent starts, the gate copies exactly the matching regular files at that commit, from git objects and never from a working tree, into the run's artifacts. The agents can read the copy but cannot change it. `seed.json` records the project, the commit and a sha256 per file. `finish` removes the copy, and so does a stop at the specification; `seed.json` stays. Any other cancelled run skips `finish` and keeps the copy in its run artifacts. The agents take only radio-neutral code from a seed. The diff leak filter and the deny lists apply as usual.
+
+Before any agent starts, the baseline gate runs the project's checks on the untouched base commit. When a check already fails there, the run stops and names the check and its log. For an order that repairs the target, go on with the failing baseline:
+
+```sh
+archon --cwd /path/to/project workflow run rcf-deliver "Fix the failing check" --input baseline=continue
+```
+
+The run state then records the failing check IDs, and each round's brief names them. The checkpoint still decides every verdict. `continue` is the only value; leave the input empty otherwise.
 
 To continue an escalated run, start a new run from its kept branch (`--input target_ref=refs/heads/<branch>`). By default the run writes a new specification. When the request has not changed, reuse the earlier run's approved specification and save the specification agent:
 

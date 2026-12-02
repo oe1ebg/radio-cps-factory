@@ -6,6 +6,7 @@ fixture:
     radio-session: SESSION-TEXT
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
+baseline: {status: PASS, failing: []}
 answers: {answers: [], withheld: [], unanswered: []}
 specification:
   status: READY
@@ -37,4 +38,5 @@ radio-session: {decision: approve, text: ""}
 radio: {status: PASS, reason: all radio checks passed}
 finish: {}
 result: {ready: true, detail: ready}
-publish: {status: PR_OPEN}
+publish: {status: PR_OPEN, ci_due: true}
+ci: {status: GREEN, draft: false}
