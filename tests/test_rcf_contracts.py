@@ -432,7 +432,7 @@ class ReadOnlyNodeTests(unittest.TestCase):
     write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
                  "spec-result", "verdict", "result", "radio-plan"}
-    WRITES = {"init", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
+    WRITES = {"init", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
               "finish", "publish"}
 
     def test_exactly_the_read_only_nodes_are_guarded(self):
@@ -441,6 +441,26 @@ class ReadOnlyNodeTests(unittest.TestCase):
         self.assertEqual(guarded, self.READ_ONLY)
         self.assertFalse(guarded & self.WRITES)
         self.assertLessEqual(self.READ_ONLY | self.WRITES, set(by_id))
+
+
+class BaselineOrderTests(unittest.TestCase):
+    """A dry run does not simulate the order of nodes, so a lost dependency on `baseline` would pass every fixture.
+    The baseline must finish before any node that follows init starts (issue #199)."""
+    def test_every_node_that_follows_init_waits_for_the_baseline(self):
+        top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
+        self.assertEqual(top["baseline"]["depends_on"], ["init"])
+        for name, node in top.items():
+            if "init" in (node.get("depends_on") or []) and name != "baseline":
+                self.assertIn("baseline", node["depends_on"], name)
+        # Everything else follows from those nodes: no other node may start from init or from preflight alone.
+        for name, node in top.items():
+            if name not in ("preflight", "init", "baseline"):
+                self.assertTrue(node.get("depends_on"), name)
+
+    def test_the_baseline_is_on_the_card_of_preflight_and_init(self):
+        doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+        cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "baseline" in c["covers"]]
+        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "baseline"]])
 
 
 class NodeTimeoutTests(unittest.TestCase):

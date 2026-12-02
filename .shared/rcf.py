@@ -1055,6 +1055,16 @@ class NativeState:
             raise ValueError("State update failed: " + result.stderr[:300])
 
 
+BASELINE_KEY = "rcf/baseline"  # the project's state document of baselines that passed
+BASELINE_KEPT = 40  # passes kept in that document, the newest ones
+
+
+def baseline_store(cwd: Path) -> NativeState:
+    store = NativeState(cwd, "baseline")
+    store.key = BASELINE_KEY
+    return store
+
+
 RUN_BRANCH_PREFIX = "archon/task-rcf-deliver-"
 DRAFT_NOTE = "This PR stays a draft: its base `"  # written by Gates.pr_body; ready_stacked_prs looks for it
 
@@ -1181,7 +1191,7 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
 
 class Gates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, order_id: str | None = None,
-                 state: Any = None):
+                 state: Any = None, baselines: Any = None):
         self.cwd = Path(git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
         if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
@@ -1191,6 +1201,8 @@ class Gates:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.order_id):
             raise ValueError("Invalid workflow ID")
         self.state = state or NativeState(self.cwd, self.order_id)
+        # The project's record of baselines that passed (see baseline()). Tests give a stand-in.
+        self.baselines = baselines or baseline_store(self.cwd)
         # Values read once per gate action (one action is one process): see gate_action() and cached().
         self._cache: dict[str, Any] = {}
         self._depth = 0
@@ -1588,6 +1600,84 @@ class Gates:
             self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
         return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+
+    def baseline(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Run the policy's checks and every oracle's checks on the untouched checkout, before any agent starts. A
+        check that already fails at the base commit cannot be repaired by an implementer who is not meant to repair
+        it, so a failure stops the run here (issue #199). The input `baseline: continue` goes on with a failing
+        baseline for an order that repairs the target: the run state then records the failing check ids and every
+        round's brief names them. A pass is stored in the project's state document, keyed by the base commit, the
+        policy digest and the fixture digest, so a later run with the same key runs nothing. A failure is never stored
+        or reused. The checks run as the checkpoint runs them (self.run: no device access, no factory secrets). No
+        generate, QA setup or radio command runs. What the checks leave is undone as after a checkpoint."""
+        mode = data.get("baseline")
+        mode = "" if mode is None else mode
+        if not isinstance(mode, str) or mode.strip() not in ("", "continue"):
+            raise ValueError("The input baseline must be empty or continue, not " + json.dumps(mode)[:60])
+        mode = mode.strip()
+        policy = self.policy()
+        revision, state = self.state.get()
+        earlier = state.get("baseline")
+        if isinstance(earlier, dict) and earlier.get("key") and (earlier["status"] == "PASS" or mode == "continue"):
+            return {k: earlier.get(k) for k in ("status", "failing", "reused_from", "ran")}  # a resumed node
+        commit = self.head()
+        key = sha({"commit": commit, "policy": sha(policy), "fixtures": sha(self.fixture_digest(policy))})
+        passed = self.baseline_passes()
+        if key in passed:
+            result = {"status": "PASS", "failing": [], "reused_from": passed[key].get("run"), "ran": []}
+        else:
+            before = set(changed(self.cwd))
+            try:
+                checks = [self.run(c) for c in policy["checks"]]
+                oracle = [self.run_oracle_check(c) for c in oracle_checks(policy)]
+            finally:
+                cleaned = self.remove_check_output(before)
+            stored = []
+            for c in checks + oracle:
+                path = self.artifacts / "baseline" / (c["id"] + ".log")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_command_log(path, c["argv"], c["stdout"], c["stderr"])
+                stored.append({"id": c["id"], "exit_code": c["exit_code"], "timed_out": c["timed_out"], "log": str(path),
+                               "oracle": c.get("oracle"),
+                               "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
+            failing = [c for c in stored if c["exit_code"] != 0]
+            self.save("baseline/baseline.json", {"commit": commit, "key": key, "checks": stored, "cleaned": cleaned,
+                                                 "continued": bool(failing) and mode == "continue"})
+            if failing and mode != "continue":
+                raise ValueError("Baseline failed: these checks already fail on the base commit, before any change: "
+                                 + "; ".join(c["id"] + " (log " + c["log"] + ")" for c in failing)
+                                 + ". Repair the base first. For an order that repairs it, start the run again with "
+                                 "the input baseline set to continue.")
+            result = {"status": "CONTINUE" if failing else "PASS", "failing": [c["id"] for c in failing],
+                      "reused_from": None, "ran": [c["id"] for c in stored]}
+            if not failing:
+                self.baseline_remember(key, commit, result["ran"])
+        revision, state = self.state.get()
+        state["baseline"] = {**result, "key": key}
+        self.put_state(revision, state)
+        return result
+
+    def baseline_passes(self) -> dict[str, Any]:
+        """The stored passes, by key. A store that cannot be read or has an odd shape holds none: the checks run."""
+        try:
+            _, value = self.baselines.get()
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+            return {}
+        passes = value.get("passes") if isinstance(value, dict) else None
+        return passes if isinstance(passes, dict) else {}
+
+    def baseline_remember(self, key: str, commit: str, ran: list[str]) -> None:
+        """Store a pass. Two runs may write at once: the second one reads again. A store that cannot be written only
+        costs a later run its reuse."""
+        for _ in range(2):
+            try:
+                revision, value = self.baselines.get()
+                passes = value.get("passes") if isinstance(value.get("passes"), dict) else {}
+                passes[key] = {"run": self.order_id, "commit": commit, "checks": ran, "at": now()}
+                self.baselines.put(revision, {"passes": dict(list(passes.items())[-BASELINE_KEPT:])})
+                return
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+                continue
 
     # -- seed sources
     def registered_projects(self) -> list[dict[str, Any]]:
@@ -2213,6 +2303,9 @@ class Gates:
         # The owner's text comes first and is never cut: it settles what the blocked implementer asked.
         brief = {**({"owner_answer": answer["text"]} if answer.get("text") else {}),
                  "round": number, "of": limit, "conflicts": merge.get("conflicts", []),
+                 # Checks that failed before the run's first change (input baseline=continue).
+                 **({"baseline_failing": (state.get("baseline") or {}).get("failing")}
+                    if (state.get("baseline") or {}).get("failing") else {}),
                  # QA tests that passed in an earlier round count again: carried on the same commit, run again by the
                  # gate on a new one. QA writes tests for every other requirement.
                  "qa_earlier_tests": [{"id": x["id"], "requirement_ids": x["requirement_ids"]}
@@ -4145,7 +4238,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
-ACTIONS = ("preflight", "init", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
+ACTIONS = ("preflight", "init", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
 
 

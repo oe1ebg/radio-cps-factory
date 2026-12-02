@@ -9,6 +9,7 @@ fixture:
     qa: COMMIT-ID
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
+baseline: {status: PASS, failing: []}
 answers: {answers: [], withheld: [], unanswered: []}
 spec-decide: {status: PASS, specify: false, round: 1, brief: "", reason: "Approved by owner in run run-0; specification reused"}
 spec-result: {status: PASS, reason: "Approved by owner in run run-0; specification reused"}

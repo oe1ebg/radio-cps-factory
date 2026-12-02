@@ -55,6 +55,7 @@ display:
           covers:
             - preflight
             - init
+            - baseline
     - label: "Oracle"
       cards:
         - title: "Questions"
@@ -176,6 +177,9 @@ inputs:
   reuse_spec:
     default: ""
     description: "Optional ID of an earlier run in this project whose approved specification this run reuses, without the specification agent. Needs target_ref (the earlier run's branch). The gate checks the earlier run's approved specification against its run state and the current policy, and stops the run with the reason when anything fails."
+  baseline:
+    default: ""
+    description: "Empty: a check that already fails on the base commit stops the run before any agent starts. continue: go on with a failing baseline, for an order that repairs the target. The run state records the failing check ids and every round's brief names them (baseline_failing). The checkpoint still decides."
   seed:
     default: ""
     description: "Optional read-only seed source: <registered Archon project key>@<full commit SHA>. The project must be in the policy's seed_sources. Its files named in seed_paths are copied from git objects into the run's artifacts, where the agents can read them."
@@ -226,13 +230,35 @@ nodes:
       required: [order_id, oracle, oracles]
       additionalProperties: true
 
+  - id: baseline
+    display:
+      label: "Baseline"
+      text: "Runs the project and oracle checks on the untouched base commit; a failing check stops the run before an agent starts."
+    depends_on: [init]
+    script: baseline
+    runtime: bun
+    timeout: 7200000
+    with:
+      baseline: $INPUTS.baseline
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+        failing:
+          type: array
+          items:
+            type: string
+      required: [status, failing]
+      additionalProperties: true
+
   # ---------------------------------------------------------------- oracle desk
   - id: oracle-questions
     display:
       label: "Oracle questions"
       text: "An agent lists the protocol questions the change needs answered from the oracle."
     mutates_checkout: false
-    depends_on: [init]
+    depends_on: [init, baseline]
     when: "$init.output.oracle == true"
     command: oracle-questions
     model: sonnet
@@ -302,7 +328,7 @@ nodes:
       label: "Answer gate"
       text: "Collects the filtered answers for the specification."
     mutates_checkout: false
-    depends_on: [init, questions, oracle]
+    depends_on: [init, baseline, questions, oracle]
     trigger_rule: none_failed_min_one_success
     script: oracle-answers
     runtime: bun

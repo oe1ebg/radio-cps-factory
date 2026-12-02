@@ -6,6 +6,7 @@ fixture:
     radio-session: SESSION-TEXT
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
+baseline: {status: PASS, failing: []}
 answers: {answers: [], withheld: [], unanswered: []}
 specification:
   status: READY
