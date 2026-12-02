@@ -5,7 +5,7 @@
   "description": "Gated delivery for radio CPS projects built from a reverse-engineering oracle.",
   "document": "docs/architecture.md",
   "compatibility": {
-    "archon": ">=0.17.0 <0.18.0"
+    "archon": ">=0.18.0 <0.19.0"
   },
   "entrypoints": {
     "deliver": "rcf-deliver/rcf-deliver.yaml",

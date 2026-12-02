@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.17 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
+An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles. One run takes one request to a signed branch and a pull request. It never merges and never force-pushes. Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
 
 ## What a run does
 
@@ -32,7 +32,7 @@ tests/                  gate, filter, contract and tool tests
 
 ## Install
 
-1. Archon 0.17.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
+1. Archon 0.18.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
    macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 2. Install a release, or link a checkout for development:
 
@@ -100,6 +100,8 @@ archon provider add claude                    # again after every Archon upgrade
 git pull --ff-only                            # in a linked checkout, to update the pack
 archon hold lift                              # starts what the hold kept, in arrival order
 ```
+
+Archon 0.18 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log. The run row and its events stay. `reuse_spec` can therefore only reuse a run that ended inside that window, and the run evidence on this machine lasts as long. To keep more, set `retention.days` in the Archon config (`false` turns retention off); `archon workflow cleanup --retention` lists what the next pass would free.
 
 Do not run an older Archon binary against the database afterwards: newer versions write record fields that older ones refuse.
 
