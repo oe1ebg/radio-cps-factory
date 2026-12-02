@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable, NamedTuple
 
@@ -1219,6 +1220,21 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
 REFRESH_STATES = ("BEHIND", "DIRTY")
 
 
+def merge_queue(cwd: Path, branch: str) -> bool | None:
+    """Whether a ruleset puts the branch behind a GitHub merge queue (issue #191), or None when the rules cannot be
+    read. The queue tests each PR on top of the branch and the PRs ahead of it, so a PR that is only behind needs no
+    merge of the target."""
+    read = execute(["gh", "api", "repos/{owner}/{repo}/rules/branches/" + urllib.parse.quote(branch, safe=""),
+                    "--paginate"], cwd, timeout=120)
+    try:
+        rules = json.loads(read["stdout"]) if read["exit_code"] == 0 else None
+    except ValueError:
+        rules = None
+    if not isinstance(rules, list):
+        return None
+    return any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules)
+
+
 def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True) -> dict[str, Any]:
     """Merge the target into each open factory PR that is behind it or conflicts with it (issue #173). The merge is
     computed without a checkout, with the target's .gitattributes (a decision log marked merge=union merges without a
@@ -1241,6 +1257,16 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
            and isinstance(p.get("number"), int) and re.fullmatch(r"[A-Za-z0-9._/-]+", str(p.get("headRefName", "")))
            and ".." not in p["headRefName"] and p["headRefName"].startswith(RUN_BRANCH_PREFIX)
            and (p.get("mergeStateStatus") in REFRESH_STATES or p.get("mergeable") == "CONFLICTING")]
+    # Behind only, with a merge queue on the target: the queue brings the PR up to date itself, so merging the
+    # target in would only cost a CI run. A conflict still needs the merge. Unknown rules: refresh as before.
+    if any(p.get("mergeStateStatus") == "BEHIND" and p.get("mergeable") != "CONFLICTING" for p in prs):
+        queue = merge_queue(cwd, target_branch)
+        if queue is None:
+            found["errors"].append("The rules of " + target_branch + " could not be read; PRs that are only behind "
+                                   "are refreshed as without a merge queue")
+        elif queue:
+            found["merge_queue"] = True
+            prs = [p for p in prs if p.get("mergeStateStatus") == "DIRTY" or p.get("mergeable") == "CONFLICTING"]
     if not prs:
         return found
     space = "refs/rcf-refresh/" + uuid.uuid4().hex  # the fetched heads; removed again below
