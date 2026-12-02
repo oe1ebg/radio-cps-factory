@@ -164,11 +164,10 @@ display:
             - result
             - publish
         - title: "Escalation"
-          text: "The owner acknowledges a run that ended without a ready candidate."
-          icon: person
-          kind: owner
+          text: "A run without a ready candidate ends; its notice tells the owner."
+          icon: stop
+          kind: gate
           covers:
-            - escalation
             - escalated-stop
 inputs:
   target_ref:
@@ -1095,19 +1094,13 @@ nodes:
       required: [status]
       additionalProperties: true
 
-  - id: escalation
-    display:
-      label: "Escalation"
-      text: "The owner acknowledges a run that ended without a ready candidate."
-    depends_on: [result]
-    when: "$result.output.ready != true"
-    wait:
-      attention: "The run stopped without a ready candidate. Nothing was pushed. Acknowledge to end the run. To continue, start a new run from this run's branch with the fix or decision in the request.\n\n$result.output.detail"
-      form: approval
-
+  # No wait (issue #192): the owner's acknowledgement changed nothing, and a waiting run holds its worktree and blocks
+  # pack updates. `result` has already sent the escalation notice with the reason, and its detail is in the run's
+  # artifacts. To continue, the owner starts a new run from this run's branch.
   - id: escalated-stop
     display:
       label: "Escalated stop"
-      text: "Ends the run after the escalation; nothing was pushed."
-    depends_on: [escalation]
+      text: "Ends a run without a ready candidate; nothing was pushed."
+    depends_on: [result]
+    when: "$result.output.ready != true"
     cancel: "Escalated: no ready candidate."
