@@ -56,7 +56,7 @@ The project holds `.archon/radio-cps-factory.json`: checks, protected and safety
 archon --cwd /path/to/project workflow run oe1ebg/radio-cps-factory:deliver "Describe the change"   # installed
 archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"                         # linked
 archon workflow approve RUN_ID "decision"     # when the specification needs the owner
-archon workflow abandon RUN_ID                # after an escalation; removes the run's worktree
+archon workflow abandon RUN_ID                # a failed run you will not resume
 ```
 
 Put everything the change needs into the request. The agents cannot open an issue tracker, and they must not read outside the project repository. A reference such as an issue number or another checkout gives them nothing. Paste the issue text, and the facts from other repositories, into the request. When something is missing, the specification stops with a question before code is written.

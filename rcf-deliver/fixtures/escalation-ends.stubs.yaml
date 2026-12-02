@@ -1,7 +1,8 @@
-# The rounds end without a ready candidate and the owner acknowledges: the run is cancelled, nothing is published.
+# The rounds end without a ready candidate (a check fails, so QA is skipped): the run ends cancelled at once, without
+# a wait for the owner (issue #192). `publish`, the QA nodes and any wait have no stub.
 fixture:
   expect: cancelled
-  reached: [verdict, finish, result, escalation]
+  reached: [checkpoint, verdict, finish, result]
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 answers: {answers: [], withheld: [], unanswered: []}
@@ -26,4 +27,3 @@ verdict: {ready: false, stop: true, reason: Round limit exhausted}
 radio-plan: {ready: false, reason: no radio requirement, session: ""}
 finish: {}
 result: {ready: false, detail: DETAIL-TEXT}
-escalation: {decision: approve, text: ""}

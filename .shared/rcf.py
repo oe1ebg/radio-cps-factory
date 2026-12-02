@@ -85,6 +85,7 @@ COMMIT_MESSAGE = re.compile("(" + "|".join(COMMIT_TYPES) + r")(\([a-z0-9._/-]+\)
 LEAK_ALLOW_MAX = 50
 LEAK_LITERALS_MAX = 20
 # Commit trailers an implementer may fill (issue #188): the keys come from the policy, the values from the implementer.
+ALWAYS_AFFECTED_MAX = 20
 TRAILER_KEY = re.compile(r"[A-Z][A-Za-z0-9-]{0,39}")
 TRAILERS_MAX = 10
 TRAILER_VALUE_MAX = 200
@@ -95,7 +96,8 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs",
+    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
+    "always_affected",
     "commit_trailers"))
 
 
@@ -563,7 +565,7 @@ def validate_types(policy: dict[str, Any]) -> None:
     for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
         if key in policy and (type(policy[key]) is not int or policy[key] < low):
             raise ValueError("Policy " + key + " must be a whole number, at least " + str(low))
-    for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication"):
+    for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication", "rulings_file"):
         if key in policy and (not isinstance(policy[key], str) or not policy[key]):
             raise ValueError("Policy " + key + " must be a non-empty string")
     tools = policy.get("required_tools", [])
@@ -575,9 +577,22 @@ def validate_types(policy: dict[str, Any]) -> None:
     if isinstance(policy.get("radios"), list) and any(
             not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in policy["radios"]):
         raise ValueError("Each radio in policy radios must be an object with an id")
-    spec_file = policy.get("spec_file", "SPEC.md")
-    if spec_file.startswith("/") or "\\" in spec_file or ".." in spec_file.split("/"):
-        raise ValueError("Policy spec_file must be a path inside the repository")
+    for key in ("spec_file", "rulings_file"):
+        name = policy.get(key, "SPEC.md" if key == "spec_file" else "")
+        if name and (name.startswith("/") or "\\" in name or ".." in name.split("/")):
+            raise ValueError("Policy " + key + " must be a path inside the repository")
+    # Paths that change with almost every order (issue #194). Never a protected or safety path: those keep their review.
+    always = policy.get("always_affected", [])
+    if (not isinstance(always, list) or len(always) > ALWAYS_AFFECTED_MAX
+            or any(not isinstance(x, str) or not x or x.startswith("/") or ".." in x.split("/") for x in always)):
+        raise ValueError("Policy always_affected must be a list of at most " + str(ALWAYS_AFFECTED_MAX)
+                         + " globs inside the repository")
+    clash = overlapping(always, list(policy.get("protected_paths", [])) + list(policy.get("safety_paths", [])))
+    if clash:
+        raise ValueError("Policy always_affected must not overlap protected or safety paths: " + "; ".join(clash))
+    # Standing rulings settle the owner's decisions (issue #193): only the owner may change them, never a run.
+    if policy.get("rulings_file") and not matches(policy["rulings_file"], policy.get("protected_paths", [])):
+        raise ValueError("Policy rulings_file must be in protected_paths: only the owner may change standing rulings")
 
 
 def validate_node_timeouts(policy: dict[str, Any]) -> None:
@@ -1822,6 +1837,11 @@ class Gates:
         affected = [p for p in report.get("affected_paths", []) if isinstance(p, str)]
         if not affected:
             problems.append("affected_paths must list the files or globs the change will touch")
+        # The policy's always-affected globs join every specification (issue #194). They do not count toward the
+        # size limit: the owner chose them once, in the policy.
+        always = list(policy.get("always_affected", []))
+        own = len([p for p in affected if p not in always])
+        affected += [p for p in always if p not in affected]
         protected = overlapping(affected, policy.get("protected_paths", []))
         if protected:
             problems.append("The change needs protected paths, which only the owner may change: " + "; ".join(protected))
@@ -1844,7 +1864,7 @@ class Gates:
         # A large order is hard to review and to repair in the round budget: the owner decides whether to split it.
         sizes = [str(count) + " " + label + " (more than " + str(limit) + ")" for count, label, limit in (
             (len(reqs), "requirements", policy.get("approve_over_requirements", APPROVE_OVER_REQUIREMENTS)),
-            (len(affected), "affected paths", policy.get("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS)))
+            (own, "affected paths", policy.get("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS)))
             if count > limit]
         if sizes:
             reasons.append("The order is large: " + ", ".join(sizes))
@@ -1883,7 +1903,8 @@ class Gates:
             + ["| Requirement | Implements | Verification | Statement |", "|---|---|---|---|"]
             + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
-            + ["", "Affected: " + ", ".join(affected)]
+            + ["", "Affected: " + ", ".join(p for p in affected if p not in always)]
+            + (["Always affected (policy `always_affected`): " + ", ".join(always)] if always else [])
             + (["Often changed together with the affected paths, but not listed: " + "; ".join(
                 c["path"] + " (" + str(c["together"]) + " of " + str(c["of"]) + " commits with " + c["with"] + ")"
                 for c in companions)] if companions else [])
@@ -3747,7 +3768,9 @@ class Gates:
             "**Device access during checks:** " + ("allowed by policy" if self.policy().get("allow_device_access") else "blocked"),
             *(["**Physical radio:** " + ", ".join(spec.get("radio_checks", [])) + " passed on the radio, after every check, "
                "oracle check and independent QA passed; only the radio's port was open"] if spec.get("radio_checks") else []),
-            "**Rounds:** " + str(verdict["round"]) + (" · safety paths implemented by opus" if self.read("approved-spec.json").get("safety") else "")]
+            "**Rounds:** " + str(verdict["round"]) + (" · safety paths implemented by opus" if self.read("approved-spec.json").get("safety") else ""),
+            *(["**Always-affected paths (project policy):** " + ", ".join("`" + g + "`" for g in self.policy()["always_affected"])]
+              if self.policy().get("always_affected") else [])]
         carried = (context.get("pr_base") or {}).get("carried")
         if carried and base != carried["branch"]:
             lines += ["", "**Earlier work included:** " + str(carried["commits"]) + " commits of the unpublished branch `"
