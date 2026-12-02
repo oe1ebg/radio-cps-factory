@@ -4982,10 +4982,15 @@ class RefreshOpenPrTests(Repo):
         base.update(changes)
         return base
 
-    def refresh(self, prs, apply=True, listed_exit=0):
+    def refresh(self, prs, apply=True, listed_exit=0, rules=None, rules_exit=0):
         real = rcf.execute
+        self.rule_reads = 0
 
         def fake(argv, *args, **kwargs):
+            if argv[:2] == ["gh", "api"] and rules is not None:
+                self.rule_reads += 1
+                return {"argv": argv, "exit_code": rules_exit, "stdout": "" if rules_exit else json.dumps(rules),
+                        "stderr": "gh: 403" if rules_exit else "", "timed_out": False}
             if argv[0] == "gh":
                 return {"argv": argv, "exit_code": listed_exit, "stdout": json.dumps(prs),
                         "stderr": "gh: no access" if listed_exit else "", "timed_out": False}
@@ -5012,6 +5017,36 @@ class RefreshOpenPrTests(Repo):
         self.assertEqual(self.git("-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"),
                                   "log", "-1", "--format=%G? %an", head), "G Automation")
         self.assertEqual(self.git("for-each-ref", "refs/rcf-refresh"), "")  # the fetched heads are gone again
+
+    QUEUE = [{"type": "pull_request", "parameters": {}}, {"type": "merge_queue", "parameters": {"merge_method": "MERGE"}}]
+
+    def test_with_a_merge_queue_a_pr_that_is_only_behind_is_left_to_the_queue(self):
+        """Issue #191: the queue tests each PR on top of the target; merging the target in only costs a CI run."""
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh([self.pr(mergeStateStatus="BEHIND", mergeable="MERGEABLE")], rules=self.QUEUE)
+        self.assertEqual(found, {"candidates": [], "refreshed": [], "conflicts": [], "errors": [], "merge_queue": True})
+        self.assertEqual(self.remote_head(), before)
+
+    def test_with_a_merge_queue_a_conflicting_pr_is_still_refreshed(self):
+        self.advance_main()
+        found = self.refresh([self.pr()], rules=self.QUEUE)
+        self.assertEqual((found["refreshed"], self.rule_reads), (["https://example.invalid/pull/7"], 0))  # no read needed
+
+    def test_unreadable_rules_refresh_a_behind_pr_as_before_and_say_so(self):
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh([self.pr(mergeStateStatus="BEHIND", mergeable="MERGEABLE")], rules=[], rules_exit=1)
+        self.assertEqual(found["refreshed"], ["https://example.invalid/pull/7"])
+        self.assertNotEqual(self.remote_head(), before)
+        self.assertEqual(found["errors"], ["The rules of main could not be read; PRs that are only behind are refreshed "
+                                           "as without a merge queue"])
+        self.assertNotIn("merge_queue", found)
+
+    def test_without_a_merge_queue_a_behind_pr_is_refreshed(self):
+        self.advance_main()
+        found = self.refresh([self.pr(mergeStateStatus="BEHIND", mergeable="MERGEABLE")], rules=self.QUEUE[:1])
+        self.assertEqual((found["refreshed"], found["errors"]), (["https://example.invalid/pull/7"], []))
 
     def test_a_real_conflict_is_not_pushed_and_names_its_files(self):
         before = self.remote_head()
