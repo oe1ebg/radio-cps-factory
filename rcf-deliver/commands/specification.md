@@ -16,6 +16,8 @@ When the brief is not `none`, this is a rework. Read your previous specification
 
 Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.archon/radio-cps-factory.json`, default `SPEC.md`), its notes and the code the request touches.
 
+When the policy names a `rulings_file`, read it: it holds the owner's standing rulings, decisions the owner already made for this project. Do not list a decision in `decisions` when a ruling settles it; follow the ruling, and name it in `summary` ("Ruling applied: …"). A ruling never settles a question the request leaves open about this change, a new dependency, or a change to safety or protected paths: those still go to the owner. When the request contradicts a ruling, list it in `decisions`.
+
 The implementers must not read anything outside this repository: no other checkout, no remote repository, no other file on the machine. Every fact the change needs from outside this repository must be in the request or the oracle facts. When one is missing, ask for it in `questions`. Never write a requirement or an acceptance criterion that needs anything read outside this repository.
 
 When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of another project's files at one commit, in `$ARTIFACTS_DIR/seed/`. `seed.json` lists them with the commit. You and the implementers may read them; a requirement may name a seed file as the source to adapt. Take only radio-neutral code and structure from them. Never copy real-radio facts (radio models, frequencies, memory contents, protocol details found by observation) or names from the seed into the project; the deny lists and the leak filter apply to everything you write.

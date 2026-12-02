@@ -95,7 +95,7 @@ POLICY_KEYS = frozenset((
     "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
-    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs",
+    "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
     "commit_trailers"))
 
 
@@ -563,7 +563,7 @@ def validate_types(policy: dict[str, Any]) -> None:
     for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
         if key in policy and (type(policy[key]) is not int or policy[key] < low):
             raise ValueError("Policy " + key + " must be a whole number, at least " + str(low))
-    for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication"):
+    for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication", "rulings_file"):
         if key in policy and (not isinstance(policy[key], str) or not policy[key]):
             raise ValueError("Policy " + key + " must be a non-empty string")
     tools = policy.get("required_tools", [])
@@ -575,9 +575,13 @@ def validate_types(policy: dict[str, Any]) -> None:
     if isinstance(policy.get("radios"), list) and any(
             not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in policy["radios"]):
         raise ValueError("Each radio in policy radios must be an object with an id")
-    spec_file = policy.get("spec_file", "SPEC.md")
-    if spec_file.startswith("/") or "\\" in spec_file or ".." in spec_file.split("/"):
-        raise ValueError("Policy spec_file must be a path inside the repository")
+    for key in ("spec_file", "rulings_file"):
+        name = policy.get(key, "SPEC.md" if key == "spec_file" else "")
+        if name and (name.startswith("/") or "\\" in name or ".." in name.split("/")):
+            raise ValueError("Policy " + key + " must be a path inside the repository")
+    # Standing rulings settle the owner's decisions (issue #193): only the owner may change them, never a run.
+    if policy.get("rulings_file") and not matches(policy["rulings_file"], policy.get("protected_paths", [])):
+        raise ValueError("Policy rulings_file must be in protected_paths: only the owner may change standing rulings")
 
 
 def validate_node_timeouts(policy: dict[str, Any]) -> None:

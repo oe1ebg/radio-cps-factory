@@ -198,6 +198,16 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "commit_trailers"):
                 rcf.validate_policy(policy(commit_trailers=bad))
 
+    def test_the_rulings_file_is_inside_the_repository_and_protected(self):
+        """Issue #193: a run must never change the owner's standing rulings."""
+        protected = policy()["protected_paths"]
+        rcf.validate_policy(policy(rulings_file="docs/rulings.md", protected_paths=protected + ["docs/rulings.md"]))
+        with self.assertRaisesRegex(ValueError, "rulings_file must be in protected_paths"):
+            rcf.validate_policy(policy(rulings_file="docs/rulings.md"))
+        for bad in ("/etc/rulings.md", "../rulings.md", "", 7):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "rulings_file"):
+                rcf.validate_policy(policy(rulings_file=bad, protected_paths=protected + ["**"]))
+
     def test_oracle_fixtures_must_be_protected(self):
         with self.assertRaises(ValueError):
             rcf.validate_policy(policy(protected_paths=["src/gate.py"]))
@@ -841,6 +851,16 @@ class SpecificationTests(Repo):
         self.assertEqual(self.spec(commit_message="did stuff")["status"], "STOP")
         req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "check:nope"}
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
+
+
+class RulingsTests(Repo):
+    def test_a_rulings_file_leaves_the_specification_gate_unchanged(self):
+        """Issue #193: the rulings only inform the specification agent; decisions still go to the owner."""
+        self.start(rulings_file="docs/rulings.md", protected_paths=policy()["protected_paths"] + ["docs/rulings.md"])
+        plain = self.spec()
+        self.assertEqual((plain["status"], plain["approval_required"], plain["owner"]), ("READY", False, False))
+        decided = self.spec(decisions=["Width 8 or 16?"])
+        self.assertEqual((decided["status"], decided["approval_required"], decided["owner"]), ("READY", True, True))
 
 
 class CoChangeTests(Repo):
