@@ -194,7 +194,10 @@ class PolicyTests(unittest.TestCase):
 
     def test_commit_trailers_are_distinct_trailer_keys(self):
         rcf.validate_policy(policy(commit_trailers=["Kit-Port", "Refs"]))
-        for bad in ("Kit-Port", ["kit-port"], ["Kit Port"], ["Kit-Port", "Kit-Port"], ["X"] * 11, [1]):
+        rcf.validate_policy(policy(commit_trailers=[{"key": "Kit-Port", "pattern": "pending|not-needed: .+"}, "Refs"]))
+        for bad in ("Kit-Port", ["kit-port"], ["Kit Port"], ["Kit-Port", "Kit-Port"], ["X"] * 11, [1],
+                    [{"key": "Kit-Port"}], [{"key": "Kit-Port", "pattern": "("}], [{"key": "Kit-Port", "pattern": "x", "y": 1}],
+                    [{"key": "Kit-Port", "pattern": "x"}, "Kit-Port"]):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "commit_trailers"):
                 rcf.validate_policy(policy(commit_trailers=bad))
 
@@ -986,6 +989,18 @@ class ReuseSpecTests(Repo):
         self.assertIsNone(self.second_gates.state.value.get("approved_spec_digest"))
         self.assertFalse((self.second_gates.artifacts / "approved-spec.json").exists())
 
+    def test_reuse_keeps_the_specification_trailers(self):
+        """Issue #187: the trailers are part of the approved specification."""
+        rule = [{"key": "Kit-Port", "pattern": "not-needed: .+"}]
+        self.start(commit_trailers=rule)
+        check = self.spec(trailers=[{"key": "Kit-Port", "value": "not-needed: tooling"}])
+        self.assertEqual(check["status"], "READY", check)
+        self.assertEqual(self.gates.approve({})["status"], "PASS")
+        earlier = self.publish_earlier("run1")
+        self.second(commit_trailers=rule)
+        self.assertEqual(self.second_gates.approved()["trailers"], [{"key": "Kit-Port", "value": "not-needed: tooling"}])
+        self.assertEqual(self.second_gates.approved(), earlier)
+
     def test_reuse_skips_the_specification_agent_and_keeps_the_owner_approval(self):
         earlier = self.earlier_run(owner_text="Use 8.", decisions=["Width 8 or 16?"])
         self.assertEqual(earlier["owner_decision"], "Use 8.")
@@ -1475,6 +1490,57 @@ class RoundTests(Repo):
         self.gates.verdict({"start": {}})
         brief = json.loads(self.gates.round_start({})["brief"])
         self.assertEqual(brief["trailers_refused"], saved["trailers_refused"])
+
+    def spec_trailer_round(self, trailers, implementer=None, rule=None):
+        self.start(commit_trailers=rule or [{"key": "Kit-Port", "pattern": "(not-needed: .+|pending|[0-9a-f]{40})"}])
+        check = self.spec(trailers=trailers)
+        if check["status"] != "READY":
+            return check, None
+        self.gates.approve({"check": check})
+        self.hook("commit-msg", 'grep -q "^Kit-Port: " "$1" || { echo "hook: no Kit-Port trailer" >&2; exit 1; }\n')
+        start = self.gates.round_start({})
+        self.implement()
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "commit_trailers": implementer or []}})
+        return check, (start, point)
+
+    def test_a_specification_trailer_is_approved_with_the_specification_and_on_every_commit(self):
+        """Issue #187: the owner approves the trailer before code is written; the PR body lists it."""
+        check, (start, point) = self.spec_trailer_round(
+            [{"key": "Kit-Port", "value": "not-needed: test tooling only"}],
+            implementer=[{"key": "Kit-Port", "value": "pending"}])
+        self.assertIn("Commit trailers on every round's commit: Kit-Port: not-needed: test tooling only", check["review"])
+        self.assertEqual(self.gates.approved()["trailers"], [{"key": "Kit-Port", "value": "not-needed: test tooling only"}])
+        self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
+        self.assertTrue(self.git("log", "-1", "--format=%B").strip().endswith("\n\nKit-Port: not-needed: test tooling only"))
+        saved = self.gates.read("rounds/1/checkpoint.json")
+        self.assertEqual(saved["trailers_refused"], ["Kit-Port: the approved specification sets this trailer"])
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertIn("**Commit trailers:** `Kit-Port: not-needed: test tooling only`",
+                      self.gates.pr_body(self.gates.approved(), self.gates.read("rounds/1/verdict.json"), "main"))
+
+    def test_a_specification_trailer_the_policy_does_not_allow_stops_the_specification(self):
+        cases = [([{"key": "Signed-off-by", "value": "x"}], "trailers: Signed-off-by: not a trailer key of the policy"),
+                 ([{"key": "Kit-Port", "value": "maybe later"}], "trailers: Kit-Port: the value does not match the policy's pattern"),
+                 ([{"key": "Kit-Port", "value": "not-needed: from SecretVendorTool"}], "trailers: Kit-Port: fails the outbound leak filter"),
+                 ([{"key": "Kit-Port", "value": "pending"}, {"key": "Kit-Port", "value": "pending"}], "trailers: Kit-Port is given twice")]
+        for trailers, problem in cases:
+            with self.subTest(problem=problem):
+                self.setUp()
+                check, _ = self.spec_trailer_round(trailers)
+                self.assertEqual(check["status"], "STOP")
+                self.assertTrue(any(p.startswith(problem) for p in check["problems"]), check["problems"])
+                self.assertFalse(any("SecretVendorTool" in p for p in check["problems"]))
+
+    def test_without_commit_trailers_in_the_policy_a_specification_trailer_stops(self):
+        self.start()
+        check = self.spec(trailers=[{"key": "Kit-Port", "value": "pending"}])
+        self.assertEqual(check["status"], "STOP")
+        self.assertIn("trailers: Kit-Port: not a trailer key of the policy (none)", check["problems"])
+        self.assertEqual(self.spec()["status"], "READY")
+        self.assertNotIn("trailers", self.gates.read("spec.json"))  # a specification without trailers keeps its shape
 
     def test_a_trailer_that_fails_the_leak_filter_is_left_out_without_its_value(self):
         point = self.trailer_round([{"key": "Kit-Port", "value": "ported from SecretVendorTool"}])
