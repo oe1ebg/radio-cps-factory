@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Mark ONE project's stacked factory PRs ready for review once their parent is merged.
+"""Mark ONE project's factory draft PRs ready for review once they pass the ready rule.
 
     python3 tools/rcf_ready.py /path/to/project            # dry run: list the PRs it would mark ready
     python3 tools/rcf_ready.py /path/to/project --apply    # mark them ready
 
-`publish` opens a PR to a stack parent's branch as a draft. When the parent is merged, GitHub retargets the PR to
-the target branch, but the PR stays a draft. Every rcf-deliver run marks such PRs ready in preflight; this tool does
+`publish` opens every PR as a draft, and the `ci` gate marks it ready when its checks have passed. A PR to a stack
+parent's branch stays a draft after its parent is merged and GitHub retargets it to the target branch. A PR whose
+checks finished after the run also stays a draft. Every rcf-deliver run applies the rule in preflight; this tool does
 the same on demand, for example right after a merge.
 
 A PR is marked ready only when it is an open draft, not from a fork, its head is a factory run branch, its base is
-the policy's target_branch, and its body has the note that publish writes for a stacked PR. Every other draft stays a
-draft. The tool runs `gh` in the project's checkout and merges nothing. It exits with 1 when gh failed.
+the policy's target_branch, GitHub shows no conflict, and every check of its head commit has finished without
+failure (at least one check exists; the policy key ci_checks: false skips this last point). Every other draft stays
+a draft, and the tool says why. The tool runs `gh` in the project's checkout and merges nothing. It exits with 1 when
+gh failed.
 """
 from __future__ import annotations
 
@@ -25,8 +28,8 @@ import rcf  # noqa: E402
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Mark one project's stacked factory PRs ready once their base is "
-                                                 "the target branch.")
+    parser = argparse.ArgumentParser(description="Mark one project's factory draft PRs ready once they pass "
+                                                 "the ready rule.")
     parser.add_argument("project", help="the project's checkout")
     parser.add_argument("--apply", action="store_true", help="mark the PRs ready (default: list them only)")
     args = parser.parse_args()
@@ -43,11 +46,15 @@ def main() -> int:
     target = str(policy.get("target_branch", "main"))
     if not re.fullmatch(r"[A-Za-z0-9._/-]+", target) or ".." in target:
         raise SystemExit("Invalid target_branch in " + rcf.POLICY_FILE)
-    found = rcf.ready_stacked_prs(repo, target, apply=args.apply)
+    found = rcf.ready_green_prs(repo, target, apply=args.apply, require_checks=policy.get("ci_checks", True))
     for url in found["ready"] if args.apply else found["candidates"]:
         print(("ready: " if args.apply else "would mark ready: ") + url)
-    if not found["candidates"] and not found["errors"]:
-        print("No stacked draft PR goes to " + target + ".")
+    for item in found["waiting"]:
+        names = item["failed"] + item["unfinished"]
+        print("stays a draft: " + item["pr"] + " (" + item["state"].lower() + ": " + ", ".join(item["reasons"])
+              + ("; " + ", ".join(names) if names else "") + ")")
+    if not found["candidates"] and not found["waiting"] and not found["errors"]:
+        print("No draft PR goes to " + target + ".")
     for error in found["errors"]:
         print("error: " + error, file=sys.stderr)
     return 1 if found["errors"] else 0

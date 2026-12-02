@@ -10,7 +10,7 @@ An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers
 4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies, radio-safety changes and large orders.
 5. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
 6. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
-7. **Publication**: a push without force and a pull request, after a leak check of the PR text. The PR stays a draft until the operator can merge it.
+7. **Publication**: a push without force and a draft pull request, after a leak check of the PR text. A checks gate then waits for the project's checks of the published commit, and marks the PR ready only when they all passed, the PR has no conflict and its base is the target branch. Otherwise it stays a draft.
 
 Details: [docs/architecture.md](docs/architecture.md).
 
@@ -26,7 +26,7 @@ rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
-tools/rcf_ready.py      mark one project's stacked PRs ready once their parent is merged
+tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
 tools/rcf_refresh.py    merge the target into one project's open factory PRs that it left behind
 tests/                  gate, filter, contract and tool tests
 ```

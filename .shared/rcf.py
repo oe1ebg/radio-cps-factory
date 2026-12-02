@@ -52,7 +52,9 @@ QA_TEST_TIMEOUT_DEFAULT, QA_TEST_TIMEOUT_MAX = 300, 1800  # seconds of one QA te
 ORACLE_CLONE_WAIT, ORACLE_CLONE_SECONDS, ORACLE_FETCH_SECONDS = 900, 600, 600
 # "locate" is a node of rcf-oracle.yaml; it must outlast the three waits above plus the margin. "qa-run" runs every
 # QA test, so the timeouts of one test list must add up to less than its limit.
-NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "qa-run": 7200, "radio": 21600,
+# "ci" waits for the project's checks of the published commit for at most ci_wait_seconds.
+CI_WAIT_DEFAULT, CI_POLL_SECONDS, CI_NAMES_SHOWN, CI_NAME_LENGTH = 1800, 30, 10, 40
+NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "qa-run": 7200, "radio": 21600, "ci": 7200,
                         "locate": ORACLE_CLONE_WAIT + ORACLE_CLONE_SECONDS + ORACLE_FETCH_SECONDS + GATE_MARGIN_SECONDS}
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 # Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
@@ -97,7 +99,7 @@ POLICY_KEYS = frozenset((
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
-    "always_affected",
+    "ci_checks", "ci_wait_seconds", "always_affected",
     "commit_trailers"))
 
 
@@ -575,12 +577,16 @@ def validate_policy(policy: Any) -> dict[str, Any]:
 def validate_types(policy: dict[str, Any]) -> None:
     """The type of every plain value the gates read. A wrong type must not pass as its default or as true: the string
     "false" for allow_device_access would switch device isolation off."""
-    for key in ("allow_device_access", "approve_safety_changes", "stack", "refresh_prs"):
+    for key in ("allow_device_access", "approve_safety_changes", "stack", "refresh_prs", "ci_checks"):
         if key in policy and type(policy[key]) is not bool:
             raise ValueError("Policy " + key + " must be true or false")
     for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
         if key in policy and (type(policy[key]) is not int or policy[key] < low):
             raise ValueError("Policy " + key + " must be a whole number, at least " + str(low))
+    longest = NODE_TIMEOUT_SECONDS["ci"] - GATE_MARGIN_SECONDS  # the ci node must outlast its longest wait
+    if "ci_wait_seconds" in policy and (type(policy["ci_wait_seconds"]) is not int
+                                        or not 0 <= policy["ci_wait_seconds"] <= longest):
+        raise ValueError("Policy ci_wait_seconds must be a whole number of seconds, 0.." + str(longest))
     for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication", "rulings_file"):
         if key in policy and (not isinstance(policy[key], str) or not policy[key]):
             raise ValueError("Policy " + key + " must be a non-empty string")
@@ -1066,17 +1072,115 @@ def baseline_store(cwd: Path) -> NativeState:
 
 
 RUN_BRANCH_PREFIX = "archon/task-rcf-deliver-"
-DRAFT_NOTE = "This PR stays a draft: its base `"  # written by Gates.pr_body; ready_stacked_prs looks for it
+PR_FIELDS = ("number,url,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,"
+             "statusCheckRollup")
+CHECK_PASSED = frozenset(("SUCCESS", "SKIPPED", "NEUTRAL"))
+CHECK_FAILED = frozenset(("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"))
+CHECK_RUNNING = frozenset(("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"))
 
 
-def ready_stacked_prs(cwd: Path, target_branch: str, apply: bool = True) -> dict[str, Any]:
-    """The open PRs that publish left as drafts because their base was a stack parent's branch, and that now go to
-    the target branch: GitHub retargets a PR when its base branch is merged and deleted. With apply, each one is marked
-    ready for review (issue #169). Any other draft stays a draft. This never raises: a PR that cannot be listed or
-    changed stays a draft, and the returned errors say why."""
-    found: dict[str, Any] = {"candidates": [], "ready": [], "errors": []}
+def check_outcome(entry: Any) -> tuple[str, str]:
+    """(name, passed|failed|unfinished|unreadable) of one entry of a PR's statusCheckRollup: a check run has status and
+    conclusion, a commit status has state. A value that is not known is unreadable, never passed."""
+    if not isinstance(entry, dict):
+        return "?", "unreadable"
+    name = entry.get("name") or entry.get("context")
+    name = name if isinstance(name, str) and name else "?"
+    if "status" in entry:
+        status = str(entry.get("status") or "").upper()
+        if status in CHECK_RUNNING:
+            return name, "unfinished"
+        value = str(entry.get("conclusion") or "").upper() if status == "COMPLETED" else ""
+    else:
+        value = str(entry.get("state") or "").upper()
+        if value in CHECK_RUNNING:
+            return name, "unfinished"
+    if value in CHECK_PASSED:
+        return name, "passed"
+    return name, "failed" if value in CHECK_FAILED else "unreadable"
+
+
+def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, require_checks: bool = True) -> dict[str, Any]:
+    """The one rule that marks a PR ready for review (issue #203). A PR is ready only when its base is the target
+    branch, it is on a factory run branch and not from a fork, its head is the commit the caller expects (without
+    one, the head that this same read shows), GitHub reports no conflict with the base, and every check of that head
+    has finished without failure, with at least one check. require_checks=False (policy ci_checks: false) skips the
+    last point only. `pr` is the JSON of `gh pr view --json` with PR_FIELDS. Anything that cannot be read keeps the
+    draft. Returns {ready, state, reasons, failed, unfinished}: state is GREEN, RED (a check failed or a conflict:
+    waiting does not help), PENDING (waiting may help), UNREADABLE or SKIPPED (this PR is not for the pack to mark);
+    reasons are codes; failed and unfinished name checks."""
+    out: dict[str, Any] = {"ready": False, "state": "UNREADABLE", "reasons": [], "failed": [], "unfinished": []}
+    if not isinstance(pr, dict):
+        out["reasons"] = ["unreadable"]
+        return out
+    skipped, red, unreadable, pending = [], [], [], []
+    head = pr.get("headRefOid")
+    if not isinstance(head, str) or not head:
+        unreadable.append("unreadable-head")
+    elif expected_head is not None and head != expected_head:
+        skipped.append("head-changed")
+    if not isinstance(pr.get("baseRefName"), str) or not isinstance(pr.get("headRefName"), str):
+        unreadable.append("unreadable-branches")
+    else:
+        if pr["baseRefName"] != target_branch:
+            skipped.append("wrong-base")
+        if not pr["headRefName"].startswith(RUN_BRANCH_PREFIX):
+            skipped.append("not-run-branch")
+    if pr.get("isCrossRepository") is True:
+        skipped.append("fork")
+    elif pr.get("isCrossRepository") is not False:
+        unreadable.append("unreadable-fork")
+    mergeable, merge_state = str(pr.get("mergeable") or "").upper(), str(pr.get("mergeStateStatus") or "").upper()
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        red.append("conflict")
+    elif mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
+        pending.append("mergeable-unknown")  # GitHub computes it later: not yet, never yes
+    elif mergeable != "MERGEABLE":
+        unreadable.append("unreadable-mergeable")
+    if require_checks:
+        rollup = pr.get("statusCheckRollup")
+        if not isinstance(rollup, list):
+            unreadable.append("unreadable-checks")
+        else:
+            seen: dict[str, list[str]] = {"failed": [], "unfinished": [], "unreadable": []}
+            for entry in rollup:
+                name, outcome = check_outcome(entry)
+                if outcome in seen:
+                    seen[outcome].append(name)
+            out["failed"], out["unfinished"] = seen["failed"], seen["unfinished"]
+            if seen["failed"]:
+                red.append("checks-failed")
+            if seen["unreadable"]:
+                unreadable.append("unreadable-checks")
+            if seen["unfinished"]:
+                pending.append("checks-pending")
+            if not rollup:
+                pending.append("checks-none")
+    out["reasons"] = skipped + red + unreadable + pending
+    out["state"] = ("SKIPPED" if skipped else "RED" if red else "UNREADABLE" if unreadable else "PENDING" if pending
+                    else "GREEN")
+    out["ready"] = out["state"] == "GREEN"
+    return out
+
+
+def read_pr(cwd: Path, ref: str) -> tuple[dict[str, Any] | None, str]:
+    """One read of a PR with everything pr_ready needs: its head and its checks come from the same call."""
+    viewed = execute(["gh", "pr", "view", ref, "--json", PR_FIELDS], cwd, timeout=120)
+    try:
+        pr = json.loads(viewed["stdout"]) if viewed["exit_code"] == 0 else None
+    except ValueError:
+        pr = None
+    return (pr, "") if isinstance(pr, dict) else (None, viewed["stderr"].strip()[:200] or "no readable answer")
+
+
+def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_checks: bool = True) -> dict[str, Any]:
+    """Mark ready every open factory draft that goes to the target branch and passes pr_ready (issues #169, #203):
+    a stacked PR whose parent was merged, and a PR whose checks finished after the run that opened it. Any other
+    draft stays a draft; `waiting` says why. This never raises: a PR that cannot be read or changed stays a draft,
+    and the returned errors say why."""
+    found: dict[str, Any] = {"candidates": [], "ready": [], "waiting": [], "errors": []}
     listed = execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
-                      "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository,body"], cwd, timeout=120)
+                      "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository"], cwd, timeout=120)
     try:
         prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
     except ValueError:
@@ -1087,9 +1191,19 @@ def ready_stacked_prs(cwd: Path, target_branch: str, apply: bool = True) -> dict
     for pr in prs:
         if not (isinstance(pr, dict) and pr.get("isDraft") is True and pr.get("isCrossRepository") is False
                 and str(pr.get("headRefName", "")).startswith(RUN_BRANCH_PREFIX)
-                and pr.get("baseRefName") == target_branch and DRAFT_NOTE in str(pr.get("body") or "")):
+                and pr.get("baseRefName") == target_branch and isinstance(pr.get("number"), int)):
             continue
         url = str(pr.get("url"))
+        current, problem = read_pr(cwd, str(pr["number"]))
+        if current is None:
+            found["errors"].append("PR #" + str(pr["number"]) + " could not be read: " + problem)
+            continue
+        verdict = pr_ready(current, target_branch, None, require_checks)
+        if not verdict["ready"]:
+            found["waiting"].append({"pr": url, "state": verdict["state"], "reasons": verdict["reasons"],
+                                     "failed": verdict["failed"][:CI_NAMES_SHOWN],
+                                     "unfinished": verdict["unfinished"][:CI_NAMES_SHOWN]})
+            continue
         found["candidates"].append(url)
         if not apply:
             continue
@@ -1111,9 +1225,11 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
     conflict), committed with the automation identity, verified against the allowed signers and pushed without force.
     A merge that still conflicts is not pushed: its files are returned for the owner. Only an open PR on a factory run
     branch, not from a fork, with base target_branch is touched. This never raises; errors are returned."""
-    found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "errors": []}
+    found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
+                             "errors": []}
     listed = execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
-                      "number,url,headRefName,headRefOid,isCrossRepository,mergeStateStatus,mergeable"], cwd, timeout=120)
+                      "number,url,headRefName,headRefOid,isCrossRepository,isDraft,mergeStateStatus,mergeable"], cwd,
+                     timeout=120)
     try:
         prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
     except ValueError:
@@ -1172,6 +1288,15 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
                                                   commit], cwd)["exit_code"] != 0:
                 found["errors"].append("PR #" + str(pr["number"]) + ": the merge commit could not be signed and verified")
                 continue
+            if pr.get("isDraft") is False:
+                # A push starts the checks again, so a ready PR goes back to draft first; pr_ready marks it ready
+                # again once they pass (issue #203). A failure here is recorded and never blocks the merge.
+                undone = execute(["gh", "pr", "ready", url, "--undo"], cwd, timeout=120)
+                if undone["exit_code"] == 0:
+                    found["drafted"].append(url)
+                else:
+                    found["draft_errors"].append("PR #" + str(pr["number"]) + " could not be put back to draft: "
+                                                 + undone["stderr"].strip()[:200])
             pushed = execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
                              timeout=300)
             if pushed["exit_code"] != 0:
@@ -1191,7 +1316,8 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
 
 class Gates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, order_id: str | None = None,
-                 state: Any = None, baselines: Any = None):
+                 state: Any = None, baselines: Any = None, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic):
         self.cwd = Path(git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
         if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
@@ -1203,6 +1329,8 @@ class Gates:
         self.state = state or NativeState(self.cwd, self.order_id)
         # The project's record of baselines that passed (see baseline()). Tests give a stand-in.
         self.baselines = baselines or baseline_store(self.cwd)
+        # The ci gate waits between reads of a PR's checks. Tests give a clock that sleep moves, so nothing really waits.
+        self.sleep, self.clock = sleep, clock
         # Values read once per gate action (one action is one process): see gate_action() and cached().
         self._cache: dict[str, Any] = {}
         self._depth = 0
@@ -1422,7 +1550,7 @@ class Gates:
             problems.append("git 2.40 or newer is required")
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
-        stacked_drafts: dict[str, Any] | None = None
+        ready_drafts: dict[str, Any] | None = None
         refreshed_prs: dict[str, Any] | None = None
         signing = False
         try:
@@ -1458,12 +1586,15 @@ class Gates:
                 if execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
                 else:
-                    # Stacked PRs whose parent was merged since the last run leave draft state (issue #169).
-                    stacked_drafts = ready_stacked_prs(self.cwd, policy.get("target_branch", "main"))
                     if policy.get("refresh_prs") and signing:
-                        # Open factory PRs that the target left behind get the target merged in (issue #173).
+                        # Open factory PRs that the target left behind get the target merged in (issue #173). First,
+                        # so that a PR it pushes to is judged on its new head.
                         refreshed_prs = refresh_open_prs(self.cwd, policy.get("target_remote", "origin"),
                                                          policy.get("target_branch", "main"))
+                    # A draft that passes the ready rule (issue #203) leaves draft state: a stacked PR whose parent
+                    # was merged since the last run (issue #169), or a PR whose checks finished after its run.
+                    ready_drafts = ready_green_prs(self.cwd, policy.get("target_branch", "main"),
+                                                   require_checks=policy.get("ci_checks", True))
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
@@ -1472,7 +1603,7 @@ class Gates:
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
-            "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "stacked_drafts": stacked_drafts,
+            "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "ready_drafts": ready_drafts,
             "refreshed_prs": refreshed_prs,
             "checked_at": now()}
         self.save("preflight.json", result)
@@ -3823,6 +3954,10 @@ class Gates:
         if existing and existing.get("baseRefName") != base:
             raise ValueError("An open PR for " + branch + " goes to " + str(existing.get("baseRefName")) + ", not to "
                              + base + "; nothing was pushed")
+        if existing and existing.get("isDraft") is False:
+            # A push starts the checks again: a ready PR goes back to draft first. The ci gate marks it ready once its
+            # checks have passed (issue #203).
+            self.set_draft(result, existing)
         if mode == "none":
             result["status"] = "KEPT_LOCAL"
         else:
@@ -3839,16 +3974,18 @@ class Gates:
                 raise ValueError("Pushed, but commenting on PR #" + str(existing["number"]) + " failed: "
                                  + note["stderr"][:300])
             result["status"] = "PR_UPDATED"
-            self.set_draft(result, existing.get("isDraft"), base != policy.get("target_branch", "main"))
+            result.setdefault("draft", existing.get("isDraft") is not False)
         elif mode == "pull-request":
-            # Every PR opens as a draft; only a PR the operator can merge now leaves it (issue #119).
+            # Every PR opens as a draft and stays one here. The ci gate marks it ready (issue #203).
             pr = execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
                           "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if pr["exit_code"] != 0:
                 self.save("publication.json", result)
                 raise ValueError("Pushed, but opening the PR failed: " + pr["stderr"][:300])
-            result.update(status="PR_OPEN", pr_url=pr["stdout"].strip().splitlines()[-1])
-            self.set_draft(result, True, base != policy.get("target_branch", "main"))
+            result.update(status="PR_OPEN", pr_url=pr["stdout"].strip().splitlines()[-1], draft=True)
+        # The ci gate runs only for a PR the operator could merge: its base is the target branch.
+        result["ci_due"] = (result["status"] in ("PR_OPEN", "PR_UPDATED")
+                            and base == policy.get("target_branch", "main"))
         self.save("publication.json", result)
         self.update(stage="PUBLISHED", publication={k: result.get(k) for k in ("status", "branch", "base", "commit", "pr_url",
                                                                              "draft")})
@@ -3857,18 +3994,81 @@ class Gates:
                     + str(result.get("pr_url") or result["branch"]), stage="publish", status=result["status"].lower())
         return result
 
-    def set_draft(self, result: dict[str, Any], current: Any, draft: bool) -> None:
-        """A PR stays a draft until the operator can merge it: its base is the target branch. A PR to another base,
-        such as a stack parent's branch, waits for that base to be merged. When gh cannot change the state, the PR
-        keeps it and publication.json records the error; a draft that could be ready is the safe side."""
-        result["draft"] = draft
-        if current is draft:
-            return
-        changed_state = execute(["gh", "pr", "ready", str(result["pr_url"])] + (["--undo"] if draft else []),
-                                self.cwd, timeout=120)
-        if changed_state["exit_code"] != 0:
-            result.update(draft=bool(current) if isinstance(current, bool) else None,
-                          draft_error=changed_state["stderr"][:300])
+    def set_draft(self, result: dict[str, Any], existing: dict[str, Any]) -> None:
+        """Put a ready PR back to draft. When gh cannot, the PR keeps its state and publication.json records the
+        error; the ci gate tries again when its checks have not passed."""
+        undone = execute(["gh", "pr", "ready", str(existing["url"]), "--undo"], self.cwd, timeout=120)
+        result["draft"] = undone["exit_code"] == 0
+        if undone["exit_code"] != 0:
+            result["draft_error"] = undone["stderr"][:300]
+
+    def ci(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Wait for the project's checks of the published commit, then mark the PR ready only when pr_ready says so
+        (issue #203). It reads the PR every CI_POLL_SECONDS until the PR is green, a check failed, the PR conflicts
+        or is not the pack's to mark, or ci_wait_seconds have passed; 0 reads once. Anything else leaves the PR a
+        draft, and puts a ready PR back to draft. The node passes in every case: a red CI is the project's news, not
+        a failed run. publication.json and the run state get the outcome; one notice names the checks."""
+        policy = self.policy()
+        target, require = policy.get("target_branch", "main"), policy.get("ci_checks", True)
+        wait = policy.get("ci_wait_seconds", CI_WAIT_DEFAULT)
+        try:
+            saved = self.read("publication.json")
+        except (OSError, ValueError):
+            saved = {}
+        url, commit = saved.get("pr_url"), saved.get("commit")
+        verdict: dict[str, Any] = {"ready": False, "state": "SKIPPED", "reasons": ["no-publication"], "failed": [],
+                                   "unfinished": []}
+        current: dict[str, Any] | None = None
+        if saved.get("ci_due") is True and isinstance(url, str) and url and isinstance(commit, str):
+            deadline = self.clock() + wait
+            while True:
+                current, _ = read_pr(self.cwd, url)
+                verdict = pr_ready(current, target, commit, require)
+                if verdict["state"] in ("GREEN", "RED", "SKIPPED"):
+                    break
+                left = deadline - self.clock()
+                if left <= 0:
+                    break
+                self.sleep(min(CI_POLL_SECONDS, left))
+        draft = saved.get("draft")
+        if current is not None and isinstance(url, str) and verdict["state"] != "SKIPPED":
+            is_draft = current.get("isDraft")
+            if verdict["ready"] and is_draft is not False:
+                changed_state = execute(["gh", "pr", "ready", url], self.cwd, timeout=120)
+            elif not verdict["ready"] and is_draft is False:
+                changed_state = execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
+            else:
+                changed_state = None
+            saved.pop("draft_error", None)
+            if changed_state is None:
+                draft = is_draft is not False
+            elif changed_state["exit_code"] == 0:
+                draft = not verdict["ready"]
+            else:
+                draft = is_draft is not False  # unchanged
+                saved["draft_error"] = changed_state["stderr"][:300]
+        def names(items: list[str]) -> list[str]:
+            return ["".join(c for c in n if c.isprintable())[:CI_NAME_LENGTH] for n in items[:CI_NAMES_SHOWN]]
+        ci = {"status": verdict["state"], "failed": names(verdict["failed"]), "unfinished": names(verdict["unfinished"]),
+              "reasons": verdict["reasons"]}
+        saved.update(draft=draft, ci=ci)
+        if saved.get("pr_url"):
+            self.save("publication.json", saved)
+            _, state = self.state.get()
+            self.update(publication={**(state.get("publication") or {}), "draft": draft, "ci": ci})
+        words = {"GREEN": "Checks passed, PR marked ready: ", "RED": "Checks failed, PR stays a draft: ",
+                 "PENDING": "Checks not finished after " + str(wait) + " s, PR stays a draft: ",
+                 "UNREADABLE": "Checks could not be read, PR stays a draft: ",
+                 "SKIPPED": "Checks not read, PR stays a draft: "}
+        text = words[ci["status"]] + str(url or saved.get("branch"))
+        for label, items in (("Failed", ci["failed"]), ("Unfinished", ci["unfinished"])):
+            if items:
+                text += ". " + label + ": " + ", ".join(items)
+        if "conflict" in ci["reasons"]:
+            text += ". The PR conflicts with " + target
+        self.notice("ci", text, stage="ci", status=ci["status"].lower())
+        return {"status": ci["status"], "draft": draft, "failed": ci["failed"], "unfinished": ci["unfinished"],
+                "reasons": ci["reasons"]}
 
     def ahead(self, base: str) -> int:
         """The candidate's commits that the base does not have. A merge commit does not count by itself: a merge of
@@ -3943,10 +4143,11 @@ class Gates:
         if parent.get("status") == "STACKED" and base == parent.get("branch"):
             lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
         target_branch = self.policy().get("target_branch", "main")
+        until = ("its checks have passed" if self.policy().get("ci_checks", True)
+                 else "it has no conflict with `" + target_branch + "`")
         if base != target_branch:
-            lines += ["", DRAFT_NOTE + base + "` is not `" + target_branch + "`. When `" + base + "` is merged and "
-                      "GitHub shows `" + target_branch + "` as its base, the next run of this project marks it ready "
-                      "for review, or run `tools/rcf_ready.py`."]
+            until += " and its base `" + base + "` is merged"
+        lines += ["", "This PR stays a draft until " + until + "."]
         seed = context.get("seed")
         if seed:
             # Commit and file count only: the seed project's name may be on a deny list of this project.
@@ -4239,7 +4440,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 
 ACTIONS = ("preflight", "init", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
-           "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "finish")
+           "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
 
 
 def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:

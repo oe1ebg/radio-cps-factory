@@ -11,7 +11,8 @@ does the merge that preflight does when the policy sets `refresh_prs: true`, on 
 Only an open PR on a factory run branch, not from a fork, with base target_branch, that GitHub shows as behind or
 conflicting is touched. The merge is computed without a checkout, with the target's .gitattributes. A merge that still
 conflicts is not pushed; the tool lists its files. --apply needs FACTORY_SIGNING_CONFIG: the merge commit is signed with
-the automation identity and verified before the push. It exits with 1 when an error occurred.
+the automation identity and verified before the push. A PR that is ready goes back to draft first, because the push
+starts its checks again; `rcf_ready.py` or the next run marks it ready when they pass. It exits with 1 when an error occurred.
 """
 from __future__ import annotations
 
@@ -49,6 +50,10 @@ def main() -> int:
     conflicted = {c["pr"] for c in found["conflicts"]}
     for url in found["refreshed"] if args.apply else [u for u in found["candidates"] if u not in conflicted]:
         print(("merged " + target + " into: " if args.apply else "would merge " + target + " into: ") + url)
+    for url in found["drafted"]:
+        print("put back to draft before the push: " + url)
+    for error in found["draft_errors"]:
+        print("warning: " + error, file=sys.stderr)
     for item in found["conflicts"]:
         print("conflict, left for the owner: " + item["pr"] + " (" + ", ".join(item["files"]) + ")")
     if not found["candidates"] and not found["errors"]:

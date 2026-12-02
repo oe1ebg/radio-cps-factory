@@ -431,7 +431,7 @@ class ReadOnlyNodeTests(unittest.TestCase):
     """Archon fails a node that declares mutates_checkout: false and changes the checkout (issue #157). Only nodes that
     write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
-                 "spec-result", "verdict", "result", "radio-plan"}
+                 "spec-result", "verdict", "result", "radio-plan", "ci"}
     WRITES = {"init", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
               "finish", "publish"}
 
@@ -463,6 +463,21 @@ class BaselineOrderTests(unittest.TestCase):
         self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "baseline"]])
 
 
+class CiOrderTests(unittest.TestCase):
+    """A dry run does not simulate the order of nodes. The ci gate marks a PR ready, so it must follow publish and run
+    only when publish says a PR to the target branch is due (issue #203); nothing may mark a PR ready before it."""
+    def test_ci_follows_publish_and_runs_only_when_a_check_is_due(self):
+        top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
+        self.assertEqual(top["ci"]["depends_on"], ["publish"])
+        self.assertEqual(top["ci"]["when"], "$publish.output.ci_due == true")
+        self.assertIn("ci_due", top["publish"]["output_format"]["required"])
+
+    def test_the_ci_node_is_on_the_publication_card_only(self):
+        doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+        cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "ci" in c["covers"]]
+        self.assertEqual([c["title"] for c in cards], ["Publish"])
+
+
 class NodeTimeoutTests(unittest.TestCase):
     """rcf.py validates a policy's check timeouts against the timeouts of the gate nodes. It cannot read the
     workflow file, so it holds the numbers; this test ties them to the workflow that holds each node."""
@@ -488,7 +503,7 @@ class NodeTimeoutTests(unittest.TestCase):
     def test_gate_node_timeouts_match_the_workflow(self):
         rcf = self.rcf()
         by_id = self.timeouts("rcf-deliver", "rcf-oracle")
-        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "qa-run", "radio", "locate"})
+        self.assertEqual(set(rcf.NODE_TIMEOUT_SECONDS), {"checkpoint", "qa-prepare", "qa-run", "radio", "ci", "locate"})
         for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id.get(node), [seconds * 1000], node)  # one node of that id; milliseconds
             self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)

@@ -157,13 +157,14 @@ display:
     - label: "Publish"
       cards:
         - title: "Publish"
-          text: "Pushes the signed branch and opens or updates the draft PR."
+          text: "Pushes the signed branch and opens or updates the PR as a draft; it is marked ready once its checks pass."
           icon: upload
           kind: gate
           covers:
             - finish
             - result
             - publish
+            - ci
         - title: "Escalation"
           text: "A run without a ready candidate ends; its notice tells the owner."
           icon: stop
@@ -1119,7 +1120,7 @@ nodes:
   - id: publish
     display:
       label: "Publish"
-      text: "Pushes the signed branch and opens or updates the draft PR."
+      text: "Pushes the signed branch and opens or updates the PR; it stays a draft."
     depends_on: [result]
     when: "$result.output.ready == true"
     script: publish
@@ -1130,6 +1131,30 @@ nodes:
       properties:
         status:
           type: string
+        ci_due:
+          type: boolean
+      required: [status, ci_due]
+      additionalProperties: true
+
+  # Marks the PR ready only when its checks of the published commit have passed (issue #203). It waits at most the
+  # policy's ci_wait_seconds (up to 6900); the timeout adds the gate margin. The node passes whatever the checks say.
+  - id: ci
+    display:
+      label: "Checks"
+      text: "Waits for the project's checks on the published commit and marks the PR ready only when they all passed."
+    mutates_checkout: false
+    depends_on: [publish]
+    when: "$publish.output.ci_due == true"
+    script: ci
+    runtime: bun
+    timeout: 7200000
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+        draft:
+          type: boolean
       required: [status]
       additionalProperties: true
 

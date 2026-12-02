@@ -1720,18 +1720,18 @@ class RoundTests(Repo):
     def readied(self):
         return [a[3:] for a in self.gh_calls if a[1:3] == ["pr", "ready"]]
 
-    def test_a_pr_to_the_target_branch_opens_as_a_draft_and_is_marked_ready(self):
-        """Issue #119: a PR stays a draft until the operator can merge it."""
+    def test_a_pr_to_the_target_branch_opens_as_a_draft_and_stays_one(self):
+        """Issues #119, #203: publish never marks a PR ready; the ci gate does, when the checks have passed."""
         self.continue_open_pr()
         published, base, body = self.publish_with_fake_gh()
         created = [a for a in self.gh_calls if a[1:3] == ["pr", "create"]][0]
         self.assertIn("--draft", created)
-        self.assertEqual(self.readied(), [["https://example.invalid/pull/1"]])
-        self.assertEqual((published["status"], base, published["draft"]), ("PR_OPEN", "main", False))
-        self.assertNotIn("stays a draft", body)
-        self.assertFalse(self.gates.state.get()[1]["publication"]["draft"])
+        self.assertEqual(self.readied(), [])
+        self.assertEqual((published["status"], base, published["draft"], published["ci_due"]), ("PR_OPEN", "main", True, True))
+        self.assertIn("This PR stays a draft until its checks have passed.", body)
+        self.assertTrue(self.gates.state.get()[1]["publication"]["draft"])
 
-    def test_a_pr_to_a_stack_parent_branch_stays_a_draft(self):
+    def test_a_pr_to_a_stack_parent_branch_stays_a_draft_and_has_no_checks_gate(self):
         self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
         self.gates.approve({"check": self.spec()})
         _, _, verdict = self.round()
@@ -1739,24 +1739,51 @@ class RoundTests(Repo):
         published, base, body = self.publish_with_fake_gh()
         self.assertIn("--draft", [a for a in self.gh_calls if a[1:3] == ["pr", "create"]][0])
         self.assertEqual(self.readied(), [])
-        self.assertEqual((base, published["draft"]), ("archon/task-earlier", True))
-        self.assertIn("stays a draft: its base `archon/task-earlier` is not `main`", body)
+        self.assertEqual((base, published["draft"], published["ci_due"]), ("archon/task-earlier", True, False))
+        self.assertIn("This PR stays a draft until its checks have passed and its base `archon/task-earlier` is merged.", body)
 
-    def test_a_pr_that_gh_cannot_mark_ready_stays_a_draft_and_says_why(self):
+    def test_the_body_without_ci_checks_names_the_conflict_rule(self):
         self.continue_open_pr()
-        published, _, _ = self.publish_with_fake_gh(ready_exit=1)
-        self.assertEqual((published["status"], published["draft"], published["draft_error"]), ("PR_OPEN", True, "no permission"))
+        with patch.object(self.gates, "policy", return_value={**self.gates.policy(), "ci_checks": False}):
+            _, _, body = self.publish_with_fake_gh()
+        self.assertIn("This PR stays a draft until it has no conflict with `main`.", body)
+
+    def test_a_ready_pr_that_gh_cannot_put_back_to_draft_is_pushed_and_says_why(self):
+        self.continue_open_pr()
+        listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
+                              "isCrossRepository": False, "isDraft": False}])
+        published, _, _ = self.publish_with_fake_gh(listed=listed, ready_exit=1)
+        self.assertEqual((published["status"], published["draft"], published["draft_error"], published["ci_due"]),
+                         ("PR_UPDATED", False, "no permission", True))
         saved = json.loads((self.gates.artifacts / "publication.json").read_text())
-        self.assertEqual((saved["draft"], saved["draft_error"]), (True, "no permission"))
+        self.assertEqual((saved["draft"], saved["draft_error"]), (False, "no permission"))
 
-    def test_an_updated_pr_gets_the_draft_state_of_its_base(self):
-        self.continue_open_pr()
-        for is_draft, expected in ((True, [["https://example.invalid/pull/52"]]), (False, [])):
+    def test_an_updated_pr_ends_as_a_draft_and_a_ready_one_goes_back_before_the_push(self):
+        branch = self.continue_open_pr()
+        for is_draft, expected in ((True, []), (False, [["https://example.invalid/pull/52", "--undo"]])):
             with self.subTest(is_draft=is_draft):
                 listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
                                       "isCrossRepository": False, "isDraft": is_draft}])
                 published, _, _ = self.publish_with_fake_gh(listed=listed)
-                self.assertEqual((published["status"], published["draft"], self.readied()), ("PR_UPDATED", False, expected))
+                self.assertEqual((published["status"], published["draft"], self.readied()), ("PR_UPDATED", True, expected))
+                self.assertEqual(published["ci_due"], True)
+        self.assertIn(branch, self.remote_refs())
+
+    def test_the_draft_is_restored_before_the_push(self):
+        """A push starts the checks again. When the PR is ready, the undo comes before the push."""
+        self.continue_open_pr()
+        order, real = [], rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            order.append(argv[:3])
+            if argv[0] == "gh":
+                out = json.dumps([{"number": 52, "url": "u", "baseRefName": "main", "isCrossRepository": False,
+                                   "isDraft": False}]) if argv[1:3] == ["pr", "list"] else ""
+                return {"argv": argv, "exit_code": 0, "stdout": out, "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            self.gates.publish({})
+        self.assertLess(order.index(["gh", "pr", "ready"]), order.index(["git", "push", "origin"]))
 
     def test_an_updated_ready_pr_to_a_stack_parent_branch_goes_back_to_draft(self):
         self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
@@ -3661,7 +3688,7 @@ class NoticeTests(Repo):
             ("Specification approved", {"stage": "specification", "status": "pass"}),
             ("Round 1: repair needed (0 failing checks, 1 failing QA tests)", {"stage": "round", "round": "1", "status": "repair"}),
             ("Round 2: candidate ready", {"stage": "round", "round": "2", "status": "ready"}),
-            ("Opened PR https://example.invalid/pull/1", {"stage": "publish", "status": "pr_open"})])
+            ("Opened draft PR https://example.invalid/pull/1", {"stage": "publish", "status": "pr_open"})])
 
     def test_a_round_validated_on_a_moved_target_is_reported_as_a_sync(self):
         """Issue #158: a live run reported such a round as "repair needed (0 failing checks, 0 failing QA tests)"."""
@@ -4576,28 +4603,35 @@ class PreflightTests(Repo):
                          ["Archon 0.18.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
 
-    def test_preflight_marks_a_merged_parents_stacked_pr_ready_and_never_stops_on_gh(self):
-        """Issue #169: a stacked PR whose parent was merged since the last run leaves draft state."""
-        stacked = json.dumps([ReadyStackedPrTests.pr(5)])
-        for listed, ready_exit, ready, errors in ((stacked, 0, ["https://example.invalid/pull/5"], 0),
-                                                  ("not json", 0, [], 1), (stacked, 1, [], 1)):
-            with self.subTest(listed=listed[:8], ready_exit=ready_exit):
+    def test_preflight_marks_only_a_green_draft_ready_and_never_stops_on_gh(self):
+        """Issues #169, #203: a draft that passes the ready rule leaves draft state; gh trouble never stops a run."""
+        draft = {"number": 5, "url": "https://example.invalid/pull/5", "isDraft": True, "isCrossRepository": False,
+                 "headRefName": "archon/task-rcf-deliver-5", "baseRefName": "main"}
+        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT",
+                "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+        red = {**view, "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}]}
+        listed_ok = json.dumps([draft])
+        for listed, seen, ready_exit, ready, waiting, errors in (
+                (listed_ok, view, 0, ["https://example.invalid/pull/5"], 0, 0), (listed_ok, red, 0, [], 1, 0),
+                ("not json", view, 0, [], 0, 1), (listed_ok, view, 1, [], 0, 1)):
+            with self.subTest(listed=listed[:8], seen=seen["statusCheckRollup"][0]["conclusion"], ready_exit=ready_exit):
                 calls, real = [], rcf.execute
 
                 def fake(argv, *args, **kwargs):
                     if argv[0] != "gh":
                         return real(argv, *args, **kwargs)
                     calls.append(argv)
-                    out, code = {"list": (listed, 0), "ready": ("", ready_exit)}.get(argv[2], ("", 0))
+                    out, code = {"list": (listed, 0), "view": (json.dumps(seen), 0), "ready": ("", ready_exit)}.get(argv[2], ("", 0))
                     return {"argv": argv, "exit_code": code, "stdout": out, "stderr": "denied" if code else "",
                             "timed_out": False}
                 with patch.object(rcf, "execute", fake):
                     result = self.preflight(publication="pull-request")
                 self.assertTrue(result["ready"], result["problems"])
-                self.assertEqual(result["stacked_drafts"]["ready"], ready)
-                self.assertEqual(len(result["stacked_drafts"]["errors"]), errors)
+                self.assertEqual(result["ready_drafts"]["ready"], ready)
+                self.assertEqual(len(result["ready_drafts"]["waiting"]), waiting)
+                self.assertEqual(len(result["ready_drafts"]["errors"]), errors)
                 self.assertIn(["gh", "auth", "status"], calls)
-        self.assertIsNone(self.preflight(publication="push")["stacked_drafts"])  # no PRs, no gh call
+        self.assertIsNone(self.preflight(publication="push")["ready_drafts"])  # no PRs, no gh call
 
     def test_preflight_needs_no_radio_port(self):
         """Issue #63: a project with a radio runs orders that use none while no radio is attached."""
@@ -4888,61 +4922,6 @@ class StackTests(Repo):
         self.assertFalse(self.moved)
 
 
-class ReadyStackedPrTests(unittest.TestCase):
-    """Issue #169: only a draft that publish left for a stack parent, and whose base is now the target, gets ready."""
-    @staticmethod
-    def pr(number, **changes):
-        base = {"number": number, "url": "https://example.invalid/pull/%d" % number, "isDraft": True,
-                "headRefName": "archon/task-rcf-deliver-%d" % number, "baseRefName": "main", "isCrossRepository": False,
-                "body": "Summary.\n\n" + rcf.DRAFT_NOTE + "archon/task-rcf-deliver-1` is not `main`. ..."}
-        base.update(changes)
-        return base
-
-    def sweep(self, prs, listed_exit=0, ready_exit=0, apply=True, raw=None):
-        self.calls = []
-
-        def fake(argv, *args, **kwargs):
-            self.calls.append(argv)
-            if argv[1:3] == ["pr", "list"]:
-                return {"exit_code": listed_exit, "stdout": raw if raw is not None else json.dumps(prs),
-                        "stderr": "gh: no access" if listed_exit else ""}
-            return {"exit_code": ready_exit, "stdout": "", "stderr": "gh: denied" if ready_exit else ""}
-        with patch.object(rcf, "execute", fake):
-            return rcf.ready_stacked_prs(Path("."), "main", apply=apply)
-
-    def readied(self):
-        return [a[3] for a in self.calls if a[1:3] == ["pr", "ready"]]
-
-    def test_only_a_factory_stack_draft_to_the_target_is_marked_ready(self):
-        prs = [self.pr(1), self.pr(2, isCrossRepository=True), self.pr(3, headRefName="feature/x"),
-               self.pr(4, baseRefName="archon/task-rcf-deliver-1"), self.pr(5, body="An owner's draft."),
-               self.pr(6, isDraft=False), self.pr(7, body=None), self.pr(8, isCrossRepository=None), "not a PR"]
-        found = self.sweep(prs)
-        self.assertEqual(self.readied(), ["https://example.invalid/pull/1"])
-        self.assertEqual(found, {"candidates": ["https://example.invalid/pull/1"],
-                                 "ready": ["https://example.invalid/pull/1"], "errors": []})
-        listed = self.calls[0]
-        self.assertEqual(listed[listed.index("--base") + 1], "main")
-        self.assertIn("--draft", listed)
-
-    def test_the_draft_note_is_the_one_publish_writes(self):
-        self.assertIn(rcf.DRAFT_NOTE, "This PR stays a draft: its base `x` is not `main`.")
-
-    def test_a_dry_run_marks_nothing(self):
-        found = self.sweep([self.pr(1)], apply=False)
-        self.assertEqual((found["candidates"], found["ready"], self.readied()), (["https://example.invalid/pull/1"], [], []))
-
-    def test_an_unreadable_list_or_a_refused_ready_leaves_the_draft_and_says_why(self):
-        for kwargs, message in (({"listed_exit": 1}, "could not be listed: gh: no access"),
-                                ({"raw": "not json"}, "could not be listed"), ({"raw": "{}"}, "could not be listed"),
-                                ({"ready_exit": 1}, "PR #1 could not be marked ready: gh: denied")):
-            with self.subTest(**kwargs):
-                found = self.sweep([self.pr(1)], **kwargs)
-                self.assertEqual(found["ready"], [])
-                self.assertEqual(len(found["errors"]), 1)
-                self.assertIn(message, found["errors"][0])
-
-
 class RefreshOpenPrTests(Repo):
     """Issue #173: open factory PRs that the target left behind get it merged in, with the target's .gitattributes.
     gh is faked; git, the remote, the signature and the push are real."""
@@ -5002,7 +4981,8 @@ class RefreshOpenPrTests(Repo):
         self.advance_main()
         found = self.refresh([self.pr()])
         self.assertEqual(found, {"candidates": ["https://example.invalid/pull/7"],
-                                 "refreshed": ["https://example.invalid/pull/7"], "conflicts": [], "errors": []})
+                                 "refreshed": ["https://example.invalid/pull/7"], "conflicts": [], "drafted": [],
+                                 "draft_errors": [], "errors": []})
         head = self.remote_head()
         parents = subprocess.run(["git", "log", "-1", "--format=%P", head], cwd=self.root / "origin.git", check=True,
                                  capture_output=True, text=True).stdout.split()
@@ -5012,6 +4992,43 @@ class RefreshOpenPrTests(Repo):
         self.assertEqual(self.git("-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"),
                                   "log", "-1", "--format=%G? %an", head), "G Automation")
         self.assertEqual(self.git("for-each-ref", "refs/rcf-refresh"), "")  # the fetched heads are gone again
+
+    def refresh_recording(self, prs, undo_exit=0):
+        """refresh with a gh that records its calls and answers `pr ready --undo` with undo_exit."""
+        real, self.gh_calls = rcf.execute, []
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                self.gh_calls.append(argv)
+                if argv[1:3] == ["pr", "ready"]:
+                    return {"argv": argv, "exit_code": undo_exit, "stdout": "", "stderr": "no permission" if undo_exit else "",
+                            "timed_out": False}
+                return {"argv": argv, "exit_code": 0, "stdout": json.dumps(prs), "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            return rcf.refresh_open_prs(self.repo, "origin", "main")
+
+    def test_a_ready_pr_goes_back_to_draft_before_the_merge_is_pushed(self):
+        """Issue #203: the push starts the checks again; the ready rule marks the PR ready when they pass."""
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh_recording([self.pr(isDraft=False)])
+        self.assertEqual((found["refreshed"], found["drafted"], found["draft_errors"]),
+                         (["https://example.invalid/pull/7"], ["https://example.invalid/pull/7"], []))
+        self.assertEqual([a[1:] for a in self.gh_calls if a[1:3] == ["pr", "ready"]],
+                         [["pr", "ready", "https://example.invalid/pull/7", "--undo"]])
+        self.assertNotEqual(self.remote_head(), before)
+
+    def test_a_draft_stays_as_it_is_and_a_refused_undo_never_blocks_the_push(self):
+        self.advance_main()
+        found = self.refresh_recording([self.pr(isDraft=True)])
+        self.assertEqual((found["refreshed"], found["drafted"], [a for a in self.gh_calls if a[1:3] == ["pr", "ready"]]),
+                         (["https://example.invalid/pull/7"], [], []))
+        self.git("fetch", "-q", "origin")
+        self.git("push", "-q", "-f", "origin", "origin/" + self.BRANCH + "^1:refs/heads/" + self.BRANCH)  # undo the merge
+        found = self.refresh_recording([self.pr(isDraft=False, headRefOid=self.remote_head())], undo_exit=1)
+        self.assertEqual((found["refreshed"], found["drafted"], found["errors"]), (["https://example.invalid/pull/7"], [], []))
+        self.assertIn("could not be put back to draft: no permission", found["draft_errors"][0])
 
     def test_a_real_conflict_is_not_pushed_and_names_its_files(self):
         before = self.remote_head()
@@ -5035,7 +5052,8 @@ class RefreshOpenPrTests(Repo):
                    self.pr(mergeStateStatus="CLEAN", mergeable="MERGEABLE"), self.pr(headRefName="archon/task-rcf-deliver-..x"),
                    self.pr(number="7")):
             with self.subTest(pr=pr):
-                self.assertEqual(self.refresh([pr]), {"candidates": [], "refreshed": [], "conflicts": [], "errors": []})
+                self.assertEqual(self.refresh([pr]), {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
+                                                  "errors": []})
         self.assertEqual(self.remote_head(), before)
 
     def test_a_branch_that_moved_or_an_unreadable_list_is_left_alone(self):
@@ -5076,7 +5094,8 @@ class RefreshOpenPrTests(Repo):
                 return {"argv": argv, "exit_code": 0, "stdout": "[]", "stderr": "", "timed_out": False}
             return real(argv, *args, **kwargs)
         cli = [PY, "-c", "print('Archon CLI v0.18.0')"]
-        for refresh, expected in ((True, {"candidates": [], "refreshed": [], "conflicts": [], "errors": []}), (False, None)):
+        for refresh, expected in ((True, {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
+                                                  "errors": []}), (False, None)):
             with self.subTest(refresh=refresh):
                 self.write(".archon/radio-cps-factory.json", json.dumps(policy(publication="pull-request", refresh_prs=refresh)))
                 self.git("commit", "-qam", "policy")
