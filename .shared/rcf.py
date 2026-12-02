@@ -522,8 +522,8 @@ def ends(items: list[Any], limit: int) -> list[Any]:
 
 
 def archon_supported(version_text: str) -> bool:
-    """Archon 0.17.x; the CLI prints for example "Archon CLI v0.17.1"."""
-    return re.search(r"(?<![\d.])0\.17\.\d+(?![\d])", version_text) is not None
+    """Archon 0.18.x; the CLI prints for example "Archon CLI v0.18.0"."""
+    return re.search(r"(?<![\d.])0\.18\.\d+(?![\d])", version_text) is not None
 
 
 class CommitRejected(ValueError):
@@ -1358,7 +1358,7 @@ class Gates:
         problems: list[str] = []
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
-            problems.append("Archon 0.17.x is required")
+            problems.append("Archon 0.18.x is required")
         # The scope check of a merge round runs `git merge-tree --write-tree` (git 2.38), and every merge of the target
         # reads the target's .gitattributes with `git --attr-source` (git 2.40).
         found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
@@ -2002,7 +2002,10 @@ class Gates:
         """An artifact of another run, as Archon prints it (Archon finds the run's artifacts directory)."""
         found = execute([*NativeState(self.cwd, run_id).command, "workflow", "artifacts", run_id, name], self.cwd, 60)
         if found["exit_code"] != 0 or not found["stdout"].strip():
-            raise ValueError("Archon cannot read " + name + " of that run: " + (found["stderr"] or found["stdout"])[:200].strip())
+            # Archon 0.18 removes the artifacts of runs that ended more than retention.days ago (default 14).
+            raise ValueError("Archon cannot read " + name + " of that run (Archon removes the files of runs that ended "
+                             "more than retention.days ago, 14 by default): "
+                             + (found["stderr"] or found["stdout"])[:200].strip())
         return found["stdout"]
 
     def approve(self, data: dict[str, Any]) -> dict[str, Any]:
