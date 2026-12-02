@@ -208,6 +208,13 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "rulings_file"):
                 rcf.validate_policy(policy(rulings_file=bad, protected_paths=protected + ["**"]))
 
+    def test_always_affected_never_overlaps_protected_or_safety_paths(self):
+        rcf.validate_policy(policy(always_affected=["docs/version.txt", "spec/*.json"]))
+        for bad, why in ((["src/gate.py"], "must not overlap"), (["src/**"], "must not overlap"), ("x", "must be a list"),
+                         (["../x"], "must be a list"), ([""], "must be a list"), (["x"] * 21, "must be a list")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "always_affected " + why):
+                rcf.validate_policy(policy(always_affected=bad))
+
     def test_oracle_fixtures_must_be_protected(self):
         with self.assertRaises(ValueError):
             rcf.validate_policy(policy(protected_paths=["src/gate.py"]))
@@ -3962,6 +3969,46 @@ class SecretDenialTests(Repo):
         for name in ("RCF_PORT_B", "FACTORY_SIGNING_CONFIG", "RCF_TEST_DENY", "GH_TOKEN"):
             self.assertNotIn(name, names)
 
+
+class AlwaysAffectedTests(Repo):
+    """Issue #194: path reviews for files that change with every order."""
+    implement = RoundTests.implement
+    qa_report = RoundTests.qa_report
+
+    def test_the_specification_gets_the_always_affected_paths_without_counting_them(self):
+        self.start(always_affected=["docs/version.txt"], approve_over_affected_paths=1)
+        check = self.spec()
+        self.assertEqual((check["status"], check["approval_required"]), ("READY", False))  # 1 own path, not 2
+        self.assertEqual(self.gates.read("spec.json")["affected_paths"], ["src/channels.py", "docs/version.txt"])
+        self.assertIn("Always affected (policy `always_affected`): docs/version.txt", check["review"])
+        self.assertIn("Affected: src/channels.py\n", check["review"])
+
+    def test_a_round_that_changes_an_always_affected_file_needs_no_path_review(self):
+        self.start(always_affected=["docs/version.txt"])
+        self.gates.approve({"check": self.spec()})
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("docs/version.txt", "2\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertTrue(point["qa"], point)
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ready"], verdict)
+        self.assertIn("**Always-affected paths (project policy):** `docs/version.txt`",
+                      self.gates.pr_body(self.gates.approved(), self.gates.read("rounds/1/verdict.json"), "main"))
+
+    def test_without_the_key_the_same_round_asks_the_owner(self):
+        self.approved()
+        start = self.gates.round_start({})
+        self.implement()
+        self.write("docs/version.txt", "2\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        verdict = self.gates.verdict({"start": start})
+        self.assertEqual((verdict["ready"], verdict["ask"]), (False, True))
+        self.assertIn("docs/version.txt", self.gates.read("rounds/1/verdict.json")["ask_paths"])
 
 if __name__ == "__main__":
     unittest.main()
