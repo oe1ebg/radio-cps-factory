@@ -1874,6 +1874,48 @@ class RoundTests(Repo):
                 self.assertTrue((self.repo / "src/earlier.py").exists())
                 self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-now")
 
+    def start_adopted_on_main(self, prs):
+        """An adopted run: its branch holds its PR's commit, and the run is started with target_ref the target branch."""
+        pol = policy(publication="pull-request")
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", "archon/task-adopted")
+        self.write("src/pr.py", "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: the PR's work")
+        self.git("push", "-q", "origin", "archon/task-adopted")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        real, self.gh_calls = rcf.execute, []
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                self.gh_calls.append(argv)
+                return {"argv": argv, "exit_code": 0, "stdout": json.dumps(prs), "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            return self.gates.init({"preflight": pre, "target_ref": "refs/remotes/origin/main"})
+
+    def test_target_ref_that_drops_the_commits_of_the_runs_own_pr_is_refused(self):
+        head = None
+        with self.assertRaisesRegex(ValueError, "open PR #12.*would be dropped"):
+            head = self.start_adopted_on_main([{"number": 12, "url": "u", "baseRefName": "main",
+                                                "isCrossRepository": False, "isDraft": True}])
+        self.assertIsNone(head)
+        self.assertTrue((self.repo / "src/pr.py").exists())  # nothing was reset
+        self.assertEqual(self.gh_calls[0][:6], ["gh", "pr", "list", "--state", "open", "--head"])
+        self.assertEqual(self.gh_calls[0][6], "archon/task-adopted")
+
+    def test_target_ref_on_an_unpublished_branch_asks_no_forge(self):
+        self.start_on("refs/heads/main", cut_from_main=True)  # gh is not faked: a call would fail the init
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-now")
+
+    def test_target_ref_on_a_branch_without_an_open_pr_still_moves_the_checkout(self):
+        context = self.start_adopted_on_main([])
+        self.assertEqual(context["base_sha"], self.git("rev-parse", "origin/main"))
+        self.assertFalse((self.repo / "src/pr.py").exists())
+
     def test_unknown_target_ref_fails_at_the_start(self):
         with self.assertRaisesRegex(ValueError, "neither a branch in this checkout nor on origin"):
             self.start_on("refs/heads/no-such-branch")
@@ -4961,7 +5003,7 @@ class RefreshOpenPrTests(Repo):
         base.update(changes)
         return base
 
-    def refresh(self, prs, apply=True, listed_exit=0, rules=None, rules_exit=0):
+    def refresh(self, prs, apply=True, listed_exit=0, rules=None, rules_exit=0, skip_branch=None):
         real = rcf.execute
         self.rule_reads = 0
 
@@ -4975,7 +5017,17 @@ class RefreshOpenPrTests(Repo):
                         "stderr": "gh: no access" if listed_exit else "", "timed_out": False}
             return real(argv, *args, **kwargs)
         with patch.object(rcf, "execute", fake):
-            return rcf.refresh_open_prs(self.repo, "origin", "main", apply=apply)
+            return rcf.refresh_open_prs(self.repo, "origin", "main", apply=apply, skip_branch=skip_branch)
+
+    def test_the_runs_own_branch_is_never_refreshed(self):
+        before = self.remote_head()
+        self.advance_main()
+        found = self.refresh([self.pr()], skip_branch=self.BRANCH)
+        self.assertEqual(found["candidates"], [])
+        self.assertEqual(found["refreshed"], [])
+        self.assertEqual(self.remote_head(), before)  # nothing pushed
+        found = self.refresh([self.pr()], skip_branch="archon/task-other")
+        self.assertEqual(found["refreshed"], ["https://example.invalid/pull/7"])
 
     def show(self, rev, path):
         return subprocess.run(["git", "show", rev + ":" + path], cwd=self.root / "origin.git", check=True,

@@ -1463,12 +1463,15 @@ def merge_queue(cwd: Path, branch: str) -> bool | None:
     return any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules)
 
 
-def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True) -> dict[str, Any]:
+def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True,
+                     skip_branch: str | None = None) -> dict[str, Any]:
     """Merge the target into each open factory PR that is behind it or conflicts with it (issue #173). The merge is
     computed without a checkout, with the target's .gitattributes (a decision log marked merge=union merges without a
     conflict), committed with the automation identity, verified against the allowed signers and pushed without force.
     A merge that still conflicts is not pushed: its files are returned for the owner. Only an open PR on a factory run
-    branch, not from a fork, with base target_branch is touched. This never raises; errors are returned."""
+    branch, not from a fork, with base target_branch is touched. This never raises; errors are returned. skip_branch is
+    the calling run's own branch: that run brings its PR up to date itself, and a merge pushed under it would make its
+    own push fail (it builds on its checkout, not on the pushed merge)."""
     found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
                              "errors": []}
     listed = forge_execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
@@ -1484,6 +1487,7 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
     prs = [p for p in prs if isinstance(p, dict) and p.get("isCrossRepository") is False
            and isinstance(p.get("number"), int) and re.fullmatch(r"[A-Za-z0-9._/-]+", str(p.get("headRefName", "")))
            and ".." not in p["headRefName"] and p["headRefName"].startswith(RUN_BRANCH_PREFIX)
+           and p["headRefName"] != skip_branch
            and (p.get("mergeStateStatus") in REFRESH_STATES or p.get("mergeable") == "CONFLICTING")]
     # Behind only, with a merge queue on the target: the queue brings the PR up to date itself, so merging the
     # target in would only cost a CI run. A conflict still needs the merge. Unknown rules: refresh as before.
@@ -1849,8 +1853,10 @@ class Gates:
                     if policy.get("refresh_prs") and signing:
                         # Open factory PRs that the target left behind get the target merged in (issue #173). First,
                         # so that a PR it pushes to is judged on its new head.
+                        # Never the run's own branch: an adopted run continues that PR and pushes to it itself.
                         refreshed_prs = refresh_open_prs(self.cwd, policy.get("target_remote", "origin"),
-                                                         policy.get("target_branch", "main"))
+                                                         policy.get("target_branch", "main"),
+                                                         skip_branch=git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD"))
                     # A draft that passes the ready rule (issue #203) leaves draft state: a stacked PR whose parent
                     # was merged since the last run (issue #169), or a PR whose checks finished after its run.
                     ready_drafts = ready_green_prs(self.cwd, policy.get("target_branch", "main"),
@@ -1999,8 +2005,10 @@ class Gates:
             raise ValueError("reuse_spec continues an earlier run's work: it needs target_ref, the earlier run's branch")
         pr_base = self.plan_base(policy, target_ref)
         if data.get("target_ref"):
+            resolved = self.resolve_ref(policy, target_ref)
+            self.refuse_dropping_own_pr(policy, resolved)
             # Like a stack parent: the oracle desk, the specification and the implementer see the target's tree.
-            git(self.cwd, "reset", "-q", "--keep", self.resolve_ref(policy, target_ref))
+            git(self.cwd, "reset", "-q", "--keep", resolved)
         spec_file = self.cwd / policy.get("spec_file", "SPEC.md")
         ids = sorted(set(re.findall(r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b",
                                     spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
@@ -4397,6 +4405,24 @@ class Gates:
             return target
         return self.resolve_ref(policy, "refs/remotes/" + policy.get("target_remote", "origin") + "/"
                                 + policy.get("target_branch", "main"))
+
+    def refuse_dropping_own_pr(self, policy: dict[str, Any], resolved: str) -> None:
+        """A run on the branch of an open PR (an adopted run) continues that PR: publish pushes to it without force. A
+        target_ref that does not contain the branch's commits would drop them, and that push could never succeed. Stop
+        before any agent starts. Without target_ref the run continues the PR on its own (stack_parent)."""
+        if policy.get("publication", "pull-request") != "pull-request":
+            return
+        if execute(["git", "merge-base", "--is-ancestor", "HEAD", resolved], self.cwd)["exit_code"] == 0:
+            return
+        branch = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        if not self.on_remote(policy.get("target_remote", "origin"), branch):
+            return  # never published: no PR can depend on these commits
+        own = self.open_pr(branch)
+        if own:
+            raise ValueError("This run's branch has open PR #" + str(own.get("number")) + ", and target_ref does not "
+                             "contain its commits: they would be dropped and the push to the PR could not succeed. Start "
+                             "the run without target_ref to continue that PR, or start a fresh run (not adopted) to build "
+                             "on target_ref")
 
     def open_pr(self, branch: str) -> dict[str, Any] | None:
         """The open PR whose head is this branch, if any. Fails closed when the PR list cannot be read."""
