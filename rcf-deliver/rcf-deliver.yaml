@@ -55,6 +55,7 @@ display:
           covers:
             - preflight
             - init
+            - denials
             - baseline
     - label: "Oracle"
       cards:
@@ -231,11 +232,32 @@ nodes:
       required: [order_id, oracle, oracles]
       additionalProperties: true
 
+  # The agents' read denials (issue #200): an ignored .claude/settings.json in the checkout with Read deny rules for the
+  # oracle clones and sources, the signing files, the deny lists and Archon's environment files. Every agent node loads
+  # project settings only. always_run: finish removes the file, and a resume runs this node again before the failed
+  # node, so no agent runs without its denials.
+  - id: denials
+    display:
+      label: "Read denials"
+      text: "Writes the agents' read denials into the checkout, again on every resume."
+    depends_on: [init]
+    always_run: true
+    script: denials
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        written:
+          type: boolean
+      required: [written]
+      additionalProperties: false
+
   - id: baseline
     display:
       label: "Baseline"
       text: "Runs the project and oracle checks on the untouched base commit; a failing check stops the run before an agent starts."
-    depends_on: [init]
+    depends_on: [denials]
     script: baseline
     runtime: bun
     timeout: 7200000
@@ -264,6 +286,7 @@ nodes:
     command: oracle-questions
     model: sonnet
     context: fresh
+    settingSources: [project]
     allowed_tools: [Read, Grep, Glob]
     idle_timeout: 300000
     maxBudgetUsd: 2
@@ -408,6 +431,7 @@ nodes:
           command: specification
           model: opus
           context: fresh
+          settingSources: [project]
           allowed_tools: [Read, Grep, Glob]
           idle_timeout: 600000
           maxBudgetUsd: 6
@@ -636,6 +660,7 @@ nodes:
             first_report: "none"
             reverted: "none"
           context: fresh
+          settingSources: [project]
           allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
           agents:
             explorer:
@@ -749,6 +774,7 @@ nodes:
             first_report: $implement.output
             reverted: $safety-handoff.output.reverted
           context: fresh
+          settingSources: [project]
           allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
           agents:
             explorer:
@@ -882,6 +908,7 @@ nodes:
           command: qa
           model: sonnet
           context: fresh
+          settingSources: [project]
           allowed_tools: [Read, Grep, Glob, Write, Edit, Bash]
           idle_timeout: 900000
           maxBudgetUsd: 3

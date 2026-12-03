@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -432,7 +433,7 @@ class ReadOnlyNodeTests(unittest.TestCase):
     write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
                  "spec-result", "verdict", "result", "radio-plan", "ci"}
-    WRITES = {"init", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
+    WRITES = {"init", "denials", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
               "finish", "publish"}
 
     def test_exactly_the_read_only_nodes_are_guarded(self):
@@ -448,19 +449,55 @@ class BaselineOrderTests(unittest.TestCase):
     The baseline must finish before any node that follows init starts (issue #199)."""
     def test_every_node_that_follows_init_waits_for_the_baseline(self):
         top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
-        self.assertEqual(top["baseline"]["depends_on"], ["init"])
+        # init, then the agents' read denials (issue #200), then the baseline: every agent follows both.
+        self.assertEqual(top["denials"]["depends_on"], ["init"])
+        self.assertEqual(top["baseline"]["depends_on"], ["denials"])
         for name, node in top.items():
-            if "init" in (node.get("depends_on") or []) and name != "baseline":
+            if {"init", "denials"} & set(node.get("depends_on") or []) and name not in ("denials", "baseline"):
                 self.assertIn("baseline", node["depends_on"], name)
         # Everything else follows from those nodes: no other node may start from init or from preflight alone.
         for name, node in top.items():
-            if name not in ("preflight", "init", "baseline"):
+            if name not in ("preflight", "init", "denials", "baseline"):
                 self.assertTrue(node.get("depends_on"), name)
 
     def test_the_baseline_is_on_the_card_of_preflight_and_init(self):
         doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
         cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "baseline" in c["covers"]]
-        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "baseline"]])
+        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "denials", "baseline"]])
+
+
+class AgentSettingsTests(unittest.TestCase):
+    """Agents read the denials from the checkout's .claude/settings.json (issue #200). Only a node that loads project
+    settings alone reads it without the user's settings; finish removes the file, so the node that writes it must run
+    again on every resume (always_run), with the same output, before any agent."""
+    def test_every_delivery_agent_loads_project_settings_only(self):
+        doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+        agents = [n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n]
+        self.assertEqual(sorted(n["id"] for n in agents),
+                         ["implement", "implement-opus", "oracle-questions", "qa", "specification"])
+        for node in agents:
+            self.assertEqual(node.get("settingSources"), ["project"], node["id"])
+        self.assertNotIn("settingSources", doc)
+
+    def test_the_oracle_desk_loads_no_settings(self):
+        doc = load(ROOT / "rcf-oracle" / "rcf-oracle.yaml")
+        agents = [n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n]
+        self.assertEqual([(n["id"], n.get("settingSources")) for n in agents], [("answer", [])])
+
+    def test_the_denials_run_again_on_every_resume(self):
+        top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
+        self.assertIs(top["denials"].get("always_run"), True)
+        self.assertEqual([i for i, n in top.items() if n.get("always_run")], ["denials"])
+        self.assertEqual(top["denials"]["output_format"]["properties"], {"written": {"type": "boolean"}})
+
+    def test_the_preflight_scan_agrees_with_the_parser(self):
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        for workflow in (ROOT / "rcf-deliver" / "rcf-deliver.yaml",):
+            doc = load(workflow)
+            expected = [n["id"] for n in nodes(doc["nodes"])
+                        if ("command" in n or "prompt" in n) and n.get("settingSources") != ["project"]]
+            self.assertEqual(rcf.unprojected_agent_nodes(workflow.read_text(encoding="utf-8")), expected)
 
 
 class CiOrderTests(unittest.TestCase):

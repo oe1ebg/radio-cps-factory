@@ -7,12 +7,13 @@
 # a reachable `workflow:` node fails a dry run by design. A live run covers it.
 fixture:
   expect: completed
-  reached: [baseline, spec-decide, spec-result, implement, checkpoint, qa, qa-run, verdict, radio-plan, finish, publish, ci]
+  reached: [denials, baseline, spec-decide, spec-result, implement, checkpoint, qa, qa-run, verdict, radio-plan, finish, publish, ci]
   resolved-text-contains:
     implement: BRIEF-TEXT
     qa: COMMIT-ID
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
 baseline: {status: PASS, failing: []}
 answers: {answers: [], withheld: [], unanswered: []}
 specification:

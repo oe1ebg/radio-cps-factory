@@ -7,6 +7,7 @@ fixture:
     oracle-questions: family-a
 preflight: {ready: true}
 init: {order_id: order-1, oracle: true, oracles: [family-a]}
+denials: {written: true}
 baseline: {status: PASS, failing: []}
 oracle-questions: {questions: []}
 questions: {ask: false, questions: [], groups: []}

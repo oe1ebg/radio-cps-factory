@@ -138,7 +138,7 @@ def bwrap_works(bwrap: str) -> str:
 
 
 # Variables a command the implementer wrote or influences must not see, besides those the policy names.
-SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY")
 
 
@@ -317,7 +317,71 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
             signal.signal(number, handler)
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
-            "stdout": stdout, "stderr": stderr}
+            "stdout": mask_forge_token(stdout), "stderr": mask_forge_token(stderr)}
+
+
+# The automation account's token (issue #206). When the machine variable is set, every forge action of the gate
+# (gh, and git fetch, ls-remote and push against the target's remote) uses it and no other credential.
+FORGE_TOKEN_ENV = "FACTORY_GH_TOKEN"
+FORGE_GIT_HELPER = '!f() { test "$1" = get && printf "username=x-access-token\\npassword=%s\\n" "$RCF_FORGE_TOKEN"; }; f'
+FORGE_DEFAULT_HOST = "github.com"
+FORGE_MASK = "***"
+
+
+def forge_token() -> str:
+    """The automation account's token, or empty: then the gate uses the machine's own credential, as before."""
+    return os.environ.get(FORGE_TOKEN_ENV, "").strip()
+
+
+def mask_forge_token(text: str) -> str:
+    """Text the gate stores or raises never holds the token's value."""
+    token = forge_token()
+    return text.replace(token, FORGE_MASK) if token and isinstance(text, str) else text
+
+
+def forge_git_prefix(host: str | None = None) -> list[str]:
+    """Arguments for one git command that talks to the remote. They reset every configured credential helper,
+    also the ones scoped to a host, and add one helper that answers from the command's environment. Order matters:
+    a reset empties the list built so far, so the resets come first. Nothing is written to a file."""
+    hosts = [FORGE_DEFAULT_HOST] + ([host] if host and host != FORGE_DEFAULT_HOST else [])
+    resets = ["credential.helper="] + ["credential.https://" + name + ".helper=" for name in hosts]
+    return [a for pair in [*resets, "credential.helper=" + FORGE_GIT_HELPER] for a in ("-c", pair)]
+
+
+def forge_execute(argv: list[str], cwd: Path, timeout: int | None = None, host: str | None = None) -> dict[str, Any]:
+    """Run one forge action: a gh command, or a git command that talks to the remote. With FACTORY_GH_TOKEN set it
+    uses that token and nothing else: gh gets GH_TOKEN (GITHUB_TOKEN and the other credentials are removed), git gets
+    the credential helper above and the token only in its environment. A failure stays a failure; no other
+    credential is tried. Without the variable this is a plain execute()."""
+    extra = {} if timeout is None else {"timeout": timeout}
+    token = forge_token()
+    if not token:
+        return execute(argv, cwd, **extra)
+    cut = Secrets(frozenset(SECRET_ENVS))
+    if argv[0] == "gh":
+        return execute(argv, cwd, env={"GH_TOKEN": token}, secrets=cut, **extra)
+    if argv[0] == "git":
+        # GIT_SSH_COMMAND=false: a remote that is not HTTPS (or a URL rewrite to SSH) fails instead of using the
+        # machine's SSH key, also for the reads that run before preflight reports such a remote.
+        return execute([argv[0], *forge_git_prefix(host), *argv[1:]], cwd,
+                       env={"RCF_FORGE_TOKEN": token, "GIT_SSH_COMMAND": "false"}, secrets=cut, **extra)
+    raise ValueError("Not a forge command: " + argv[0])
+
+
+def forge_remote_problem(cwd: Path, remote: str) -> tuple[str | None, str | None]:
+    """(host, problem) of the remote under the token rule. With the token set only an HTTPS remote is allowed: the
+    gate never pushes with another credential, and an SSH remote would use the machine's key."""
+    if not forge_token():
+        return None, None
+    got = execute(["git", "remote", "get-url", remote], cwd)
+    url = got["stdout"].strip()
+    if got["exit_code"] != 0:
+        return None, None  # no such remote: nothing to push to
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return None, ("FACTORY_GH_TOKEN is set, but the remote " + remote + " is not an HTTPS URL; the gate pushes "
+                      "only with the automation account's token")
+    return parts.hostname, None
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -1014,17 +1078,181 @@ def deny_files(policy: dict[str, Any]) -> list[str]:
 def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
     """What commands the implementer wrote or influences must not reach: the factory's signing identity and
     credentials, every deny-list and oracle source variable, the radio port variables (except keep_env, the port of the
-    radio that check works with), and the folders and files those name. Network access stays. Paths are added
-    unresolved and resolved, because a sandbox matches the real path."""
+    radio that check works with), the folders and files those name, and Archon's environment files. Network access
+    stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
     env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e["source_env"] for e in oracles(policy) if e["source_env"]}
     env |= {r["port_env"] for r in radios(policy)}
     env.discard(keep_env)
     paths: list[str] = []
-    for path in [*signing_paths(), *deny_files(policy)]:
+    for path in [*signing_paths(), *deny_files(policy), *archon_env_files()]:
         for name in (os.path.abspath(path), os.path.realpath(path)):
             if os.path.exists(name) and name not in paths:
                 paths.append(name)
     return Secrets(frozenset(env), tuple(paths))
+
+
+def archon_home() -> Path:
+    return Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+
+
+def archon_env_files(cwd: Path | None = None) -> list[str]:
+    """Archon's environment files, which hold the factory's variables and credentials: the install's `.env` and its
+    copies (`.env.*`), and the repository's `.archon/.env`, in the checkout and in the main checkout of a worktree
+    (Archon reads it from the repository root). A file that does not exist is listed too."""
+    cwd = cwd or Path.cwd()
+    home = archon_home()
+    found = [home / ".env"]
+    try:
+        found += sorted(p for p in home.glob(".env.*") if p.is_file())
+    except OSError:
+        pass
+    found.append(cwd / ".archon" / ".env")
+    # Not through execute: this is the gate's own query, not a command it runs for the project.
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd,
+                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+    if common.returncode == 0 and common.stdout.strip():
+        found.append(Path(common.stdout.strip()).parent / ".archon" / ".env")
+    return list(dict.fromkeys(str(p) for p in found))
+
+
+# The agents' read denials (issue #200). The Claude sandbox restricts the shell, not the Read, Grep and Glob tools. A
+# permission deny rule Read(//path) blocks those tools, and with the sandbox on, Claude Code adds it to the shell's
+# read denials too. Agent nodes load project settings only (settingSources: [project]); that source is the checkout's
+# .claude/settings.json (settings.local.json is the "local" source, which Archon cannot select). The gate writes that
+# file and a .gitignore beside it that hides both from git: they are never committed, are no change of a round and
+# no change in a read-only node.
+AGENT_SETTINGS = ".claude/settings.json"
+AGENT_IGNORE = ".claude/.gitignore"
+AGENT_IGNORE_TEXT = "/.gitignore\n/settings.json\n"
+# Characters a path may have in a rule. A rule is a gitignore pattern inside Read(...): *, ?, [, ], the backslash, !
+# and the parentheses are syntax there, and a space is not verified. Any other path fails closed.
+RULE_PATH = re.compile(r"/[A-Za-z0-9._/@+=,:~-]*")
+
+
+def oracles_root() -> Path:
+    """The folder of the pinned oracle clones (oracle_checkout)."""
+    return archon_home() / "radio-cps-factory" / "oracles"
+
+
+def agent_denials(policy: dict[str, Any], cwd: Path) -> list[str]:
+    """What no agent of a delivery run may read: the pinned oracle clones, each oracle source that is a local
+    directory (as given and resolved), the signing folder and identity file, each deny-list file and Archon's
+    environment files. An oracle variable that cannot be parsed fails closed."""
+    paths = [str(oracles_root())]
+    for entry in oracles(policy):
+        if entry["source_env"] is not None:
+            value = os.environ.get(entry["source_env"], "")
+            source = parse_oracle_source(value)
+            if source["kind"] == "path":
+                paths += [str(Path(value.strip()).expanduser()), source["path"]]
+    return list(dict.fromkeys([*paths, *signing_paths(), *deny_files(policy), *archon_env_files(cwd)]))
+
+
+def agent_settings(policy: dict[str, Any], cwd: Path) -> dict[str, Any]:
+    """The checkout's .claude/settings.json for agent nodes: a Read deny rule for each denied path and everything below
+    it, under its given and its real name, and Edit deny rules for this file and its .gitignore, so an agent cannot
+    weaken them. A path that a rule cannot hold fails closed."""
+    rules: list[str] = []
+    targets = [("Read", p, ("", "/**")) for p in agent_denials(policy, cwd)]
+    targets += [("Edit", str(cwd / name), ("",)) for name in (AGENT_SETTINGS, AGENT_IGNORE)]
+    for tool, path, suffixes in targets:
+        for name in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
+            if not RULE_PATH.fullmatch(name):
+                raise ValueError("A path the agents must not read cannot be written as a permission rule (it holds a "
+                                 "space or a pattern character): " + name)
+            rules += [tool + "(/" + name + suffix + ")" for suffix in suffixes]
+    return {"permissions": {"deny": list(dict.fromkeys(rules))}}
+
+
+def agent_settings_problems(cwd: Path) -> list[str]:
+    """Why the gate cannot write the agents' settings into this checkout. Empty when it can."""
+    folder = cwd / ".claude"
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        return [".claude in the checkout is a symbolic link or a file; the gate writes the agents' read denials there"]
+    tracked = git(cwd, "ls-files", "--", AGENT_SETTINGS, AGENT_IGNORE).split()
+    if tracked:
+        return ["The project tracks " + ", ".join(tracked) + "; the gate writes the agents' read denials to "
+                + AGENT_SETTINGS + ". Move the project's Claude settings out of these files"]
+    settings = cwd / AGENT_SETTINGS
+    if (settings.exists() or settings.is_symlink()) and not agent_settings_ours(cwd):
+        return ["An untracked " + AGENT_SETTINGS + " is in the checkout; remove it, the gate writes that file"]
+    return []
+
+
+def agent_settings_ours(cwd: Path) -> bool:
+    """The gate wrote the agents' settings: its .gitignore is there, a regular file with exactly the gate's text."""
+    ignore = cwd / AGENT_IGNORE
+    try:
+        return (not ignore.is_symlink() and ignore.is_file() and not (cwd / AGENT_SETTINGS).is_symlink()
+                and ignore.read_text(encoding="utf-8") == AGENT_IGNORE_TEXT)
+    except (OSError, UnicodeError):
+        return False
+
+
+def write_agent_settings(policy: dict[str, Any], cwd: Path) -> list[str]:
+    """Write the agents' settings and the .gitignore that hides them, then prove that git does not see them. Returns
+    the rules. Fails closed: nothing is written when a problem is found, and a file that git sees is removed again
+    and is an error."""
+    problems = agent_settings_problems(cwd)
+    if problems:
+        raise ValueError("; ".join(problems))
+    settings = agent_settings(policy, cwd)
+    (cwd / ".claude").mkdir(exist_ok=True)
+    for name, text in ((AGENT_IGNORE, AGENT_IGNORE_TEXT), (AGENT_SETTINGS, json.dumps(settings, indent=2) + "\n")):
+        temporary = cwd / (name + ".rcf-tmp")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, cwd / name)
+    seen = [n for n in changed(cwd) if n in (AGENT_SETTINGS, AGENT_IGNORE)]
+    if seen:
+        remove_agent_settings(cwd)
+        raise ValueError("git does not ignore the agents' settings in this checkout: " + ", ".join(seen))
+    return settings["permissions"]["deny"]
+
+
+def unprojected_agent_nodes(text: str) -> list[str]:
+    """The agent nodes of a workflow file (a node with `command:` or `prompt:`) that do not set `settingSources:
+    [project]`. Archon takes a node's settingSources before the install's or the project's configuration, and loads
+    the user's Claude settings (project and user) when neither sets it. Reads the file line by line: a node starts at
+    `- id:`, and only its own keys count, not those of a nested block. A file without an agent node is refused."""
+    nodes: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        start = re.match(r"( *)- id: *([A-Za-z0-9_.-]+) *$", line)
+        if start:
+            nodes.append({"id": start[2], "indent": len(start[1]) + 2, "keys": {}})
+            continue
+        key = re.match(r"( *)([A-Za-z_]+):(.*)$", line)
+        if nodes and key and len(key[1]) == nodes[-1]["indent"]:
+            nodes[-1]["keys"][key[2]] = key[3].split(" #")[0].strip()
+    agents = [n for n in nodes if "command" in n["keys"] or "prompt" in n["keys"]]
+    if not agents:
+        raise ValueError("The workflow file has no agent node; it cannot be checked")
+    return [n["id"] for n in agents if n["keys"].get("settingSources") != "[project]"]
+
+
+def user_settings_problems() -> list[str]:
+    """Preflight refuses a delivery workflow whose agent nodes could load the user's Claude settings (issue #200)."""
+    path = pack_root() / "rcf-deliver" / "rcf-deliver.yaml"
+    try:
+        missing = unprojected_agent_nodes(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return ["Cannot check which Claude settings the agents load: " + str(exc)]
+    if not missing:
+        return []
+    return ["Agent nodes " + ", ".join(missing) + " do not set settingSources: [project], so Archon would load the "
+            "user's Claude settings into delivery agents and the read denials could be overridden. Run the pack as "
+            "released"]
+
+
+def remove_agent_settings(cwd: Path) -> list[str]:
+    """Remove the agents' settings that the gate wrote; anything else in .claude stays. Returns the removed paths."""
+    if not agent_settings_ours(cwd):
+        return []
+    removed = []
+    for name in (AGENT_SETTINGS, AGENT_IGNORE):
+        if (cwd / name).exists() or (cwd / name).is_symlink():
+            (cwd / name).unlink()
+            removed.append(name)
+    return removed
 
 
 def desk_ids(policy: dict[str, Any]) -> list[str]:
@@ -1166,7 +1394,7 @@ def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, requ
 
 def read_pr(cwd: Path, ref: str) -> tuple[dict[str, Any] | None, str]:
     """One read of a PR with everything pr_ready needs: its head and its checks come from the same call."""
-    viewed = execute(["gh", "pr", "view", ref, "--json", PR_FIELDS], cwd, timeout=120)
+    viewed = forge_execute(["gh", "pr", "view", ref, "--json", PR_FIELDS], cwd, timeout=120)
     try:
         pr = json.loads(viewed["stdout"]) if viewed["exit_code"] == 0 else None
     except ValueError:
@@ -1180,7 +1408,7 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
     draft stays a draft; `waiting` says why. This never raises: a PR that cannot be read or changed stays a draft,
     and the returned errors say why."""
     found: dict[str, Any] = {"candidates": [], "ready": [], "waiting": [], "errors": []}
-    listed = execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
+    listed = forge_execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
                       "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository"], cwd, timeout=120)
     try:
         prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -1208,7 +1436,7 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
         found["candidates"].append(url)
         if not apply:
             continue
-        marked = execute(["gh", "pr", "ready", url], cwd, timeout=120)
+        marked = forge_execute(["gh", "pr", "ready", url], cwd, timeout=120)
         if marked["exit_code"] == 0:
             found["ready"].append(url)
         else:
@@ -1224,7 +1452,7 @@ def merge_queue(cwd: Path, branch: str) -> bool | None:
     """Whether a ruleset puts the branch behind a GitHub merge queue (issue #191), or None when the rules cannot be
     read. The queue tests each PR on top of the branch and the PRs ahead of it, so a PR that is only behind needs no
     merge of the target."""
-    read = execute(["gh", "api", "repos/{owner}/{repo}/rules/branches/" + urllib.parse.quote(branch, safe=""),
+    read = forge_execute(["gh", "api", "repos/{owner}/{repo}/rules/branches/" + urllib.parse.quote(branch, safe=""),
                     "--paginate"], cwd, timeout=120)
     try:
         rules = json.loads(read["stdout"]) if read["exit_code"] == 0 else None
@@ -1243,7 +1471,7 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
     branch, not from a fork, with base target_branch is touched. This never raises; errors are returned."""
     found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
                              "errors": []}
-    listed = execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
+    listed = forge_execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
                       "number,url,headRefName,headRefOid,isCrossRepository,isDraft,mergeStateStatus,mergeable"], cwd,
                      timeout=120)
     try:
@@ -1270,10 +1498,14 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
     if not prs:
         return found
     space = "refs/rcf-refresh/" + uuid.uuid4().hex  # the fetched heads; removed again below
+    host, problem = forge_remote_problem(cwd, remote)
+    if problem:
+        found["errors"].append(problem + "; nothing was pushed")
+        return found
     try:
-        fetched = execute(["git", "fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + target_branch + ":" + space
-                           + "/target"] + ["+refs/heads/" + p["headRefName"] + ":" + space + "/" + str(p["number"])
-                                           for p in prs], cwd, timeout=300)
+        fetched = forge_execute(["git", "fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + target_branch + ":" + space
+                                 + "/target"] + ["+refs/heads/" + p["headRefName"] + ":" + space + "/" + str(p["number"])
+                                                 for p in prs], cwd, timeout=300, host=host)
         if fetched["exit_code"] != 0:
             found["errors"].append("Fetching the PR branches failed: " + fetched["stderr"].strip()[:200])
             return found
@@ -1317,14 +1549,14 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
             if pr.get("isDraft") is False:
                 # A push starts the checks again, so a ready PR goes back to draft first; pr_ready marks it ready
                 # again once they pass (issue #203). A failure here is recorded and never blocks the merge.
-                undone = execute(["gh", "pr", "ready", url, "--undo"], cwd, timeout=120)
+                undone = forge_execute(["gh", "pr", "ready", url, "--undo"], cwd, timeout=120)
                 if undone["exit_code"] == 0:
                     found["drafted"].append(url)
                 else:
                     found["draft_errors"].append("PR #" + str(pr["number"]) + " could not be put back to draft: "
                                                  + undone["stderr"].strip()[:200])
-            pushed = execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
-                             timeout=300)
+            pushed = forge_execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
+                                   timeout=300, host=host)
             if pushed["exit_code"] != 0:
                 found["errors"].append("PR #" + str(pr["number"]) + ": push failed: " + pushed["stderr"].strip()[:200])
                 continue
@@ -1456,7 +1688,7 @@ class Gates:
         key = "fetch " + "\0".join((remote, branch, ref))
         fetched = self._cache.get(key) if self._depth else None
         if fetched is None:
-            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, timeout)
+            fetched = forge_execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, timeout)
             if fetched["exit_code"] == 0 and self._depth:
                 self._cache[key] = fetched
         if check and fetched["exit_code"] != 0:
@@ -1602,14 +1834,16 @@ class Gates:
                 leakguard.deny_terms(deny_envs(policy))
             except ValueError as exc:
                 problems.append(str(exc))
+            sources_ok = True
             for entry in oracles(policy):
                 if entry["source_env"] is not None:
                     try:
                         parse_oracle_source(os.environ.get(entry["source_env"], ""))
                     except ValueError as exc:
+                        sources_ok = False
                         problems.append("Oracle " + entry["id"] + " variable " + entry["source_env"] + ": " + str(exc))
             if policy.get("publication", "pull-request") == "pull-request":
-                if execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
+                if forge_execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
                 else:
                     if policy.get("refresh_prs") and signing:
@@ -1625,17 +1859,42 @@ class Gates:
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
             # Radio port variables are checked by the specification gate, only for the radios the order uses.
+            if identity and sources_ok:  # otherwise that problem is reported already
+                try:
+                    agent_settings(policy, self.cwd)
+                except ValueError as exc:
+                    problems.append("Agent read denials: " + str(exc))
+        problems += agent_settings_problems(self.cwd) + user_settings_problems()
+        forge_login = None
+        if forge_token():
+            forge_login, forge_problems = self.forge_account(policy)
+            problems += forge_problems
         problems += self.capacity(policy)
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "ready_drafts": ready_drafts,
-            "refreshed_prs": refreshed_prs,
+            "refreshed_prs": refreshed_prs, "forge_login": forge_login,
+            "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for every forge action"
+                           if forge_token() else "FACTORY_GH_TOKEN is not set; the machine's own credential is used"),
             "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
             raise ValueError("Preflight failed: " + "; ".join(problems))
         return result
+
+    def forge_account(self, policy: dict[str, Any]) -> tuple[str | None, list[str]]:
+        """With FACTORY_GH_TOKEN set: the token's login (read once, only the login is kept) and the problems. The
+        remote must be HTTPS when the run publishes: the token is the only credential the gate pushes with."""
+        problems: list[str] = []
+        if policy.get("publication", "pull-request") != "none":
+            problems += [p for p in [forge_remote_problem(self.cwd, policy.get("target_remote", "origin"))[1]] if p]
+        asked = forge_execute(["gh", "api", "user", "--jq", ".login"], self.cwd, timeout=60)
+        login = asked["stdout"].strip()
+        if asked["exit_code"] != 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
+            problems.append("FACTORY_GH_TOKEN is not valid: gh could not read the account it belongs to")
+            return None, problems
+        return login, problems
 
     def target_policy(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """The project policy as it is now on the target branch, not as an adopted or old run checkout has it: an old
@@ -1757,6 +2016,14 @@ class Gates:
             self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
         return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+
+    def denials(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Before any agent starts: write the agents' read denials into the checkout (issue #200). The node runs again on
+        every resume (always_run), before the failed node runs again, because finish removed the file. Its output is the
+        same every time, so a resume does not run the nodes after it again. The rules stay in the checkout only, never
+        in an artifact or the run state."""
+        write_agent_settings(self.policy(), self.cwd)
+        return {"written": True}
 
     def baseline(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the policy's checks and every oracle's checks on the untouched checkout, before any agent starts. A
@@ -2347,6 +2614,7 @@ class Gates:
         status = result.get("status") if result.get("status") in ("PASS", "REJECTED", "STOPPED") else "STOPPED"
         if status != "PASS":
             self.remove_seed()  # a stopped run is cancelled and skips finish
+            self.remove_denials()
         self.notice("specification", {"PASS": "Specification approved", "REJECTED": "Specification rejected by the owner",
                                       "STOPPED": "Stopped at the specification"}[status],
                     stage="specification", status=status.lower())
@@ -2673,6 +2941,7 @@ class Gates:
             raise ValueError("Automation identity changed after preflight")
         if key.stat().st_mode & 0o777 != 0o600:
             raise ValueError("Automation key permissions changed")
+        self.release_agent_settings()
         before = self.head()
         who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
         # The project's hooks run in this first commit, which is not signed and cannot read the key or the secrets of
@@ -2705,7 +2974,9 @@ class Gates:
         """Remove what the agents' sandbox leaves where they ran commands: a `.claude` folder that holds nothing but
         empty `.cc-writes` folders. git never commits an empty folder, but the project's commands see it, so a check
         could fail on the checkout and pass on the commit. Only empty folders go (rmdir), never a link, a file or a
-        folder git tracks a file in. Returns the removed `.claude` folders, relative."""
+        folder git tracks a file in. Returns the removed `.claude` folders, relative. The agents' settings leave the
+        index first (release_agent_settings)."""
+        self.release_agent_settings()
         removed = []
         for root, dirs, _ in os.walk(self.cwd):
             if ".git" in dirs:
@@ -2728,6 +2999,14 @@ class Gates:
             folder.rmdir()
             removed.append(relative)
         return sorted(removed)
+
+    def release_agent_settings(self) -> None:
+        """An agent can stage the ignored settings files (git add -f). Take them out of the index again, so no commit
+        carries them and no gate counts them as a change. Only when the gate wrote them and HEAD does not have them."""
+        staged = [n for n in (AGENT_SETTINGS, AGENT_IGNORE) if git(self.cwd, "ls-files", "--", n)
+                  and execute(["git", "cat-file", "-e", "HEAD:" + n], self.cwd)["exit_code"] != 0]
+        if staged and agent_settings_ours(self.cwd):
+            git(self.cwd, "rm", "--cached", "-q", "--", *staged)
 
     def commit_hooks(self) -> list[str]:
         found = execute(["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"], self.cwd, hooks=True)
@@ -3044,6 +3323,7 @@ class Gates:
         policy = self.policy()
         _, state = self.state.get()
         number = state.get("round", 1)
+        self.release_agent_settings()
         base = self.base_files()
         reverted = []
         for name in sorted(set(changed(self.cwd)) | set(base)):
@@ -3987,13 +4267,17 @@ class Gates:
         if mode == "none":
             result["status"] = "KEPT_LOCAL"
         else:
-            push = execute(["git", "push", remote, self.head() + ":refs/heads/" + branch], self.cwd, timeout=300)
+            host, problem = forge_remote_problem(self.cwd, remote)
+            if problem:
+                raise ValueError(problem + "; nothing was pushed")
+            push = forge_execute(["git", "push", remote, self.head() + ":refs/heads/" + branch], self.cwd, timeout=300,
+                                 host=host)
             if push["exit_code"] != 0:
                 raise ValueError("Push failed: " + push["stderr"][:300])
             result["status"] = "PUSHED"
         if existing:
             result["pr_url"] = existing.get("url")
-            note = execute(["gh", "pr", "comment", str(existing["number"]), "--body-file",
+            note = forge_execute(["gh", "pr", "comment", str(existing["number"]), "--body-file",
                             str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if note["exit_code"] != 0:
                 self.save("publication.json", result)
@@ -4003,7 +4287,7 @@ class Gates:
             result.setdefault("draft", existing.get("isDraft") is not False)
         elif mode == "pull-request":
             # Every PR opens as a draft and stays one here. The ci gate marks it ready (issue #203).
-            pr = execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
+            pr = forge_execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
                           "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if pr["exit_code"] != 0:
                 self.save("publication.json", result)
@@ -4023,7 +4307,7 @@ class Gates:
     def set_draft(self, result: dict[str, Any], existing: dict[str, Any]) -> None:
         """Put a ready PR back to draft. When gh cannot, the PR keeps its state and publication.json records the
         error; the ci gate tries again when its checks have not passed."""
-        undone = execute(["gh", "pr", "ready", str(existing["url"]), "--undo"], self.cwd, timeout=120)
+        undone = forge_execute(["gh", "pr", "ready", str(existing["url"]), "--undo"], self.cwd, timeout=120)
         result["draft"] = undone["exit_code"] == 0
         if undone["exit_code"] != 0:
             result["draft_error"] = undone["stderr"][:300]
@@ -4060,9 +4344,9 @@ class Gates:
         if current is not None and isinstance(url, str) and verdict["state"] != "SKIPPED":
             is_draft = current.get("isDraft")
             if verdict["ready"] and is_draft is not False:
-                changed_state = execute(["gh", "pr", "ready", url], self.cwd, timeout=120)
+                changed_state = forge_execute(["gh", "pr", "ready", url], self.cwd, timeout=120)
             elif not verdict["ready"] and is_draft is False:
-                changed_state = execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
+                changed_state = forge_execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
             else:
                 changed_state = None
             saved.pop("draft_error", None)
@@ -4116,7 +4400,7 @@ class Gates:
 
     def open_pr(self, branch: str) -> dict[str, Any] | None:
         """The open PR whose head is this branch, if any. Fails closed when the PR list cannot be read."""
-        listed = execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
+        listed = forge_execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
                           "isCrossRepository,isDraft"], self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -4128,7 +4412,7 @@ class Gates:
         return own[0] if own else None
 
     def on_remote(self, remote: str, branch: str) -> bool:
-        listed = execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
+        listed = forge_execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
         return listed["exit_code"] == 0
 
     def pr_body(self, spec: dict[str, Any], verdict: dict[str, Any], base: str) -> str:
@@ -4189,7 +4473,7 @@ class Gates:
             return {"status": "SKIPPED", "reason": "Stacking needs publication pull-request"}
         if git(self.cwd, "log", "--format=%H", "HEAD", "--not", "--remotes"):
             return {"status": "SKIPPED", "reason": "The run started from a branch with unpublished commits"}
-        listed = execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
+        listed = forge_execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
                           "number,url,headRefName,baseRefName,createdAt,isCrossRepository,body"], self.cwd)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -4289,6 +4573,18 @@ class Gates:
         shutil.rmtree(self.artifacts / SEED_DIR)
         return [SEED_DIR]
 
+    def remove_denials(self) -> list[str]:
+        """The agents' settings go when no agent runs any more, and with them a `.claude` folder that holds nothing
+        else. A resume writes them again (the denials node)."""
+        removed = remove_agent_settings(self.cwd)
+        if removed:
+            self.clear_sandbox_leftovers()
+            try:
+                (self.cwd / ".claude").rmdir()  # only when nothing else is in it
+            except OSError:
+                pass
+        return removed
+
     def finish(self, data: dict[str, Any]) -> dict[str, Any]:
         """Runs after success and failure (trigger_rule all_done): remove scratch so nothing is left behind."""
         removed = []
@@ -4296,6 +4592,7 @@ class Gates:
             shutil.rmtree(self.cwd / QA_DIR)
             removed.append(QA_DIR)
         removed += self.remove_seed()
+        removed += self.remove_denials()
         try:
             _, state = self.state.get()
         except ValueError:
@@ -4349,8 +4646,12 @@ def failed_nodes() -> list[dict[str, Any]]:
             and n.get("node_id") not in ("finish", "result") and "." not in str(n.get("node_id", ""))]
 
 
+def pack_root() -> Path:
+    return Path(os.environ.get("PACK_DIR") or Path(__file__).resolve().parents[1])
+
+
 def pack_digest() -> str:
-    root = Path(os.environ.get("PACK_DIR") or Path(__file__).resolve().parents[1])
+    root = pack_root()
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
         digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
@@ -4465,7 +4766,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
-ACTIONS = ("preflight", "init", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
+ACTIONS = ("preflight", "init", "denials", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
 
 
