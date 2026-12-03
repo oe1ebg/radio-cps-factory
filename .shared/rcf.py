@@ -1078,17 +1078,181 @@ def deny_files(policy: dict[str, Any]) -> list[str]:
 def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
     """What commands the implementer wrote or influences must not reach: the factory's signing identity and
     credentials, every deny-list and oracle source variable, the radio port variables (except keep_env, the port of the
-    radio that check works with), and the folders and files those name. Network access stays. Paths are added
-    unresolved and resolved, because a sandbox matches the real path."""
+    radio that check works with), the folders and files those name, and Archon's environment files. Network access
+    stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
     env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e["source_env"] for e in oracles(policy) if e["source_env"]}
     env |= {r["port_env"] for r in radios(policy)}
     env.discard(keep_env)
     paths: list[str] = []
-    for path in [*signing_paths(), *deny_files(policy)]:
+    for path in [*signing_paths(), *deny_files(policy), *archon_env_files()]:
         for name in (os.path.abspath(path), os.path.realpath(path)):
             if os.path.exists(name) and name not in paths:
                 paths.append(name)
     return Secrets(frozenset(env), tuple(paths))
+
+
+def archon_home() -> Path:
+    return Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+
+
+def archon_env_files(cwd: Path | None = None) -> list[str]:
+    """Archon's environment files, which hold the factory's variables and credentials: the install's `.env` and its
+    copies (`.env.*`), and the repository's `.archon/.env`, in the checkout and in the main checkout of a worktree
+    (Archon reads it from the repository root). A file that does not exist is listed too."""
+    cwd = cwd or Path.cwd()
+    home = archon_home()
+    found = [home / ".env"]
+    try:
+        found += sorted(p for p in home.glob(".env.*") if p.is_file())
+    except OSError:
+        pass
+    found.append(cwd / ".archon" / ".env")
+    # Not through execute: this is the gate's own query, not a command it runs for the project.
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd,
+                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+    if common.returncode == 0 and common.stdout.strip():
+        found.append(Path(common.stdout.strip()).parent / ".archon" / ".env")
+    return list(dict.fromkeys(str(p) for p in found))
+
+
+# The agents' read denials (issue #200). The Claude sandbox restricts the shell, not the Read, Grep and Glob tools. A
+# permission deny rule Read(//path) blocks those tools, and with the sandbox on, Claude Code adds it to the shell's
+# read denials too. Agent nodes load project settings only (settingSources: [project]); that source is the checkout's
+# .claude/settings.json (settings.local.json is the "local" source, which Archon cannot select). The gate writes that
+# file and a .gitignore beside it that hides both from git: they are never committed, are no change of a round and
+# no change in a read-only node.
+AGENT_SETTINGS = ".claude/settings.json"
+AGENT_IGNORE = ".claude/.gitignore"
+AGENT_IGNORE_TEXT = "/.gitignore\n/settings.json\n"
+# Characters a path may have in a rule. A rule is a gitignore pattern inside Read(...): *, ?, [, ], the backslash, !
+# and the parentheses are syntax there, and a space is not verified. Any other path fails closed.
+RULE_PATH = re.compile(r"/[A-Za-z0-9._/@+=,:~-]*")
+
+
+def oracles_root() -> Path:
+    """The folder of the pinned oracle clones (oracle_checkout)."""
+    return archon_home() / "radio-cps-factory" / "oracles"
+
+
+def agent_denials(policy: dict[str, Any], cwd: Path) -> list[str]:
+    """What no agent of a delivery run may read: the pinned oracle clones, each oracle source that is a local
+    directory (as given and resolved), the signing folder and identity file, each deny-list file and Archon's
+    environment files. An oracle variable that cannot be parsed fails closed."""
+    paths = [str(oracles_root())]
+    for entry in oracles(policy):
+        if entry["source_env"] is not None:
+            value = os.environ.get(entry["source_env"], "")
+            source = parse_oracle_source(value)
+            if source["kind"] == "path":
+                paths += [str(Path(value.strip()).expanduser()), source["path"]]
+    return list(dict.fromkeys([*paths, *signing_paths(), *deny_files(policy), *archon_env_files(cwd)]))
+
+
+def agent_settings(policy: dict[str, Any], cwd: Path) -> dict[str, Any]:
+    """The checkout's .claude/settings.json for agent nodes: a Read deny rule for each denied path and everything below
+    it, under its given and its real name, and Edit deny rules for this file and its .gitignore, so an agent cannot
+    weaken them. A path that a rule cannot hold fails closed."""
+    rules: list[str] = []
+    targets = [("Read", p, ("", "/**")) for p in agent_denials(policy, cwd)]
+    targets += [("Edit", str(cwd / name), ("",)) for name in (AGENT_SETTINGS, AGENT_IGNORE)]
+    for tool, path, suffixes in targets:
+        for name in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
+            if not RULE_PATH.fullmatch(name):
+                raise ValueError("A path the agents must not read cannot be written as a permission rule (it holds a "
+                                 "space or a pattern character): " + name)
+            rules += [tool + "(/" + name + suffix + ")" for suffix in suffixes]
+    return {"permissions": {"deny": list(dict.fromkeys(rules))}}
+
+
+def agent_settings_problems(cwd: Path) -> list[str]:
+    """Why the gate cannot write the agents' settings into this checkout. Empty when it can."""
+    folder = cwd / ".claude"
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        return [".claude in the checkout is a symbolic link or a file; the gate writes the agents' read denials there"]
+    tracked = git(cwd, "ls-files", "--", AGENT_SETTINGS, AGENT_IGNORE).split()
+    if tracked:
+        return ["The project tracks " + ", ".join(tracked) + "; the gate writes the agents' read denials to "
+                + AGENT_SETTINGS + ". Move the project's Claude settings out of these files"]
+    settings = cwd / AGENT_SETTINGS
+    if (settings.exists() or settings.is_symlink()) and not agent_settings_ours(cwd):
+        return ["An untracked " + AGENT_SETTINGS + " is in the checkout; remove it, the gate writes that file"]
+    return []
+
+
+def agent_settings_ours(cwd: Path) -> bool:
+    """The gate wrote the agents' settings: its .gitignore is there, a regular file with exactly the gate's text."""
+    ignore = cwd / AGENT_IGNORE
+    try:
+        return (not ignore.is_symlink() and ignore.is_file() and not (cwd / AGENT_SETTINGS).is_symlink()
+                and ignore.read_text(encoding="utf-8") == AGENT_IGNORE_TEXT)
+    except (OSError, UnicodeError):
+        return False
+
+
+def write_agent_settings(policy: dict[str, Any], cwd: Path) -> list[str]:
+    """Write the agents' settings and the .gitignore that hides them, then prove that git does not see them. Returns
+    the rules. Fails closed: nothing is written when a problem is found, and a file that git sees is removed again
+    and is an error."""
+    problems = agent_settings_problems(cwd)
+    if problems:
+        raise ValueError("; ".join(problems))
+    settings = agent_settings(policy, cwd)
+    (cwd / ".claude").mkdir(exist_ok=True)
+    for name, text in ((AGENT_IGNORE, AGENT_IGNORE_TEXT), (AGENT_SETTINGS, json.dumps(settings, indent=2) + "\n")):
+        temporary = cwd / (name + ".rcf-tmp")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, cwd / name)
+    seen = [n for n in changed(cwd) if n in (AGENT_SETTINGS, AGENT_IGNORE)]
+    if seen:
+        remove_agent_settings(cwd)
+        raise ValueError("git does not ignore the agents' settings in this checkout: " + ", ".join(seen))
+    return settings["permissions"]["deny"]
+
+
+def unprojected_agent_nodes(text: str) -> list[str]:
+    """The agent nodes of a workflow file (a node with `command:` or `prompt:`) that do not set `settingSources:
+    [project]`. Archon takes a node's settingSources before the install's or the project's configuration, and loads
+    the user's Claude settings (project and user) when neither sets it. Reads the file line by line: a node starts at
+    `- id:`, and only its own keys count, not those of a nested block. A file without an agent node is refused."""
+    nodes: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        start = re.match(r"( *)- id: *([A-Za-z0-9_.-]+) *$", line)
+        if start:
+            nodes.append({"id": start[2], "indent": len(start[1]) + 2, "keys": {}})
+            continue
+        key = re.match(r"( *)([A-Za-z_]+):(.*)$", line)
+        if nodes and key and len(key[1]) == nodes[-1]["indent"]:
+            nodes[-1]["keys"][key[2]] = key[3].split(" #")[0].strip()
+    agents = [n for n in nodes if "command" in n["keys"] or "prompt" in n["keys"]]
+    if not agents:
+        raise ValueError("The workflow file has no agent node; it cannot be checked")
+    return [n["id"] for n in agents if n["keys"].get("settingSources") != "[project]"]
+
+
+def user_settings_problems() -> list[str]:
+    """Preflight refuses a delivery workflow whose agent nodes could load the user's Claude settings (issue #200)."""
+    path = pack_root() / "rcf-deliver" / "rcf-deliver.yaml"
+    try:
+        missing = unprojected_agent_nodes(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return ["Cannot check which Claude settings the agents load: " + str(exc)]
+    if not missing:
+        return []
+    return ["Agent nodes " + ", ".join(missing) + " do not set settingSources: [project], so Archon would load the "
+            "user's Claude settings into delivery agents and the read denials could be overridden. Run the pack as "
+            "released"]
+
+
+def remove_agent_settings(cwd: Path) -> list[str]:
+    """Remove the agents' settings that the gate wrote; anything else in .claude stays. Returns the removed paths."""
+    if not agent_settings_ours(cwd):
+        return []
+    removed = []
+    for name in (AGENT_SETTINGS, AGENT_IGNORE):
+        if (cwd / name).exists() or (cwd / name).is_symlink():
+            (cwd / name).unlink()
+            removed.append(name)
+    return removed
 
 
 def desk_ids(policy: dict[str, Any]) -> list[str]:
@@ -1670,11 +1834,13 @@ class Gates:
                 leakguard.deny_terms(deny_envs(policy))
             except ValueError as exc:
                 problems.append(str(exc))
+            sources_ok = True
             for entry in oracles(policy):
                 if entry["source_env"] is not None:
                     try:
                         parse_oracle_source(os.environ.get(entry["source_env"], ""))
                     except ValueError as exc:
+                        sources_ok = False
                         problems.append("Oracle " + entry["id"] + " variable " + entry["source_env"] + ": " + str(exc))
             if policy.get("publication", "pull-request") == "pull-request":
                 if forge_execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
@@ -1693,6 +1859,12 @@ class Gates:
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
             # Radio port variables are checked by the specification gate, only for the radios the order uses.
+            if identity and sources_ok:  # otherwise that problem is reported already
+                try:
+                    agent_settings(policy, self.cwd)
+                except ValueError as exc:
+                    problems.append("Agent read denials: " + str(exc))
+        problems += agent_settings_problems(self.cwd) + user_settings_problems()
         forge_login = None
         if forge_token():
             forge_login, forge_problems = self.forge_account(policy)
@@ -1844,6 +2016,14 @@ class Gates:
             self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
         return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+
+    def denials(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Before any agent starts: write the agents' read denials into the checkout (issue #200). The node runs again on
+        every resume (always_run), before the failed node runs again, because finish removed the file. Its output is the
+        same every time, so a resume does not run the nodes after it again. The rules stay in the checkout only, never
+        in an artifact or the run state."""
+        write_agent_settings(self.policy(), self.cwd)
+        return {"written": True}
 
     def baseline(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the policy's checks and every oracle's checks on the untouched checkout, before any agent starts. A
@@ -2434,6 +2614,7 @@ class Gates:
         status = result.get("status") if result.get("status") in ("PASS", "REJECTED", "STOPPED") else "STOPPED"
         if status != "PASS":
             self.remove_seed()  # a stopped run is cancelled and skips finish
+            self.remove_denials()
         self.notice("specification", {"PASS": "Specification approved", "REJECTED": "Specification rejected by the owner",
                                       "STOPPED": "Stopped at the specification"}[status],
                     stage="specification", status=status.lower())
@@ -2760,6 +2941,7 @@ class Gates:
             raise ValueError("Automation identity changed after preflight")
         if key.stat().st_mode & 0o777 != 0o600:
             raise ValueError("Automation key permissions changed")
+        self.release_agent_settings()
         before = self.head()
         who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
         # The project's hooks run in this first commit, which is not signed and cannot read the key or the secrets of
@@ -2792,7 +2974,9 @@ class Gates:
         """Remove what the agents' sandbox leaves where they ran commands: a `.claude` folder that holds nothing but
         empty `.cc-writes` folders. git never commits an empty folder, but the project's commands see it, so a check
         could fail on the checkout and pass on the commit. Only empty folders go (rmdir), never a link, a file or a
-        folder git tracks a file in. Returns the removed `.claude` folders, relative."""
+        folder git tracks a file in. Returns the removed `.claude` folders, relative. The agents' settings leave the
+        index first (release_agent_settings)."""
+        self.release_agent_settings()
         removed = []
         for root, dirs, _ in os.walk(self.cwd):
             if ".git" in dirs:
@@ -2815,6 +2999,14 @@ class Gates:
             folder.rmdir()
             removed.append(relative)
         return sorted(removed)
+
+    def release_agent_settings(self) -> None:
+        """An agent can stage the ignored settings files (git add -f). Take them out of the index again, so no commit
+        carries them and no gate counts them as a change. Only when the gate wrote them and HEAD does not have them."""
+        staged = [n for n in (AGENT_SETTINGS, AGENT_IGNORE) if git(self.cwd, "ls-files", "--", n)
+                  and execute(["git", "cat-file", "-e", "HEAD:" + n], self.cwd)["exit_code"] != 0]
+        if staged and agent_settings_ours(self.cwd):
+            git(self.cwd, "rm", "--cached", "-q", "--", *staged)
 
     def commit_hooks(self) -> list[str]:
         found = execute(["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"], self.cwd, hooks=True)
@@ -3131,6 +3323,7 @@ class Gates:
         policy = self.policy()
         _, state = self.state.get()
         number = state.get("round", 1)
+        self.release_agent_settings()
         base = self.base_files()
         reverted = []
         for name in sorted(set(changed(self.cwd)) | set(base)):
@@ -4380,6 +4573,18 @@ class Gates:
         shutil.rmtree(self.artifacts / SEED_DIR)
         return [SEED_DIR]
 
+    def remove_denials(self) -> list[str]:
+        """The agents' settings go when no agent runs any more, and with them a `.claude` folder that holds nothing
+        else. A resume writes them again (the denials node)."""
+        removed = remove_agent_settings(self.cwd)
+        if removed:
+            self.clear_sandbox_leftovers()
+            try:
+                (self.cwd / ".claude").rmdir()  # only when nothing else is in it
+            except OSError:
+                pass
+        return removed
+
     def finish(self, data: dict[str, Any]) -> dict[str, Any]:
         """Runs after success and failure (trigger_rule all_done): remove scratch so nothing is left behind."""
         removed = []
@@ -4387,6 +4592,7 @@ class Gates:
             shutil.rmtree(self.cwd / QA_DIR)
             removed.append(QA_DIR)
         removed += self.remove_seed()
+        removed += self.remove_denials()
         try:
             _, state = self.state.get()
         except ValueError:
@@ -4440,8 +4646,12 @@ def failed_nodes() -> list[dict[str, Any]]:
             and n.get("node_id") not in ("finish", "result") and "." not in str(n.get("node_id", ""))]
 
 
+def pack_root() -> Path:
+    return Path(os.environ.get("PACK_DIR") or Path(__file__).resolve().parents[1])
+
+
 def pack_digest() -> str:
-    root = Path(os.environ.get("PACK_DIR") or Path(__file__).resolve().parents[1])
+    root = pack_root()
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
         digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
@@ -4556,7 +4766,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
-ACTIONS = ("preflight", "init", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
+ACTIONS = ("preflight", "init", "denials", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
 
 
