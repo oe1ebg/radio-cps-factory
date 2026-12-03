@@ -47,6 +47,8 @@ tests/                  gate, filter, contract and tool tests
 3. An automation signing identity, separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
 4. In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable and each oracle source variable your project policies name. Restart `archon serve` after a change; approved runs continue in the server.
 
+   Optional: `FACTORY_GH_TOKEN=<token of the automation account>`. Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. With it, every push, fetch and `gh` call of the gate uses this token and no other credential. The pack is tested with a classic token with the `repo` scope; the account needs write access to the project. The remote must be an HTTPS URL; preflight reports an SSH remote as a problem. Preflight reads the account's login once and records it in `preflight.json` as `forge_login`; it reports a token that gh refuses.
+
 ## Configure a project
 
 The project holds `.archon/radio-cps-factory.json`: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold. It never holds an oracle path, a repository reference or a deny-list term. See [Project policy](docs/architecture.md#project-policy-archonradio-cps-factoryjson).

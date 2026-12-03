@@ -12,7 +12,8 @@ Only an open PR on a factory run branch, not from a fork, with base target_branc
 conflicting is touched. The merge is computed without a checkout, with the target's .gitattributes. A merge that still
 conflicts is not pushed; the tool lists its files. --apply needs FACTORY_SIGNING_CONFIG: the merge commit is signed with
 the automation identity and verified before the push. A PR that is ready goes back to draft first, because the push
-starts its checks again; `rcf_ready.py` or the next run marks it ready when they pass. It exits with 1 when an error occurred.
+starts its checks again; `rcf_ready.py` or the next run marks it ready when they pass. If FACTORY_GH_TOKEN is set (like FACTORY_SIGNING_CONFIG, in the environment), every gh call, fetch and push uses that
+token and no other credential; the remote must then be an HTTPS URL. It exits with 1 when an error occurred.
 """
 from __future__ import annotations
 

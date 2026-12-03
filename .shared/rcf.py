@@ -138,7 +138,7 @@ def bwrap_works(bwrap: str) -> str:
 
 
 # Variables a command the implementer wrote or influences must not see, besides those the policy names.
-SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY")
 
 
@@ -317,7 +317,71 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
             signal.signal(number, handler)
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
-            "stdout": stdout, "stderr": stderr}
+            "stdout": mask_forge_token(stdout), "stderr": mask_forge_token(stderr)}
+
+
+# The automation account's token (issue #206). When the machine variable is set, every forge action of the gate
+# (gh, and git fetch, ls-remote and push against the target's remote) uses it and no other credential.
+FORGE_TOKEN_ENV = "FACTORY_GH_TOKEN"
+FORGE_GIT_HELPER = '!f() { test "$1" = get && printf "username=x-access-token\\npassword=%s\\n" "$RCF_FORGE_TOKEN"; }; f'
+FORGE_DEFAULT_HOST = "github.com"
+FORGE_MASK = "***"
+
+
+def forge_token() -> str:
+    """The automation account's token, or empty: then the gate uses the machine's own credential, as before."""
+    return os.environ.get(FORGE_TOKEN_ENV, "").strip()
+
+
+def mask_forge_token(text: str) -> str:
+    """Text the gate stores or raises never holds the token's value."""
+    token = forge_token()
+    return text.replace(token, FORGE_MASK) if token and isinstance(text, str) else text
+
+
+def forge_git_prefix(host: str | None = None) -> list[str]:
+    """Arguments for one git command that talks to the remote. They reset every configured credential helper,
+    also the ones scoped to a host, and add one helper that answers from the command's environment. Order matters:
+    a reset empties the list built so far, so the resets come first. Nothing is written to a file."""
+    hosts = [FORGE_DEFAULT_HOST] + ([host] if host and host != FORGE_DEFAULT_HOST else [])
+    resets = ["credential.helper="] + ["credential.https://" + name + ".helper=" for name in hosts]
+    return [a for pair in [*resets, "credential.helper=" + FORGE_GIT_HELPER] for a in ("-c", pair)]
+
+
+def forge_execute(argv: list[str], cwd: Path, timeout: int | None = None, host: str | None = None) -> dict[str, Any]:
+    """Run one forge action: a gh command, or a git command that talks to the remote. With FACTORY_GH_TOKEN set it
+    uses that token and nothing else: gh gets GH_TOKEN (GITHUB_TOKEN and the other credentials are removed), git gets
+    the credential helper above and the token only in its environment. A failure stays a failure; no other
+    credential is tried. Without the variable this is a plain execute()."""
+    extra = {} if timeout is None else {"timeout": timeout}
+    token = forge_token()
+    if not token:
+        return execute(argv, cwd, **extra)
+    cut = Secrets(frozenset(SECRET_ENVS))
+    if argv[0] == "gh":
+        return execute(argv, cwd, env={"GH_TOKEN": token}, secrets=cut, **extra)
+    if argv[0] == "git":
+        # GIT_SSH_COMMAND=false: a remote that is not HTTPS (or a URL rewrite to SSH) fails instead of using the
+        # machine's SSH key, also for the reads that run before preflight reports such a remote.
+        return execute([argv[0], *forge_git_prefix(host), *argv[1:]], cwd,
+                       env={"RCF_FORGE_TOKEN": token, "GIT_SSH_COMMAND": "false"}, secrets=cut, **extra)
+    raise ValueError("Not a forge command: " + argv[0])
+
+
+def forge_remote_problem(cwd: Path, remote: str) -> tuple[str | None, str | None]:
+    """(host, problem) of the remote under the token rule. With the token set only an HTTPS remote is allowed: the
+    gate never pushes with another credential, and an SSH remote would use the machine's key."""
+    if not forge_token():
+        return None, None
+    got = execute(["git", "remote", "get-url", remote], cwd)
+    url = got["stdout"].strip()
+    if got["exit_code"] != 0:
+        return None, None  # no such remote: nothing to push to
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return None, ("FACTORY_GH_TOKEN is set, but the remote " + remote + " is not an HTTPS URL; the gate pushes "
+                      "only with the automation account's token")
+    return parts.hostname, None
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -1166,7 +1230,7 @@ def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, requ
 
 def read_pr(cwd: Path, ref: str) -> tuple[dict[str, Any] | None, str]:
     """One read of a PR with everything pr_ready needs: its head and its checks come from the same call."""
-    viewed = execute(["gh", "pr", "view", ref, "--json", PR_FIELDS], cwd, timeout=120)
+    viewed = forge_execute(["gh", "pr", "view", ref, "--json", PR_FIELDS], cwd, timeout=120)
     try:
         pr = json.loads(viewed["stdout"]) if viewed["exit_code"] == 0 else None
     except ValueError:
@@ -1180,7 +1244,7 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
     draft stays a draft; `waiting` says why. This never raises: a PR that cannot be read or changed stays a draft,
     and the returned errors say why."""
     found: dict[str, Any] = {"candidates": [], "ready": [], "waiting": [], "errors": []}
-    listed = execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
+    listed = forge_execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
                       "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository"], cwd, timeout=120)
     try:
         prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -1208,7 +1272,7 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
         found["candidates"].append(url)
         if not apply:
             continue
-        marked = execute(["gh", "pr", "ready", url], cwd, timeout=120)
+        marked = forge_execute(["gh", "pr", "ready", url], cwd, timeout=120)
         if marked["exit_code"] == 0:
             found["ready"].append(url)
         else:
@@ -1224,7 +1288,7 @@ def merge_queue(cwd: Path, branch: str) -> bool | None:
     """Whether a ruleset puts the branch behind a GitHub merge queue (issue #191), or None when the rules cannot be
     read. The queue tests each PR on top of the branch and the PRs ahead of it, so a PR that is only behind needs no
     merge of the target."""
-    read = execute(["gh", "api", "repos/{owner}/{repo}/rules/branches/" + urllib.parse.quote(branch, safe=""),
+    read = forge_execute(["gh", "api", "repos/{owner}/{repo}/rules/branches/" + urllib.parse.quote(branch, safe=""),
                     "--paginate"], cwd, timeout=120)
     try:
         rules = json.loads(read["stdout"]) if read["exit_code"] == 0 else None
@@ -1243,7 +1307,7 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
     branch, not from a fork, with base target_branch is touched. This never raises; errors are returned."""
     found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
                              "errors": []}
-    listed = execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
+    listed = forge_execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
                       "number,url,headRefName,headRefOid,isCrossRepository,isDraft,mergeStateStatus,mergeable"], cwd,
                      timeout=120)
     try:
@@ -1270,10 +1334,14 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
     if not prs:
         return found
     space = "refs/rcf-refresh/" + uuid.uuid4().hex  # the fetched heads; removed again below
+    host, problem = forge_remote_problem(cwd, remote)
+    if problem:
+        found["errors"].append(problem + "; nothing was pushed")
+        return found
     try:
-        fetched = execute(["git", "fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + target_branch + ":" + space
-                           + "/target"] + ["+refs/heads/" + p["headRefName"] + ":" + space + "/" + str(p["number"])
-                                           for p in prs], cwd, timeout=300)
+        fetched = forge_execute(["git", "fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + target_branch + ":" + space
+                                 + "/target"] + ["+refs/heads/" + p["headRefName"] + ":" + space + "/" + str(p["number"])
+                                                 for p in prs], cwd, timeout=300, host=host)
         if fetched["exit_code"] != 0:
             found["errors"].append("Fetching the PR branches failed: " + fetched["stderr"].strip()[:200])
             return found
@@ -1317,14 +1385,14 @@ def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = T
             if pr.get("isDraft") is False:
                 # A push starts the checks again, so a ready PR goes back to draft first; pr_ready marks it ready
                 # again once they pass (issue #203). A failure here is recorded and never blocks the merge.
-                undone = execute(["gh", "pr", "ready", url, "--undo"], cwd, timeout=120)
+                undone = forge_execute(["gh", "pr", "ready", url, "--undo"], cwd, timeout=120)
                 if undone["exit_code"] == 0:
                     found["drafted"].append(url)
                 else:
                     found["draft_errors"].append("PR #" + str(pr["number"]) + " could not be put back to draft: "
                                                  + undone["stderr"].strip()[:200])
-            pushed = execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
-                             timeout=300)
+            pushed = forge_execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
+                                   timeout=300, host=host)
             if pushed["exit_code"] != 0:
                 found["errors"].append("PR #" + str(pr["number"]) + ": push failed: " + pushed["stderr"].strip()[:200])
                 continue
@@ -1456,7 +1524,7 @@ class Gates:
         key = "fetch " + "\0".join((remote, branch, ref))
         fetched = self._cache.get(key) if self._depth else None
         if fetched is None:
-            fetched = execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, timeout)
+            fetched = forge_execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], self.cwd, timeout)
             if fetched["exit_code"] == 0 and self._depth:
                 self._cache[key] = fetched
         if check and fetched["exit_code"] != 0:
@@ -1609,7 +1677,7 @@ class Gates:
                     except ValueError as exc:
                         problems.append("Oracle " + entry["id"] + " variable " + entry["source_env"] + ": " + str(exc))
             if policy.get("publication", "pull-request") == "pull-request":
-                if execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
+                if forge_execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
                 else:
                     if policy.get("refresh_prs") and signing:
@@ -1625,17 +1693,36 @@ class Gates:
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
             # Radio port variables are checked by the specification gate, only for the radios the order uses.
+        forge_login = None
+        if forge_token():
+            forge_login, forge_problems = self.forge_account(policy)
+            problems += forge_problems
         problems += self.capacity(policy)
         ready = not problems
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "ready_drafts": ready_drafts,
-            "refreshed_prs": refreshed_prs,
+            "refreshed_prs": refreshed_prs, "forge_login": forge_login,
+            "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for every forge action"
+                           if forge_token() else "FACTORY_GH_TOKEN is not set; the machine's own credential is used"),
             "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
             raise ValueError("Preflight failed: " + "; ".join(problems))
         return result
+
+    def forge_account(self, policy: dict[str, Any]) -> tuple[str | None, list[str]]:
+        """With FACTORY_GH_TOKEN set: the token's login (read once, only the login is kept) and the problems. The
+        remote must be HTTPS when the run publishes: the token is the only credential the gate pushes with."""
+        problems: list[str] = []
+        if policy.get("publication", "pull-request") != "none":
+            problems += [p for p in [forge_remote_problem(self.cwd, policy.get("target_remote", "origin"))[1]] if p]
+        asked = forge_execute(["gh", "api", "user", "--jq", ".login"], self.cwd, timeout=60)
+        login = asked["stdout"].strip()
+        if asked["exit_code"] != 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
+            problems.append("FACTORY_GH_TOKEN is not valid: gh could not read the account it belongs to")
+            return None, problems
+        return login, problems
 
     def target_policy(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """The project policy as it is now on the target branch, not as an adopted or old run checkout has it: an old
@@ -3987,13 +4074,17 @@ class Gates:
         if mode == "none":
             result["status"] = "KEPT_LOCAL"
         else:
-            push = execute(["git", "push", remote, self.head() + ":refs/heads/" + branch], self.cwd, timeout=300)
+            host, problem = forge_remote_problem(self.cwd, remote)
+            if problem:
+                raise ValueError(problem + "; nothing was pushed")
+            push = forge_execute(["git", "push", remote, self.head() + ":refs/heads/" + branch], self.cwd, timeout=300,
+                                 host=host)
             if push["exit_code"] != 0:
                 raise ValueError("Push failed: " + push["stderr"][:300])
             result["status"] = "PUSHED"
         if existing:
             result["pr_url"] = existing.get("url")
-            note = execute(["gh", "pr", "comment", str(existing["number"]), "--body-file",
+            note = forge_execute(["gh", "pr", "comment", str(existing["number"]), "--body-file",
                             str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if note["exit_code"] != 0:
                 self.save("publication.json", result)
@@ -4003,7 +4094,7 @@ class Gates:
             result.setdefault("draft", existing.get("isDraft") is not False)
         elif mode == "pull-request":
             # Every PR opens as a draft and stays one here. The ci gate marks it ready (issue #203).
-            pr = execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
+            pr = forge_execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
                           "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
             if pr["exit_code"] != 0:
                 self.save("publication.json", result)
@@ -4023,7 +4114,7 @@ class Gates:
     def set_draft(self, result: dict[str, Any], existing: dict[str, Any]) -> None:
         """Put a ready PR back to draft. When gh cannot, the PR keeps its state and publication.json records the
         error; the ci gate tries again when its checks have not passed."""
-        undone = execute(["gh", "pr", "ready", str(existing["url"]), "--undo"], self.cwd, timeout=120)
+        undone = forge_execute(["gh", "pr", "ready", str(existing["url"]), "--undo"], self.cwd, timeout=120)
         result["draft"] = undone["exit_code"] == 0
         if undone["exit_code"] != 0:
             result["draft_error"] = undone["stderr"][:300]
@@ -4060,9 +4151,9 @@ class Gates:
         if current is not None and isinstance(url, str) and verdict["state"] != "SKIPPED":
             is_draft = current.get("isDraft")
             if verdict["ready"] and is_draft is not False:
-                changed_state = execute(["gh", "pr", "ready", url], self.cwd, timeout=120)
+                changed_state = forge_execute(["gh", "pr", "ready", url], self.cwd, timeout=120)
             elif not verdict["ready"] and is_draft is False:
-                changed_state = execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
+                changed_state = forge_execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
             else:
                 changed_state = None
             saved.pop("draft_error", None)
@@ -4116,7 +4207,7 @@ class Gates:
 
     def open_pr(self, branch: str) -> dict[str, Any] | None:
         """The open PR whose head is this branch, if any. Fails closed when the PR list cannot be read."""
-        listed = execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
+        listed = forge_execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
                           "isCrossRepository,isDraft"], self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -4128,7 +4219,7 @@ class Gates:
         return own[0] if own else None
 
     def on_remote(self, remote: str, branch: str) -> bool:
-        listed = execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
+        listed = forge_execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
         return listed["exit_code"] == 0
 
     def pr_body(self, spec: dict[str, Any], verdict: dict[str, Any], base: str) -> str:
@@ -4189,7 +4280,7 @@ class Gates:
             return {"status": "SKIPPED", "reason": "Stacking needs publication pull-request"}
         if git(self.cwd, "log", "--format=%H", "HEAD", "--not", "--remotes"):
             return {"status": "SKIPPED", "reason": "The run started from a branch with unpublished commits"}
-        listed = execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
+        listed = forge_execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
                           "number,url,headRefName,baseRefName,createdAt,isCrossRepository,body"], self.cwd)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
