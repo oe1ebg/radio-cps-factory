@@ -32,10 +32,12 @@ This repository holds one Archon workflow pack (Archon 0.18): a delivery process
 
 ```sh
 python3 -m unittest discover -s tests
-archon validate workflows rcf-deliver && archon validate workflows rcf-oracle   # with this checkout linked (tools/rcf_release.py --dev)
-# Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml). Run them on a copy of the pack, not behind the --dev link.
+# Every workflow: each folder <name> with <name>/<name>.yaml. With this checkout linked (tools/rcf_release.py --dev):
+for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && archon validate workflows "$w"; done
+# Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml) of every workflow. Run them on a copy of the pack, not behind the --dev link.
 copy=$(mktemp -d) && git -C "$copy" init -q && mkdir -p "$copy/.archon/workflows/rcf" \
-  && cp -R archon-plugin.json .shared rcf-deliver rcf-oracle "$copy/.archon/workflows/rcf/" \
+  && cp -R archon-plugin.json .shared docs "$copy/.archon/workflows/rcf/" \
+  && for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && cp -R "$w" "$copy/.archon/workflows/rcf/"; done \
   && archon --cwd "$copy" workflow test; rm -rf "$copy"
 ```
 
