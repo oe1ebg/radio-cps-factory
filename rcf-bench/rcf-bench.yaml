@@ -54,6 +54,12 @@ display:
             - approve
     - label: "Bench"
       cards:
+        - title: "VM and agent"
+          text: "Starts the VM and the VM agent when the batch has a VM step, and checks the agent's task runs as administrator."
+          icon: radio
+          kind: gate
+          covers:
+            - vm-start
         - title: "Dispatch"
           text: "Takes the bench lock, runs the before steps and writes the job for the VM agent."
           icon: upload
@@ -270,7 +276,9 @@ nodes:
           type: string
         digest:
           type: string
-      required: [status, reason, batch, plan_file, digest]
+        vm_start:
+          type: boolean
+      required: [status, reason, batch, plan_file, digest, vm_start]
       additionalProperties: false
 
   # ---------------------------------------------------------------- approval, the owner's only decision
@@ -285,12 +293,43 @@ nodes:
       form: approval
 
   # ---------------------------------------------------------------- bench
+  # Only for an approved batch with a VM step when the policy names the VM agent's task (agent_task). plan-result
+  # computes vm_start from the checked plan and the policy. The VM and the agent stay up when the run ends.
+  - id: vm-start
+    display:
+      label: "Start the VM agent"
+      text: "Starts the VM and the VM agent's scheduled task through the QEMU guest agent; refuses a task without highest privileges."
+    mutates_checkout: false
+    depends_on: [approve, plan-result]
+    when: "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true"
+    script: vm-start
+    runtime: bun
+    timeout: 4200000  # NODE_TIMEOUT_SECONDS["vm-start"] in .shared/bench_gates.py
+    with:
+      decision: $approve.output
+    output_format:
+      type: object
+      properties:
+        vm_started:
+          type: boolean
+        agent_started:
+          type: boolean
+        run_level:
+          type: string
+        logon_type:
+          type: string
+        seconds:
+          type: integer
+      required: [vm_started, agent_started, run_level, logon_type, seconds]
+      additionalProperties: false
+
   - id: dispatch
     display:
       label: "Dispatch"
       text: "Checks the owner's answer against Archon's record, takes the bench lock, runs the before steps and writes the job."
     mutates_checkout: false
-    depends_on: [approve]
+    depends_on: [approve, vm-start]
+    trigger_rule: none_failed_min_one_success
     script: dispatch
     runtime: bun
     timeout: 21600000  # NODE_TIMEOUT_SECONDS["dispatch"] in .shared/bench_gates.py
@@ -436,7 +475,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: cancels an unfinished job, copies what exists, removes the job folder and releases the bench lock."
-    depends_on: [plan-result, approve, dispatch, vm-wait, collect, analyse]
+    depends_on: [plan-result, approve, vm-start, dispatch, vm-wait, collect, analyse]
     trigger_rule: all_done
     script: finish
     runtime: bun

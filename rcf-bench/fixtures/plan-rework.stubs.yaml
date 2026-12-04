@@ -15,6 +15,6 @@ plan:
     - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
     - {kind: command, id: capture-stop, params: {}, phase: after}
 plan-check: {status: REWORK, done: false, round: 1, problems: [PROBLEM-TEXT]}
-plan-result: {status: STOPPED, reason: STOP-REASON, batch: "", plan_file: "", digest: ""}
+plan-result: {status: STOPPED, reason: STOP-REASON, batch: "", plan_file: "", digest: "", vm_start: false}
 finish: {}
 result: {ok: false, status: STOPPED, reason: STOP-REASON}

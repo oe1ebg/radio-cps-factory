@@ -38,11 +38,14 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 
 BENCH_KEYS = {"host_env", "jobs_env", "vm_env", "libvirt_uri_env", "commands", "max_steps", "wait_seconds",
-              "poll_seconds", "lock_wait_seconds"}
+              "poll_seconds", "lock_wait_seconds", "agent_task", "agent_start_seconds"}
 COMMAND_KEYS = {"id", "argv", "params", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_steps": (20, 1, 100), "wait_seconds": (86400, 60, 604800), "poll_seconds": (300, 10, 3600),
-          "lock_wait_seconds": (600, 0, 14400)}
+          "lock_wait_seconds": (600, 0, 14400), "agent_start_seconds": (600, 60, 3600)}
+# The name of the Windows scheduled task that starts the VM agent (docs/bench.md, "VM agent start"). The pattern also
+# keeps a quote out of the PowerShell text the gate builds from it.
+AGENT_TASK = re.compile(r"(?! )[A-Za-z0-9 ._-]{1,100}(?<! )")
 PATTERN_MAX = 200
 PARAMS_MAX = 10
 VALUE_MAX = 200
@@ -75,6 +78,12 @@ def validate_bench(bench: Any) -> None:
     for key, (_, low, high) in LIMITS.items():
         if key in bench and (type(bench[key]) is not int or not low <= bench[key] <= high):
             raise ValueError("Policy bench " + key + " must be a whole number, " + str(low) + ".." + str(high))
+    if "agent_task" in bench:
+        if not isinstance(bench["agent_task"], str) or not AGENT_TASK.fullmatch(bench["agent_task"]):
+            raise ValueError("Policy bench agent_task must be the name of a scheduled task: 1..100 characters of "
+                             "A-Z, a-z, 0-9, space, ., _ and -, not starting or ending with a space")
+        if "vm_env" not in bench:
+            raise ValueError("Policy bench agent_task needs vm_env: the task runs in the VM")
     if setting(bench, "poll_seconds") > setting(bench, "wait_seconds"):
         raise ValueError("Policy bench poll_seconds must not be longer than wait_seconds")
     commands = bench.get("commands")

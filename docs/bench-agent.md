@@ -2,6 +2,25 @@
 
 The owner gives these instructions once to the agent session in the bench VM. They follow the jobs folder protocol in [bench.md](bench.md). The owner also tells the agent where the jobs folder is; this text calls it "the jobs folder you were told".
 
+## Set up the VM (once)
+
+With `agent_task` in the bench policy, the run starts the VM and this agent itself ([VM agent start](bench.md#vm-agent-start)). The owner prepares the VM once:
+
+1. Install the QEMU guest agent in Windows (the virtio-win guest tools) and check that its service runs. The gate reaches the VM only through it.
+2. Make the agent's Windows user a direct member of the local Administrators group, and enable autologon for it. The task runs only while that user is logged on.
+3. Register a scheduled task under the name in `agent_task`. In an elevated PowerShell, with the values in angle brackets replaced:
+
+   ```powershell
+   $action = New-ScheduledTaskAction -Execute "<terminal program>" -Argument "<terminal arguments that run: claude --remote-control ""<session name>"" --append-system-prompt-file <path to this file> ""Look for ready jobs in <jobs folder> and follow your standing instructions."">"
+   $trigger = New-ScheduledTaskTrigger -AtLogOn -User "<user>"
+   $principal = New-ScheduledTaskPrincipal -UserId "<user>" -LogonType Interactive -RunLevel Highest
+   Register-ScheduledTask -TaskName "<agent_task>" -Action $action -Trigger $trigger -Principal $principal
+   ```
+
+   The terminal opens `claude` with Remote Control on (`--remote-control "<session name>"`), this file as its standing instructions (`--append-system-prompt-file`) and the opening prompt. The trigger starts the agent after autologon; the gate starts the task only when it is not running.
+
+The gate refuses a task that does not run with highest privileges (`-RunLevel Highest`), whose user is not a member of the local Administrators group, or that is not interactive (`-LogonType Interactive`): the vendor software needs administrator rights and the user's desktop. It never reads the task's password, because the task has none.
+
 ---
 
 You operate the vendor software in this VM for jobs from the factory. Each job is one folder in the jobs folder you were told. The factory writes the job; you do the steps and write the results.

@@ -1,4 +1,4 @@
-# The owner rejects the batch: dispatch records the rejection and runs nothing; the run is cancelled.
+# The owner rejects the batch: vm-start is skipped (it has no stub), dispatch records the rejection and runs nothing; the run is cancelled.
 fixture:
   expect: cancelled
   reached: [approve, dispatch, finish, result, stopped]
@@ -12,7 +12,7 @@ plan:
     - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
     - {kind: command, id: capture-stop, params: {}, phase: after}
 plan-check: {status: PASS, done: true, round: 1, problems: []}
-plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
 approve: {decision: reject, text: Not now.}
 dispatch: {approved: false, vm: false, job_id: "", steps_run: 0, reason: The owner rejected the batch}
 finish: {}

@@ -190,8 +190,12 @@ def nodes(items):
         yield from nodes((node.get("loop_group") or {}).get("nodes", []))
 
 
+APPROVAL_FIELDS = {"decision", "text"}  # what Archon's approval form answers with (an approval wait has no output_format)
+
+
 def declared_fields(doc):
-    return {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys()) for n in nodes(doc["nodes"])}
+    return {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys())
+            | (APPROVAL_FIELDS if (n.get("wait") or {}).get("form") == "approval" else set()) for n in nodes(doc["nodes"])}
 
 
 def references(declared, text):
@@ -553,10 +557,25 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertEqual(body[-1]["when"], "$vm-check.output.waiting == true")
         self.assertEqual(loop["when"], "$dispatch.output.vm == true")
 
+    def test_vm_start_runs_for_an_approved_batch_the_gate_marked_and_dispatch_waits_for_it(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        order = [n["id"] for n in self.doc()["nodes"]]
+        self.assertLess(order.index("approve"), order.index("vm-start"))
+        self.assertLess(order.index("vm-start"), order.index("dispatch"))
+        # The route is a gate output (the decision, and vm_start from the checked plan), never an agent's.
+        self.assertEqual(top["vm-start"]["when"],
+                         "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true")
+        self.assertIn("vm_start", top["plan-result"]["output_format"]["required"])
+        self.assertEqual(top["vm-start"]["with"], {"decision": "$approve.output"})
+        self.assertEqual(top["dispatch"]["depends_on"], ["approve", "vm-start"])
+        self.assertEqual(top["dispatch"]["trigger_rule"], "none_failed_min_one_success")
+        self.assertEqual(top["vm-start"]["output_format"]["required"],
+                         ["vm_started", "agent_started", "run_level", "logon_type", "seconds"])
+
     def test_finish_follows_every_node_that_can_hold_the_lock_or_a_job(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual(top["finish"]["trigger_rule"], "all_done")
-        self.assertLessEqual({"plan-result", "approve", "dispatch", "vm-wait", "collect", "analyse"},
+        self.assertLessEqual({"plan-result", "approve", "vm-start", "dispatch", "vm-wait", "collect", "analyse"},
                              set(top["finish"]["depends_on"]))
         self.assertEqual(top["result"]["depends_on"], ["finish"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")

@@ -8,6 +8,7 @@ numbers and command ids, never the output of a bench command or a file of the jo
 """
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -17,6 +18,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,7 +31,8 @@ PLAN_ROUNDS = 4  # the first plan and at most 3 reworks; max_iterations of the p
 VM_WAIT_ITERATIONS = 10000  # max_iterations of the vm-wait loop in rcf-bench.yaml
 # Timeouts of the gate nodes that run bench commands (rcf-bench.yaml, in seconds). plan-check refuses a plan whose
 # commands could outlast them: the lock wait and the commands, plus the copy of the outputs and the gate margin.
-NODE_TIMEOUT_SECONDS = {"dispatch": 21600, "collect": 21600, "finish": 21600}
+# vm-start: agent_start_seconds at most (3600), plus the last calls and the gate margin.
+NODE_TIMEOUT_SECONDS = {"vm-start": 4200, "dispatch": 21600, "collect": 21600, "finish": 21600}
 FETCH_SECONDS = 3600
 FETCH_MAX_BYTES = 2 * 1024 ** 3
 STATUS_LIMITS = {"CLAIMED": 4096, "RESULTS.md": 1024 * 1024, "FAILED": 64 * 1024, "CANCELLED": 4096}
@@ -38,13 +41,18 @@ APPROVE_NODE = "approve"
 LOCK_PURPOSE = "batch"
 WAITING_STATES = ("waiting", "claimed", "unreachable")
 PROBE_SECONDS = 30
+GUEST_CALL_SECONDS = 60  # one virsh call to the QEMU guest agent, over SSH
+GUEST_PAUSE_SECONDS = 5  # between two tries while the guest boots or the task starts
+EXEC_PAUSE_SECONDS = 1  # between two reads of one guest command's status
+POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+TASK_WORD = re.compile(r"[A-Za-z]{1,30}")  # an enum name of the task, as PowerShell prints it
 LIBVIRT_URI = re.compile(r"[a-z+]+:///[A-Za-z0-9/_.-]*")  # the value of the bench libvirt_uri_env variable
 PROBLEMS_MAX = 50
 # What the agents of a bench run must not read, beyond the delivery denials (rcf.agent_denials): the SSH keys and
 # configuration that reach the bench host.
 EXTRA_DENIALS = ("~/.ssh",)
 ACTIONS = ("bench_preflight", "bench_denials", "bench_plan_start", "bench_plan_check", "bench_plan_result",
-           "bench_dispatch", "bench_vm_check", "bench_collect", "bench_finish", "bench_result")
+           "bench_vm_start", "bench_dispatch", "bench_vm_check", "bench_collect", "bench_finish", "bench_result")
 
 
 def iso(moment: datetime) -> str:
@@ -174,6 +182,29 @@ def remove_denials(cwd: Path) -> list[str]:
     return removed
 
 
+class GuestError(ValueError):
+    """A call to the QEMU guest agent did not give a usable answer. The text names the kind of failure only."""
+
+
+def task_script(name: str, start: bool = False) -> str:
+    """The PowerShell text that reads (or starts) the agent's scheduled task. The policy pattern keeps a quote out of
+    the name; it is asserted again here because the name goes inside single quotes. Enum names, never schtasks text:
+    the answer does not depend on the guest's language."""
+    if not bench.AGENT_TASK.fullmatch(name):
+        raise ValueError("The agent task name is not valid")
+    if start:
+        return "$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName '" + name + "'"
+    # No double quote anywhere: the guest agent quotes each argument, and PowerShell reads the quotes again.
+    return ("$ErrorActionPreference = 'Stop'; $t = @(Get-ScheduledTask | Where-Object { $_.TaskName -eq '" + name + "' }); "
+            "$o = [ordered]@{found = ($t.Count -gt 0)}; if ($t.Count -gt 0) { $o.State = $t[0].State.ToString(); "
+            "$o.RunLevel = $t[0].Principal.RunLevel.ToString(); $o.LogonType = $t[0].Principal.LogonType.ToString(); "
+            # Highest privileges elevate only a member of the local Administrators group (well-known SID, any language).
+            "$u = $t[0].Principal.UserId; $sid = if ($u -match '^S-1-') { $u } else { ([System.Security.Principal.NTAccount]$u)"
+            ".Translate([System.Security.Principal.SecurityIdentifier]).Value }; "
+            "$o.Admin = (@(Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object { $_.SID.Value -eq $sid }).Count -gt 0) }; "
+            "[pscustomobject]$o | ConvertTo-Json -Compress")
+
+
 class BenchGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
@@ -243,6 +274,10 @@ class BenchGates:
 
     def policy(self) -> dict[str, Any]:
         return self.context()["bench"]
+
+    def pause(self, seconds: float) -> None:
+        """Wait between two tries of vm-start. Tests replace it with a step of their clock."""
+        time.sleep(seconds)
 
     # -- machine values: named by the policy, read from the environment, never stored
     def env_value(self, policy: dict[str, Any], key: str) -> str:
@@ -336,7 +371,13 @@ class BenchGates:
             problems.append("The jobs folder (" + policy["jobs_env"] + ") is missing or not writable on the bench host")
         if vm is not None:
             state = remote.run(alias, ["virsh", *(["-c", uri] if uri else []), "domstate", vm], PROBE_SECONDS)
-            if state["exit_code"] != 0 or state["stdout"].strip() != "running":
+            found = state["stdout"].strip() if state["exit_code"] == 0 else None
+            if policy.get("agent_task"):
+                # vm-start starts a VM that is shut off; any other state is a problem it cannot repair.
+                if found not in ("running", "shut off"):
+                    problems.append("The VM (" + policy["vm_env"] + ") does not exist on the bench host, or is neither "
+                                    "running nor shut off")
+            elif found != "running":
                 problems.append("The VM (" + policy["vm_env"] + ") is not running on the bench host")
         return problems
 
@@ -402,7 +443,7 @@ class BenchGates:
             reason = ("The plan still had problems after " + str(PLAN_ROUNDS) + " plans: " + "; ".join(planning.get("problems", []))[:600]
                       if planning.get("status") in ("STOPPED", "REWORK") else "The planning loop ended without a plan")
             self.update(stage="STOPPED", stopped=reason)
-            return {"status": "STOPPED", "reason": reason, "batch": "", "plan_file": "", "digest": ""}
+            return {"status": "STOPPED", "reason": reason, "batch": "", "plan_file": "", "digest": "", "vm_start": False}
         plan = self.read("plan.json")
         digest = rcf.sha(plan)
         if digest != planning.get("digest") or bench.plan_problems(plan, policy):
@@ -412,8 +453,10 @@ class BenchGates:
         self.update(stage="APPROVAL")
         self.notice("plan", "Bench batch planned: " + str(len(plan["steps"])) + " steps; the owner's approval is next",
                     stage="plan", status="pass")
+        # The route of vm-start comes from the checked plan and the policy, never from an agent's output.
         return {"status": "PASS", "reason": "The plan passed the plan gate", "batch": text,
-                "plan_file": str(self.artifacts / "plan.json"), "digest": digest}
+                "plan_file": str(self.artifacts / "plan.json"), "digest": digest,
+                "vm_start": bool(numbered(plan, "vm")) and bool(policy.get("agent_task"))}
 
     # -- approval and dispatch
     def run_record(self) -> dict[str, Any]:
@@ -460,6 +503,170 @@ class BenchGates:
             at = iso(self.clock())
         return {"decision": decision["decision"], "approved_by": name[:200], "via": via, "at": at,
                 "occurrence": data.get("occurrence"), "text": str(decision.get("text") or "")}
+
+    # -- VM and VM agent start
+    def virsh(self, policy: dict[str, Any], *args: str, timeout: int = PROBE_SECONDS) -> dict[str, Any]:
+        uri = self.env_value(policy, "libvirt_uri_env") if policy.get("libvirt_uri_env") else None
+        if uri is not None and not LIBVIRT_URI.fullmatch(uri):
+            raise ValueError(policy["libvirt_uri_env"] + " must be a libvirt URI such as qemu:///system")
+        return remote.run(self.host(policy), ["virsh", *(["-c", uri] if uri else []), *args], timeout)
+
+    def domstate(self, policy: dict[str, Any], vm: str) -> str | None:
+        """The domain's state, or None when virsh failed."""
+        got = self.virsh(policy, "domstate", vm)
+        return got["stdout"].strip() if got["exit_code"] == 0 else None
+
+    def guest(self, policy: dict[str, Any], vm: str, command: dict[str, Any]) -> Any:
+        """One QEMU guest agent command through virsh. Returns the "return" member of the answer; a GuestError
+        otherwise. Nothing of the answer goes into the error text."""
+        got = self.virsh(policy, "qemu-agent-command", vm, json.dumps(command), timeout=GUEST_CALL_SECONDS)
+        if got["exit_code"] != 0:
+            raise GuestError("The guest agent did not answer")
+        try:
+            answer = json.loads(got["stdout"])
+        except ValueError:
+            raise GuestError("The guest agent gave an answer that is not JSON") from None
+        if not isinstance(answer, dict) or "return" not in answer:
+            raise GuestError("The guest agent gave an unexpected answer")
+        return answer["return"]
+
+    def guest_powershell(self, policy: dict[str, Any], vm: str, script: str, deadline: datetime) -> str:
+        """Run a PowerShell script in the guest and return its output as text. A GuestError when it did not exit
+        with 0 before the deadline, or its answer is malformed."""
+        started = self.guest(policy, vm, {"execute": "guest-exec", "arguments": {
+            "path": POWERSHELL, "arg": ["-NoProfile", "-NonInteractive", "-Command", script], "capture-output": True}})
+        pid = started.get("pid") if isinstance(started, dict) else None
+        if type(pid) is not int:
+            raise GuestError("The guest agent started no command")
+        while True:
+            status = self.guest(policy, vm, {"execute": "guest-exec-status", "arguments": {"pid": pid}})
+            if not isinstance(status, dict) or not isinstance(status.get("exited"), bool):
+                raise GuestError("The guest agent gave a malformed command status")
+            if status["exited"]:
+                break
+            if self.clock() >= deadline:
+                raise GuestError("A command in the VM did not end in time")
+            self.pause(EXEC_PAUSE_SECONDS)
+        if status.get("exitcode") != 0:
+            raise GuestError("A command in the VM failed")
+        data = status.get("out-data", "")
+        try:
+            return base64.b64decode(data if isinstance(data, str) else "", validate=True).decode("utf-8-sig")
+        except (ValueError, UnicodeError):
+            raise GuestError("A command in the VM gave output that is not text") from None
+
+    def read_task(self, policy: dict[str, Any], vm: str, deadline: datetime) -> dict[str, Any] | None:
+        """The agent task's State, RunLevel and LogonType as enum names, and Admin: whether its user is a member of the
+        local Administrators group. None when the task does not exist."""
+        text = self.guest_powershell(policy, vm, task_script(policy["agent_task"]), deadline)
+        try:
+            found = json.loads(text)
+        except ValueError:
+            raise GuestError("The task description is not JSON") from None
+        if not isinstance(found, dict) or not isinstance(found.get("found"), bool):
+            raise GuestError("The task description is malformed")
+        if not found["found"]:
+            return None
+        words = {key: found.get(key) for key in ("State", "RunLevel", "LogonType")}
+        if not all(isinstance(v, str) and TASK_WORD.fullmatch(v) for v in words.values()) or not isinstance(
+                found.get("Admin"), bool):
+            raise GuestError("The task description is malformed")
+        return {**words, "Admin": found["Admin"]}
+
+    def bench_vm_start(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Before dispatch, for a batch with a VM step and a policy with agent_task: start the VM when it is shut off,
+        wait for the QEMU guest agent, check the VM agent's scheduled task (it must run with highest privileges, in the
+        user's interactive session) and start it unless it runs. Every step is idempotent: the VM and the agent stay
+        up when the run ends, and the next batch reuses them. Only the gate's own reads decide; fails closed."""
+        revision, state = self.get()
+        if state.get("agent_start"):
+            return state["agent_start"]  # a resume: the agent was started
+        policy = self.policy()
+        planning = state.get("planning") or {}
+        if planning.get("status") != "PASS":
+            raise ValueError("No plan passed the plan gate")
+        plan = self.read("plan.json")
+        if rcf.sha(plan) != planning.get("digest") or bench.plan_problems(plan, policy):
+            raise ValueError("The plan changed after its check")
+        if not numbered(plan, "vm") or not policy.get("agent_task"):
+            raise ValueError("The batch has no VM step, or the policy sets no agent_task: there is nothing to start")
+        approval = self.approval(as_object(data.get("decision")))
+        if approval["decision"] != "approve":
+            raise ValueError("The owner did not approve the batch")
+        vm = self.env_value(policy, "vm_env")
+        if not remote.NAME.fullmatch(vm):
+            raise ValueError(policy["vm_env"] + " must be a libvirt domain name of [A-Za-z0-9._-]")
+        begin = self.clock()
+        deadline = begin + timedelta(seconds=bench.setting(policy, "agent_start_seconds"))
+        window = "agent_start_seconds (" + str(bench.setting(policy, "agent_start_seconds")) + ")"
+        vm_started = agent_started = False
+        domain = self.domstate(policy, vm)
+        if domain == "shut off":
+            if self.virsh(policy, "start", vm)["exit_code"] == 0:
+                vm_started = True
+            elif self.domstate(policy, vm) != "running":  # started by someone else in the meantime: go on
+                raise ValueError("Starting the VM (" + policy["vm_env"] + ") failed")
+        elif domain != "running":
+            raise ValueError("The VM (" + policy["vm_env"] + ") is neither running nor shut off")
+        while True:  # the guest agent answers when Windows is up
+            try:
+                self.guest(policy, vm, {"execute": "guest-ping"})
+                break
+            except GuestError:
+                if self.clock() >= deadline:
+                    raise ValueError("The guest agent in the VM did not answer within " + window
+                                     + ". Check that the QEMU guest agent is installed and running in the VM") from None
+                self.pause(GUEST_PAUSE_SECONDS)
+        while True:
+            try:
+                task = self.read_task(policy, vm, deadline)
+                break
+            except GuestError as exc:
+                # Right after a boot the Task Scheduler may not be ready: retry, but only for a VM this run started.
+                if not vm_started or self.clock() >= deadline:
+                    raise ValueError("Reading the VM agent task (agent_task) failed: " + str(exc)) from None
+                self.pause(GUEST_PAUSE_SECONDS)
+        if task is None:
+            raise ValueError("The VM agent task (agent_task) does not exist in the VM; register it once (docs/bench-agent.md)")
+        if task["RunLevel"] != "Highest":
+            raise ValueError("The VM agent task (agent_task) must run with highest privileges; the vendor software "
+                             "needs administrator rights")
+        if task["Admin"] is not True:
+            raise ValueError("The VM agent task (agent_task) must run as a member of the local Administrators group: "
+                             "highest privileges elevate only an administrator, and the vendor software needs "
+                             "administrator rights")
+        if task["LogonType"] != "Interactive":
+            raise ValueError("The VM agent task (agent_task) must run only when the user is logged on (interactive "
+                             "logon): the vendor software needs the user's desktop")
+        if task["State"] == "Disabled":
+            raise ValueError("The VM agent task (agent_task) is disabled")
+        if task["State"] != "Running":
+            try:
+                self.guest_powershell(policy, vm, task_script(policy["agent_task"], start=True), deadline)
+            except GuestError as exc:
+                raise ValueError("Starting the VM agent task (agent_task) failed: " + str(exc)) from None
+            agent_started = True
+            while True:
+                self.pause(GUEST_PAUSE_SECONDS)
+                try:
+                    task = self.read_task(policy, vm, deadline)
+                except GuestError:
+                    task = None
+                if task is not None and task["State"] == "Running":
+                    break
+                if self.clock() >= deadline:
+                    raise ValueError("The VM agent task (agent_task) did not reach the state Running within " + window
+                                     + ". Check that autologon is set up in the VM: the task runs only when its user "
+                                     "is logged on")
+        seconds = max(0, int((self.clock() - begin).total_seconds()))
+        result = {"vm_started": vm_started, "agent_started": agent_started, "run_level": task["RunLevel"],
+                  "logon_type": task["LogonType"], "seconds": seconds}
+        self.save("vm-start.json", result)
+        self.update(agent_start=result)
+        self.notice("vm-start", "Bench VM agent running: VM " + ("started" if vm_started else "already up") + ", agent "
+                    + ("started" if agent_started else "already running") + ", " + str(seconds) + " seconds",
+                    stage="vm-start", status="running")
+        return result
 
     def bench_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock, runs the
