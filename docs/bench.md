@@ -101,14 +101,24 @@ Nothing of a bench run leaves the machine: no push, no PR. Node outputs and noti
 
 ## Remote radio checks in `rcf-deliver`
 
-For a radio with `host_env`, the `radio` gate:
+A radio with `host_env` is on the bench host. The radio session is the same as for a local radio: the specification plans it, the rounds validate the candidate first, the operator approves at the bench. The session text says that the radio is on the bench host. The `radio` gate then:
 
-1. takes the bench lock (purpose `radio-check`);
-2. pushes the validated commit to `<checkouts>/<project>` on the bench host over SSH (`git push` to a non-bare clone, then `git checkout --detach <sha>` and `git clean -ffdx` there);
-3. runs each check's `argv` there under `bwrap` with only the radio's port device bound (the same isolation as Linux checks on the Archon host);
-4. copies the logs back and releases the lock.
+1. takes the bench lock (purpose `radio-check`, holder this run, `job_id` null). It waits up to the `bench` key's `lock_wait_seconds`; the radio's `lock_wait_seconds` applies only to local radios. A lock of a run that is no longer live is removed and its run ID recorded as `bench_lock_stale_removed` in `radio.json`. The gate releases the lock when it ends, also after a failure; a release that fails is recorded as `bench_lock_released: false` (the next run removes the stale lock).
+2. checks the bench host: SSH answers, `bwrap` exists and can build the isolation, coreutils `timeout` takes `--kill-after`, the port path exists. A host without `bwrap` or `timeout` fails closed.
+3. brings the validated commit to `<checkouts>/<project>`: a git bundle of the checkout's `HEAD` goes over the SSH connection (`remote.write_file`), the clone fetches it into `refs/rcf/check` (`git init` on first use), the gate checks that the ref is exactly the verdict's commit, then `git checkout --detach --force <sha>` and `git clean -ffdx`. The bundle is removed. Git runs there with hooks and file monitors off. `<project>` is the target repository's name and a short hash of its remote URL.
+4. runs each check's `argv` in the clone under `timeout --kill-after=30 <timeout_seconds> bwrap --die-with-parent --bind / / --dev /dev` with only the port bound (its real path and the configured path, as on a Linux Archon host). `timeout` runs outside the sandbox: it also bounds the sandbox setup, and it ends the check on the bench host at its own timeout even when the gate was killed and nobody waits for the SSH call. Exit 124 or 137 counts as timed out. `{port}` is the port path on the bench host; `{out}` is a new folder next to the clone. The check gets the SSH user's environment on the bench host; the factory's secrets never reach it.
+5. copies each check's `{out}` folder back into the run's artifacts (`rounds/<n>/radio/<check>/`, at most 256 MiB, with the `remote.fetch` rules) and writes its log there as for a local check. Each check records `host: true`, and so does `radio.json`. Then it removes the output folder on the bench host.
+6. fails the session when a check left changes in the clone.
 
-The check's `setup` text and the operator steps are as today.
+Steps 1 to 3 happen before the session is recorded: a lock held by another live run, an unreachable host or a missing `bwrap` blocks the session, and the operator may try again. Problems name variables and rules, never their values.
+
+The radio node's time budget (`validate_node_timeouts`) reserves, per bench host variable, the bench lock wait and 2435 s for the remote steps (lock, probe, bundle, sync, cleanup), and per remote check 300 s on top of its timeout (kill delay, copy-back, cleanup). A policy that does not fit is refused.
+
+Machine variables: a radio's `host_env` and `checkouts_env`, and the `bench` key's `jobs_env` (the lock). The specification gate checks them, with the port variable, for the radios the order uses. Preflight probes each bench host whose `host_env` is set: SSH (`true`) and `bwrap`.
+
+`rcf.run_is_live(run_id)` decides whether a lock is stale. It runs `archon workflow get <run-id> --json` (read-only). Only `completed`, `failed` and `cancelled`, or `not_found` for that run ID, count as ended. Anything else counts as live: another state, an answer of another form, an archon that does not run. A lock is never broken on doubt.
+
+Limits: when the gate is killed (SIGKILL, so it cannot wait), its run ends as failed and its lock reads as stale, but the orphaned check keeps running on the bench host until its own timeout, plus at most 30 s. A run that takes the lock in that time can meet it on the radio. Liveness assumes one Archon install per bench host: a lock of a run another install owns reads as `not_found` here, and so as stale.
 
 ## Plan format
 

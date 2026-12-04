@@ -116,6 +116,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 - **One session per run.** The checks run in order and stop at the first failure. A failure escalates to the owner with its log; a fix is a new run from the run's branch, with its own session.
 - **Several radios.** A project with more than one radio lists them under `radios`, each with its own port variable, setup and checks. One session covers every radio the order needs: the operator sees each radio's setup and steps, and each radio's checks run with only that radio's port open, under that radio's own lock. A missing radio blocks the session before any check runs.
 - **Radio data stays local.** Outputs go to the run's local artifacts (`{out}`); the PR shows only pass or fail.
+- **A radio on the bench host.** A radio with `host_env` and `checkouts_env` is on another machine. The gate takes the bench lock, brings exactly the validated commit to the project's clone there over SSH, runs each check there under `bwrap` with only the port bound, and copies the logs and outputs back. A bench host without `bwrap` fails closed. See [Remote radio checks](bench.md#remote-radio-checks-in-rcf-deliver).
 
 ```json
 "radio": {

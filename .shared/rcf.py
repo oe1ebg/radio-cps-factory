@@ -32,6 +32,7 @@ from typing import Any, Callable, NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import leakguard  # noqa: E402
+import remote  # noqa: E402
 
 POLICY_FILE = ".archon/radio-cps-factory.json"
 STATE_PREFIX = "rcf/orders/"
@@ -685,6 +686,17 @@ def validate_types(policy: dict[str, Any]) -> None:
         raise ValueError("Policy rulings_file must be in protected_paths: only the owner may change standing rulings")
 
 
+def bench_radio_seconds(policy: dict[str, Any]) -> list[tuple[str, int]]:
+    """What radios on the bench host add to the radio node besides their checks' timeouts (docs/bench.md): per bench
+    host variable, the bench lock wait and the session's remote steps; per remote check, its kill delay, copy-back
+    and cleanup."""
+    remote_radios = [r for r in radios(policy) if r.get("host_env")]
+    hosts = sorted({str(r["host_env"]) for r in remote_radios})
+    wait = bench.setting(policy["bench"], "lock_wait_seconds") if hosts and isinstance(policy.get("bench"), dict) else 0
+    return ([item for host in hosts for item in (("bench lock wait " + host, wait), ("bench steps " + host, BENCH_SESSION_SECONDS))]
+            + [(str(c.get("id")) + " on the bench host", BENCH_CHECK_SECONDS) for r in remote_radios for c in r["checks"]])
+
+
 def validate_node_timeouts(policy: dict[str, Any]) -> None:
     """The commands one gate node runs, each for its full timeout, must end before Archon ends the node."""
     def parts(items: list[dict[str, Any]], default: int = 300) -> list[tuple[str, int]]:
@@ -693,7 +705,9 @@ def validate_node_timeouts(policy: dict[str, Any]) -> None:
                            + parts(policy["checks"]) + parts(oracle_checks(policy))),
             "qa-prepare": ("qa_setup", parts(policy.get("qa_setup", []))),
             "radio": ("radio checks and lock_wait_seconds", [p for radio in radios(policy) for p in (
-                parts(radio["checks"], 600) + [("lock wait", radio.get("lock_wait_seconds", 1800))])])}
+                parts(radio["checks"], 600) + ([] if radio.get("host_env") else
+                                               [("lock wait", radio.get("lock_wait_seconds", 1800))]))]
+                      + bench_radio_seconds(policy))}
     over = []
     for node, (label, items) in used.items():
         seconds, limit = sum(s for _, s in items), NODE_TIMEOUT_SECONDS[node] - GATE_MARGIN_SECONDS
@@ -913,12 +927,201 @@ def radios(policy: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def radio_port_problems(policy: dict[str, Any], ids: set[str] | None = None) -> list[str]:
-    """Radios whose port variable does not hold a serial device path. Only the variable: the operator connects the
-    radio at the session, so the device itself may be missing until then."""
-    return [r["port_env"] + " is not set to a serial device (/dev/cu.* or /dev/tty.* on macOS; /dev/ttyUSB*, "
-            "/dev/ttyACM* or /dev/serial/by-id/* on Linux); set it in ~/.archon/.env"
-            for r in radios(policy) if (ids is None or r["id"] in ids)
-            and not PORT_PATTERN.fullmatch(os.environ.get(r["port_env"], ""))]
+    """Radios whose port variable does not hold a serial device path, and radios on the bench host whose bench
+    variables are not set. Only the variables: the operator connects the radio at the session, so the device itself
+    may be missing until then."""
+    problems = []
+    for r in radios(policy):
+        if ids is not None and r["id"] not in ids:
+            continue
+        if not PORT_PATTERN.fullmatch(os.environ.get(r["port_env"], "")):
+            problems.append(r["port_env"] + " is not set to a serial device (/dev/cu.* or /dev/tty.* on macOS; "
+                            "/dev/ttyUSB*, /dev/ttyACM* or /dev/serial/by-id/* on Linux); set it in ~/.archon/.env")
+        if r.get("host_env"):
+            try:
+                bench_radio(policy, r)
+            except ValueError as exc:
+                problems.append(str(exc))
+    return problems
+
+
+# ---------------------------------------------------------------- radios on the bench host (docs/bench.md)
+
+class BenchRadio(NamedTuple):
+    """Where a radio on the bench host is: the SSH alias, the checkouts folder, the jobs folder (the bench lock) and
+    the port path, all on the bench host."""
+    alias: str
+    checkouts: str
+    jobs: str
+    port: str
+
+
+def bench_radio(policy: dict[str, Any], radio: dict[str, Any]) -> BenchRadio:
+    """The bench values of a radio with host_env, from the machine's variables. Problems name variables, never values."""
+    bench_policy = policy.get("bench") if isinstance(policy.get("bench"), dict) else {}
+    names = {"alias": radio.get("host_env"), "checkouts": radio.get("checkouts_env"), "jobs": bench_policy.get("jobs_env")}
+    values = {}
+    for key, env in names.items():
+        value = os.environ.get(env, "").strip() if isinstance(env, str) else ""
+        try:
+            values[key] = remote.check_alias(value) if key == "alias" else remote.check_path(value).rstrip("/")
+            if not values[key]:
+                raise ValueError
+        except ValueError:
+            raise ValueError(str(env) + (" is not set to an SSH host alias of the bench host" if key == "alias"
+                                         else " is not set to an absolute path on the bench host")
+                             + "; set it in ~/.archon/.env") from None
+    return BenchRadio(values["alias"], values["checkouts"], values["jobs"], os.environ.get(radio["port_env"], ""))
+
+
+# Archon run states (archon workflow get <run-id> --json). Only these count as ended; anything else counts as live.
+ENDED_RUN_STATES = frozenset(("completed", "failed", "cancelled"))
+
+
+def run_is_live(run_id: str) -> bool:
+    """True while a run is running, paused or pending on this Archon install (read-only: archon workflow get). A
+    stale bench lock is removed only when this is False, so every doubt answers True: a malformed run ID, an archon
+    that does not run or does not answer, an answer of an unknown form, an unknown state. A run this install does not
+    know (not_found) has ended here."""
+    if not isinstance(run_id, str) or not remote.RUN_ID.fullmatch(run_id) or run_id.startswith("-"):
+        return True  # also never an option to archon
+    try:
+        command = NativeState(Path.cwd(), "x").command
+        found = subprocess.run([*command, "workflow", "get", run_id, "--json"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        answer = json.loads(found.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+    if not isinstance(answer, dict):
+        return True
+    if found.returncode != 0:
+        return not (answer.get("ok") is False and answer.get("error") == "not_found" and answer.get("runId") == run_id)
+    return not (answer.get("id") == run_id and answer.get("status") in ENDED_RUN_STATES)
+
+
+def bench_checkout_name(cwd: Path, policy: dict[str, Any]) -> str:
+    """The project's folder name below the checkouts folder: the target repository's name and a short hash of its
+    remote URL (of its first commit without a remote), so two projects of one name do not share a clone."""
+    url = execute(["git", "remote", "get-url", policy.get("target_remote", "origin")], cwd)
+    key = url["stdout"].strip() if url["exit_code"] == 0 else ""
+    if not key:
+        key = execute(["git", "rev-list", "--max-parents=0", "HEAD"], cwd)["stdout"].split("\n")[0].strip()
+    base = re.sub(r"\.git$", "", re.split(r"[/:]", key.rstrip("/"))[-1]) if url["exit_code"] == 0 else "project"
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip(".-")[:40] or "project"
+    return base + "-" + hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+REMOTE_CALL_SECONDS = 120  # each bench host step around a radio check: probe, sync, copy back, clean up
+BUNDLE_SECONDS = 600  # each of: bundle the commit, write the bundle to the bench host, fetch it into the clone
+KILL_AFTER_SECONDS = 30  # a remote check that ignores SIGTERM at its timeout gets SIGKILL this much later
+# What one bench host adds to the radio node besides the checks and the lock wait (validate_node_timeouts): taking
+# the lock (one 60 s call and a 5 s poll beyond the wait), releasing it (read and remove, 60 s each), the probe
+# (30 s and 60 s), the checkouts folder, the three bundle steps, the state of the clone, removing the output folder.
+BENCH_SESSION_SECONDS = 65 + 120 + 90 + REMOTE_CALL_SECONDS + 3 * BUNDLE_SECONDS + 2 * REMOTE_CALL_SECONDS
+# What each remote check adds to its own timeout: the kill delay, the local margin, copying back, removing {out}.
+BENCH_CHECK_SECONDS = 2 * KILL_AFTER_SECONDS + 2 * REMOTE_CALL_SECONDS
+RADIO_OUTPUT_MAX = 256 * 1024 * 1024  # bytes a remote radio check may leave in {out}
+
+# Exit 3: no bwrap on the bench host. Exit 4: bwrap cannot isolate there. Exit 5: no device at the port path ($1).
+# Exit 6: no coreutils timeout that takes --kill-after.
+PROBE_SCRIPT = ('command -v bwrap >/dev/null 2>&1 || exit 3; bwrap --bind / / --dev /dev -- true >/dev/null 2>&1 '
+                '|| exit 4; timeout --kill-after=1 10 true >/dev/null 2>&1 || exit 6; '
+                '[ -z "$1" ] || [ -e "$1" ] || exit 5')
+PROBE_PROBLEMS = {3: "has no bubblewrap (bwrap); remote radio checks need it",
+                  4: "cannot isolate devices with bubblewrap (unprivileged user namespaces may be disabled)",
+                  5: "has no device at the radio's port path; the radio is not attached",
+                  6: "has no coreutils timeout with --kill-after; remote radio checks need it to end at their timeout"}
+
+# Brings the bundle $2 into the clone $1 (made on first use), checks out exactly the commit $3 and removes everything
+# else. The project's hooks and file monitors never run here. The bundle is removed in every case.
+SYNC_SCRIPT = ("d=$1; b=$2; s=$3; trap 'rm -f -- \"$b\"' EXIT; "
+               'g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" "$@"; }; '
+               '[ -d "$d/.git" ] || git init -q -- "$d" >/dev/null || exit 3; '
+               'g fetch -q --no-tags "$b" "+HEAD:refs/rcf/check" || exit 4; '
+               '[ "$(g rev-parse --verify -q "refs/rcf/check^{commit}")" = "$s" ] || exit 5; '
+               'g checkout -q --detach --force "$s" || exit 6; g clean -ffdxq || exit 6')
+
+# Runs one radio check ($5...) in the clone $1 under bubblewrap, with an empty /dev and only the port $2 bound (by
+# its real path and by the configured one, as isolation_prefix does on Linux). $3 is a new, empty {out} folder. $4 is
+# its timeout: coreutils timeout runs bwrap, sends SIGTERM to the whole process group at the timeout and SIGKILL
+# KILL_AFTER_SECONDS later; bwrap's --die-with-parent then ends the check. It runs outside the sandbox, so it also
+# bounds the sandbox setup, and it ends the check on the bench host even when the gate that started it was killed
+# and nobody waits for the SSH call any more.
+RUN_SCRIPT = ('d=$1; p=$2; o=$3; t=$4; shift 4; rm -rf -- "$o" && mkdir -p -- "$o" && cd -- "$d" '
+              '&& r=$(readlink -f -- "$p") || exit 125; '
+              'if [ "$r" = "$p" ]; then set -- --dev-bind "$r" "$r" -- "$@"; '
+              'else set -- --dev-bind "$r" "$r" --dev-bind "$r" "$p" -- "$@"; fi; '
+              'exec timeout --kill-after=' + str(KILL_AFTER_SECONDS) + ' "$t" '
+              'bwrap --die-with-parent --bind / / --dev /dev "$@"')
+
+# Prints the clone's changes ($1): what a radio check left in the checkout.
+STATUS_SCRIPT = 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$1" status --porcelain --untracked-files=all'
+
+
+def bench_host_problem(alias: str, port: str = "") -> str:
+    """Why the bench host cannot run remote radio checks ("" when it can): SSH, bubblewrap, and the port when given."""
+    if remote.run(alias, ["true"], 30)["exit_code"] != 0:
+        return "does not answer over SSH"
+    probe = remote.run(alias, ["sh", "-c", PROBE_SCRIPT, "sh", port], 60)
+    if probe["exit_code"] == 0:
+        return ""
+    return PROBE_PROBLEMS.get(probe["exit_code"], "failed the bubblewrap check (" + str(probe["exit_code"]) + ")")
+
+
+class bench_lock:
+    """The bench lock (docs/bench.md) for remote radio checks: taken on entry (purpose radio-check, holder this run),
+    released on exit, also after a failure. Entry returns "" when taken, else why not."""
+    def __init__(self, place: BenchRadio, run_id: str, wait_seconds: int, record: dict[str, Any]):
+        self.place, self.run_id, self.wait, self.record = place, run_id, wait_seconds, record
+        self.taken = False
+
+    def __enter__(self) -> str:
+        owner = {"run_id": self.run_id, "job_id": None, "purpose": "radio-check", "taken_at": now()}
+        try:
+            took = remote.take_lock(self.place.alias, self.place.jobs, owner, run_is_live, self.wait)
+        except ValueError as exc:
+            return str(exc)
+        self.taken = True
+        if took.get("stale_removed"):
+            self.record.setdefault("bench_lock_stale_removed", []).append(took["stale_removed"])
+        return ""
+
+    def __exit__(self, *exc: Any) -> None:
+        if not self.taken:
+            return
+        try:
+            released = remote.release_lock(self.place.alias, self.place.jobs, self.run_id)
+        except ValueError:
+            released = False
+        if not released:
+            self.record["bench_lock_released"] = False
+
+
+def sync_bench_checkout(cwd: Path, place: BenchRadio, name: str, commit: str) -> str:
+    """Bring commit (the checkout's HEAD) to <checkouts>/<name> on the bench host, checked out detached and clean.
+    Returns "" or the problem."""
+    head = execute(["git", "rev-parse", "HEAD"], cwd)["stdout"].strip()
+    if head != commit:
+        return "the checkout is not the validated commit"
+    made = remote.run(place.alias, ["mkdir", "-p", "--", place.checkouts], REMOTE_CALL_SECONDS)
+    if made["exit_code"] != 0:
+        return str(remote.failure(made, "Creating the checkouts folder failed"))
+    with tempfile.TemporaryDirectory(prefix="rcf-bundle-") as tmp:
+        bundle = Path(tmp) / "check.bundle"
+        if execute(["git", "bundle", "create", str(bundle), "HEAD"], cwd, BUNDLE_SECONDS)["exit_code"] != 0:
+            return "git could not bundle the validated commit"
+        target = place.checkouts + "/." + name + ".bundle"
+        try:
+            remote.write_file(place.alias, target, bundle.read_bytes(), timeout=BUNDLE_SECONDS)
+        except ValueError as exc:
+            return str(exc)
+    synced = remote.run(place.alias, ["sh", "-c", SYNC_SCRIPT, "sh", place.checkouts + "/" + name, target, commit],
+                        BUNDLE_SECONDS)
+    if synced["exit_code"] == 5:
+        return "the bench checkout did not receive the validated commit"
+    if synced["exit_code"] != 0:
+        return str(remote.failure(synced, "Updating the bench checkout failed"))
+    return ""
 
 
 def parse_seed(seed: Any, paths: Any) -> tuple[str, str, list[str]]:
@@ -1005,7 +1208,9 @@ def radio_session_text(policy: dict[str, Any], used: list[dict[str, Any]]) -> st
         checks = [c for c in used if c["radio"] == radio["id"]]
         if not checks:
             continue
-        lines.append(("Radio `" + radio["id"] + "`. " if radio["id"] != "default" else "") + "Setup: " + radio["setup"].strip())
+        lines.append(("Radio `" + radio["id"] + "`. " if radio["id"] != "default" else "")
+                     + ("It is on the bench host; the checks run there. " if radio.get("host_env") else "")
+                     + "Setup: " + radio["setup"].strip())
         lines.append("Radio checks, in this order:")
         for check in checks:
             number += 1
@@ -1013,6 +1218,50 @@ def radio_session_text(policy: dict[str, Any], used: list[dict[str, Any]]) -> st
                          + ", up to " + str(check.get("timeout_seconds", 600) // 60) + " min"
                          + (": " + check["operator"].strip() if check.get("operator", "").strip() else ""))
     return "\n".join(lines)
+
+
+def bench_radio_problems(policy: dict[str, Any]) -> list[str]:
+    """Preflight of the radios on the bench host whose host variable is set: SSH answers (true) and bubblewrap
+    isolates there. One probe per host."""
+    problems, probed = [], {}
+    for radio in radios(policy):
+        if not radio.get("host_env") or not os.environ.get(radio["host_env"], "").strip():
+            continue
+        label = "Radio " + ("`" + radio["id"] + "` " if radio["id"] != "default" else "") + "on the bench host: "
+        try:
+            place = bench_radio(policy, radio)
+        except ValueError as exc:
+            problems.append(label + str(exc))
+            continue
+        if place.alias not in probed:
+            probed[place.alias] = bench_host_problem(place.alias)
+        if probed[place.alias]:
+            problems.append(label + "the host in " + radio["host_env"] + " " + probed[place.alias])
+    return problems
+
+
+def run_bench_radio_check(place: BenchRadio, name: str, check: dict[str, Any], out: Path) -> dict[str, Any]:
+    """One radio check on the bench host, in the project's clone, under bubblewrap with only the radio's port bound.
+    {port} is the port path on the bench host, {out} a new folder there; its files are copied back into out (the
+    check's folder in the run's artifacts) and removed there. Returns what run_radio_command returns, plus
+    copy_problem ("" when the outputs arrived)."""
+    clone, out_root = place.checkouts + "/" + name, place.checkouts + "/." + name + ".out"
+    target = out_root + "/" + check["id"]
+    argv = [place.port if a == "{port}" else target if a == "{out}" else a.replace("{out}", target) for a in check["argv"]]
+    started = now()
+    seconds = check.get("timeout_seconds", 600)
+    # The bench host ends the check (timeout, exit 124, or 137 after SIGKILL); the SSH call waits a little longer.
+    ran = remote.run(place.alias, ["sh", "-c", RUN_SCRIPT, "sh", clone, place.port, target, str(seconds), *argv],
+                     seconds + 2 * KILL_AFTER_SECONDS)
+    copy_problem = ""
+    try:
+        remote.fetch(place.alias, out_root, [check["id"]], out.parent, RADIO_OUTPUT_MAX, REMOTE_CALL_SECONDS)
+    except ValueError as exc:
+        copy_problem = str(exc)
+    out.mkdir(parents=True, exist_ok=True)
+    remote.run(place.alias, ["rm", "-rf", "--", target], REMOTE_CALL_SECONDS)
+    return {"argv": argv, "isolated": True, "started_at": started, "exit_code": ran["exit_code"],
+            "timed_out": ran["timed_out"] or ran["exit_code"] in (124, 137), "stdout": ran["stdout"], "stderr": ran["stderr"], "copy_problem": copy_problem}
 
 
 class radio_lock:
@@ -1881,6 +2130,9 @@ class Gates:
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
             # Radio port variables are checked by the specification gate, only for the radios the order uses.
+            # A radio on the bench host whose host variable is set: the host answers and can isolate its port. Unset
+            # bench variables are reported like port variables, for the orders that use the radio.
+            problems += bench_radio_problems(policy)
             if identity and sources_ok:  # otherwise that problem is reported already
                 try:
                     agent_settings(policy, self.cwd)
@@ -3889,33 +4141,65 @@ class Gates:
             result.update(status="BLOCKED", reason="This run already had its radio session; start a new run from its branch")
         else:
             ports, problem = {}, "; ".join(radio_port_problems(policy, {c["radio"] for c in used}))
+            places: dict[str, BenchRadio] = {}  # the radios on the bench host (docs/bench.md)
             for radio in radios(policy):
                 if problem or not any(c["radio"] == radio["id"] for c in used):
                     continue
                 port = os.environ[radio["port_env"]]
-                if not Path(port).exists():
+                if radio.get("host_env"):
+                    places[radio["id"]] = bench_radio(policy, radio)  # its variables passed radio_port_problems
+                elif not Path(port).exists():
                     problem = "The radio " + ("`" + radio["id"] + "` " if radio["id"] != "default" else "") + "is not attached (" + port + " is missing)"
                     break
                 ports[radio["id"]] = (port, radio.get("lock_wait_seconds", 1800))
-            if not problem and len({port_key(p) for p, _ in ports.values()}) != len(ports):
+            keys = [(places[i].alias, p) if i in places else port_key(p) for i, (p, _) in ports.items()]
+            if not problem and len(set(keys)) != len(keys):
                 problem = "Two radios share one port"
             if problem:
                 result.update(status="BLOCKED", reason=problem)
             else:
                 with contextlib.ExitStack() as stack:
                     # Every lock first; only then is the session recorded, so a resume after a failed lock may retry.
-                    locks = {}
+                    locks, benches = {}, set()
                     for radio_id, (port, wait) in ports.items():
+                        if radio_id in places:
+                            place = places[radio_id]
+                            if (place.alias, place.jobs) not in benches:
+                                why = stack.enter_context(bench_lock(
+                                    place, self.order_id, bench.setting(policy["bench"], "lock_wait_seconds"), result))
+                                if why:
+                                    result.update(status="BLOCKED", reason="The bench lock was not taken: " + why)
+                                    break
+                                benches.add((place.alias, place.jobs))
+                            continue
                         lock = radio_lock(port, wait)
                         if not stack.enter_context(lock):
                             result.update(status="BLOCKED", reason="Another run holds the radio" + ("" if radio_id == "default" else " `" + radio_id + "`"))
                             break
                         locks[radio_id] = lock
+                    name = bench_checkout_name(self.cwd, policy) if places else ""
+                    if result.get("status") != "BLOCKED":
+                        # The bench host can isolate the port, and the clone holds exactly the validated commit, before
+                        # the session counts as used. What the run leaves there besides the clone goes at the end.
+                        synced: set[tuple[str, str]] = set()
+                        for radio_id, place in places.items():
+                            why = bench_host_problem(place.alias, place.port)
+                            if not why and (place.alias, place.checkouts) not in synced:
+                                stack.callback(remote.run, place.alias,
+                                               ["rm", "-rf", "--", place.checkouts + "/." + name + ".out"], REMOTE_CALL_SECONDS)
+                                why = sync_bench_checkout(self.cwd, place, name, str((state.get("verdict") or {}).get("commit")))
+                                synced.add((place.alias, place.checkouts))
+                            if why:
+                                result.update(status="BLOCKED", reason="The bench host of the radio"
+                                              + ("" if radio_id == "default" else " `" + radio_id + "`") + ": " + why)
+                                break
                     if result.get("status") != "BLOCKED":
                         revision, state = self.state.get()
                         state.update(radio_session=True)
                         self.put_state(revision, state)
                         result.update(status="PASS", reason="Radio checks passed")
+                        if places:
+                            result["host"] = True
                         keep = tuple(lock.handle.fileno() for lock in locks.values())
                         with deferred_signals() as cancel:
                             for radio_id, (port, _) in ports.items():
@@ -3923,25 +4207,39 @@ class Gates:
                                     if cancel.received:
                                         break
                                     out = self.artifacts / "rounds" / str(number) / "radio" / check["id"]
-                                    out.mkdir(parents=True, exist_ok=True)
-                                    argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
-                                            for a in check["argv"]]
-                                    own = next(r["port_env"] for r in radios(policy) if r["id"] == radio_id)
-                                    run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep,
-                                                            secrets_for(policy, own))
+                                    if radio_id in places:
+                                        run = run_bench_radio_check(places[radio_id], name, check, out)
+                                    else:
+                                        out.mkdir(parents=True, exist_ok=True)
+                                        argv = [port if a == "{port}" else str(out) if a == "{out}" else a.replace("{out}", str(out))
+                                                for a in check["argv"]]
+                                        own = next(r["port_env"] for r in radios(policy) if r["id"] == radio_id)
+                                        run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep,
+                                                                secrets_for(policy, own))
                                     log = out / "log.txt"
                                     write_command_log(log, check["argv"], run["stdout"], run["stderr"])
                                     result["checks"].append({"id": check["id"], "radio": radio_id, "exit_code": run["exit_code"],
                                                              "timed_out": run["timed_out"], "writes": bool(check.get("writes")), "log": str(log),
-                                                             "digest": digest_lines(run["stdout"] + "\n" + run["stderr"]) if run["exit_code"] else []})
+                                                             "digest": digest_lines(run["stdout"] + "\n" + run["stderr"]) if run["exit_code"] else [],
+                                                             **({"host": True} if radio_id in places else {})})
                                     if run["exit_code"] != 0:
                                         result.update(status="FAIL", reason="Radio check failed: " + check["id"])
                                         break  # never continue on a radio after a failure
+                                    if run.get("copy_problem"):
+                                        result.update(status="FAIL", reason="The outputs of radio check " + check["id"]
+                                                      + " could not be copied back: " + run["copy_problem"])
+                                        break
                                 if result["status"] != "PASS" or cancel.received:
                                     break
                             if cancel.received:
                                 result.update(status="CANCELLED", reason="The run was cancelled during the radio session; "
                                               "the running radio check finished first, with the radio locked")
+                        for alias, checkouts in synced:
+                            left = remote.run(alias, ["sh", "-c", STATUS_SCRIPT, "sh", checkouts + "/" + name], REMOTE_CALL_SECONDS)
+                            if left["exit_code"] != 0 or left["stdout"].strip():
+                                result.update(status="FAIL" if result["status"] == "PASS" else result["status"],
+                                              reason=result["reason"] + "; a radio check changed the bench checkout, or its "
+                                              "state could not be read")
                 if changed(self.cwd):
                     self.clean_qa()
                     result.update(status="FAIL", reason=result["reason"] + "; a radio check changed the checkout")
