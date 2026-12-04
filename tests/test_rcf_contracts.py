@@ -429,6 +429,14 @@ class DisplayTests(unittest.TestCase):
             if covered:
                 self.assertEqual(sorted(covered), sorted(step_ids(doc["nodes"])), workflow.name)
 
+    def test_node_words_fit_archons_limit(self):
+        """Archon 0.18 ignores a node's display block, with only a warning, when its text is longer than 160
+        characters."""
+        for workflow in workflows():
+            for node in nodes(load(workflow)["nodes"]):
+                self.assertLessEqual(len((node.get("display") or {}).get("text") or ""), 160,
+                                     workflow.name + ": " + node["id"])
+
     def test_a_missing_step_is_found(self):
         doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
         self.assertIn("rounds.implement", list(step_ids(doc["nodes"])))
@@ -680,8 +688,9 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual([n["id"] for n in body if n["id"] not in used], ["approve"])  # the body's only sink
         self.assertIn(gates.APPROVE_NODE, list(step_ids(doc["nodes"])))
         by_id = {n["id"]: n for n in body}
-        for node in ("loop-start", "vm-start", "dispatch"):
+        for node in ("vm-start", "dispatch"):
             self.assertEqual(by_id[node]["with"], {"decision": "$LOOP_PREV.approve.output"}, node)
+        self.assertEqual(by_id["loop-start"]["with"], {"decision": "$LOOP_PREV.approve.output", "survey": "$survey.output"})
         self.assertEqual(by_id["plan-result"]["trigger_rule"], "all_done")
         self.assertIn("continue", by_id["plan-result"]["output_format"]["required"])
         self.assertIn("$plan-result.output.continue", loops["loop_group"]["until_bash"])
@@ -696,6 +705,25 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(top["result"]["depends_on"], ["finish"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
         self.assertEqual(top["result-write"]["when"], "$settle.output.write == true")
+
+    def test_the_lanes_get_the_grading_and_the_scope_and_the_static_lane_returns_a_location(self):
+        """issue #222: the static lane's C and E need a location (verify refuses one without), the survey names the
+        files the question applies to, and the gate hands the policy's grading and the checked scope to both lanes."""
+        by_id = {n["id"]: n for n in nodes(self.doc()["nodes"])}
+        item = lambda node: by_id[node]["output_format"]["properties"]["hypotheses"]["items"]  # noqa: E731
+        self.assertIn("location", item("static")["required"])
+        self.assertIn("location", item("compare")["properties"])
+        self.assertNotIn("location", item("compare")["required"])
+        self.assertEqual(item("static")["properties"]["location"]["maxLength"], self.gates().analyze.LOCATION_MAX)
+        self.assertLessEqual({"scope", "scope_note"}, set(by_id["survey"]["output_format"]["required"]))
+        self.assertLessEqual({"grading", "scope", "scope_files"}, set(by_id["loop-start"]["output_format"]["required"]))
+        for lane in ("static", "compare"):
+            text = (ROOT / "rcf-analyze" / "commands" / (lane + ".md")).read_text(encoding="utf-8")
+            self.assertIn("$loop-start.output.grading", text, lane)
+            self.assertIn("$loop-start.output.scope", text, lane)
+        writer = (ROOT / "rcf-analyze" / "commands" / "result-write.md").read_text(encoding="utf-8")
+        for words in ("$settle.output.notes_path", "`[C]`", "`[E]`", "synthetic bytes"):
+            self.assertIn(words, writer)
 
     def test_the_manifest_names_the_analyze_entrypoint(self):
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))

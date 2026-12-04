@@ -80,7 +80,8 @@ def analyze_policy(**overrides):
     base = {"data_env": DATA_ENV,
             "checks": [{"id": "decode", "argv": [PY, "check.py"], "timeout_seconds": 60}],
             "coverage": {"argv": [PY, "coverage.py"], "timeout_seconds": 60},
-            "rea_image": IMAGE, "max_hypotheses": 5, "docs_paths": ["docs/**"], "test_paths": ["tests/**"]}
+            "rea_image": IMAGE, "max_hypotheses": 5, "docs_paths": ["docs/**"], "test_paths": ["tests/**"],
+            "notes_path": "docs/notes.md"}
     base.update(overrides)
     return base
 
@@ -102,9 +103,22 @@ def whole_policy(**analyze_overrides):
     return {"analyze": analyze_policy(**analyze_overrides), "allow_device_access": not ISOLATED}
 
 
-def hypothesis(files, name="sample-a.bin", grade="C", subject="Header block", prop="length", value="16"):
-    return {"subject": subject, "property": prop, "value": value, "grade": grade,
+LOCATION = "HeaderReader.Read, offset 0"
+GRADING = {"C": {"min_files": 2, "kinds": [["app/**"], ["captures/**", "logs/**"]]}}
+
+
+def hypothesis(files, name="sample-a.bin", grade="C", subject="Header block", prop="length", value="16",
+               location=LOCATION):
+    item = {"subject": subject, "property": prop, "value": value, "grade": grade,
             "evidence": [{"file": name, "sha256": files[name]}] if name else []}
+    if location is not None:
+        item["location"] = location
+    return item
+
+
+def notes_line(subject="Header block", grade="C", files=("sample-a.bin",), location=LOCATION, value="16"):
+    return ("- [" + grade + "] " + subject + " / length: " + value + ". Location: " + location + ". Evidence: "
+            + ", ".join(files) + ".\n")
 
 
 def record(decision="approve", text="", step="loops.approve"):
@@ -149,11 +163,15 @@ def conforms(node_id, value):
 
 class PolicyTests(unittest.TestCase):
     def check(self, policy):
+        if isinstance(policy.get("analyze"), dict):
+            policy = {**policy, "analyze": {k: v for k, v in policy["analyze"].items() if v is not None}}
         analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv)
 
     def test_a_good_policy_passes_with_and_without_the_bench(self):
         self.check(whole_policy())
         self.check({**whole_policy(bench=True, max_loops=5), "bench": bench_policy()})
+        self.check(whole_policy(grading=GRADING, commit_grades=["C", "E"], max_open_questions=0))
+        self.check(whole_policy(grading={"E": {"kinds": [["captures/**"]]}}, commit_grades=["C"], max_open_questions=20))
         rcf.validate_policy({**DELIVERY, "analyze": analyze_policy()})  # a delivery policy may hold the key
 
     def test_every_rule_refuses(self):
@@ -183,6 +201,28 @@ class PolicyTests(unittest.TestCase):
             "bench type": whole_policy(bench="yes"),
             "bench without bench key": whole_policy(bench=True),
             "bad bench key": {**whole_policy(bench=True), "bench": {"host_env": "x"}},
+            "no notes_path": whole_policy(notes_path=None),
+            "notes_path outside docs_paths": whole_policy(notes_path="notes.md"),
+            "notes_path glob": whole_policy(notes_path="docs/*.md"),
+            "notes_path up": whole_policy(notes_path="docs/../notes.md"),
+            "notes_path folder": whole_policy(notes_path="docs/"),
+            "grading empty": whole_policy(grading={}),
+            "grading for ?": whole_policy(grading={"?": {"min_files": 1}}),
+            "grading rule empty": whole_policy(grading={"C": {}}),
+            "grading rule key": whole_policy(grading={"C": {"min_files": 2, "files": 1}}),
+            "grading min_files 0": whole_policy(grading={"C": {"min_files": 0}}),
+            "grading min_files 11": whole_policy(grading={"C": {"min_files": 11}}),
+            "grading min_files type": whole_policy(grading={"C": {"min_files": "2"}}),
+            "grading kinds not groups": whole_policy(grading={"C": {"kinds": ["app/**"]}}),
+            "grading kinds empty group": whole_policy(grading={"C": {"kinds": [[]]}}),
+            "grading kinds absolute": whole_policy(grading={"C": {"kinds": [["/app/**"]]}}),
+            "grading too many kinds": whole_policy(grading={"C": {"kinds": [["a/**"]] * 6}}),
+            "commit_grades E only": whole_policy(commit_grades=["E"]),
+            "commit_grades ?": whole_policy(commit_grades=["C", "?"]),
+            "commit_grades text": whole_policy(commit_grades="C"),
+            "commit_grades empty": whole_policy(commit_grades=[]),
+            "max_open_questions": whole_policy(max_open_questions=21),
+            "max_open_questions negative": whole_policy(max_open_questions=-1),
         }
         for name, policy in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
@@ -252,12 +292,234 @@ class HypothesisTests(unittest.TestCase):
         self.assertEqual(set(questions[0]), {"subject", "property", "unknown", "observation"})
         self.assertNotIn("sample-a.bin", json.dumps(questions))
 
+    def test_a_location_is_one_line_and_the_static_lane_needs_it_for_c_and_e(self):
+        good = hypothesis(self.FILES)
+        self.assertEqual(analyze.hypothesis_problems(good, self.FILES, need_location=True), [])
+        no_location = hypothesis(self.FILES, location=None)
+        self.assertEqual(analyze.hypothesis_problems(no_location, self.FILES), [])  # the compare lane
+        for grade in ("C", "E"):
+            for location in (None, "", "  "):
+                with self.subTest(grade=grade, location=location):
+                    item = hypothesis(self.FILES, grade=grade, location=location)
+                    problems = analyze.hypothesis_problems(item, self.FILES, need_location=True)
+                    self.assertEqual(problems, ["location is required for grade C and E from the static lane"])
+        open_one = hypothesis(self.FILES, name=None, grade="?", value="", location="")
+        self.assertEqual(analyze.hypothesis_problems(open_one, self.FILES, need_location=True), [])
+        for bad in ("a\nb", "l" * 201, 7):
+            with self.subTest(bad=bad):
+                problems = analyze.hypothesis_problems({**good, "location": bad}, self.FILES)
+                self.assertTrue(problems)
+                self.assertNotIn("l" * 10, " ".join(problems))
+        valid, problems = analyze.lane_hypotheses({"hypotheses": [good, no_location]}, self.FILES, 5, need_location=True)
+        self.assertEqual(([h["location"] for h in valid], [p.split(":")[0] for p in problems]), ([LOCATION], ["hypothesis 2"]))
+
     def test_coverage_output(self):
         self.assertEqual(analyze.parse_coverage(' {"covered": 2, "total": 5}\n'), {"covered": 2, "total": 5})
         for text in ("", "2/5", '{"covered": 6, "total": 5}', '{"covered": -1, "total": 5}', '{"covered": 1}',
                      '{"covered": 1, "total": 5, "x": 1}', '{"covered": true, "total": 5}', '[1, 5]'):
             with self.subTest(text), self.assertRaises(ValueError):
                 analyze.parse_coverage(text)
+
+
+class GradingTests(unittest.TestCase):
+    """analyze.grading: a C or E that misses its grade's rule goes one grade down; the record names rules, never
+    values."""
+    FILES = {"app/v2/main.bin": "1" * 64, "app/v1/main.bin": "2" * 64, "captures/read-1.bin": "3" * 64,
+             "logs/run.txt": "4" * 64, "notes.txt": "5" * 64}
+
+    def item(self, *names, grade="C"):
+        return {**hypothesis(self.FILES, name=names[0], grade=grade),
+                "evidence": [{"file": n, "sha256": self.FILES[n]} for n in names]}
+
+    def test_a_c_that_meets_the_rule_stays(self):
+        for names in (("app/v2/main.bin", "captures/read-1.bin"), ("app/v1/main.bin", "logs/run.txt", "notes.txt")):
+            with self.subTest(names):
+                graded, missed = analyze.apply_grading(self.item(*names), GRADING, rcf.matches)
+                self.assertEqual((graded["grade"], missed), ("C", []))
+
+    def test_a_c_that_misses_the_rule_becomes_e_and_names_the_rule(self):
+        cases = {("app/v2/main.bin",): ["grading C min_files", "grading C kinds group 2"],
+                 ("app/v2/main.bin", "app/v1/main.bin"): ["grading C kinds group 2"],
+                 ("captures/read-1.bin", "logs/run.txt"): ["grading C kinds group 1"]}
+        for names, rules in cases.items():
+            with self.subTest(names):
+                graded, missed = analyze.apply_grading(self.item(*names), GRADING, rcf.matches)
+                self.assertEqual((graded["grade"], missed), ("E", rules))
+                self.assertNotIn("main.bin", " ".join(missed))
+
+    def test_an_e_that_misses_its_rule_becomes_open_and_a_c_can_go_down_twice(self):
+        grading = {**GRADING, "E": {"kinds": [["captures/**"]]}}
+        graded, missed = analyze.apply_grading(self.item("app/v2/main.bin", grade="E"), grading, rcf.matches)
+        self.assertEqual((graded["grade"], missed), ("?", ["grading E kinds group 1"]))
+        graded, missed = analyze.apply_grading(self.item("app/v2/main.bin"), grading, rcf.matches)
+        self.assertEqual(graded["grade"], "?")
+        self.assertEqual(missed, ["grading C min_files", "grading C kinds group 2", "grading E kinds group 1"])
+        graded, _ = analyze.apply_grading(self.item("captures/read-1.bin", grade="E"), grading, rcf.matches)
+        self.assertEqual(graded["grade"], "E")
+        graded, missed = analyze.apply_grading(self.item("notes.txt", grade="?"), grading, rcf.matches)
+        self.assertEqual((graded["grade"], missed), ("?", []))
+
+    def test_app_code_and_a_capture_or_two_captures(self):
+        """The example of docs/analyze.md: two files, one of them a capture, the other app code or a capture."""
+        files = {**self.FILES, "captures/read-2.bin": "6" * 64}
+        rule = {"C": {"min_files": 2, "kinds": [["app/**", "captures/**"], ["captures/**"]]}}
+        for names, grade in ((("app/v2/main.bin", "captures/read-1.bin"), "C"),
+                             (("captures/read-1.bin", "captures/read-2.bin"), "C"),
+                             (("app/v2/main.bin", "app/v1/main.bin"), "E"), (("captures/read-1.bin",), "E")):
+            with self.subTest(names):
+                item = {**self.item("notes.txt"), "evidence": [{"file": n, "sha256": files[n]} for n in names]}
+                self.assertEqual(analyze.apply_grading(item, rule, rcf.matches)[0]["grade"], grade)
+
+    def test_without_the_key_nothing_changes(self):
+        valid, problems, downgrades = analyze.lane_results({"hypotheses": [self.item("notes.txt")]}, self.FILES, 5)
+        self.assertEqual(([h["grade"] for h in valid], problems, downgrades), (["C"], [], []))
+
+    def test_the_lane_records_each_downgrade_by_number(self):
+        output = {"hypotheses": [self.item("app/v2/main.bin", "captures/read-1.bin"), {"bad": 1}, self.item("notes.txt")]}
+        valid, problems, downgrades = analyze.lane_results(output, self.FILES, 5, True, GRADING, rcf.matches)
+        self.assertEqual([h["grade"] for h in valid], ["C", "E"])
+        self.assertEqual({p.split(":")[0] for p in problems}, {"hypothesis 2"})
+        self.assertEqual(downgrades, [{"hypothesis": 3, "from": "C", "to": "E",
+                                       "rules": ["grading C min_files", "grading C kinds group 1", "grading C kinds group 2"]}])
+
+    def test_the_rule_in_plain_words(self):
+        text = analyze.grading_text({"grading": GRADING, "commit_grades": ["C", "E"]})
+        self.assertIn("C needs at least 2 different evidence files", text)
+        self.assertIn("(app/**); (captures/** or logs/**)", text)
+        self.assertIn("E needs at least one evidence file.", text)
+        self.assertIn("The result commits grade C and E.", text)
+        self.assertIn("C needs at least one evidence file.", analyze.grading_text({}))
+        self.assertIn("commits grade C.", analyze.grading_text({}))
+
+    def test_e_is_a_candidate_only_when_the_policy_commits_e(self):
+        weak = {**hypothesis(self.FILES, name="notes.txt", grade="E"), "lane": "static", "loop": 1}
+        self.assertEqual(analyze.merge([weak])[0]["status"], "open")
+        self.assertEqual(analyze.merge([weak], ["C", "E"])[0]["status"], "candidate")
+        other = {**weak, "value": "32", "lane": "compare"}
+        self.assertEqual(analyze.merge([weak, other])[0]["conflict"], False)  # E is not committed: no conflict
+        merged = analyze.merge([weak, other], ["C", "E"])
+        self.assertEqual((merged[0]["conflict"], merged[0]["status"]), (True, "open"))
+
+
+class OpenQuestionTests(unittest.TestCase):
+    FILES = {"sample-a.bin": "1" * 64}
+
+    def entries(self, *specs):
+        items = []
+        for subject, prop, grade, lane in specs:
+            value = "" if grade == "?" else "1"
+            items.append({**hypothesis(self.FILES, subject=subject, prop=prop, grade=grade, value=value,
+                                       name=None if grade == "?" else "sample-a.bin"), "lane": lane, "loop": 1})
+        return analyze.merge(items)
+
+    def test_at_most_n_ranked_by_survey_subjects_grade_and_lanes(self):
+        merged = self.entries(("Tail", "length", "?", "static"), ("Mode", "offset", "?", "static"),
+                              ("Mode", "offset", "?", "compare"), ("Power", "scale", "E", "static"),
+                              ("Tone  code", "encoding", "?", "static"), ("Tail", "bit", "?", "static"))
+        everything = analyze.open_questions(merged)
+        self.assertEqual(len(everything), 5)
+        ranked = analyze.open_questions(merged, 3, {"tone code"})
+        self.assertEqual([(q["subject"], q["property"]) for q in ranked],
+                         [("Tone  code", "encoding"), ("Power", "scale"), ("Mode", "offset")])
+        self.assertEqual(analyze.open_questions(merged, 3, {"tone code"}), ranked)  # deterministic
+        self.assertEqual(analyze.open_questions(merged, 0), [])
+
+    def test_the_same_observation_counts_once(self):
+        merged = self.entries(("Tail", "length", "?", "static"), ("tail", "bit", "?", "static"))
+        with patch.object(analyze, "open_question", lambda e: {"subject": e["subject"], "property": e["property"],
+                                                                "unknown": "x", "observation": "Save twice."}):
+            self.assertEqual(len(analyze.open_questions(merged, 5)), 1)
+
+
+class ScopeTests(unittest.TestCase):
+    FILES = {"app/v1/main.bin": "1" * 64, "app/v2/main.bin": "2" * 64, "app/v2/lib.bin": "3" * 64,
+             "captures/read-1.bin": "4" * 64}
+
+    def test_files_and_folders_of_the_manifest(self):
+        scope = analyze.scope_of({"scope": ["app/v2/", "captures/read-1.bin"], "scope_note": "The current build."},
+                                 self.FILES)
+        self.assertEqual((scope["all"], scope["entries"], scope["files"]), (False, ["app/v2/", "captures/read-1.bin"], 3))
+        self.assertEqual(scope["note"], "The current build.")
+
+    def test_an_empty_or_wrong_scope_means_every_file(self):
+        cases = {"empty": {"scope": [], "scope_note": "Five builds; the question names none."},
+                 "unknown file": {"scope": ["app/v3/main.bin"], "scope_note": ""},
+                 "folder without the slash": {"scope": ["app/v2"], "scope_note": ""},
+                 "empty folder": {"scope": ["other/"], "scope_note": ""},
+                 "not a list": {"scope": "app/v2/", "scope_note": ""},
+                 "not an object": "app/v2/"}
+        for name, survey in cases.items():
+            with self.subTest(name):
+                scope = analyze.scope_of(survey, self.FILES)
+                self.assertEqual((scope["all"], scope["entries"], scope["files"]), (True, [], 4))
+                self.assertEqual(bool(scope["problems"]), name != "empty")
+                self.assertNotIn("app/", json.dumps(scope["problems"]))
+
+
+class ResultRuleTests(unittest.TestCase):
+    """The result's docs carry grade markers, the notes hold locations and evidence files, and a test does not read
+    the docs."""
+    CANDIDATES = [{"subject": "Header block", "property": "length", "value": "16", "grade": "C", "location": LOCATION,
+                   "evidence": [{"file": "app/v2/main.bin", "sha256": "1" * 64}]},
+                  {"subject": "Tone code", "property": "encoding", "value": "BCD", "grade": "E",
+                   "evidence": [{"file": "captures/read-1.bin", "sha256": "2" * 64},
+                                {"file": "captures/read-2.bin", "sha256": "3" * 64}]}]
+    NOTES = (notes_line(files=("app/v2/main.bin",))
+             + "- [E] Tone code / encoding: BCD. Evidence: captures/read-1.bin, captures/read-2.bin.\n")
+
+    def problems(self, docs, notes=None):
+        return analyze.fact_problems(self.CANDIDATES, docs, self.NOTES if notes is None else notes, "docs/notes.md")
+
+    def test_marked_docs_and_complete_notes_pass(self):
+        docs = {"docs/layout.md": "## Header block\n\nThe header block is 16 bytes long [C].\n\n"
+                                  "| Tone code | BCD | [E] |\nAn unrelated line.\n",
+                "docs/notes.md": self.NOTES}
+        self.assertEqual(self.problems(docs), [])
+
+    def test_a_fact_without_its_marker_is_refused(self):
+        for line in ("The header block is 16 bytes long.\n", "The HEADER   block is 16 bytes long [E].\n",
+                     "Tone code: BCD [c]\n"):
+            with self.subTest(line):
+                problems = self.problems({"docs/layout.md": line})
+                self.assertEqual(problems, ["docs/layout.md: 1 added lines name a finding without its grade marker"])
+        self.assertEqual(self.problems({"docs/layout.md": "The header blocks [C]\nThe subheader block x\n"}), [])
+
+    def test_an_open_point_marked_as_not_known_passes(self):
+        # The first live run's result named a subject only to say it was not known yet, and was refused.
+        self.assertEqual(self.problems({"docs/layout.md": "The header block's checksum is not known yet [?].\n"}), [])
+        self.assertEqual(self.problems({"docs/layout.md": "The header block's checksum is not known yet.\n"}),
+                         ["docs/layout.md: 1 added lines name a finding without its grade marker"])
+
+    def test_the_notes_need_marker_subject_location_and_every_evidence_file(self):
+        cases = {"no location": self.NOTES.replace("Location: " + LOCATION + ". ", ""),
+                 "one evidence file missing": self.NOTES.replace(", captures/read-2.bin", ""),
+                 "wrong marker": self.NOTES.replace("[E]", "[C]"),
+                 "other subject": self.NOTES.replace("Header block", "Header"),
+                 "split over lines": self.NOTES.replace(". Location", ".\nLocation")}
+        for name, notes in cases.items():
+            with self.subTest(name):
+                problems = self.problems({}, notes)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertRegex(problems[0], r"^candidate [12]: ")
+                self.assertNotIn(LOCATION, problems[0])
+        missing = analyze.fact_problems(self.CANDIDATES, {}, None, "docs/notes.md")
+        self.assertEqual(len(missing), 1)
+        self.assertIn("does not exist", missing[0])
+
+    def test_a_test_that_names_the_docs_is_found(self):
+        for source in ('open("docs/layout.md")', "Path(__file__).parents[1] / 'docs' / 'layout.txt'",
+                       "ROOT.joinpath('docs/notes.md')", "for p in ROOT.rglob('*.md'): pass",
+                       "text = read('README.MD')", "x = 'docs/notes.md'"):
+            with self.subTest(source):
+                self.assertTrue(analyze.reads_docs(source, ["docs/**"], "docs/notes.md"))
+        for source in ("documents = 1", "decode(bytes(16))", "# reads nothing from mydocs/x",
+                       "assert layout.offset == 4"):
+            with self.subTest(source):
+                self.assertFalse(analyze.reads_docs(source, ["docs/**"], "docs/notes.md"))
+        self.assertEqual(analyze.docs_heads(["docs/**", "manual/re/*.txt", "**/*.md", "README.txt"]),
+                         ["docs", "manual/re"])
+        self.assertTrue(analyze.reads_docs("open('manual/re/x.txt')", ["manual/re/*.txt"], "manual/re/notes.txt"))
+        self.assertTrue(analyze.reads_docs("Path('manual') / 're'", ["manual/re/*.txt"], "manual/re/notes.txt"))
 
 
 class ManifestTests(unittest.TestCase):
@@ -403,8 +665,8 @@ class AnalyzeCase(unittest.TestCase):
         return {"static": json.dumps(static if static is not None else {"hypotheses": [hypothesis(files)]}),
                 "compare": compare if compare is not None else {"hypotheses": []}}
 
-    def one_loop(self, **lanes):
-        start = self.gates.analyze_loop_start({"decision": ""})
+    def one_loop(self, survey=None, **lanes):
+        start = self.gates.analyze_loop_start({"decision": "", "survey": survey})
         end = self.gates.analyze_session_end({})
         verified = self.gates.analyze_verify(self.lanes(**lanes)) if end["analyse"] else None
         planned = self.gates.analyze_plan_result({})
@@ -545,6 +807,90 @@ class LoopTests(AnalyzeCase):
         for content in (SECRET, "Header block", "sample-a.bin"):
             self.assertNotIn(content, outputs)
 
+    def test_the_policys_grading_downgrades_and_names_the_rules(self):
+        self.write_policy(grading=GRADING)
+        self.git("commit", "-qam", "grading")
+        self.started()
+        files = self.files()
+        two = {**hypothesis(files, subject="Tail"), "evidence": [{"file": n, "sha256": files[n]} for n in sorted(files)]}
+        start, _, verified, _ = self.one_loop(static={"hypotheses": [hypothesis(files), two]})
+        self.assertIn("C needs at least 2 different evidence files", start["grading"])
+        self.assertEqual(conforms("verify", verified), [])
+        self.assertEqual((verified["valid"], verified["downgraded"], verified["candidates"], verified["open"]), (2, 2, 0, 2))
+        record = self.artifact("loops/1/hypotheses.json")["downgrades"]
+        self.assertEqual(record[0], {"lane": "static", "hypothesis": 1, "from": "C", "to": "E",
+                                     "rules": ["grading C min_files", "grading C kinds group 1", "grading C kinds group 2"]})
+        self.assertEqual(record[1]["rules"], ["grading C kinds group 1", "grading C kinds group 2"])
+        self.assertNotIn("sample", json.dumps(record))
+        self.assertEqual([h["grade"] for h in self.artifact("hypotheses.json")], ["E", "E"])
+        self.assertIn("2 downgraded", self.notices[-1])
+
+    def test_without_grading_and_commit_grades_the_old_rules_hold(self):
+        self.started()
+        files = self.files()
+        start, _, verified, _ = self.one_loop(static={"hypotheses": [hypothesis(files), hypothesis(files, subject="Tail", grade="E")]})
+        self.assertIn("C needs at least one evidence file.", start["grading"])
+        self.assertEqual((verified["downgraded"], verified["candidates"], verified["open"]), (0, 1, 1))
+
+    def test_commit_grades_e_makes_e_a_candidate(self):
+        self.write_policy(commit_grades=["C", "E"])
+        self.git("commit", "-qam", "commit E")
+        self.started()
+        files = self.files()
+        _, _, verified, _ = self.one_loop(static={"hypotheses": [hypothesis(files, grade="E")]})
+        self.assertEqual((verified["candidates"], verified["open"]), (1, 0))
+        settled = self.gates.analyze_settle({})
+        self.assertEqual((settled["write"], settled["candidates"]), (True, 1))
+        self.write("docs/header.md", "The header block is 16 bytes long [E].\n")
+        self.write("docs/notes.md", notes_line(grade="E"))
+        self.write("tests/test_header.py", TEST_SOURCE)
+        result = self.gates.analyze_result_check({})
+        self.assertEqual((result["status"], result["confirmed"]), ("COMMITTED", 1), result["reason"])
+
+    def test_the_static_lane_needs_a_location_for_c_and_e(self):
+        self.started()
+        files = self.files()
+        static = {"hypotheses": [hypothesis(files, location=None), hypothesis(files, subject="Tail", grade="E", location=""),
+                                 hypothesis(files, subject="Mode", grade="?", value="", name=None, location="")]}
+        compare = {"hypotheses": [hypothesis(files, subject="Tone", location=None)]}
+        _, _, verified, _ = self.one_loop(static=static, compare=compare)
+        self.assertEqual((verified["valid"], verified["refused"], verified["candidates"]), (2, 2, 1))
+        problems = self.artifact("loops/1/hypotheses.json")["problems"]
+        self.assertEqual(problems, ["static hypothesis 1: location is required for grade C and E from the static lane",
+                                    "static hypothesis 2: location is required for grade C and E from the static lane"])
+
+    def test_the_survey_scope_is_checked_against_the_manifest(self):
+        self.started()
+        start = self.gates.analyze_loop_start({"decision": "", "survey": json.dumps(
+            {"summary": "x", "hypotheses": [], "scope": ["sub/"], "scope_note": "The current build."})})
+        self.assertEqual(conforms("loop-start", start), [])
+        self.assertEqual((start["scope_files"], start["scope_all"]), (1, False))
+        scope = json.loads(Path(start["scope"]).read_text(encoding="utf-8"))
+        self.assertEqual(scope["entries"], ["sub/"])
+        self.assertNotIn("sub/", json.dumps(start) + json.dumps(self.state.value))
+        self.setUp()
+        self.started()
+        start = self.gates.analyze_loop_start({"decision": "", "survey": {"scope": ["missing/"], "scope_note": ""}})
+        self.assertEqual((start["scope_files"], start["scope_all"]), (2, True))
+        self.assertEqual(self.artifact("scope.json")["problems"], ["scope entry 1 names no file or folder of the manifest"])
+
+    def test_open_questions_are_at_most_max_open_questions_and_the_surveys_subjects_come_first(self):
+        self.write_policy(max_open_questions=2)
+        self.git("commit", "-qam", "two questions")
+        self.started()
+        files = self.files()
+        survey = {"summary": "x", "scope": [], "scope_note": "",
+                  "hypotheses": [hypothesis(files, subject="Tail  4", grade="?", value="", name=None)]}
+        static = {"hypotheses": [hypothesis(files, subject="Tail " + str(n), grade="E") for n in range(1, 6)]}
+        _, _, verified, _ = self.one_loop(survey=survey, static=static)
+        self.assertEqual(verified["open"], 2)
+        self.assertEqual(len(self.artifact("loops/1/open-questions.json")["questions"]), 2)
+        settled = self.gates.analyze_settle({})
+        self.assertEqual(settled["open"], 2)
+        questions = self.artifact("open-questions.json")["questions"]
+        self.assertEqual([q["subject"] for q in questions], ["Tail 4", "Tail 1"])
+        self.assertEqual(len(self.artifact("hypotheses.json")), 5)  # the rest stay in the hypotheses
+
     def test_the_loop_limit_ends_the_loops(self):
         self.write_policy(bench=True, max_loops=1)
         self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True, max_loops=1),
@@ -574,19 +920,27 @@ class LoopTests(AnalyzeCase):
         self.assertEqual(self.gates.analyze_session_end({}), end)
 
 
+TEST_SOURCE = ("HEADER_LENGTH = 16\n\n\ndef decode(data):\n    return data[:HEADER_LENGTH]\n\n\n"
+               "def test_header():\n    assert len(decode(bytes(range(20)))) == HEADER_LENGTH\n")
+
+
 class ResultTests(AnalyzeCase):
     def ready_to_write(self):
         self.started()
         self.one_loop()
         self.gates.analyze_settle({})
 
+    def write_result(self, docs="# Header\n\nThe header block is 16 bytes long [C].\n", notes=None, test=TEST_SOURCE):
+        self.write("docs/header.md", docs)
+        self.write("docs/notes.md", "# Notes\n\n" + (notes_line() if notes is None else notes))
+        self.write("tests/test_header.py", test)
+
     def test_a_good_change_is_committed_signed_and_the_run_ends_ok(self):
         self.ready_to_write()
-        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long.\n")
-        self.write("tests/test_header.py", "def test_header():\n    assert len(bytes(16)) == 16\n")
+        self.write_result()
         result = self.gates.analyze_result_check({"report": {"summary": "x", "files": []}})
         self.assertEqual(conforms("result-check", result), [])
-        self.assertEqual((result["status"], result["confirmed"], result["files"]), ("COMMITTED", 1, 2), result["reason"])
+        self.assertEqual((result["status"], result["confirmed"], result["files"]), ("COMMITTED", 1, 3), result["reason"])
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), result["commit"])
         self.assertEqual(self.git("log", "-1", "--format=%an <%ae>").strip(), "Automation <auto@localhost>")
         self.assertEqual(rcf.changed(self.repo), [])
@@ -595,6 +949,32 @@ class ResultTests(AnalyzeCase):
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
         self.assertIn("Coverage before: 1/2, after: 2/2", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_the_settled_result_names_the_notes_file(self):
+        self.ready_to_write()
+        settled = self.state.value["settled"]
+        self.assertEqual(settled["notes_path"], "docs/notes.md")
+        self.assertEqual(self.artifact("candidates.json")["candidates"][0]["location"], LOCATION)
+
+    def test_docs_without_markers_notes_without_the_location_and_a_test_of_the_docs_are_refused(self):
+        cases = {"no marker": ({"docs": "The header block is 16 bytes long.\n"}, "without its grade marker"),
+                 "no location": ({"notes": notes_line(location="somewhere")}, "candidate 1: no line of the notes"),
+                 "no notes": ({"notes": ""}, "candidate 1: no line of the notes"),
+                 "test reads the docs": ({"test": "def test_docs():\n    assert 'header' in open('docs/header.md').read()\n"},
+                                         "tests name a docs path or a Markdown file"),
+                 "test globs markdown": ({"test": "import pathlib\nFILES = list(pathlib.Path('.').rglob('*.md'))\n"},
+                                         "tests name a docs path or a Markdown file")}
+        for name, (parts, reason) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.ready_to_write()
+                self.write_result(**parts)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual((result["status"], result["commit"], result["confirmed"]), ("REFUSED", "", 0))
+                self.assertIn(reason, result["reason"])
+                self.assertNotIn(LOCATION, result["reason"])
+                self.assertEqual(rcf.changed(self.repo), [])
+                self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
 
     def test_a_change_outside_the_paths_or_without_a_test_is_refused_and_removed(self):
         for name, files in (("outside", {"docs/header.md": "x\n", "tests/test_x.py": "x = 1\n", "check.py": "x\n"}),
@@ -636,8 +1016,7 @@ class ResultTests(AnalyzeCase):
 
     def test_a_failing_check_leaves_everything_open(self):
         self.ready_to_write()
-        self.write("docs/header.md", "WRONG\n")
-        self.write("tests/test_header.py", "x = 1\n")
+        self.write_result(docs="WRONG\n")
         result = self.gates.analyze_result_check({})
         self.assertEqual((result["status"], result["failing"], result["commit"]), ("UNCONFIRMED", ["decode"], ""))
         self.assertEqual(rcf.changed(self.repo), [])

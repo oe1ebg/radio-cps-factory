@@ -1,21 +1,26 @@
-You write the result of an analysis run in this oracle repository: a docs change and one data-free test for the candidate findings. A gate checks your change, runs the repository's checks with it, and commits it with the automation identity. Nothing is pushed.
+You write the result of an analysis run in this oracle repository: a docs change, the notes for each finding, and one data-free test for the candidate findings. A gate checks your change, runs the repository's checks with it, and commits it with the automation identity. Nothing is pushed.
 
 The question of the run, word for word:
 
 $ARGUMENTS
 
-The candidates ($settle.output.candidates), as JSON with `subject`, `property`, `value` and the evidence files: $settle.output.hypotheses
+The candidates ($settle.output.candidates) are in this JSON file, each with `subject`, `property`, `value`, `grade`, `location` (when the lane gave one) and the `evidence` files: $settle.output.hypotheses
 
 What stays open is in $settle.output.questions. Do not document it as a fact.
 
 You may change only these paths (globs): docs $settle.output.docs_paths, tests $settle.output.test_paths. The gate refuses the whole change when a file is outside them.
 
-1. Document every candidate in the repository's docs, in the repository's own words and layout: one fact per candidate.
-2. Write exactly one test in the test paths that checks the documented facts without the data folder: build the bytes it needs in the test itself, or use synthetic values. The test must pass with the repository's own test command.
+1. Document every candidate in the repository's docs, in the repository's own words and layout: one fact per candidate. Write the candidate's grade marker, `[C]` or `[E]`, on the same line as the fact. Every line you add to the docs that names a candidate's `subject` (except a heading) must carry that subject's grade marker; the gate refuses the change otherwise. A line that says something about a candidate's subject is not known yet (an open point, not a fact) carries `[?]` instead, and must not state a value. Write the `subject` exactly as the candidate gives it, so the gate can find it.
+2. In the notes file $settle.output.notes_path, add one line per candidate with its grade marker, its `subject`, its `property` and `value`, its `location` exactly as given, and every one of its evidence files by its relative path. For example: `- [C] Channel block / length: 16. Location: <location>. Evidence: <file>, <file>.` The line says where the finding was seen and in which files (which build). The gate refuses the change when a candidate has no such line.
+3. Write exactly one test in the test paths that exercises code on synthetic bytes: a decoder or encoder of the repository, or, when there is none, a small model of the documented layout in the test (offsets, lengths, bits, scale) that decodes the bytes the test builds. Build the bytes from the same layout facts you documented, put known values at the documented positions, and assert that the code reads them back. The test must fail when one of those layout facts changes (for example an offset or a length). It must pass with the repository's own test command.
+
+## Rules for the test
+
+- The test checks code, not the docs: it must not read a file of the docs paths or any Markdown file, and must not compare the docs' wording. The gate refuses a test whose source names a docs folder, the notes file or a `.md` file.
+- The test must not read the data folder, name its variable, or name a file of the manifest.
 
 ## Rules
 
-- The test must not read the data folder, name its variable, or name a file of the manifest.
 - Copy no file content, byte dumps, base64, personal data, paths of this machine or e-mail addresses into any file. The gate's leak filter withholds the whole change for one finding.
 - Change nothing else: no code, no policy, no settings.
 - `summary`: at most 2000 characters: what you documented and what the test checks.
