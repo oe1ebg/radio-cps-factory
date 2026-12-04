@@ -40,6 +40,7 @@ Files the **gate** writes (the VM agent never changes them):
 - `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at}`. `steps` are the batch's VM steps, each `{n, text, outputs: [names]}`. `expected` lists the output names the job must deliver.
 - `SHEET.md`: the same steps in plain text for the VM agent.
 - `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
+- Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under Policy). The VM agent reads them as the steps say. `collect` does not copy them.
 
 Files the **VM agent** writes:
 
@@ -62,13 +63,14 @@ Only one job may use the VM at a time, and a remote radio check must not run whi
 A batch does not poll for the lock. It takes a place in a queue and waits without a process, as long as `queue_wait_seconds` allows.
 
 - **Ticket.** The first queue check of a batch writes the ticket `<FACTORY_BENCH_JOBS>/.queue/<time>-<run_id>.json` with `{run_id, created_at}`. `<time>` is the UTC time of that check in the form `YYYYmmddTHHMMSSffffffZ`, so the names sort in arrival order. The ticket's name and time are recorded in the run state before the ticket is written: a resume reuses them and never makes a second ticket, and it writes the same ticket again if it is gone. Names in `.queue` that do not have this form are ignored.
-- **Order.** A batch takes the lock only when its ticket is the oldest live ticket and the lock is free. Then it removes its own ticket. The lock stays with the run until `finish`; `dispatch` takes it again as its holder, which does not wait.
+- **Entry.** A batch enters the queue at its approval: `queue` is the first node after `approve`, before `vm-start`. The order of tickets is the order of approval, however long a VM takes to boot.
+- **Order.** A batch takes the lock only when its ticket is the oldest live ticket and the lock is free. Then it removes its own ticket. The lock stays with the run until `finish`; `vm-start` runs under it, and `dispatch` takes it again as its holder, which does not wait.
 - **Stale tickets.** The ticket of a run that has ended (`rcf.run_is_live`, as for a stale lock) is removed by the next batch that checks the queue. On doubt (an answer that is not clear) the ticket stays and counts. A lock of an ended run is removed as before.
 - **Waiting.** While the batch waits, `queue-pause` is a durable wait (`wait: until`) to the next check, `poll_seconds` later and never after the limit. A bench host that does not answer counts as waiting.
 - **Limit.** `queue_wait_seconds` (default 86400) after the first check, the check removes its own ticket and fails. The message names the run that holds the lock, or says the lock was not free in turn, and names the setting. Then start the batch again.
 - **Notices** come with the first check and each time the position changes. They carry counts only (the number of runs ahead).
 - **Radio checks do not queue.** An operator is at the bench during a radio check in `rcf-deliver`, so it takes the lock whenever the lock is free, ahead of waiting batches. A batch waits for the radio check as it waits for any other holder. A batch that is next in line takes the lock at its next check after the radio check ends.
-- **Cleanup.** `finish` removes the run's ticket if it is still there (a failure, a cancel or a rejection while it waited) and releases the lock if the queue check took it before `dispatch` started.
+- **Cleanup.** `finish` removes the run's ticket if it is still there (a failure, a cancel or a rejection while it waited) and releases the lock if the queue check took it before `dispatch` started, for example after a failed `vm-start`.
 
 ## Policy (`bench` key in `.archon/radio-cps-factory.json`)
 
@@ -93,7 +95,18 @@ A batch does not poll for the lock. It takes a place in a queue and waits withou
 ```
 
 - `commands` are the only bench-host commands a batch may use. A batch step names a command by `id` and gives values for its `params`; each value must match its pattern. `{param}` in `argv` is replaced as a whole element or inside one element; nothing else is expanded.
+- `{job}` in `argv` is reserved: it is replaced by the absolute path of this run's job folder on the bench host, `<FACTORY_BENCH_JOBS>/<job id>`. A command that uses it declares nothing for it. A policy that declares a param named `job` is refused, and a plan cannot set it: the gate supplies it. The executable (`argv[0]`) cannot be `{job}`. The owner's text shows `{job}` as written.
 - Bench commands run on the bench host as the SSH user, without the factory's secrets (they never reach the bench host).
+
+A project's policy holds no machine paths, so `{job}` is how a command reaches a folder the VM agent can see. Example: deliver a source checkout for a VM step through the bench host's own git credentials.
+
+```json
+{"id": "source-clone", "argv": ["git", "clone", "--no-checkout", "<repository URL>", "{job}/src"], "timeout_seconds": 600},
+{"id": "source-checkout", "argv": ["git", "-C", "{job}/src", "checkout", "--detach", "{commit}"],
+ "params": {"commit": "^[0-9a-f]{40}$"}, "timeout_seconds": 300}
+```
+
+The job folder is made before the before steps (see `dispatch`), so what they put there stays. `collect` copies only the job protocol files (`CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md`, `out/`); anything else the commands put in the folder stays on the bench host and goes with the folder in `finish`.
 
 A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_env": "FACTORY_BENCH_CHECKOUTS"`. Its `port_env` then holds the port path on the bench host.
 
@@ -106,13 +119,13 @@ A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_e
 3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait and the before steps fit `dispatch`, and the after steps and the copy fit `collect` and `finish`. Problems go back to `plan`; after the fourth plan the gate stops.
 4. `plan-result`: the whole batch in plain text, with every bench command's argv and the plan's digest. A plan that did not pass ends the run.
 5. `approve` (wait, approval form): the owner's only approval.
-6. `vm-start` (only for an approved batch with a VM step, when the policy sets `agent_task`): starts the VM and the VM agent and checks the agent's task. `plan-result` decides this from the checked plan and the policy (its output `vm_start`), never from an agent's output. Details: [VM agent start](#vm-agent-start). A failed `vm-start` stops the batch: `dispatch` does not run, `finish` and `result` do. The VM and the agent stay up when the run ends.
-7. `queue` (loop, only for an approved batch, after `vm-start`): `queue-check` checks the owner's answer against Archon's record on the first call, writes this run's ticket, drops tickets of ended runs, and takes the bench lock (purpose `batch`) when its ticket is the oldest and the lock is free (see [The bench queue](#the-bench-queue)). While the batch waits, `queue-pause` is a durable wait to the next check, `poll_seconds` later. At `queue_wait_seconds` the check fails and `dispatch` does not run; `finish` and `result` do.
-8. `dispatch`: checks the node's answer against Archon's record of it (`archon workflow get <run> --events`, event `wait_answered` of `approve`). A rejection ends the run here; nothing runs on the bench host. An approval takes the bench lock again (the queue check holds it, so this does not wait; `lock_wait_seconds` matters only when the queue check did not run), runs the before steps and, when the plan has a VM step, writes `SHEET.md`, then `JOB.json`. `approved_by` is the name Archon recorded for the answer; when it recorded none (an answer from the CLI), it names the channel. `approved_at` is the time of the answer. The approval record is in the run's `approval.json`.
+6. `queue` (loop, only for an approved batch, directly after `approve`): `queue-check` checks the owner's answer against Archon's record on the first call, writes this run's ticket, drops tickets of ended runs, and takes the bench lock (purpose `batch`) when its ticket is the oldest and the lock is free (see [The bench queue](#the-bench-queue)). While the batch waits, `queue-pause` is a durable wait to the next check, `poll_seconds` later. At `queue_wait_seconds` the check fails and `vm-start` and `dispatch` do not run; `finish` and `result` do.
+7. `vm-start` (only for an approved batch with a VM step, when the policy sets `agent_task`; after `queue`, so under the bench lock): starts the VM and the VM agent and checks the agent's task. `plan-result` decides this from the checked plan and the policy (its output `vm_start`), never from an agent's output. Details: [VM agent start](#vm-agent-start). A failed `vm-start` stops the batch: `dispatch` does not run, `finish` and `result` do, and `finish` releases the lock. The VM and the agent stay up when the run ends.
+8. `dispatch`: checks the node's answer against Archon's record of it (`archon workflow get <run> --events`, event `wait_answered` of `approve`). A rejection ends the run here; nothing runs on the bench host. An approval takes the bench lock again (the queue check holds it, so this does not wait; `lock_wait_seconds` matters only when the queue check did not run), makes the job folder (removes a leftover of an earlier attempt of this run first) when the plan has a VM step or any command uses `{job}`, runs the before steps and, when the plan has a VM step, writes `SHEET.md`, then `JOB.json`. A batch without a VM step and without `{job}` makes no folder. With `{job}` and no VM step the folder holds only what the commands put there. `approved_by` is the name Archon recorded for the answer; when it recorded none (an answer from the CLI), it names the channel. `approved_at` is the time of the answer. The approval record is in the run's `approval.json`.
 9. `vm-wait` (loop, only with a VM step): `vm-check` reads the job's status files (`bench.job_status`); while the job waits, `vm-pause` is a durable wait (`wait: until`) to the next check, `poll_seconds` later and never after the deadline. Archon's `wait: duration_ms` takes no runtime value, so the gate computes the time. A bench host that does not answer counts as waiting. At the deadline (`wait_seconds` after the approval) the job is expired.
 10. `collect`: runs the after steps (also for a failed or expired job, so they stop what a before step started), copies `CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md` and `out/` into the run's artifacts (`job/`) and checks the outputs with `bench.verify_outputs`. `DONE` only when every step passed and every output matches.
 11. `analyse` (agent, read-only, only after `DONE`): what the outputs show for the request.
-12. `finish` (always): the after steps if `collect` did not run them, `CANCELLED` when the job is not done, a copy of what exists, then the job folder and the run's queue ticket go and the lock is released (only while this run holds it); the agents' read denials go. A part that fails fails `finish`.
+12. `finish` (always): the after steps if `collect` did not run them, `CANCELLED` when the job is not done, a copy of what exists (for a VM job only), then the job folder, also one made only for `{job}` or left by a failed dispatch, and the run's queue ticket go and the lock is released (only while this run holds it); the agents' read denials go. A part that fails fails `finish`.
 13. `result`: writes the analysis into the run's artifacts (`analysis.json`, `report.md`) and decides. A batch without a result (stopped at the plan, rejected, failed, expired) ends the run cancelled with the reason.
 
 The run state is the native state document `rcf/bench/<run id>`. The run's artifacts hold the plans (`plans/<n>.json`, `plan.json`), `batch.txt`, `approval.json`, `job.json`, the command logs (`commands/<step>-<id>.log`), the copy of the job folder (`job/`), `vm-start.json`, `collect.json`, `vm-status.json`, `finish.json`, and the analysis. A resumed `dispatch` after a failed attempt starts again from a clean record and keeps the earlier copy as `job-attempt-<n>/`.
@@ -135,7 +148,7 @@ Inside the VM, the owner registers a Windows scheduled task once ([bench-agent.m
 
 All steps share one deadline: `agent_start_seconds` from the start of the node. The calls are argv arrays; the guest agent's JSON is built with `json.dumps` and passed as one argument. The task name matches `[A-Za-z0-9 ._-]` only, so it is safe inside single quotes in the script; the gate checks it again before it builds the script. Every answer that is not what the gate expects fails closed, with a short reason and none of the guest's output.
 
-`vm-start.json` in the run's artifacts holds `vm_started` (this run started the domain), `agent_started`, `run_level`, `logon_type` and `seconds`. Nothing else of the guest's output is stored. The notice carries states only. The step is idempotent: the VM and the agent stay up when the run ends, and the next batch finds them and starts nothing. `vm-start` runs before the batch queues for the bench lock, so a VM that starts holds no place in the queue.
+`vm-start.json` in the run's artifacts holds `vm_started` (this run started the domain), `agent_started`, `run_level`, `logon_type` and `seconds`. Nothing else of the guest's output is stored. The notice carries states only. The step is idempotent: the VM and the agent stay up when the run ends, and the next batch finds them and starts nothing. `vm-start` runs after the batch took the bench lock, so the VM's start time does not change the order of approval. The lock is held while the VM boots, up to `agent_start_seconds`; `finish` releases it also when the start fails.
 
 ## Remote radio checks in `rcf-deliver`
 
@@ -177,7 +190,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
 - A `command` step names a bench command by `id` and gives a value for every one of its `params`, and no other. Each value matches its pattern in full, has at most 200 characters and no NUL or line break. `phase` is `before` (runs at `dispatch`) or `after` (runs at `collect`). Every `before` step comes before the first VM step; every `after` step comes after the last VM step.
 - A `vm` step has `text` (at most 4000 characters) for the VM agent and `outputs`: the file names it delivers in `out/`. Names are 1 to 100 characters of `[A-Za-z0-9._-]`, not `.` or `..`, and unique across the plan. `outputs` may be empty.
 - A plan has at most `max_steps` steps. A plan without a VM step is bench-host work only: no job goes to the VM agent, and the run does not wait.
-- In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param. Other braces are literal text. The executable (`argv[0]`) is fixed.
+- In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param, except the reserved `{job}`, which the gate fills (a plan cannot give it). Other braces are literal text. The executable (`argv[0]`) is fixed.
 - Problems name the step number, the command id and the param name, never the value.
 
 `JOB.json` holds only the VM steps, numbered from 1. The command steps stay with the gate.

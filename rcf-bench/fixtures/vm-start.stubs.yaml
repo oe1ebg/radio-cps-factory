@@ -1,4 +1,5 @@
-# A batch with a VM step and an agent_task policy: vm-start brings up the VM and the agent, then the job runs to DONE.
+# A batch with a VM step and an agent_task policy: the queue takes the lock, vm-start brings up the VM and the agent,
+# then the job runs to DONE.
 fixture:
   expect: completed
   reached: [preflight, denials, plan-start, plan, plan-check, plan-result, approve, vm-start, queue-check, dispatch, vm-check, collect, analyse, finish, result]

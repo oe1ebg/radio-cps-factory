@@ -66,6 +66,7 @@ When you cannot do the job (a step fails, the software does not respond, an outp
 ## Rules
 
 - Never write outside the job folder. Never change or delete `JOB.json`, `SHEET.md` or `CANCELLED`.
+- The job folder may hold other folders the factory put there for the steps (for example a source tree). Read them as the steps say. Never write in them, and never write outside `out/` and your status files (`CLAIMED`, `RESULT.json`, `RESULTS.md`, `FAILED`).
 - Never delete a job folder. The factory removes it.
 - Never change the radio's settings or write to a radio unless a step says so.
 - When a step is unclear, do not guess: write `FAILED` and say what is unclear.
