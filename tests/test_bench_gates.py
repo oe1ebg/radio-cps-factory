@@ -467,6 +467,111 @@ class DispatchTests(BenchCase):
         collected = self.gates.bench_collect({})
         self.assertEqual((collected["status"], collected["outputs"]), ("DONE", 0))
 
+    def job_policy(self):
+        """A policy with commands that use {job}: one drops a marker file into the run's job folder."""
+        commands = bench_policy()["commands"] + [
+            {"id": "drop", "argv": [TOUCH, "{job}/{name}"], "params": {"name": "^[a-z0-9-]{1,40}$"}, "timeout_seconds": 30},
+            {"id": "look", "argv": ["test", "-f", "{job}/{name}"], "params": {"name": "^[a-z0-9-]{1,40}$"},
+             "timeout_seconds": 30}]
+        self.write_policy(bench_policy(commands=commands))
+
+    def test_job_is_the_job_folder_made_before_the_before_steps(self):
+        self.job_policy()
+        plan = vm_plan(steps=[{"kind": "command", "id": "drop", "params": {"name": "src-marker"}, "phase": "before"},
+                              {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+                              {"kind": "command", "id": "look", "params": {"name": "src-marker"}, "phase": "after"}])
+        result = self.dispatched(plan)
+        self.assertTrue(result["vm"])
+        # What the before step put in the folder is still there: the folder was made first, not wiped after.
+        self.assertTrue((self.job_dir() / "src-marker").is_file())
+        self.assertIn("$ " + TOUCH + " " + str(self.job_dir()) + "/src-marker", self.artifact("commands/1-drop.log"))
+        calls = [c["command"] for c in self.stub.calls() if c["ok"]]
+        made = [i for i, c in enumerate(calls) if '&& mkdir -- "$1"' in c and c.endswith(str(self.job_dir()))]
+        dropped = [i for i, c in enumerate(calls) if "src-marker" in c and TOUCH in c]
+        sheet = [i for i, c in enumerate(calls) if "partial" in c and c.rstrip("'").endswith("/SHEET.md")]
+        job = [i for i, c in enumerate(calls) if "partial" in c and c.rstrip("'").endswith("/JOB.json")]
+        self.assertTrue(made and dropped and sheet and job, calls)
+        self.assertLess(made[0], dropped[0])
+        self.assertLess(dropped[-1], sheet[0])
+        self.assertLess(sheet[0], job[0])
+        self.assertEqual(len(made), 1)
+        # The after step sees the same folder; collect copies only the job protocol files.
+        self.vm_agent_done()
+        self.gates.bench_vm_check({})
+        self.assertEqual(self.gates.bench_collect({})["status"], "DONE")
+        self.assertFalse((self.root / "artifacts" / "job" / "src-marker").exists())
+        self.assertTrue((self.root / "artifacts" / "job" / "RESULT.json").is_file())
+        self.gates.bench_finish({})
+        self.assertFalse(self.job_dir().exists())  # what the commands put there goes with the folder
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_a_batch_without_a_vm_step_gets_a_job_folder_when_a_command_uses_job(self):
+        self.job_policy()
+        plan = {"steps": [{"kind": "command", "id": "drop", "params": {"name": "src-marker"}, "phase": "before"},
+                          {"kind": "command", "id": "look", "params": {"name": "src-marker"}, "phase": "after"}]}
+        result = self.dispatched(plan)
+        self.assertEqual((result["vm"], result["steps_run"]), (False, 1))
+        self.assertEqual(sorted(p.name for p in self.job_dir().iterdir()), ["src-marker"])  # no SHEET.md, no JOB.json
+        self.assertNotIn("job", self.state.value)
+        collected = self.gates.bench_collect({})
+        self.assertEqual(collected["status"], "DONE")  # the after step found the marker in the same folder
+        self.assertFalse((self.root / "artifacts" / "job").exists())
+        result = self.gates.bench_finish({})
+        self.assertIn("job", result["done"])
+        self.assertFalse(self.job_dir().exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertFalse(any("/CANCELLED" in (c["command"] or "") for c in self.stub.calls()))
+        self.gates.bench_finish({})  # a resumed finish finds nothing left to do
+
+    def test_a_missing_marker_fails_the_after_step_that_uses_job(self):
+        self.job_policy()
+        plan = {"steps": [{"kind": "command", "id": "look", "params": {"name": "src-marker"}, "phase": "after"}]}
+        self.dispatched(plan)
+        self.assertEqual(self.gates.bench_collect({})["status"], "FAILED")
+        self.gates.bench_finish({})
+        self.assertFalse(self.job_dir().exists())
+
+    def test_finish_removes_a_job_folder_after_a_failed_before_step_without_a_vm_step(self):
+        self.job_policy()
+        plan = {"steps": [{"kind": "command", "id": "drop", "params": {"name": "src-marker"}, "phase": "before"},
+                          {"kind": "command", "id": "fail", "params": {}, "phase": "before"}]}
+        with self.assertRaises(ValueError):
+            self.dispatched(plan)
+        self.assertTrue((self.job_dir() / "src-marker").is_file())
+        self.gates.bench_finish({})
+        self.assertFalse(self.job_dir().exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_a_resumed_dispatch_after_a_failed_attempt_starts_with_a_clean_job_folder(self):
+        self.job_policy()
+        plan = {"steps": [{"kind": "command", "id": "drop", "params": {"name": "src-marker"}, "phase": "before"}]}
+        self.dispatched(plan)
+        self.gates.bench_finish({})
+        (self.job_dir()).mkdir()
+        (self.job_dir() / "stale").write_text("old", encoding="utf-8")  # left over from an earlier attempt
+        self.state.value.pop("dispatch")
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}})
+        self.assertEqual(sorted(p.name for p in self.job_dir().iterdir()), ["src-marker"])
+
+    def test_a_batch_without_job_or_vm_step_makes_no_folder(self):
+        self.job_policy()
+        plan = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "only"}, "phase": "before"}]}
+        self.dispatched(plan)
+        self.assertFalse(self.job_dir().exists())
+        self.assertNotIn("job_folder", self.state.value)
+        self.assertFalse(any('&& mkdir -- "$1"' in (c["command"] or "") for c in self.stub.calls()))
+        self.assertNotIn("job", self.gates.bench_finish({})["done"])
+
+    def test_the_owner_is_told_what_job_means(self):
+        self.job_policy()
+        plan = {"steps": [{"kind": "command", "id": "drop", "params": {"name": "src-marker"}, "phase": "before"}]}
+        self.planned(plan)
+        text = self.artifact("batch.txt")
+        self.assertIn("{job}/src-marker", text)
+        self.assertIn("{job} is this run's job folder on the bench host.", text)
+        self.assertNotIn(str(self.jobs), text)
+
     def test_a_failed_before_step_fails_dispatch_and_finish_cleans_up(self):
         plan = vm_plan(steps=[{"kind": "command", "id": "fail", "params": {}, "phase": "before"},
                               {"kind": "vm", "text": "Read.", "outputs": []},
@@ -474,10 +579,13 @@ class DispatchTests(BenchCase):
         with self.assertRaises(ValueError) as caught:
             self.dispatched(plan)
         self.assertIn("Step 1 (fail) exited with 1", str(caught.exception))
-        self.assertFalse(self.job_dir().exists())
+        # The job folder is made before the before steps; without JOB.json it is no job for the VM agent.
+        self.assertTrue(self.job_dir().is_dir())
+        self.assertEqual(sorted(p.name for p in self.job_dir().iterdir()), [])
         self.assertTrue((self.jobs / ".lock").exists())
         self.gates.bench_finish({})
         self.assertTrue(Path(self.stub.path("after-1")).exists())  # the after step cleans up what a before step began
+        self.assertFalse(self.job_dir().exists())
         self.assertFalse((self.jobs / ".lock").exists())
 
     def test_a_lock_of_another_live_run_stops_dispatch(self):
@@ -750,6 +858,27 @@ class QueueTests(BenchCase):
         self.assertIn("lock", result["done"])
         self.assertNotIn("after steps", result["done"])  # no before step ran
         self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_a_failed_vm_start_after_the_queue_lock_is_cleaned_up_by_finish(self):
+        # The queue comes before vm-start: the run holds the lock while the VM starts. A failed start must not keep it.
+        self.hold(OTHER_RUN)
+        self.ticket(OTHER_RUN, 20)
+        self.assertEqual(self.check()["state"], "queued")
+        (self.jobs / ".lock" / "owner.json").unlink()
+        (self.jobs / ".lock").rmdir()
+        self.live[OTHER_RUN] = False
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertEqual(self.lock_owner()["run_id"], RUN_ID)
+        self.assertEqual(self.tickets(), [])
+        # vm-start fails, so dispatch never starts.
+        self.assertNotIn("started", self.state.value)
+        result = self.gates.bench_finish({})
+        self.assertEqual(result["errors"], [])
+        self.assertIn("lock", result["done"])
+        self.assertNotIn("after steps", result["done"])
+        self.assertNotIn("job", result["done"])
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertEqual(self.gates.bench_result({})["status"], "INCOMPLETE")
 
     def test_finish_fails_when_the_ticket_cannot_be_removed_and_names_no_host(self):
         self.hold()
@@ -1148,6 +1277,23 @@ class VmStartTests(VmCase):
         calls = len(self.virsh_calls())
         self.assertEqual(self.gates.bench_vm_start({"decision": dict(APPROVE)}), result)
         self.assertEqual(len(self.virsh_calls()), calls)
+
+    def test_a_failed_start_while_the_run_holds_the_bench_lock_releases_it_in_finish(self):
+        self.scenario(task={**TASK_OK, "RunLevel": "Limited"})
+        self.planned()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.assertEqual(self.gates.bench_queue_check({"decision": dict(APPROVE)})["state"], "ready")
+        self.assertEqual(json.loads((self.jobs / ".lock" / "owner.json").read_text(encoding="utf-8"))["run_id"], RUN_ID)
+        with patch.object(self.gates, "run_record", return_value=record()):
+            with self.assertRaises(ValueError) as caught:
+                self.gates.bench_vm_start({"decision": dict(APPROVE)})
+        self.assertIn("highest privileges", str(caught.exception))
+        self.assertTrue((self.jobs / ".lock").exists())  # held until finish
+        result = self.gates.bench_finish({})
+        self.assertEqual(result["errors"], [])
+        self.assertIn("lock", result["done"])
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertFalse((self.jobs / ".queue").exists() and any((self.jobs / ".queue").iterdir()))
 
     def test_a_task_with_limited_rights_is_refused(self):
         self.scenario(task={**TASK_OK, "RunLevel": "Limited"})

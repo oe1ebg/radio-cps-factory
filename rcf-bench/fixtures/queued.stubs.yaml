@@ -1,6 +1,7 @@
 # The bench lock is taken or an older batch is queued: queue-check says waiting, so the run pauses at the durable wait
-# until the next queue check. dispatch is behind the queue and has no stub: a fixture fails when it reaches it. A dry
-# run gives a node one stub for every iteration, so the round after the wait (ready, then dispatch) is in the
+# until the next queue check. vm-start (the plan has a VM step) and dispatch are behind the queue and have no stub:
+# a fixture fails when it reaches either, so a batch does not boot the VM before its turn. A dry
+# run gives a node one stub for every iteration, so the round after the wait (ready, then vm-start and dispatch) is in the
 # fixtures that end in DONE.
 fixture:
   expect: paused
@@ -15,6 +16,6 @@ plan:
     - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
     - {kind: command, id: capture-stop, params: {}, phase: after}
 plan-check: {status: PASS, done: true, round: 1, problems: []}
-plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: false}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
 approve: {decision: approve, text: ""}
 queue-check: {state: queued, waiting: true, position: 1, next_at: "2026-01-01T00:05:00Z", reason: 1 runs ahead in the queue}

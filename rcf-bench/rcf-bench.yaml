@@ -54,12 +54,6 @@ display:
             - approve
     - label: "Bench"
       cards:
-        - title: "VM and agent"
-          text: "Starts the VM and the VM agent when the batch has a VM step, and checks the agent's task runs as administrator."
-          icon: radio
-          kind: gate
-          covers:
-            - vm-start
         - title: "Queue"
           text: "Waits in arrival order until this batch is the oldest in the bench queue and the bench lock is free, then takes the lock."
           icon: clock
@@ -68,8 +62,14 @@ display:
             - queue
             - queue.queue-check
             - queue.queue-pause
+        - title: "VM and agent"
+          text: "Holds the bench lock and starts the VM and the VM agent when the batch has a VM step, and checks the agent's task runs as administrator."
+          icon: radio
+          kind: gate
+          covers:
+            - vm-start
         - title: "Dispatch"
-          text: "Holds the bench lock, runs the before steps and writes the job for the VM agent."
+          text: "Holds the bench lock, makes the job folder, runs the before steps and writes the job for the VM agent."
           icon: upload
           kind: gate
           covers:
@@ -301,47 +301,17 @@ nodes:
       form: approval
 
   # ---------------------------------------------------------------- bench
-  # Only for an approved batch with a VM step when the policy names the VM agent's task (agent_task). plan-result
-  # computes vm_start from the checked plan and the policy. The VM and the agent stay up when the run ends.
-  - id: vm-start
-    display:
-      label: "Start the VM agent"
-      text: "Starts the VM and the VM agent's scheduled task through the QEMU guest agent; refuses a task without highest privileges."
-    mutates_checkout: false
-    depends_on: [approve, plan-result]
-    when: "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true"
-    script: vm-start
-    runtime: bun
-    timeout: 4200000  # NODE_TIMEOUT_SECONDS["vm-start"] in .shared/bench_gates.py
-    with:
-      decision: $approve.output
-    output_format:
-      type: object
-      properties:
-        vm_started:
-          type: boolean
-        agent_started:
-          type: boolean
-        run_level:
-          type: string
-        logon_type:
-          type: string
-        seconds:
-          type: integer
-      required: [vm_started, agent_started, run_level, logon_type, seconds]
-      additionalProperties: false
-
   # The bench lock is not a queue, so runs line up here: each iteration checks this run's ticket once; while it
   # waits, a durable wait until the next check (poll_seconds later, at the latest queue_wait_seconds after the first
   # check). The gate takes the lock when this ticket is the oldest and the lock is free, and ends the loop; it fails
-  # at queue_wait_seconds. max_iterations only bounds the loop. After vm-start, so a VM that starts does not hold a place.
+  # at queue_wait_seconds. max_iterations only bounds the loop. Before vm-start: the place in the queue is the order of
+  # approval, and a VM that takes time to boot does not lose it.
   - id: queue
     display:
       label: "Bench queue"
       text: "Waits for this batch's turn at the bench lock and takes the lock, checking every poll_seconds."
-    depends_on: [approve, vm-start]
+    depends_on: [approve]
     when: "$approve.output.decision == 'approve'"
-    trigger_rule: none_failed_min_one_success
     loop_group:
       max_iterations: 10000  # QUEUE_ITERATIONS in .shared/bench_gates.py
       on_exhausted: complete
@@ -384,12 +354,43 @@ nodes:
           wait:
             until: $queue-check.output.next_at
 
+  # Only for an approved batch with a VM step when the policy names the VM agent's task (agent_task). plan-result
+  # computes vm_start from the checked plan and the policy. The VM and the agent stay up when the run ends. It runs
+  # after the queue, so this run holds the bench lock while it starts the VM; finish releases the lock after a failure.
+  - id: vm-start
+    display:
+      label: "Start the VM agent"
+      text: "Starts the VM and the VM agent's scheduled task through the QEMU guest agent; refuses a task without highest privileges."
+    mutates_checkout: false
+    depends_on: [approve, plan-result, queue]
+    when: "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true"
+    script: vm-start
+    runtime: bun
+    timeout: 4200000  # NODE_TIMEOUT_SECONDS["vm-start"] in .shared/bench_gates.py
+    with:
+      decision: $approve.output
+    output_format:
+      type: object
+      properties:
+        vm_started:
+          type: boolean
+        agent_started:
+          type: boolean
+        run_level:
+          type: string
+        logon_type:
+          type: string
+        seconds:
+          type: integer
+      required: [vm_started, agent_started, run_level, logon_type, seconds]
+      additionalProperties: false
+
   - id: dispatch
     display:
       label: "Dispatch"
-      text: "Checks the owner's answer against Archon's record, takes the bench lock again as its holder, runs the before steps and writes the job."
+      text: "Checks the owner's answer against Archon's record, takes the bench lock again as its holder, makes the job folder, runs the before steps and writes the job."
     mutates_checkout: false
-    depends_on: [approve, vm-start, queue]
+    depends_on: [approve, queue, vm-start]
     trigger_rule: none_failed_min_one_success
     script: dispatch
     runtime: bun
@@ -536,7 +537,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: cancels an unfinished job, copies what exists, removes the job folder and any queue ticket and releases the bench lock."
-    depends_on: [plan-result, approve, vm-start, queue, dispatch, vm-wait, collect, analyse]
+    depends_on: [plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
     trigger_rule: all_done
     script: finish
     runtime: bun

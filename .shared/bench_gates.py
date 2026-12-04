@@ -94,6 +94,13 @@ def numbered(plan: dict[str, Any], kind: str, phase: str | None = None) -> list[
             if s.get("kind") == kind and (phase is None or s.get("phase") == phase)]
 
 
+def needs_job_folder(plan: dict[str, Any], policy: dict[str, Any]) -> bool:
+    """A job folder on the bench host: for a VM step, and for a batch whose commands use {job}."""
+    commands = {c["id"]: c for c in policy.get("commands", [])}
+    return bool(numbered(plan, "vm")) or any(bench.uses_job(commands[s["id"]]) for _, s in numbered(plan, "command")
+                                             if s.get("id") in commands)
+
+
 def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
     """The bench commands of a plan must finish within the gate nodes that run them (NODE_TIMEOUT_SECONDS)."""
     commands = {c["id"]: c for c in policy.get("commands", [])}
@@ -127,6 +134,8 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
             where = "bench host, before the VM job" if step["phase"] == "before" else "bench host, after the VM job"
             argv = bench.expand(commands[step["id"]], step.get("params", {}))
             lines += [str(n) + ". " + where + ": " + step["id"], "   argv: " + shlex.join(argv)]
+            if bench.uses_job(commands[step["id"]]):
+                lines += ["   {job} is this run's job folder on the bench host."]
         else:
             lines += [str(n) + ". VM agent: " + step["text"].strip(),
                       "   Outputs: " + (", ".join(step.get("outputs", [])) or "none")]
@@ -793,7 +802,8 @@ class BenchGates:
 
     def bench_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock, runs the
-        before steps on the bench host and writes the job for the VM agent (JOB.json last)."""
+        job folder (for a VM step, or a command that uses {job}), the before steps on the bench host and, for a VM step,
+        the job for the VM agent (SHEET.md, then JOB.json last)."""
         revision, state = self.get()
         if state.get("dispatch"):
             return state["dispatch"]  # a resume: the batch was dispatched
@@ -819,7 +829,7 @@ class BenchGates:
             attempt = state.get("attempt", 1) + 1
             if (self.artifacts / "job").exists():
                 (self.artifacts / "job").rename(self.artifacts / ("job-attempt-" + str(attempt - 1)))
-            for key in ("job", "vm", "collect", "lock", "ran_before", "ran_after", "after_started"):
+            for key in ("job", "job_folder", "vm", "collect", "lock", "ran_before", "ran_after", "after_started"):
                 state.pop(key, None)
             state["attempt"] = attempt
             self.state.put(revision, state)
@@ -833,18 +843,21 @@ class BenchGates:
         owner = {"run_id": self.run_id, "job_id": job["job_id"], "purpose": LOCK_PURPOSE, "taken_at": iso(now)}
         taken = remote.take_lock(alias, jobs, owner, self.live, bench.setting(policy, "lock_wait_seconds"))
         self.update(lock={"taken_at": iso(now), "stale_removed": taken.get("stale_removed")})
-        ran = self.run_steps(plan, "before")
+        folder = self.job_dir(job["job_id"])
+        if needs_job_folder(plan, policy):
+            # Before the before steps, so what they put in the folder stays. The folder of this run's own job: left
+            # over only from an earlier attempt of this run. Recorded first: finish removes it also after a failure.
+            self.update(job_folder=True)
+            made = remote.run(alias, ["sh", "-c", 'rm -rf -- "$1" && mkdir -- "$1"', "sh", folder], 300)
+            if made["exit_code"] != 0:
+                raise remote.failure(made, "Making the job folder failed")
+        ran = self.run_steps(plan, "before", job["job_id"])
         failed = [r for r in ran if r["exit_code"] != 0]
         if failed:
             raise ValueError("Step " + str(failed[0]["step"]) + " (" + failed[0]["id"] + ") "
                              + ("timed out" if failed[0]["timed_out"] else "exited with " + str(failed[0]["exit_code"]))
                              + " on the bench host; its log is in the run's artifacts")
         if vm:
-            folder = self.job_dir(job["job_id"])
-            # The folder of this run's own job: left over only from an earlier attempt of this run.
-            made = remote.run(alias, ["sh", "-c", 'rm -rf -- "$1" && mkdir -- "$1"', "sh", folder], 300)
-            if made["exit_code"] != 0:
-                raise remote.failure(made, "Making the job folder failed")
             self.update(job={"job_id": job["job_id"], "deadline_at": job["deadline_at"], "written": True})
             remote.write_file(alias, folder + "/SHEET.md", bench.sheet_text(job).encode("utf-8"))
             remote.write_file(alias, folder + "/JOB.json", (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -856,16 +869,19 @@ class BenchGates:
                     + str(len(numbered(plan, "vm"))) + " VM steps", stage="dispatch", status="vm" if vm else "no-vm")
         return result
 
-    def run_steps(self, plan: dict[str, Any], phase: str) -> list[dict[str, Any]]:
+    def run_steps(self, plan: dict[str, Any], phase: str, job_id: str | None) -> list[dict[str, Any]]:
         """Run the plan's command steps of one phase on the bench host, in order, and log each into the run's
-        artifacts. The first failure stops the phase. Returns step, id, exit_code and timed_out of each."""
+        artifacts. {job} is the job folder of job_id. The first failure stops the phase. Returns step, id, exit_code
+        and timed_out of each."""
         policy = self.policy()
         commands = {c["id"]: c for c in policy["commands"]}
         alias = self.host(policy)
         ran: list[dict[str, Any]] = []
         for n, step in numbered(plan, "command", phase):
             command = commands[step["id"]]
-            argv = bench.expand(command, step.get("params", {}))
+            if bench.uses_job(command) and not job_id:
+                raise ValueError("Step " + str(n) + " (" + step["id"] + ") uses {job} but the run has no job folder")
+            argv = bench.expand(command, step.get("params", {}), self.job_dir(job_id) if job_id else None)
             result = remote.run(alias, argv, command.get("timeout_seconds", 300))
             (self.artifacts / "commands").mkdir(parents=True, exist_ok=True)
             rcf.write_command_log(self.artifacts / "commands" / (str(n) + "-" + step["id"] + ".log"), argv,
@@ -937,7 +953,7 @@ class BenchGates:
         if state.get("after_started"):
             return state.get("ran_after") or []
         self.update(after_started=True)
-        return self.run_steps(self.read("plan.json"), "after")
+        return self.run_steps(self.read("plan.json"), "after", (state.get("started") or {}).get("job_id"))
 
     def bench_collect(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the after steps, copy the job's files into the run's artifacts and verify the outputs
@@ -1006,6 +1022,8 @@ class BenchGates:
                 steps.append(("after steps", self.run_after))
             if job.get("written"):
                 steps.append(("job", lambda: self.end_job(job["job_id"], (state.get("collect") or {}).get("status") == "DONE")))
+            elif state.get("job_folder"):  # a folder without a VM job: made for {job}, or left by a failed dispatch
+                steps.append(("job", lambda: self.end_job(started["job_id"], True, copy=False)))
             if started or queue.get("lock"):  # the queue check takes the lock before dispatch records the start
                 steps.append(("lock", lambda: remote.release_lock(self.host(policy), self.jobs(policy), self.run_id)))
             for name, step in steps:
@@ -1027,18 +1045,19 @@ class BenchGates:
             self.fail_for_failed_node()
         return result
 
-    def end_job(self, job_id: str, done: bool) -> None:
-        """CANCELLED when the job is not done, a copy of what exists, then the job folder goes. A folder that is gone
-        already (a resumed finish) needs nothing."""
+    def end_job(self, job_id: str, done: bool, copy: bool = True) -> None:
+        """CANCELLED when the job is not done, a copy of what exists, then the job folder goes (copy False: only
+        the folder goes). A folder that is gone already (a resumed finish) needs nothing."""
         alias, folder = self.host(), self.job_dir(job_id)
         exists = remote.run(alias, ["sh", "-c", '[ -d "$1" ] && [ ! -L "$1" ]', "sh", folder], PROBE_SECONDS)
         if exists["exit_code"] == 1:
             return
         if exists["exit_code"] != 0:
             raise remote.failure(exists, "Looking for the job folder failed")
-        if not done:
-            remote.write_file(alias, folder + "/CANCELLED", (rcf.now() + "\n").encode("utf-8"))
-        self.fetch_job(job_id)
+        if copy:
+            if not done:
+                remote.write_file(alias, folder + "/CANCELLED", (rcf.now() + "\n").encode("utf-8"))
+            self.fetch_job(job_id)
         removed = remote.run(alias, ["rm", "-rf", "--", folder], 300)
         if removed["exit_code"] != 0:
             raise remote.failure(removed, "Removing the job folder failed")

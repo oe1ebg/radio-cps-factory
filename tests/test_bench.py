@@ -106,6 +106,18 @@ class ValidateBenchTests(unittest.TestCase):
         self.refused(with_command(timeout_seconds=0), "timeout_seconds")
         self.refused(with_command(timeout_seconds=7201), "timeout_seconds")
 
+    def test_job_is_a_reserved_placeholder(self):
+        def with_command(**fields):
+            return policy_bench(commands=[{"id": "x", "argv": ["/srv/tools/x"], **fields}])
+        # {job} needs no param and may sit in any argument but the executable.
+        bench.validate_bench(with_command(argv=["/srv/tools/x", "{job}/src"]))
+        bench.validate_bench(with_command(argv=["/srv/tools/x", "{job}/{name}"], params={"name": "[a-z]+"}))
+        # A policy that declares a param named job is refused, used or not.
+        for argv in (["/srv/tools/x", "{job}"], ["/srv/tools/x", "a"]):
+            with self.assertRaisesRegex(ValueError, "param name job is reserved"):
+                bench.validate_bench(with_command(argv=argv, params={"job": "[a-z]+"}))
+        self.refused(with_command(argv=["{job}/tool"]), "executable must be fixed")
+
     def test_other_braces_are_literal(self):
         bench.validate_bench(policy_bench(commands=[{"id": "x", "argv": ["/srv/tools/x", "{}", "{Upper}"]}]))
 
@@ -188,6 +200,19 @@ class ExpandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.expand(unanchored, {"v": "abc def"})
 
+    def test_job_is_the_gates_folder_and_never_a_param(self):
+        command = {"id": "x", "argv": ["/srv/tools/x", "{job}/src", "--name={name}"], "params": {"name": "[a-z/{}]+"}}
+        self.assertTrue(bench.uses_job(command))
+        self.assertFalse(bench.uses_job(self.commands["capture-start"]))
+        self.assertEqual(bench.expand(command, {"name": "abc"}, "/jobs/run-1"),
+                         ["/srv/tools/x", "/jobs/run-1/src", "--name=abc"])
+        # Without a folder (the plan check, the owner's text) {job} stays as written.
+        self.assertEqual(bench.expand(command, {"name": "abc"})[1], "{job}/src")
+        # A plan cannot set it, and a value that holds {job} is not expanded.
+        with self.assertRaisesRegex(ValueError, "no params named: job"):
+            bench.expand(command, {"name": "abc", "job": "/etc"}, "/jobs/run-1")
+        self.assertEqual(bench.expand(command, {"name": "{job}"}, "/jobs/run-1")[2], "--name={job}")
+
     def test_missing_and_extra_params(self):
         with self.assertRaisesRegex(ValueError, "needs params: name"):
             bench.expand(self.commands["capture-start"], {})
@@ -221,6 +246,13 @@ class PlanTests(unittest.TestCase):
         steps = [{"kind": "vm", "text": "Step.", "outputs": []}] * 6
         self.assertProblem(plan(steps=steps), "6 steps; the policy allows 5")
         self.assertEqual(self.problems(plan(steps=steps[:5])), [])
+
+    def test_a_plan_cannot_set_job(self):
+        settings = policy_bench(commands=[{"id": "clone", "argv": ["/srv/tools/clone", "{job}/src"]}])
+        step = {"kind": "command", "id": "clone", "params": {}, "phase": "before"}
+        self.assertEqual(self.problems({"steps": [step]}, settings), [])
+        self.assertProblem({"steps": [{**step, "params": {"job": "/etc"}}]}, "Step 1: Bench command clone has no params named: job",
+                           settings)
 
     def test_a_plan_of_bench_commands_only_needs_no_vm_step(self):
         self.assertEqual(self.problems(plan(steps=[plan()["steps"][0]])), [])

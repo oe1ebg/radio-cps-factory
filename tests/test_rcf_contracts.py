@@ -561,17 +561,17 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertEqual(body[-1]["when"], "$vm-check.output.waiting == true")
         self.assertEqual(loop["when"], "$dispatch.output.vm == true")
 
-    def test_the_queue_loop_waits_durably_for_the_lock_and_comes_after_vm_start_before_dispatch(self):
+    def test_the_queue_loop_waits_durably_for_the_lock_and_comes_right_after_the_approval(self):
         doc = self.doc()
         order = [n["id"] for n in doc["nodes"]]
         top = {n["id"]: n for n in doc["nodes"]}
-        self.assertLess(order.index("vm-start"), order.index("queue"))
-        self.assertLess(order.index("queue"), order.index("dispatch"))
+        self.assertLess(order.index("approve"), order.index("queue"))
+        self.assertLess(order.index("queue"), order.index("vm-start"))
         queue = top["queue"]
         # An approved batch queues whatever its steps are; a rejection never takes a place.
         self.assertEqual(queue["when"], "$approve.output.decision == 'approve'")
-        self.assertEqual(queue["depends_on"], ["approve", "vm-start"])
-        self.assertEqual(queue["trigger_rule"], "none_failed_min_one_success")
+        # The place in the queue is the order of approval: nothing but the approval comes before it.
+        self.assertEqual(queue["depends_on"], ["approve"])
         body = queue["loop_group"]["nodes"]
         self.assertEqual([n["id"] for n in body], ["queue-check", "queue-pause"])
         self.assertEqual(body[0]["with"], {"decision": "$approve.output"})
@@ -580,17 +580,21 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertEqual(queue["loop_group"]["until_bash"], 'waiting=$queue-check.output.waiting; test "$waiting" != "true"')
         self.assertEqual(body[0]["output_format"]["required"], ["state", "waiting", "position", "next_at", "reason"])
 
-    def test_vm_start_runs_for_an_approved_batch_the_gate_marked_and_dispatch_waits_for_it(self):
+    def test_vm_start_runs_after_the_queue_for_an_approved_batch_the_gate_marked_and_dispatch_waits_for_it(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         order = [n["id"] for n in self.doc()["nodes"]]
-        self.assertLess(order.index("approve"), order.index("vm-start"))
+        self.assertLess(order.index("approve"), order.index("queue"))
+        self.assertLess(order.index("queue"), order.index("vm-start"))
         self.assertLess(order.index("vm-start"), order.index("dispatch"))
+        # vm-start runs under the bench lock the queue took; a failed queue or vm-start stops dispatch.
+        self.assertEqual(top["vm-start"]["depends_on"], ["approve", "plan-result", "queue"])
         # The route is a gate output (the decision, and vm_start from the checked plan), never an agent's.
         self.assertEqual(top["vm-start"]["when"],
                          "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true")
         self.assertIn("vm_start", top["plan-result"]["output_format"]["required"])
         self.assertEqual(top["vm-start"]["with"], {"decision": "$approve.output"})
-        self.assertEqual(top["dispatch"]["depends_on"], ["approve", "vm-start", "queue"])
+        # approve stays: a rejection skips queue and vm-start, and dispatch must still run to record it.
+        self.assertEqual(top["dispatch"]["depends_on"], ["approve", "queue", "vm-start"])
         self.assertEqual(top["dispatch"]["trigger_rule"], "none_failed_min_one_success")
         self.assertEqual(top["vm-start"]["output_format"]["required"],
                          ["vm_started", "agent_started", "run_level", "logon_type", "seconds"])
@@ -598,7 +602,7 @@ class BenchWorkflowTests(unittest.TestCase):
     def test_finish_follows_every_node_that_can_hold_the_lock_or_a_job(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual(top["finish"]["trigger_rule"], "all_done")
-        self.assertLessEqual({"plan-result", "approve", "vm-start", "queue", "dispatch", "vm-wait", "collect", "analyse"},
+        self.assertLessEqual({"plan-result", "approve", "queue", "vm-start", "dispatch", "vm-wait", "collect", "analyse"},
                              set(top["finish"]["depends_on"]))
         self.assertEqual(top["result"]["depends_on"], ["finish"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
