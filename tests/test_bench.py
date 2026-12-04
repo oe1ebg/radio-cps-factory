@@ -77,6 +77,11 @@ class ValidateBenchTests(unittest.TestCase):
         self.refused(policy_bench(wait_seconds="3600"), "wait_seconds")
         self.refused(policy_bench(poll_seconds=5), "poll_seconds")
         self.refused(policy_bench(lock_wait_seconds=14401), "lock_wait_seconds")
+        for bad in (59, 604801, 0, -1, True, "86400", 86400.0, None):
+            self.refused(policy_bench(queue_wait_seconds=bad), "queue_wait_seconds must be a whole number, 60..604800")
+        for good in (60, 86400, 604800):
+            bench.validate_bench(policy_bench(queue_wait_seconds=good))
+        self.assertEqual(bench.setting(policy_bench(), "queue_wait_seconds"), 86400)
         self.refused(policy_bench(wait_seconds=120, poll_seconds=300), "poll_seconds must not be longer")
 
     def test_commands_refused(self):

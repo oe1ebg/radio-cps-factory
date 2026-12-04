@@ -7,6 +7,7 @@ The host is an SSH alias from the Archon user's SSH configuration; this module n
 """
 from __future__ import annotations
 
+from datetime import timezone
 import io
 import json
 import os
@@ -385,23 +386,23 @@ def remove_lock(alias: str, lock: str, expected: str, tag: str) -> str:
     return sink.getvalue().decode("ascii", "replace")
 
 
-def take_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bool], wait_seconds: int,
-              poll_seconds: float = 5) -> dict:
-    """Take the bench lock for owner ({run_id, job_id, purpose, taken_at}). A lock of a run that is_live says has
-    ended is stale: it is removed and its run ID returned as stale_removed ("unknown" for a lock left without an
-    owner). A lock this run already holds is taken again. A lock of another live run is waited for up to
-    wait_seconds, polling every poll_seconds; then ValueError names the holder's run ID."""
-    lock = lock_path(jobs_dir)
+def check_owner(owner: Any) -> str:
+    """The text of a lock owner ({run_id, ...}) as written to owner.json."""
     if not isinstance(owner, dict) or not isinstance(owner.get("run_id"), str) or not RUN_ID.fullmatch(owner["run_id"]):
         raise ValueError("The lock owner needs a run_id of [A-Za-z0-9._-]")
     text = json.dumps(owner, sort_keys=True, ensure_ascii=True)
     if len(text) > LOCK_OWNER_MAX:
         raise ValueError("The lock owner is too large")
-    if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float)) or wait_seconds < 0:
-        raise ValueError("The lock wait must be zero or more seconds")
-    if isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float)) or poll_seconds <= 0:
-        raise ValueError("The lock poll interval must be positive")
-    deadline = time.monotonic() + wait_seconds
+    return text
+
+
+def try_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bool]) -> dict:
+    """One attempt to take the bench lock for owner ({run_id, job_id, purpose, taken_at}); it never waits. A lock of
+    a run that is_live says has ended is stale: it is removed ("unknown" for a lock left without an owner) and the
+    attempt goes on. A lock this run already holds is taken again. Returns taken, stale_removed and holder (the run
+    ID of the live holder; None when the lock is free or being taken by another run). ValueError for a failure."""
+    lock = lock_path(jobs_dir)
+    text = check_owner(owner)
     stale: str | None = None
     while True:
         sink = io.BytesIO()
@@ -411,9 +412,8 @@ def take_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], b
         if result["exit_code"] != 0:
             raise failure(result, "Taking the bench lock failed")
         answer = sink.getvalue()
-        holder = None
         if answer == b"TAKEN":
-            return {"taken": True, "stale_removed": stale}
+            return {"taken": True, "stale_removed": stale, "holder": None}
         if answer == b"ORPHAN":
             if remove_lock(alias, lock, "", owner["run_id"]) == "REMOVED":
                 stale = UNKNOWN_HOLDER
@@ -423,15 +423,35 @@ def take_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], b
             holder = lock_holder(raw)
             if holder == owner["run_id"]:
                 write_file(alias, lock + "/" + LOCK_OWNER, text.encode("utf-8") + b"\n")
-                return {"taken": True, "stale_removed": stale}
+                return {"taken": True, "stale_removed": stale, "holder": None}
             if not is_live(holder):
                 if remove_lock(alias, lock, raw.decode("utf-8").rstrip("\n"), owner["run_id"]) == "REMOVED":
                     stale = holder
                 continue
-        elif answer != b"NEW":
+            return {"taken": False, "stale_removed": stale, "holder": holder}
+        if answer != b"NEW":
             raise ValueError("Taking the bench lock failed: the answer has an unknown form")
+        return {"taken": False, "stale_removed": stale, "holder": None}
+
+
+def take_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bool], wait_seconds: int,
+              poll_seconds: float = 5) -> dict:
+    """Take the bench lock for owner ({run_id, job_id, purpose, taken_at}), see try_lock. A lock of another live run
+    is waited for up to wait_seconds, polling every poll_seconds; then ValueError names the holder's run ID."""
+    check_owner(owner)
+    if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float)) or wait_seconds < 0:
+        raise ValueError("The lock wait must be zero or more seconds")
+    if isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float)) or poll_seconds <= 0:
+        raise ValueError("The lock poll interval must be positive")
+    deadline = time.monotonic() + wait_seconds
+    stale: str | None = None
+    while True:
+        attempt = try_lock(alias, jobs_dir, owner, is_live)
+        stale = attempt["stale_removed"] or stale
+        if attempt["taken"]:
+            return {"taken": True, "stale_removed": stale}
         if time.monotonic() + poll_seconds > deadline:
-            raise ValueError(f"The bench is in use by run {holder}" if holder
+            raise ValueError(f"The bench is in use by run {attempt['holder']}" if attempt["holder"]
                              else "The bench lock is being taken by another run")
         time.sleep(poll_seconds)
 
@@ -466,3 +486,83 @@ def release_lock(alias: str, jobs_dir: str, run_id: str) -> bool:
     if holder != run_id:
         return False
     return remove_lock(alias, lock, raw.decode("utf-8").rstrip("\n"), run_id) == "REMOVED"
+
+
+
+# ---------------------------------------------------------------- the bench queue
+
+QUEUE_DIR = ".queue"
+QUEUE_LIST_LIMIT = 1000  # names that list_names reads; more is an error
+TICKET = re.compile(r"(\d{8}T\d{12}Z)-([A-Za-z0-9._-]{1,100})\.json")
+
+
+def queue_path(jobs_dir: str) -> str:
+    return check_path(jobs_dir).rstrip("/") + "/" + QUEUE_DIR
+
+
+def ticket_name(created: Any, run_id: str) -> str:
+    """The file name of a run's queue ticket: the creation time (UTC, microseconds) then the run ID. Names sort in
+    arrival order."""
+    if not hasattr(created, "astimezone") or getattr(created, "tzinfo", None) is None:
+        raise ValueError("A ticket time must carry a time zone")
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        raise ValueError("A ticket needs a run_id of [A-Za-z0-9._-]")
+    stamp = created.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return f"{stamp}-{run_id}.json"
+
+
+def ticket_run(name: Any) -> str | None:
+    """The run ID in a ticket name; None for a name that is not a ticket."""
+    match = TICKET.fullmatch(name) if isinstance(name, str) else None
+    return match.group(2) if match else None
+
+
+def make_dir(alias: str, path: str, timeout: int = 60) -> None:
+    """Make a folder (and its parents) on the bench host, readable by the SSH user only. ValueError on failure."""
+    result = call(alias, ["sh", "-c", 'umask 077; mkdir -p -- "$1"', "sh", check_path(path)], timeout)
+    if result["exit_code"] != 0:
+        raise failure(result, "Making a folder on the bench host failed")
+
+
+# Prints the names directly in the folder $1, one per line, at most $2 of them. A missing folder prints nothing.
+# A link or another non-folder exits 4.
+LIST_SCRIPT = ('if [ -L "$1" ]; then exit 4; fi; if [ ! -e "$1" ]; then exit 0; fi; if [ ! -d "$1" ]; then exit 4; fi; '
+               'ls -A -- "$1" | head -n "$2"')
+
+
+def list_names(alias: str, folder: str, limit: int = QUEUE_LIST_LIMIT, timeout: int = 60) -> list[str]:
+    """The names directly in a folder on the bench host, sorted; [] for a missing folder. ValueError for a failed
+    connection, a link or non-folder, or more than limit names."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("Listing a remote folder needs a name limit")
+    sink = io.BytesIO()
+    result = call(alias, ["sh", "-c", LIST_SCRIPT, "sh", check_path(folder), str(limit + 1)], timeout, sink=sink,
+                  cap=(limit + 1) * 512)
+    if result["exit_code"] == 4:
+        raise ValueError("Listing a folder on the bench host failed: it is not a folder")
+    if result["exit_code"] != 0:
+        raise failure(result, "Listing a folder on the bench host failed")
+    names = [n for n in sink.getvalue().decode("utf-8", "replace").split("\n") if n]
+    if len(names) > limit:
+        raise ValueError(f"Listing a folder on the bench host failed: more than {limit} names")
+    return sorted(names)
+
+
+# Removes the file (or link) $1/$2, never a folder. Prints REMOVED or ABSENT; a folder exits 4.
+REMOVE_FILE_SCRIPT = ('p="$1/$2"; if [ -L "$p" ] || [ -f "$p" ]; then rm -f -- "$p" && printf REMOVED; exit $?; fi; '
+                      'if [ -e "$p" ]; then exit 4; fi; printf ABSENT')
+
+
+def remove_file(alias: str, folder: str, name: str, timeout: int = 60) -> bool:
+    """Remove one file by its exact name inside folder. True when it was removed, False when it was not there.
+    ValueError for a bad name, a folder at that name, or a failed call."""
+    check_path(folder)
+    if not isinstance(name, str) or not NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError("A remote file name must be [A-Za-z0-9._-]+")
+    sink = io.BytesIO()
+    result = call(alias, ["sh", "-c", REMOVE_FILE_SCRIPT, "sh", folder, name], timeout, sink=sink, cap=64)
+    if result["exit_code"] == 4:
+        raise ValueError("Removing a file on the bench host failed: it is a folder")
+    if result["exit_code"] != 0:
+        raise failure(result, "Removing a file on the bench host failed")
+    return sink.getvalue() == b"REMOVED"
