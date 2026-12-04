@@ -21,6 +21,8 @@ Nothing here names a host, a user, a path, a radio model or oracle content. Mach
 
 A policy names these variables, never their values. The pack adds them to the secrets of gate-run commands.
 
+Archon reads `~/.archon/.env` only when a process starts. After you add or change a bench variable, restart `archon serve` and the `archon workflow wake --watch` job (`archon workflow schedule status` names it), while no run is active. A run that resumes after the approval runs in one of them. Without the restart, preflight passes (it runs in the CLI that started the run) and the first step after the approval fails with "The machine variable … is not set".
+
 ## SSH (`.shared/remote.py`)
 
 - Every call is `ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=yes <alias> -- <command>`.
