@@ -382,7 +382,7 @@ def job_status(files: dict[str, bytes | None]) -> dict[str, str]:
         return {"state": "failed", "reason": "The VM agent wrote FAILED"}
     if "RESULTS.md" in present:
         try:
-            text = files["RESULTS.md"].decode("utf-8")  # type: ignore[union-attr]
+            text = files["RESULTS.md"].decode("utf-8-sig")  # type: ignore[union-attr]  # a leading BOM from Windows
         except UnicodeDecodeError:
             return {"state": "failed", "reason": "RESULTS.md is not UTF-8 text"}
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -414,7 +414,8 @@ def verify_outputs(local_dir: Path, job: dict[str, Any]) -> list[str]:
     if result_path.stat().st_size > RESULT_MAX_BYTES:
         return ["RESULT.json is larger than " + str(RESULT_MAX_BYTES) + " bytes"]
     try:
-        result = json.loads(result_path.read_text(encoding="utf-8"))
+        # utf-8-sig: Windows PowerShell 5.1 writes UTF-8 with a byte order mark; one leading BOM is accepted.
+        result = json.loads(result_path.read_text(encoding="utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
         return ["RESULT.json is not valid JSON"]
     if not isinstance(result, dict) or set(result) - {"schema_version", "job_id", "files", "notes"}:

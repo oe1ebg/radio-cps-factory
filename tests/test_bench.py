@@ -481,6 +481,13 @@ class VerifyTests(unittest.TestCase):
     def test_complete_outputs_pass(self):
         self.assertEqual(self.problems(), [])
 
+    def test_result_json_with_a_utf8_bom_passes(self):
+        # Windows PowerShell 5.1 writes UTF-8 with a BOM; a live GUI agent's RESULT.json was refused for it.
+        (self.dir / "RESULT.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(self.result).encode("utf-8"))
+        self.assertEqual(self.problems(), [])
+        (self.dir / "RESULT.json").write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf" + json.dumps(self.result).encode("utf-8"))
+        self.assertProblem("not valid JSON")
+
     def test_extra_file_with_valid_name_passes_when_listed(self):
         (self.dir / "out" / "extra.txt").write_bytes(b"x")
         self.result["files"].append({"name": "extra.txt", "sha256": hashlib.sha256(b"x").hexdigest(), "bytes": 1})
