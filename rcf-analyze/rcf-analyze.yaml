@@ -69,7 +69,7 @@ display:
           covers:
             - loops.compare
         - title: "Verify"
-          text: "Checks each hypothesis against the format and the manifest, runs the checks on the real files and the coverage."
+          text: "Checks each hypothesis against the format, the manifest and the policy's grading, runs the checks on the real files and the coverage."
           icon: check
           kind: gate
           covers:
@@ -198,7 +198,7 @@ nodes:
   - id: survey
     display:
       label: "Survey"
-      text: "An agent reads what the repository already knows about the question and lists hypotheses, read-only."
+      text: "An agent reads what the repository already knows about the question, names the data files it applies to and lists hypotheses, read-only."
     mutates_checkout: false
     depends_on: [intake]
     command: survey
@@ -248,7 +248,16 @@ nodes:
                   additionalProperties: false
             required: [subject, property, value, grade, evidence]
             additionalProperties: false
-      required: [summary, hypotheses]
+        scope:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            maxLength: 1000
+        scope_note:
+          type: string
+          maxLength: 500
+      required: [summary, hypotheses, scope, scope_note]
       additionalProperties: false
 
   # ---------------------------------------------------------------- loops
@@ -269,13 +278,14 @@ nodes:
         - id: loop-start
           display:
             label: "Loop start"
-            text: "Opens a loop; says whether a batch of the previous loop waits for its session."
+            text: "Opens a loop; says whether a batch of the previous loop waits for its session. The first loop checks the survey's scope against the manifest."
           mutates_checkout: false
           script: loop-start
           runtime: bun
           timeout: 120000
           with:
             decision: "$LOOP_PREV.approve.output"
+            survey: "$survey.output"
           output_format:
             type: object
             properties:
@@ -289,7 +299,15 @@ nodes:
                 type: integer
               reason:
                 type: string
-            required: [loop, session, vm_start, max_hypotheses, reason]
+              grading:
+                type: string
+              scope:
+                type: string
+              scope_files:
+                type: integer
+              scope_all:
+                type: boolean
+            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all]
             additionalProperties: false
 
         # Only for an approved batch with a VM step when the bench policy names the VM agent's task (agent_task).
@@ -497,7 +515,10 @@ nodes:
                             maxLength: 64
                         required: [file, sha256]
                         additionalProperties: false
-                  required: [subject, property, value, grade, evidence]
+                    location:
+                      type: string
+                      maxLength: 200
+                  required: [subject, property, value, grade, evidence, location]
                   additionalProperties: false
             required: [hypotheses]
             additionalProperties: false
@@ -551,6 +572,9 @@ nodes:
                             maxLength: 64
                         required: [file, sha256]
                         additionalProperties: false
+                    location:
+                      type: string
+                      maxLength: 200
                   required: [subject, property, value, grade, evidence]
                   additionalProperties: false
             required: [hypotheses]
@@ -559,7 +583,7 @@ nodes:
         - id: verify
           display:
             label: "Verify"
-            text: "Checks every hypothesis against the format and the manifest, runs the checks on the real files and the coverage check."
+            text: "Checks each hypothesis against the format and the manifest, downgrades those that miss the policy's grading, and runs the checks and the coverage."
           depends_on: [static, compare]
           script: verify
           runtime: bun
@@ -575,6 +599,8 @@ nodes:
               valid:
                 type: integer
               refused:
+                type: integer
+              downgraded:
                 type: integer
               candidates:
                 type: integer
@@ -594,7 +620,7 @@ nodes:
                 type: boolean
               questions:
                 type: string
-            required: [loop, valid, refused, candidates, open, checks_pass, failing, covered, total, plan, questions]
+            required: [loop, valid, refused, downgraded, candidates, open, checks_pass, failing, covered, total, plan, questions]
             additionalProperties: false
 
         # The experiment plan: rcf-bench's plan gate, for what stays open. Problems go back to the agent; the gate
@@ -754,7 +780,7 @@ nodes:
   - id: settle
     display:
       label: "Settle"
-      text: "Writes the candidates and open-questions.json: subject, property, what is unknown and an observation that could settle it."
+      text: "Writes the candidates and open-questions.json: at most max_open_questions, deduplicated and ranked, each with an observation that could settle it."
     mutates_checkout: false
     depends_on: [loops]
     script: settle
@@ -779,13 +805,15 @@ nodes:
           type: string
         test_paths:
           type: string
-      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths]
+        notes_path:
+          type: string
+      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path]
       additionalProperties: false
 
   - id: result-write
     display:
       label: "Result"
-      text: "An agent writes the docs change and one data-free test for the candidates."
+      text: "An agent writes the docs change with grade markers, the notes with locations and evidence files, and one data-free test of code on synthetic bytes."
     depends_on: [settle]
     when: "$settle.output.write == true"
     command: result-write
@@ -812,7 +840,7 @@ nodes:
   - id: result-check
     display:
       label: "Result gate"
-      text: "Accepts only docs_paths and test_paths, runs the leak filter, the checks and the coverage with the change, and commits on the run's local branch."
+      text: "Checks paths, grade markers, the notes, the test's source and the leak filter, runs the checks and the coverage with the change, and commits locally."
     depends_on: [result-write]
     script: result-check
     runtime: bun

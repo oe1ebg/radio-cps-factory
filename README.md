@@ -25,7 +25,7 @@ archon-plugin.json      manifest: entrypoints deliver, oracle, bench and analyze
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
-.shared/analyze.py      analysis rules: analyze policy, hypothesis format, data folder manifest, open questions
+.shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)

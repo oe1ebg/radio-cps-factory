@@ -11,7 +11,9 @@ intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
   summary: The repository documents the header block.
   hypotheses: []
-loop-start: {loop: 2, session: true, vm_start: true, max_hypotheses: 50, reason: A batch of loop 1 waits for its session}
+  scope: []
+  scope_note: The survey could not tell which files apply.
+loop-start: {loop: 2, session: true, vm_start: true, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true}
 vm-start: {vm_started: false, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 20}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: "Dispatched: the VM job is written"}
 vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
@@ -27,9 +29,9 @@ compare:
       grade: C
       evidence:
         - {file: bench-abcdefgh-1/read-1.img, sha256: cccc}
-verify: {loop: 2, valid: 1, refused: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 4, total: 10, plan: false, questions: QUESTIONS-FILE}
+verify: {loop: 2, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 4, total: 10, plan: false, questions: QUESTIONS-FILE}
 plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
-settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]'}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
 result-write:
   summary: Documented the header length.
   files: [docs/header.md, tests/test_header.py]

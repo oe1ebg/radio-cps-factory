@@ -1,0 +1,34 @@
+# The policy's grading asks C for two kinds of evidence; the static lane grades C from one file. The gate downgrades it
+# to E, which commit_grades does not commit: nothing is confirmed and no result agent runs. The lanes get the rule.
+fixture:
+  expect: completed
+  reached: [loop-start, session-end, static, compare, verify, plan-result, settle, finish, result]
+  resolved-text-contains:
+    static: GRADING-TEXT
+    compare: SCOPE-FILE
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  summary: The repository documents nothing about the question.
+  hypotheses: []
+  scope: [app/]
+  scope_note: The question names the current build.
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 1, scope_all: false}
+session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+static:
+  hypotheses:
+    - subject: Header block
+      property: length
+      value: "16"
+      grade: C
+      location: HeaderReader.Read, offset 0
+      evidence:
+        - {file: app/sample-a.bin, sha256: aaaa}
+compare:
+  hypotheses: []
+verify: {loop: 1, valid: 1, refused: 0, downgraded: 1, candidates: 0, open: 1, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, batch: "", reason: The policy does not use the bench; the open questions are the session plan}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+finish: {}
+result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE}
