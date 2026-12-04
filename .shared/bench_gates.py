@@ -209,7 +209,12 @@ def task_script(name: str, start: bool = False) -> str:
 class BenchGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
-                 environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None):
+                 environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None,
+                 approve_node: str = APPROVE_NODE, job_number: int = 1, embedded: bool = False):
+        """approve_node, job_number and embedded let another workflow run the bench steps (rcf-analyze, docs/analyze.md):
+        the step name Archon records the owner's answer under (a loop body node is <group>.<node>), the number of the
+        run's job, and embedded=True when the host workflow owns the agents' read denials and the run's end, so a
+        rejection and finish leave the denials in place and finish does not fail for the host's failed nodes."""
         self.cwd = Path(rcf.git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
         if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
@@ -227,6 +232,11 @@ class BenchGates:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.environ = os.environ if environ is None else environ
         self.live = live or is_live
+        if not isinstance(approve_node, str) or not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*", approve_node):
+            raise ValueError("Invalid approve node name")
+        if type(job_number) is not int or job_number < 1:
+            raise ValueError("The job number must be a whole number from 1")
+        self.approve_node, self.job_number, self.embedded = approve_node, job_number, embedded
 
     # -- storage
     def save(self, name: str, value: Any) -> Path:
@@ -485,7 +495,7 @@ class BenchGates:
         if not isinstance(decision, dict) or decision.get("decision") not in ("approve", "reject"):
             raise ValueError("The approve node gave no decision")
         events = [e for e in self.run_record().get("events") or [] if isinstance(e, dict)
-                  and e.get("event_type") == "wait_answered" and e.get("step_name") == APPROVE_NODE]
+                  and e.get("event_type") == "wait_answered" and e.get("step_name") == self.approve_node]
         if not events:
             raise ValueError("Archon has no recorded answer of the approve node")
         last = max(events, key=lambda e: (e.get("event_order") or 0, str(e.get("created_at"))))
@@ -800,7 +810,8 @@ class BenchGates:
             result = {"approved": False, "vm": False, "job_id": "", "steps_run": 0,
                       "reason": "The owner rejected the batch"}
             self.update(stage="REJECTED", approval=approval, dispatch=result)
-            remove_denials(self.cwd)
+            if not self.embedded:
+                remove_denials(self.cwd)
             self.notice("approval", "Bench batch rejected by the owner", stage="approval", status="rejected")
             return result
         if state.get("started"):
@@ -813,7 +824,7 @@ class BenchGates:
             state["attempt"] = attempt
             self.state.put(revision, state)
         now = self.clock()
-        job = bench.job_document(self.run_id, 1, plan, approval["approved_by"], now, bench.setting(policy, "wait_seconds"))
+        job = bench.job_document(self.run_id, self.job_number, plan, approval["approved_by"], now, bench.setting(policy, "wait_seconds"))
         job["approved_at"] = approval["at"]
         vm = bool(numbered(plan, "vm"))
         alias, jobs = self.host(policy), self.jobs(policy)
@@ -1003,7 +1014,7 @@ class BenchGates:
                     done.append(name)
                 except (ValueError, OSError) as exc:
                     errors.append(name + ": " + str(exc))
-        removed = remove_denials(self.cwd)
+        removed = [] if self.embedded else remove_denials(self.cwd)
         result = {"stage": state.get("stage"), "done": done, "errors": errors, "removed": removed,
                   "failed_nodes": [str(n.get("node_id")) for n in rcf.failed_nodes()]}
         self.save("finish.json", result)
@@ -1012,7 +1023,8 @@ class BenchGates:
         if errors:
             raise ValueError("Finish could not clean up on the bench host: " + "; ".join(errors)[:800]
                              + ". Check the jobs folder and the bench lock by hand")
-        self.fail_for_failed_node()
+        if not self.embedded:
+            self.fail_for_failed_node()
         return result
 
     def end_job(self, job_id: str, done: bool) -> None:

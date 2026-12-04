@@ -1,0 +1,18 @@
+# The owner rejected the batch: dispatch records the rejection and runs nothing on the bench host, the loops end, and
+# the run goes to its result with what is confirmed. No VM, collect or lane node has a stub.
+fixture:
+  expect: completed
+  reached: [loop-start, dispatch, session-end, plan-result, settle, finish, result]
+preflight: {ready: true, problems: [], bench: true, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  summary: The repository documents nothing about the question.
+  hypotheses: []
+loop-start: {loop: 2, session: true, vm_start: false, max_hypotheses: 50, reason: A batch of loop 1 waits for its session}
+dispatch: {approved: false, vm: false, job_id: "", steps_run: 0, reason: The owner rejected the batch}
+session-end: {loop: 2, session: REJECTED, analyse: false, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+plan-result: {status: NONE, continue: false, batch: "", reason: The owner rejected the session of loop 1}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The owner rejected the session of loop 1, docs_paths: '["docs/**"]', test_paths: '["tests/**"]'}
+finish: {}
+result: {ok: true, status: OPEN, reason: "Nothing confirmed: the owner rejected the session of loop 1", report: REPORT-FILE}

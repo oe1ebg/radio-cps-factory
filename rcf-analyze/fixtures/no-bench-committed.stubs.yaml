@@ -1,0 +1,35 @@
+# No bench: one loop, the lanes find a confirmed candidate, nothing plans a session, the result is committed locally.
+# No session node and no planning node has a stub: a dry run fails when it reaches one.
+fixture:
+  expect: completed
+  reached: [preflight, denials, intake, survey, loop-start, session-end, static, compare, verify, plan-result, settle, result-write, result-check, finish, result]
+  resolved-text-contains:
+    static: MANIFEST-FILE
+    result-write: CANDIDATES-FILE
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  summary: The repository documents the header block.
+  hypotheses: []
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder}
+session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+static:
+  hypotheses:
+    - subject: Header block
+      property: length
+      value: "16"
+      grade: C
+      evidence:
+        - {file: sample-a.bin, sha256: aaaa}
+compare:
+  hypotheses: []
+verify: {loop: 1, valid: 1, refused: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]'}
+result-write:
+  summary: Documented the header length; the test builds a header in memory.
+  files: [docs/header.md, tests/test_header.py]
+result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
+finish: {}
+result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}

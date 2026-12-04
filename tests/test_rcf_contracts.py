@@ -354,7 +354,8 @@ class LimitTests(unittest.TestCase):
                 problems, checked = limit_problems(text, node.get("output_format") or {})
                 self.assertEqual(problems, [], workflow.name + ": " + node["id"])
                 checked_by_command[command] = checked_by_command.get(command, 0) + checked
-        for command in ("oracle", "oracle-questions", "specification", "implement", "plan", "analyse"):
+        for command in ("oracle", "oracle-questions", "specification", "implement", "plan", "analyse", "survey",
+                        "static", "compare", "experiment", "result-write"):
             self.assertGreater(checked_by_command.get(command, 0), 0, command + ": no limit was compared")
 
     def test_a_limit_above_the_schema_is_found(self):
@@ -406,10 +407,12 @@ class CommandInputTests(unittest.TestCase):
 
 
 def step_ids(items, group=None):
-    """The ids Archon records a run's steps under: a loop group's body node is <group>.<node>."""
+    """The ids Archon records a run's steps under: a loop group's body node is <group>.<node>, and a node of a loop
+    group inside another is <outer>.<inner>.<node>."""
     for node in items:
-        yield (group + "." if group else "") + node["id"]
-        yield from step_ids((node.get("loop_group") or {}).get("nodes", []), node["id"])
+        step = (group + "." if group else "") + node["id"]
+        yield step
+        yield from step_ids((node.get("loop_group") or {}).get("nodes", []), step)
 
 
 class DisplayTests(unittest.TestCase):
@@ -605,6 +608,94 @@ class BenchWorkflowTests(unittest.TestCase):
     def test_the_manifest_names_the_bench_entrypoint(self):
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["entrypoints"]["bench"], "rcf-bench/rcf-bench.yaml")
+
+
+class AnalyzeWorkflowTests(unittest.TestCase):
+    """rcf-analyze (docs/analyze.md): agents with project settings only and no network, the MCP server on the static
+    lane alone, denials on every resume, the gates' bounds tied to the workflow, the owner's answer as the loop body's
+    only wait, and finish after every node."""
+    @staticmethod
+    def doc():
+        return load(ROOT / "rcf-analyze" / "rcf-analyze.yaml")
+
+    @staticmethod
+    def gates():
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import analyze_gates
+        return analyze_gates
+
+    def test_agents_have_project_settings_no_network_and_only_the_static_lane_has_mcp(self):
+        doc = self.doc()
+        agents = {n["id"]: n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n}
+        self.assertEqual(sorted(agents), ["compare", "experiment", "result-write", "static", "survey"])
+        for node in agents.values():
+            self.assertEqual(node.get("settingSources"), ["project"], node["id"])
+            if node["id"] == "result-write":
+                self.assertEqual(node.get("allowed_tools"), ["Read", "Grep", "Glob", "Write", "Edit"])
+            else:
+                self.assertEqual(node.get("allowed_tools"), ["Read", "Grep", "Glob"], node["id"])
+                self.assertIs(node.get("mutates_checkout"), False, node["id"])
+        self.assertEqual([n["id"] for n in nodes(doc["nodes"]) if "mcp" in n], ["static"])
+        self.assertEqual(agents["static"]["mcp"]["path"], self.gates().MCP_FILE)
+        self.assertEqual(doc["sandbox"]["network"]["allowedDomains"], [])
+        self.assertFalse(doc["sandbox"]["allowUnsandboxedCommands"])
+        for path in ("/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing", "~/.ssh"):
+            self.assertIn(path, doc["sandbox"]["filesystem"]["denyRead"])
+        rcf = NodeTimeoutTests.rcf()
+        self.assertEqual(rcf.unprojected_agent_nodes((ROOT / "rcf-analyze" / "rcf-analyze.yaml").read_text(encoding="utf-8")), [])
+
+    def test_the_denials_run_after_a_ready_preflight_and_again_on_every_resume(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        self.assertEqual([i for i, n in top.items() if n.get("always_run")], ["denials"])
+        self.assertEqual(top["denials"]["depends_on"], ["preflight"])
+        self.assertEqual(top["denials"]["when"], "$preflight.output.ready == true")
+        self.assertEqual(top["intake"]["depends_on"], ["denials"])
+        self.assertEqual(top["survey"]["depends_on"], ["intake"])
+
+    def test_bounds_match_the_gates(self):
+        gates = self.gates()
+        by_id = {n["id"]: n for n in nodes(self.doc()["nodes"])}
+        self.assertEqual(by_id["loops"]["loop_group"]["max_iterations"], gates.LOOPS_MAX)
+        self.assertEqual(by_id["planning"]["loop_group"]["max_iterations"], gates.PLAN_ROUNDS)
+        self.assertEqual(by_id["vm-wait"]["loop_group"]["max_iterations"], gates.VM_WAIT_ITERATIONS)
+        for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
+            self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
+        self.assertEqual(sorted("analyze_" + n.replace("-", "_") for n in
+                                [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts")]), sorted(gates.ACTIONS))
+
+    def test_the_owners_answer_ends_the_loop_body_and_the_next_loop_reads_it(self):
+        gates = self.gates()
+        doc = self.doc()
+        loops = {n["id"]: n for n in doc["nodes"]}["loops"]
+        body = loops["loop_group"]["nodes"]
+        waits = [n["id"] for n in nodes(doc["nodes"]) if "wait" in n]
+        self.assertEqual(waits, ["approve"])  # Archon refuses a wait nested below another loop group
+        self.assertEqual(body[-1]["id"], "approve")
+        self.assertEqual(body[-1]["wait"]["form"], "approval")
+        used = {d for n in body for d in n.get("depends_on") or []}
+        self.assertEqual([n["id"] for n in body if n["id"] not in used], ["approve"])  # the body's only sink
+        self.assertIn(gates.APPROVE_NODE, list(step_ids(doc["nodes"])))
+        by_id = {n["id"]: n for n in body}
+        for node in ("loop-start", "vm-start", "dispatch"):
+            self.assertEqual(by_id[node]["with"], {"decision": "$LOOP_PREV.approve.output"}, node)
+        self.assertEqual(by_id["plan-result"]["trigger_rule"], "all_done")
+        self.assertIn("continue", by_id["plan-result"]["output_format"]["required"])
+        self.assertIn("$plan-result.output.continue", loops["loop_group"]["until_bash"])
+        self.assertEqual(by_id["session-end"]["trigger_rule"], "all_done")
+        for lane in ("static", "compare"):
+            self.assertEqual(by_id[lane]["when"], "$session-end.output.analyse == true")
+
+    def test_finish_follows_every_node_and_the_result_decides(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        self.assertEqual(top["finish"]["trigger_rule"], "all_done")
+        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "result", "stopped"})
+        self.assertEqual(top["result"]["depends_on"], ["finish"])
+        self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
+        self.assertEqual(top["result-write"]["when"], "$settle.output.write == true")
+
+    def test_the_manifest_names_the_analyze_entrypoint(self):
+        manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["entrypoints"]["analyze"], "rcf-analyze/rcf-analyze.yaml")
 
 
 class CiOrderTests(unittest.TestCase):

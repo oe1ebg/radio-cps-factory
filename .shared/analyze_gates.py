@@ -1,0 +1,899 @@
+"""Gate actions of the rcf-analyze workflow: one analysis question in an oracle repository (docs/analyze.md).
+
+rcf.py's main() hands every action that starts with "analyze_" to AnalyzeGates. The rules of the policy, the
+hypotheses and the manifest are in analyze.py. A bench session runs the gates of rcf-bench (bench_gates.BenchGates),
+one instance per analysis loop: its own state document, its own artifacts folder, the approve node inside the loop
+and a job number per loop. The run state is the native Archon state document rcf/analyze/<run id>; evidence (the
+manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. Nothing of
+an analysis run leaves the machine: no push, no PR. Node outputs and notices carry states and counts, never radio,
+vendor or tool-output content.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import analyze  # noqa: E402
+import bench  # noqa: E402
+import bench_gates  # noqa: E402
+import leakguard  # noqa: E402
+import rcf  # noqa: E402
+
+STATE_PREFIX = "rcf/analyze/"
+LOOP_GROUP = "loops"
+APPROVE_NODE = LOOP_GROUP + ".approve"  # the step name Archon records the owner's answer under
+LOOPS_MAX = analyze.LIMITS["max_loops"][2]  # max_iterations of the loops group in rcf-analyze.yaml
+PLAN_ROUNDS = bench_gates.PLAN_ROUNDS  # max_iterations of the planning loop
+VM_WAIT_ITERATIONS = bench_gates.VM_WAIT_ITERATIONS  # max_iterations of the vm-wait loop
+# Timeouts of the gate nodes (rcf-analyze.yaml, in seconds). The checks and the coverage check run in preflight
+# (coverage), verify and result-check; the bench nodes keep the timeouts of rcf-bench, which plan-check relies on.
+# vm-check waits at most poll_seconds (3600) before it reads the job, plus the reads and the margin.
+NODE_TIMEOUT_SECONDS = {"preflight": 7200, "verify": 7200, "result-check": 7200, "vm-check": 4500,
+                        "vm-start": bench_gates.NODE_TIMEOUT_SECONDS["vm-start"],
+                        "dispatch": bench_gates.NODE_TIMEOUT_SECONDS["dispatch"],
+                        "collect": bench_gates.NODE_TIMEOUT_SECONDS["collect"],
+                        "session-end": bench_gates.NODE_TIMEOUT_SECONDS["finish"],
+                        "finish": bench_gates.NODE_TIMEOUT_SECONDS["finish"]}
+# The rea-container MCP server of the static lane: a config file in the checkout that git does not see. The static
+# node names it (mcp:), so only that agent gets the server.
+MCP_DIR = ".rcf-analyze"
+MCP_FILE = MCP_DIR + "/rea-mcp.json"
+MCP_IGNORE = MCP_DIR + "/.gitignore"
+MCP_IGNORE_TEXT = "*\n"
+REA_SERVER = "rea"
+PODMAN_SECONDS = 60
+SESSION_FOLDER = "bench-"  # outputs of a session go to <data folder>/bench-<job id>/
+DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # raw data in an added line
+PROBLEMS_MAX = 50
+ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
+           "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
+           "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
+           "analyze_result_check", "analyze_finish", "analyze_result")
+
+
+class ContextState:
+    """A read-only stand-in for rcf.Gates' state: the commit, check and leak helpers of rcf.Gates read only the
+    context (the policy and the automation identity)."""
+    def __init__(self, context: dict[str, Any]):
+        self.context = context
+
+    def get(self) -> tuple[int, dict[str, Any]]:
+        return 0, {"context": json.loads(json.dumps(self.context))}
+
+    def put(self, revision: int, value: dict[str, Any]) -> None:
+        raise ValueError("The analysis gates keep their own state")
+
+
+def as_object(value: Any) -> Any:
+    return bench_gates.as_object(value)
+
+
+class AnalyzeGates:
+    def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
+                 state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
+                 environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None,
+                 sleep: Callable[[float], None] | None = None, bench_state: Callable[[int], Any] | None = None,
+                 podman: str | None = None):
+        self.cwd = Path(rcf.git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
+        self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
+        if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
+            raise ValueError("Run artifacts must live outside the checkout")
+        self.artifacts.mkdir(parents=True, exist_ok=True)
+        self.run_id = run_id or os.environ["WORKFLOW_ID"]
+        if not re.fullmatch(r"[a-z0-9-]{8}[A-Za-z0-9._-]{0,92}", self.run_id):
+            raise ValueError("Invalid workflow ID")
+        if state is None:
+            state = rcf.NativeState(self.cwd, self.run_id)
+            state.key = STATE_PREFIX + self.run_id
+        self.state = state
+        self.archon = archon if archon is not None else getattr(state, "command", None)
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.environ = os.environ if environ is None else environ
+        self.live = live
+        self.sleep = sleep or time.sleep
+        self.bench_state = bench_state or self.native_bench_state
+        self.podman = podman
+
+    # -- storage
+    def save(self, name: str, value: Any) -> Path:
+        path = self.artifacts / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def read(self, name: str, default: Any = None) -> Any:
+        path = self.artifacts / name
+        if default is not None and not path.exists():
+            return default
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def get(self) -> tuple[int, dict[str, Any]]:
+        return self.state.get()
+
+    def update(self, **fields: Any) -> dict[str, Any]:
+        revision, value = self.state.get()
+        value.update(fields)
+        self.state.put(revision, value)
+        return value
+
+    def notice(self, key: str, text: str, **labels: Any) -> None:
+        """One Archon notice per key: states and counts only. A notice never fails a gate."""
+        if not self.archon:
+            return
+        try:
+            revision, state = self.state.get()
+            sent = state.get("notices") or []
+            if key in sent:
+                return
+            argv = [*self.archon, "workflow", "notice", text]
+            for name, value in labels.items():
+                if value is not None:
+                    argv += ["--label", name + "=" + str(value)]
+            if rcf.execute(argv, self.cwd, timeout=30)["exit_code"] == 0:
+                state["notices"] = (sent + [key])[-rcf.NOTICES_KEPT:]
+                self.state.put(revision, state)
+        except Exception:  # noqa: BLE001 - see the docstring
+            pass
+
+    def context(self) -> dict[str, Any]:
+        context = self.get()[1].get("context")
+        if not isinstance(context, dict):
+            raise ValueError("The analysis run is not initialized")
+        return context
+
+    def policy(self) -> dict[str, Any]:
+        return self.context()["analyze"]
+
+    def loop_state(self) -> tuple[int, dict[str, Any], dict[str, Any]]:
+        """The open loop's number, the run state and the loop's entry."""
+        state = self.get()[1]
+        number = state.get("loop_open")
+        if not isinstance(number, int):
+            raise ValueError("No analysis loop is open")
+        return number, state, (state.get("loops") or {}).get(str(number)) or {}
+
+    # -- the rcf.Gates helpers: checks under isolation, the leak filter, the signed commit
+    def rcf_policy(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The parts of the project policy the rcf.Gates helpers read: device access, the deny lists, the bench
+        variables (they are secrets of every command) and the leak filter's literals."""
+        context = context if context is not None else self.context()
+        return {k: context[k] for k in ("allow_device_access", "deny_list_env", "leak_allow_literals", "bench")
+                if context.get(k) is not None}
+
+    def gates(self, context: dict[str, Any] | None = None) -> rcf.Gates:
+        context = context if context is not None else self.context()
+        return rcf.Gates(cwd=self.cwd, artifacts=self.artifacts, order_id=self.run_id,
+                         state=ContextState({"policy": self.rcf_policy(context),
+                                             "identity_public": context.get("identity_public")}),
+                         baselines=object())
+
+    def data_dir(self, policy: dict[str, Any] | None = None) -> Path:
+        """The data folder: named by the policy's data_env, an absolute folder outside the checkout. Problems name the
+        variable, never its value."""
+        policy = policy or self.policy()
+        name = policy["data_env"]
+        value = str(self.environ.get(name, "")).strip()
+        if not value:
+            raise ValueError("The machine variable " + name + " (analyze data_env) is not set")
+        path = Path(value).expanduser()
+        if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
+            raise ValueError(name + " must hold an absolute path without : or ,")
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(name + " does not name a folder")
+        path = path.resolve()
+        if path == self.cwd or self.cwd in path.parents or path in self.cwd.parents:
+            raise ValueError(name + " must name a folder outside the checkout")
+        return path
+
+    def run_command(self, item: dict[str, Any], label: str, folder: str,
+                    context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One check or the coverage check on the checkout, under the gate's isolation (no device access unless the
+        policy allows it, none of the factory's secrets), with the data folder variable set. What it leaves in the
+        checkout is undone. The log goes into the run's artifacts."""
+        context = context if context is not None else self.context()
+        policy = context["analyze"]
+        gates = self.gates(context)
+        before = set(rcf.changed(self.cwd))
+        rcf.safe_argv(item["argv"])
+        result = rcf.execute(item["argv"], self.cwd, item.get("timeout_seconds", 300),
+                             env={policy["data_env"]: str(self.data_dir(policy))},
+                             isolate=not context.get("allow_device_access", False),
+                             secrets=rcf.secrets_for(self.rcf_policy(context)))
+        gates.remove_check_output(before)
+        log = self.artifacts / folder / (label + ".log")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        rcf.write_command_log(log, result["argv"], result["stdout"], result["stderr"])
+        return {"id": label, "exit_code": result["exit_code"], "timed_out": result["timed_out"], "stdout": result["stdout"],
+                "log": str(log)}
+
+    def run_checks(self, folder: str) -> list[dict[str, Any]]:
+        return [{k: v for k, v in self.run_command(c, c["id"], folder).items() if k != "stdout"}
+                for c in self.policy()["checks"]]
+
+    def coverage(self, folder: str, context: dict[str, Any] | None = None) -> dict[str, int] | None:
+        """The coverage check's {covered, total}, or None when it failed or printed something else."""
+        context = context if context is not None else self.context()
+        found = self.run_command(context["analyze"]["coverage"], "coverage", folder, context)
+        if found["exit_code"] != 0:
+            return None
+        try:
+            return analyze.parse_coverage(found["stdout"])
+        except ValueError:
+            return None
+
+    # -- the bench session of one loop: rcf-bench's gates with this run's settings
+    def native_bench_state(self, number: int) -> Any:
+        state = rcf.NativeState(self.cwd, self.run_id)
+        state.key = STATE_PREFIX + self.run_id + "/bench/" + str(number)
+        return state
+
+    def bench(self, number: int, create: bool = True) -> bench_gates.BenchGates:
+        """rcf-bench's gates for the session planned in loop number: their own state document and artifacts folder,
+        the approve node of the loop group, job number = loop number, and embedded (this run owns the agents'
+        denials and its end)."""
+        state = self.bench_state(number)
+        gates = bench_gates.BenchGates(cwd=self.cwd, artifacts=self.artifacts / "loops" / str(number) / "bench",
+                                       run_id=self.run_id, state=state, archon=self.archon, clock=self.clock,
+                                       environ=self.environ, live=self.live, approve_node=APPROVE_NODE,
+                                       job_number=number, embedded=True)
+        if create:
+            revision, value = state.get()
+            if not value.get("context"):
+                policy = self.context().get("bench")
+                if not isinstance(policy, dict):
+                    raise ValueError("The policy's analyze key does not use the bench")
+                value.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
+                                      "policy_digest": rcf.sha(policy), "created_at": rcf.now()}, stage="PLAN")
+                state.put(revision, value)
+        return gates
+
+    def session_bench(self) -> tuple[int, bench_gates.BenchGates]:
+        """The open loop's session: the batch that the previous loop planned and the owner answered."""
+        number, _, entry = self.loop_state()
+        if not (entry.get("start") or {}).get("session"):
+            raise ValueError("This loop has no bench session")
+        return number - 1, self.bench(number - 1)
+
+    # -- preflight
+    def analyze_preflight(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Before any agent starts: Archon, the analyze policy (and the bench policy when it is used), the data
+        folder, the rea-container image, podman, the automation identity, a clean checkout, the agents' settings,
+        and the coverage before. Records the context in the run state. Not ready: the run goes to its end."""
+        problems: list[str] = []
+        version = rcf.execute([*self.archon, "--version"], self.cwd) if self.archon else None
+        if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
+            problems.append("Archon 0.18.x is required")
+        whole: dict[str, Any] = {}
+        policy: dict[str, Any] = {}
+        try:
+            loaded = json.loads((self.cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
+            analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+            whole, policy = loaded, loaded["analyze"]
+        except (OSError, ValueError) as exc:
+            problems.append("Analyze policy: " + str(exc))
+        context: dict[str, Any] = {}
+        coverage = None
+        if policy:
+            seconds = analyze.command_seconds(policy)
+            limit = min(NODE_TIMEOUT_SECONDS[n] for n in ("verify", "result-check")) - rcf.GATE_MARGIN_SECONDS
+            if seconds > limit:
+                problems.append("Analyze checks and coverage can take " + str(seconds) + " s together; verify and "
+                                "result-check allow " + str(limit) + " s. Lower timeout_seconds")
+            context = {"schema_version": 1, "run_id": self.run_id, "analyze": policy,
+                       "bench": whole.get("bench") if analyze.bench_on(policy) else None,
+                       "allow_device_access": whole.get("allow_device_access", False),
+                       "deny_list_env": whole.get("deny_list_env") or [],
+                       "leak_allow_literals": whole.get("leak_allow_literals") or [],
+                       "policy_digest": rcf.sha({"analyze": policy, "bench": whole.get("bench")})}
+            try:
+                self.data_dir(policy)
+            except ValueError as exc:
+                problems.append(str(exc))
+            problems += self.podman_problems(policy)
+            if analyze.bench_on(policy):
+                problems += self.bench_problems(whole["bench"])
+            try:
+                gates = self.gates(context)
+                context["identity_public"] = gates.identity()
+                gates.prove_signing()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                problems.append("Automation identity: " + str(exc))
+            try:
+                leakguard.deny_terms(rcf.deny_envs(self.rcf_policy(context)))
+            except ValueError as exc:
+                problems.append(str(exc))
+        if rcf.changed(self.cwd):
+            problems.append("The checkout has changes; the result commit needs a clean checkout")
+        problems += rcf.agent_settings_problems(self.cwd) + self.mcp_problems() + self.unprojected_agents()
+        if not problems:
+            coverage = self.coverage("preflight", context)
+            if coverage is None:
+                problems.append("The coverage check failed or did not print {covered, total}; its log is in the "
+                                "run's artifacts (preflight/coverage.log)")
+        ready = not problems
+        self.save("preflight.json", {"schema_version": 1, "ready": ready, "problems": problems, "coverage": coverage,
+                                     "archon": version["stdout"].strip()[:80] if version else None, "checked_at": rcf.now()})
+        if not ready:
+            self.notice("preflight", "Analysis stopped at preflight: " + str(len(problems)) + " problems",
+                        stage="preflight", status="refused")
+            return {"ready": False, "problems": problems[:PROBLEMS_MAX], "bench": False, "max_loops": 0,
+                    "max_hypotheses": 0, "covered": 0, "total": 0}
+        revision, state = self.get()
+        if not state.get("context"):
+            context.update(coverage_before=coverage, created_at=rcf.now())
+            state.update(context=context, stage="INTAKE", loop=0)
+            self.state.put(revision, state)
+        elif state["context"].get("policy_digest") != context["policy_digest"]:
+            raise ValueError("The analyze policy changed since this run started; start a new run")
+        coverage = self.context()["coverage_before"]
+        return {"ready": True, "problems": [], "bench": analyze.bench_on(policy), "max_loops": analyze.setting(policy, "max_loops"),
+                "max_hypotheses": analyze.setting(policy, "max_hypotheses"), "covered": coverage["covered"],
+                "total": coverage["total"]}
+
+    def podman_problems(self, policy: dict[str, Any]) -> list[str]:
+        podman = self.podman or shutil.which("podman")
+        if not podman:
+            return ["podman is not installed; the static lane runs rea-container with podman"]
+        found = rcf.execute([podman, "image", "exists", policy["rea_image"]], self.cwd, PODMAN_SECONDS)
+        if found["exit_code"] != 0:
+            return ["The rea-container image (analyze rea_image) is not on this machine. Pull it by its digest first; "
+                    "the run never pulls"]
+        return []
+
+    def bench_problems(self, policy: dict[str, Any]) -> list[str]:
+        """rcf-bench's preflight checks of the bench policy: the wait loop's bound and the bench host."""
+        problems = []
+        rounds = -(-bench.setting(policy, "wait_seconds") // bench.setting(policy, "poll_seconds")) + 2
+        if rounds > VM_WAIT_ITERATIONS:
+            problems.append("Bench wait_seconds / poll_seconds needs " + str(rounds) + " status checks; the vm-wait "
+                            "loop allows " + str(VM_WAIT_ITERATIONS) + ". Raise poll_seconds")
+        probe = bench_gates.BenchGates(cwd=self.cwd, artifacts=self.artifacts / "bench-preflight", run_id=self.run_id,
+                                       state=ContextState({}), archon=self.archon, clock=self.clock,
+                                       environ=self.environ, live=self.live)
+        return problems + probe.remote_problems(policy)
+
+    def mcp_problems(self) -> list[str]:
+        folder = self.cwd / MCP_DIR
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            return [MCP_DIR + " in the checkout is a symbolic link or a file; the gate writes the static lane's MCP "
+                    "configuration there"]
+        if rcf.git(self.cwd, "ls-files", "--", MCP_DIR):
+            return ["The project tracks files in " + MCP_DIR + "; the gate writes the static lane's MCP configuration there"]
+        return []
+
+    def unprojected_agents(self) -> list[str]:
+        path = rcf.pack_root() / "rcf-analyze" / "rcf-analyze.yaml"
+        try:
+            missing = rcf.unprojected_agent_nodes(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return ["Cannot check which Claude settings the agents load: " + str(exc)]
+        return ["Agent nodes " + ", ".join(missing) + " do not set settingSources: [project]; run the pack as released"] if missing else []
+
+    # -- denials and the MCP server of the static lane
+    def volume(self) -> str:
+        return "rcf-rea-" + self.run_id
+
+    def rea_config(self) -> dict[str, Any]:
+        """The MCP configuration of the static lane: rea-container under podman for this run only. No network, no
+        capabilities, a read-only root, the data folder read-only and one output volume of this run."""
+        policy = self.policy()
+        podman = self.podman or shutil.which("podman")
+        if not podman:
+            raise ValueError("podman is not installed")
+        args = ["run", "-i", "--rm", "--pull=never", "--network=none", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,size=1g",
+                "--tmpfs", "/home/node:rw,size=512m,mode=1777", "-v", str(self.data_dir(policy)) + ":/samples:ro",
+                "-v", self.volume() + ":/out:U", policy["rea_image"]]
+        return {"mcpServers": {REA_SERVER: {"command": str(Path(podman).resolve()), "args": args, "env": {}}}}
+
+    def write_rea_config(self) -> None:
+        problems = self.mcp_problems()
+        if problems:
+            raise ValueError("; ".join(problems))
+        folder = self.cwd / MCP_DIR
+        folder.mkdir(exist_ok=True)
+        for name, text in ((MCP_IGNORE, MCP_IGNORE_TEXT), (MCP_FILE, json.dumps(self.rea_config(), indent=2) + "\n")):
+            temporary = self.cwd / (name + ".rcf-tmp")
+            temporary.write_text(text, encoding="utf-8")
+            os.replace(temporary, self.cwd / name)
+        seen = [n for n in rcf.changed(self.cwd) if n.startswith(MCP_DIR + "/")]
+        if seen:
+            self.remove_rea_config()
+            raise ValueError("git does not ignore the static lane's MCP configuration in this checkout")
+
+    def remove_rea_config(self) -> list[str]:
+        folder = self.cwd / MCP_DIR
+        ignore = self.cwd / MCP_IGNORE
+        try:
+            ours = (not folder.is_symlink() and ignore.is_file() and not ignore.is_symlink()
+                    and ignore.read_text(encoding="utf-8") == MCP_IGNORE_TEXT)
+        except (OSError, UnicodeError):
+            ours = False
+        if not ours:
+            return []
+        shutil.rmtree(folder)
+        return [MCP_DIR]
+
+    def analyze_denials(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The agents' read denials (as in rcf-bench) and the static lane's MCP configuration; again on every resume
+        (always_run), because finish removes both."""
+        bench_gates.write_denials(self.cwd)
+        self.write_rea_config()
+        return {"written": True}
+
+    # -- intake
+    def analyze_intake(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Hash every file of the data folder into manifest.json in the run's artifacts. On a resume the folder must
+        still match the manifest."""
+        folder = self.data_dir()
+        manifest = analyze.build_manifest(folder)
+        state = self.get()[1]
+        if state.get("intake"):
+            if manifest["digest"] != state["intake"]["digest"]:
+                raise ValueError("The data folder changed since this run started; start a new run")
+        else:
+            self.save("manifest.json", manifest)
+            self.save("loops/0/manifest.json", manifest)
+            self.update(intake={"files": manifest["count"], "bytes": manifest["bytes"], "digest": manifest["digest"]},
+                        stage="SURVEY")
+            self.notice("intake", "Analysis intake: " + str(manifest["count"]) + " files hashed", stage="intake",
+                        status="hashed")
+        return {"files": manifest["count"], "bytes": manifest["bytes"], "manifest": str(self.artifacts / "manifest.json"),
+                "data_dir": str(folder)}
+
+    def check_data(self) -> dict[str, Any]:
+        """The data folder must match the manifest of this run (intake, plus the outputs of its sessions)."""
+        manifest = self.read("manifest.json")
+        if analyze.build_manifest(self.data_dir())["digest"] != manifest["digest"]:
+            raise ValueError("The data folder changed outside this run; start a new run")
+        return manifest
+
+    # -- loops
+    def analyze_loop_start(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The first node of each loop: the next loop number, and whether a batch of the previous loop waits for its
+        session (the owner answered it at the end of that loop). vm_start comes from the checked plan, the policy and
+        the answer; vm-start checks the answer against Archon's record."""
+        revision, state = self.get()
+        policy = self.context()["analyze"]
+        loops = state.get("loops") or {}
+        if isinstance(state.get("loop_open"), int):  # a resume of this loop
+            return loops[str(state["loop_open"])]["start"]
+        number = state.get("loop", 0) + 1
+        previous = loops.get(str(number - 1)) or {}
+        session = bool(previous.get("planned")) and not state.get("ended")
+        vm_start = False
+        if session:
+            gates = self.bench(number - 1)
+            plan = gates.read("plan.json")
+            decision = as_object(data.get("decision"))
+            vm_start = (isinstance(decision, dict) and decision.get("decision") == "approve"
+                        and bool(bench_gates.numbered(plan, "vm")) and bool(gates.policy().get("agent_task")))
+        start = {"loop": number, "session": session, "vm_start": vm_start,
+                 "max_hypotheses": analyze.setting(policy, "max_hypotheses"),
+                 "reason": ("A batch of loop " + str(number - 1) + " waits for its session" if session
+                            else "Loop " + str(number) + " analyses the data folder")}
+        loops[str(number)] = {"start": start}
+        state.update(loop=number, loop_open=number, loops=loops, stage="LOOP")
+        self.state.put(revision, state)
+        return start
+
+    def analyze_vm_start(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self.session_bench()[1].bench_vm_start(data)
+
+    def analyze_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self.session_bench()[1].bench_dispatch(data)
+
+    def analyze_vm_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """One status check of the session's VM job (rcf-bench's vm-check). A durable wait cannot sit in a loop inside
+        the loops group (Archon refuses a wait nested below another loop group), so this node waits itself: after a
+        check that found the job waiting, it waits until the next check is due (poll_seconds later, at the latest the
+        deadline), then checks again."""
+        _, gates = self.session_bench()
+        policy = gates.policy()
+        state = gates.get()[1]
+        record, job = state.get("vm") or {}, state.get("job") or {}
+        if record.get("state") in bench_gates.WAITING_STATES and record.get("at") and job.get("deadline_at"):
+            due = min(bench_gates.parse_time(record["at"]) + timedelta(seconds=bench.setting(policy, "poll_seconds")),
+                      bench_gates.parse_time(job["deadline_at"]))
+            seconds = (due - self.clock()).total_seconds()
+            if seconds > 0:
+                self.sleep(min(seconds, bench.setting(policy, "poll_seconds")))
+        return gates.bench_vm_check({})
+
+    def analyze_collect(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self.session_bench()[1].bench_collect(data)
+
+    def analyze_session_end(self, data: dict[str, Any]) -> dict[str, Any]:
+        """After the session nodes, in every loop. With a session: rcf-bench's finish for it (the after steps if
+        collect did not run them, CANCELLED when the job is not done, a copy of what exists, the job folder goes, the
+        lock is released), then the verified outputs of a done session go into the data folder and the manifest. A
+        rejected or failed session ends the loops. Decides whether the lanes run."""
+        number, state, entry = self.loop_state()
+        if entry.get("session_end"):
+            return entry["session_end"]
+        start = entry.get("start") or {}
+        session, analyse, outputs, ended = "NONE", True, 0, None
+        if start.get("session"):
+            gates = self.bench(number - 1)
+            dispatched = gates.get()[1].get("dispatch") or {}
+            if not dispatched:
+                raise ValueError("The session was not dispatched")
+            if not dispatched.get("approved"):
+                session, analyse, ended = "REJECTED", False, "The owner rejected the session of loop " + str(number - 1)
+            else:
+                gates.bench_finish({})
+                collect = gates.get()[1].get("collect") or {}
+                session = str(collect.get("status") or "INCOMPLETE")
+                if session == "DONE":
+                    outputs = self.take_outputs(gates)
+                else:
+                    analyse, ended = False, "The session of loop " + str(number - 1) + " ended " + session.lower()
+        manifest = self.check_data()
+        result = {"loop": number, "session": session, "analyse": analyse, "outputs": outputs,
+                  "files": manifest["count"], "manifest": str(self.artifacts / "manifest.json"),
+                  "data_dir": str(self.data_dir())}
+        revision, state = self.get()
+        state["loops"][str(number)]["session_end"] = result
+        if ended:
+            state["ended"] = ended
+        self.state.put(revision, state)
+        self.save("loops/" + str(number) + "/session-end.json", result)
+        if session != "NONE":
+            self.notice("session-" + str(number), "Analysis loop " + str(number) + ": session " + session.lower() + ", "
+                        + str(outputs) + " outputs taken into the data folder", stage="session", status=session.lower())
+        return result
+
+    def take_outputs(self, gates: bench_gates.BenchGates) -> int:
+        """Copy the verified outputs of a done session (job/out/) into <data folder>/bench-<job id>/, check each copy
+        against its hash, and extend the manifest by exactly these files. A folder of that name already there, or any
+        other change of the data folder, fails closed."""
+        if not (gates.artifacts / "job.json").is_file():
+            return 0  # bench-host commands only: no job, no outputs
+        job = gates.read("job.json")
+        source = gates.artifacts / "job" / "out"
+        before = self.check_data()
+        folder = self.data_dir()
+        target = folder / (SESSION_FOLDER + job["job_id"])
+        if target.exists() or target.is_symlink():
+            raise ValueError("The data folder already holds the outputs of job " + job["job_id"])
+        names = sorted(p.name for p in source.iterdir()) if source.is_dir() else []
+        target.mkdir()
+        added = []
+        for name in names:
+            path = source / name
+            if path.is_symlink() or not path.is_file() or not bench.valid_output_name(name):
+                raise ValueError("A session output is not a regular file with a valid name")
+            shutil.copyfile(path, target / name)
+            digest = analyze.file_sha256(target / name)
+            if digest != analyze.file_sha256(path):
+                raise ValueError("A session output changed while it was copied into the data folder")
+            added.append({"path": (target / name).relative_to(folder).as_posix(), "sha256": digest,
+                          "bytes": (target / name).stat().st_size})
+        after = analyze.build_manifest(folder)
+        expected = sorted(before["files"] + added, key=lambda f: f["path"])
+        if after["files"] != expected:
+            raise ValueError("The data folder changed outside this run while the session outputs were taken in")
+        self.save("manifest.json", after)
+        self.save("loops/" + str(self.loop_state()[0]) + "/manifest.json", after)
+        self.update(intake={"files": after["count"], "bytes": after["bytes"], "digest": after["digest"]})
+        return len(added)
+
+    def analyze_verify(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The gate of each loop. Checks both lanes' hypotheses against the format and the manifest (a hypothesis with
+        a problem is refused as a whole), merges them with the earlier loops', runs the policy's checks on the real
+        files and the coverage check. A confirmed grade (C) without a conflict is a candidate; it is confirmed only
+        when result-check passes with the result's change in place. Everything else is open."""
+        number, state, entry = self.loop_state()
+        if entry.get("verified"):
+            return entry["verified"]
+        policy = self.policy()
+        manifest = self.check_data()
+        files = analyze.manifest_index(manifest)
+        limit = analyze.setting(policy, "max_hypotheses")
+        found: list[dict[str, Any]] = []
+        problems: list[str] = []
+        for lane in ("static", "compare"):
+            valid, refused = analyze.lane_hypotheses(as_object(data.get(lane)), files, limit)
+            found += [{**h, "lane": lane, "loop": number} for h in valid]
+            problems += [lane + " " + p for p in refused]
+        merged = analyze.merge(self.read("hypotheses.json", []) + found)
+        folder = "loops/" + str(number)
+        checks = self.run_checks(folder + "/checks")
+        coverage = self.coverage(folder + "/checks")
+        failing = [c["id"] for c in checks if c["exit_code"] != 0]
+        candidates = [h for h in merged if h["status"] == "candidate"]
+        questions = analyze.open_questions(merged)
+        plan = bool(questions) and analyze.bench_on(policy) and number < analyze.setting(policy, "max_loops")
+        self.save(folder + "/hypotheses.json", {"valid": found, "problems": problems})
+        self.save(folder + "/checks.json", {"checks": checks, "coverage": coverage})
+        self.save(folder + "/open-questions.json", {"schema_version": 1, "loop": number, "questions": questions})
+        self.save("hypotheses.json", merged)
+        result = {"loop": number, "valid": len(found), "refused": len(problems), "candidates": len(candidates),
+                  "open": len(questions), "checks_pass": not failing, "failing": failing,
+                  "covered": coverage["covered"] if coverage else -1, "total": coverage["total"] if coverage else -1,
+                  "plan": plan, "questions": str(self.artifacts / folder / "open-questions.json")}
+        revision, state = self.get()
+        state["loops"][str(number)]["verified"] = result
+        self.state.put(revision, state)
+        self.notice("verify-" + str(number), "Analysis loop " + str(number) + ": " + str(len(candidates)) + " candidates, "
+                    + str(len(questions)) + " open, " + str(len(problems)) + " refused; checks "
+                    + ("pass" if not failing else "fail"), stage="verify", status="pass" if not failing else "fail")
+        return result
+
+    # -- the experiment plan: rcf-bench's plan gate, per loop
+    def analyze_plan_start(self, data: dict[str, Any]) -> dict[str, Any]:
+        number, _, _ = self.loop_state()
+        gates = self.bench(number)
+        started = gates.bench_plan_start({})
+        policy = gates.policy()
+        commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy["commands"]]
+        return {**started, "commands": json.dumps(commands, ensure_ascii=False),
+                "max_steps": bench.setting(policy, "max_steps"),
+                "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json")}
+
+    def analyze_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self.bench(self.loop_state()[0]).bench_plan_check(data)
+
+    def analyze_plan_result(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The last gate of each loop, also when the loop analysed nothing: PASS with the batch for the owner when a
+        plan passed (the loops go on after the owner's answer), else NONE or STOPPED and the loops end."""
+        number, state, entry = self.loop_state()
+        if entry.get("plan_result"):
+            return entry["plan_result"]
+        policy = self.policy()
+        verified = entry.get("verified") or {}
+        ended = state.get("ended")
+        planned = False
+        if not verified:
+            result = {"status": "NONE", "continue": False, "batch": "", "reason": str(ended or "The loop analysed nothing")}
+        elif not verified.get("plan"):
+            reason = ("Nothing is open" if not verified.get("open") else
+                      "The policy does not use the bench; the open questions are the session plan"
+                      if not analyze.bench_on(policy) else
+                      "The loop limit (max_loops " + str(analyze.setting(policy, "max_loops")) + ") is reached")
+            ended = ended or reason
+            result = {"status": "NONE", "continue": False, "batch": "", "reason": reason}
+        else:
+            planned_result = self.bench(number).bench_plan_result({})
+            if planned_result["status"] == "PASS":
+                planned = True
+                result = {"status": "PASS", "continue": True, "batch": planned_result["batch"],
+                          "reason": "A batch waits for the owner's approval"}
+            else:
+                ended = ended or "No experiment plan passed the plan gate"
+                result = {"status": "STOPPED", "continue": False, "batch": "", "reason": planned_result["reason"]}
+        revision, state = self.get()
+        state["loops"][str(number)].update(plan_result=result, planned=planned)
+        state["loop_open"] = None
+        if ended:
+            state["ended"] = ended
+        self.state.put(revision, state)
+        return result
+
+    # -- after the loops
+    def analyze_settle(self, data: dict[str, Any]) -> dict[str, Any]:
+        """What the loops leave: the candidates for the result, and open-questions.json for what stays open (subject,
+        property, what is unknown, an observation that could settle it). Without the bench this is the session plan."""
+        state = self.get()[1]
+        if state.get("settled"):
+            return state["settled"]
+        merged = self.read("hypotheses.json", [])
+        candidates = [h for h in merged if h["status"] == "candidate"]
+        questions = analyze.open_questions(merged)
+        self.save("open-questions.json", {"schema_version": 1, "questions": questions})
+        self.save("candidates.json", {"schema_version": 1, "candidates": candidates})
+        reason = str(state.get("ended") or "The loops ended")
+        result = {"write": bool(candidates), "candidates": len(candidates), "open": len(questions),
+                  "hypotheses": str(self.artifacts / "candidates.json"),
+                  "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
+                  "docs_paths": json.dumps(self.policy()["docs_paths"]), "test_paths": json.dumps(self.policy()["test_paths"])}
+        self.update(settled=result, stage="RESULT" if candidates else "OPEN")
+        self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
+                    + " open questions", stage="settle", status="write" if candidates else "open")
+        return result
+
+    def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+        """The files the result agent changed, the problems of its change (scope, test) and the leak findings: the
+        deny lists, paths and e-mail addresses (rcf-deliver's diff filter) and raw data in any added line, and in a
+        test also any name of the data folder (the test must run without it)."""
+        policy = self.policy()
+        names = rcf.changed(self.cwd)
+        problems = []
+        if not names:
+            problems.append("The result agent changed nothing")
+        outside = [n for n in names if not rcf.matches(n, policy["docs_paths"] + policy["test_paths"])]
+        if outside:
+            problems.append(str(len(outside)) + " changed files are outside docs_paths and test_paths")
+        tests = [n for n in names if rcf.matches(n, policy["test_paths"])]
+        if names and not tests:
+            problems.append("The change has no test in test_paths")
+        changes = gates.round_changes(None)
+        leaks = {f["file"]: set(f["reasons"]) for f in leakguard.scan_diff(changes, gates.terms(), literals=gates.literals())}
+        data_names = {str(self.data_dir()), policy["data_env"]}
+        manifest = self.read("manifest.json")
+        data_names |= {f["path"] for f in manifest["files"]} | {Path(f["path"]).name for f in manifest["files"]
+                                                                 if len(Path(f["path"]).name) >= 6}
+        for name, added, _ in changes:
+            codes = leaks.setdefault(name, set())
+            if isinstance(added, bytes):
+                codes.add("binary")
+                continue
+            if added is None:
+                continue
+            for line in added.splitlines():
+                codes.update(leakguard.scan_text(line, [], DATA_CODES))
+            if name in tests and any(d in added for d in data_names):
+                codes.add("data_name")
+        return names, problems, [{"file": n, "reasons": sorted(c)} for n, c in sorted(leaks.items()) if c]
+
+    def keep_copies(self, names: list[str], folder: str) -> None:
+        """A copy of the agent's files in the run's artifacts before the gate takes them out of the checkout."""
+        for name in names:
+            path = self.cwd / name
+            if path.is_file() and not path.is_symlink():
+                copy = self.artifacts / folder / name
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_bytes(path.read_bytes())
+
+    def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The gate of the result: only paths in docs_paths and test_paths, at least one test, nothing the leak filter
+        finds, and every check and the coverage check pass with the change in place. Then one commit with the
+        automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
+        the run's artifacts) and nothing is confirmed."""
+        state = self.get()[1]
+        if state.get("result_check"):
+            return state["result_check"]
+        context = self.context()
+        settled = state.get("settled") or {}
+        gates = self.gates(context)
+        gates.clear_sandbox_leftovers()
+        names, problems, leaks = self.result_changes(gates)
+        status, commit, failing, coverage = "REFUSED", "", [], None
+        if problems or leaks:
+            reason = "; ".join(problems + ([str(len(leaks)) + " files withheld by the leak filter"] if leaks else []))
+        else:
+            checks = self.run_checks("result/checks")
+            coverage = self.coverage("result/checks")
+            failing = [c["id"] for c in checks if c["exit_code"] != 0] + ([] if coverage else ["coverage"])
+            if failing:
+                status, reason = "UNCONFIRMED", "With the change in place, these checks fail: " + ", ".join(failing)
+            else:
+                rcf.git(self.cwd, "add", "-A", "--", *names)
+                try:
+                    commit = gates.signed_commit("docs: record " + str(settled.get("candidates", 0))
+                                                 + " confirmed findings of an analysis run")
+                    status, reason = "COMMITTED", "The change passed every check and is committed"
+                except rcf.CommitRejected:
+                    rcf.git(self.cwd, "reset", "-q")
+                    status, reason = "UNCONFIRMED", rcf.REJECTED
+        if status != "COMMITTED":
+            self.keep_copies(names, "result/withheld")
+            rcf.git(self.cwd, "reset", "-q")
+            for name in names:
+                gates.restore(name)
+        if rcf.changed(self.cwd):
+            raise ValueError("The checkout is not clean after the result gate")
+        confirmed = settled.get("candidates", 0) if status == "COMMITTED" else 0
+        result = {"status": status, "commit": commit, "confirmed": confirmed, "files": len(names), "failing": failing,
+                  "covered": coverage["covered"] if coverage else -1, "total": coverage["total"] if coverage else -1,
+                  "reason": reason[:600]}
+        self.save("result-check.json", {**result, "names": names, "problems": problems, "leaks": leaks})
+        self.update(result_check=result, stage=status)
+        self.notice("result-check", "Analysis result " + status.lower() + ": " + str(confirmed) + " confirmed, "
+                    + str(len(names)) + " files", stage="result-check", status=status.lower())
+        return result
+
+    # -- end of run
+    def analyze_finish(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Runs after success and failure (trigger_rule all_done): ends every session that is still open (rcf-bench's
+        finish: after steps, CANCELLED, copy, job folder, bench lock), removes the run's podman volume, the static
+        lane's MCP configuration and the agents' read denials. Every part is tried; then a failed part, or a failed
+        node of the run, fails finish."""
+        errors: list[str] = []
+        done: list[str] = []
+        try:
+            state = self.get()[1]
+        except ValueError:
+            state = {}
+        loops = state.get("loops") or {}
+        for key in sorted(loops, key=int):
+            if not loops[key].get("planned"):
+                continue
+            try:
+                gates = self.bench(int(key), create=False)
+                if gates.get()[1].get("started"):
+                    gates.bench_finish({})
+                    done.append("session " + key)
+            except (ValueError, OSError) as exc:
+                errors.append("session " + key + ": " + str(exc))
+        try:
+            if self.remove_volume():
+                done.append("volume")
+        except ValueError as exc:
+            errors.append("volume: " + str(exc))
+        removed = self.remove_rea_config()
+        try:
+            removed += self.gates(state.get("context") or {}).remove_denials()
+        except (ValueError, OSError) as exc:
+            errors.append("denials: " + str(exc))
+        result = {"stage": state.get("stage"), "done": done, "errors": errors, "removed": removed,
+                  "failed_nodes": [str(n.get("node_id")) for n in rcf.failed_nodes()]}
+        self.save("finish.json", result)
+        if state.get("context"):
+            self.update(finished=result)
+        if errors:
+            raise ValueError("Finish could not clean up: " + "; ".join(errors)[:800]
+                             + ". Check the jobs folder, the bench lock and the podman volume by hand")
+        self.fail_for_failed_node()
+        return result
+
+    def remove_volume(self) -> bool:
+        """The run's podman volume goes. True when there was one."""
+        podman = self.podman or shutil.which("podman")
+        if not podman:
+            return False
+        exists = rcf.execute([podman, "volume", "exists", self.volume()], self.cwd, PODMAN_SECONDS)
+        if exists["exit_code"] == 1:
+            return False
+        if exists["exit_code"] != 0:
+            raise ValueError("podman cannot tell whether the run's volume exists")
+        if rcf.execute([podman, "volume", "rm", "--force", self.volume()], self.cwd, PODMAN_SECONDS)["exit_code"] != 0:
+            raise ValueError("Removing the run's podman volume failed")
+        return True
+
+    def fail_for_failed_node(self) -> None:
+        failed = rcf.failed_nodes()
+        if failed:
+            first = failed[0]
+            raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
+                             + ". Fix the cause, then resume: archon workflow resume " + self.run_id
+                             + ". Or end it: archon workflow abandon " + self.run_id)
+
+    def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed), and for
+        a change that the checks did not confirm. Writes report.md into the run's artifacts."""
+        try:
+            state = self.get()[1]
+        except ValueError:
+            state = {}
+        self.fail_for_failed_node()
+        checked = state.get("result_check") or {}
+        settled = state.get("settled") or {}
+        context = state.get("context") or {}
+        if not context:
+            problems = (self.read("preflight.json", {}) or {}).get("problems") or ["the run was not initialized"]
+            status, reason = "PREFLIGHT", "Preflight: " + "; ".join(problems)[:600]
+        elif checked:
+            status, reason = checked["status"], checked["reason"]
+        elif settled:
+            status, reason = "OPEN", "Nothing confirmed: " + settled.get("reason", "")
+        else:
+            status, reason = "INCOMPLETE", "The analysis did not reach its result"
+        ok = status in ("COMMITTED", "OPEN", "UNCONFIRMED")
+        before = context.get("coverage_before") or {}
+        lines = ["# Analysis result", "", "Status: " + status, "", reason, "",
+                 "- Candidates: " + str(settled.get("candidates", 0)) + ", confirmed: " + str(checked.get("confirmed", 0)),
+                 "- Open questions: " + str(settled.get("open", 0)) + " (open-questions.json)",
+                 "- Coverage before: " + str(before.get("covered", "-")) + "/" + str(before.get("total", "-"))
+                 + ", after: " + (str(checked["covered"]) + "/" + str(checked["total"]) if checked.get("total", -1) >= 0 else "-"),
+                 "- Commit: " + (checked.get("commit") or "none") + " (local branch; nothing was pushed)", ""]
+        self.save("report.md", "\n".join(lines))
+        if context:
+            self.update(result={"ok": ok, "status": status})
+            self.notice("result", "Analysis ended: " + status.lower(), stage="result", status=status.lower())
+        return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md")}
+
+
+def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:
+    if action not in ACTIONS:
+        raise ValueError("Unknown action: " + action)
+    return getattr(AnalyzeGates(), action)(data)

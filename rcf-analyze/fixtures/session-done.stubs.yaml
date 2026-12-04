@@ -1,0 +1,38 @@
+# A loop runs the session of the batch the previous loop planned: the VM agent is started, the job is dispatched,
+# done and collected, the outputs go into the data folder, the lanes confirm the candidate, and the result is committed.
+fixture:
+  expect: completed
+  reached: [loop-start, vm-start, dispatch, vm-check, collect, session-end, static, compare, verify, plan-result, settle, result-write, result-check, finish, result]
+  resolved-text-contains:
+    compare: DATA-DIR
+preflight: {ready: true, problems: [], bench: true, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  summary: The repository documents the header block.
+  hypotheses: []
+loop-start: {loop: 2, session: true, vm_start: true, max_hypotheses: 50, reason: A batch of loop 1 waits for its session}
+vm-start: {vm_started: false, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 20}
+dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: "Dispatched: the VM job is written"}
+vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
+collect: {status: DONE, outputs: 1, folder: OUT-FOLDER, reason: Every step passed}
+session-end: {loop: 2, session: DONE, analyse: true, outputs: 1, files: 3, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+static:
+  hypotheses: []
+compare:
+  hypotheses:
+    - subject: Header block
+      property: length
+      value: "16"
+      grade: C
+      evidence:
+        - {file: bench-abcdefgh-1/read-1.img, sha256: cccc}
+verify: {loop: 2, valid: 1, refused: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 4, total: 10, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]'}
+result-write:
+  summary: Documented the header length.
+  files: [docs/header.md, tests/test_header.py]
+result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
+finish: {}
+result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}

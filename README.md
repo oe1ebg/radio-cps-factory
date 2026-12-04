@@ -19,15 +19,18 @@ Details: [docs/architecture.md](docs/architecture.md).
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints deliver, oracle and bench
-.shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py
+archon-plugin.json      manifest: entrypoints deliver, oracle, bench and analyze
+.shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
+.shared/analyze.py      analysis rules: analyze policy, hypothesis format, data folder manifest, open questions
+.shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
 rcf-bench/              entrypoint "bench": one approved batch of bench work in an oracle repository
+rcf-analyze/            entrypoint "analyze": one analysis question in an oracle repository
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
@@ -105,6 +108,18 @@ archon workflow approve RUN_ID          # run the batch exactly as shown; reject
 ```
 
 The run pauses once, for the owner's approval of the whole batch. With `agent_task` in the policy, it then starts the VM and the VM agent when they are not running ([VM agent start](docs/bench.md#vm-agent-start)). Then it waits for the VM agent without holding a process: a durable wait between status checks. The outputs, the command logs and the analysis stay in the run's artifacts (`archon workflow artifacts RUN_ID`); nothing is pushed.
+
+### Analyse a question
+
+In an oracle repository whose policy has an `analyze` key, with the data folder variable in `~/.archon/.env`, podman, and the rea-container image pulled by its digest ([docs/analyze.md](docs/analyze.md)):
+
+```sh
+archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:analyze "The question"   # installed
+archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"                         # linked
+archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
+```
+
+The run commits the docs and one data-free test on its local branch only when every check passes with them; it never pushes. What stays open is in the run's artifacts as `open-questions.json`. Without `bench: true` in the policy, that file is the plan for the next session at the radio.
 
 ## Maintain
 
