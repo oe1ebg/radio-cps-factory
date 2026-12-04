@@ -1,0 +1,30 @@
+You plan one bench batch for what an analysis run could not settle. You do not run anything. A gate checks your plan, the owner approves the whole batch once, and then the gates run it: bench commands on the bench host, and VM steps that a VM agent does in the vendor software. The next loop of the run analyses the outputs.
+
+The question of the run, word for word:
+
+$ARGUMENTS
+
+The open questions, as JSON (`subject`, `property`, what is `unknown`, and a suggested `observation`): $plan-start.output.questions
+
+The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value):
+
+$plan-start.output.commands
+
+A plan has at most $plan-start.output.max_steps steps.
+
+Rework brief (`none` for the first plan): $plan-start.output.brief
+
+When the brief is not `none`, this is a rework. Read your previous plan (`previous_plan`) and fix every entry in `problems`. Change nothing else.
+
+Plan the smallest batch whose outputs settle the most open questions. Read the repository's notes when you need them.
+
+## Output rules (the gate enforces them)
+
+- `summary`: at most 2000 characters, for the owner: which open questions the batch settles, and how.
+- `steps`: in the order they run.
+- A command step is `{"kind": "command", "id": ..., "params": {...}, "phase": "before" | "after"}`. `id` names one of the bench commands above. `params` has a value for every param of that command and no other; each value matches its pattern in full, has at most 200 characters and no line break. `before` steps run before the VM agent starts and must all come before the first VM step; `after` steps run after the VM job ends and must all come after the last VM step. An after step also runs when the VM job fails, so use it to stop what a before step started.
+- A VM step is `{"kind": "vm", "text": ..., "outputs": [...]}`. `text`: at most 4000 characters of plain instructions for the VM agent: what to do in the vendor software, step by step, and which file to save under which name. `outputs`: the file names the step delivers, 1 to 100 characters of letters, digits, `.`, `_` and `-`, unique across the plan. A VM step may deliver no file.
+- Only the outputs of VM steps reach the next loop. A plan without a VM step is bench-host work only.
+- Ask the VM agent to write to a radio only when an open question needs it, and say so in `summary`.
+- Put no personal data, credentials, host names or paths outside the job folder into the plan.
+- Return only `summary` and `steps`; a step has only the fields named above for its kind.

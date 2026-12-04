@@ -103,7 +103,7 @@ POLICY_KEYS = frozenset((
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
     "ci_checks", "ci_wait_seconds", "always_affected",
-    "commit_trailers", "bench"))
+    "commit_trailers", "bench", "analyze"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -636,6 +636,9 @@ def validate_policy(policy: Any) -> dict[str, Any]:
         validate_rest(policy)
         if "bench" in policy:
             bench.validate_bench(policy["bench"])  # docs/bench.md
+        if "analyze" in policy:
+            import analyze  # docs/analyze.md; loaded only for a policy with that key
+            analyze.validate_analyze(policy, matches, validate_commands, safe_argv)
         validate_node_timeouts(policy)
     except (TypeError, KeyError, AttributeError) as exc:
         # A value of a shape no rule above names. Refuse it as a policy problem; never let it end preflight unreported.
@@ -5142,6 +5145,9 @@ def main() -> int:
         elif action.startswith("bench_"):
             import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
             result = bench_gates.run_action(action, data)
+        elif action.startswith("analyze_"):
+            import analyze_gates  # the rcf-analyze workflow (docs/analyze.md); loaded only for its actions
+            result = analyze_gates.run_action(action, data)
         elif action in ACTIONS:
             result = getattr(Gates(), action)(data)
         else:

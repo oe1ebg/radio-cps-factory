@@ -1,0 +1,825 @@
+"""rcf-analyze (docs/analyze.md): the analyze policy, the hypothesis format, the manifest and the gates. The bench host
+is tests/sshstub.py and podman is a stand-in: no network, no container, no real SSH. Names and values are invented."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / ".shared"))
+from sshstub import SshStub  # noqa: E402
+import analyze  # noqa: E402
+import analyze_gates  # noqa: E402
+import bench_gates  # noqa: E402
+import rcf  # noqa: E402
+
+_contracts = importlib.util.spec_from_file_location("contracts_for_analyze", HERE / "test_rcf_contracts.py")
+contracts = importlib.util.module_from_spec(_contracts)
+_contracts.loader.exec_module(contracts)
+
+PY = sys.executable
+RUN_ID = "abcdef01-2345-6789-abcd-ef0123456789"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+IMAGE = "ghcr.io/example-owner/rea-container@sha256:" + "a" * 64
+TOUCH = shutil.which("touch") or "/usr/bin/touch"
+SECRET = "INVENTED-VENDOR-CONTENT"
+DATA_ENV = "RCF_TEST_ANALYZE_DATA"
+
+
+def isolated() -> bool:
+    try:
+        rcf.isolation_prefix(False)
+        return True
+    except ValueError:
+        return False
+
+
+ISOLATED = isolated()
+
+CHECK = ("import os, pathlib, sys\n"
+         "data = pathlib.Path(os.environ['" + DATA_ENV + "'])\n"
+         "assert data.is_dir()\n"
+         "bad = [p for p in pathlib.Path('docs').rglob('*') if p.is_file() and 'WRONG' in p.read_text()]\n"
+         "sys.exit(1 if bad else 0)\n")
+COVERAGE = ("import json, os, pathlib\n"
+            "data = pathlib.Path(os.environ['" + DATA_ENV + "'])\n"
+            "total = sum(1 for p in data.rglob('*') if p.is_file())\n"
+            "documented = sum(1 for p in pathlib.Path('docs').rglob('*.md'))\n"
+            "print(json.dumps({'covered': min(documented, total), 'total': total}))\n")
+
+FAKE_PODMAN = """#!{python} -I
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "podman.log"), "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if args[:2] == ["image", "exists"]:
+    sys.exit(0 if os.path.exists(os.path.join(here, "image-present")) else 1)
+if args[:2] == ["volume", "exists"]:
+    sys.exit(0 if os.path.exists(os.path.join(here, "volume-" + args[2])) else 1)
+if args[:2] == ["volume", "rm"]:
+    os.remove(os.path.join(here, "volume-" + args[-1]))
+    sys.exit(0)
+sys.exit(2)
+"""
+
+
+def analyze_policy(**overrides):
+    base = {"data_env": DATA_ENV,
+            "checks": [{"id": "decode", "argv": [PY, "check.py"], "timeout_seconds": 60}],
+            "coverage": {"argv": [PY, "coverage.py"], "timeout_seconds": 60},
+            "rea_image": IMAGE, "max_hypotheses": 5, "docs_paths": ["docs/**"], "test_paths": ["tests/**"]}
+    base.update(overrides)
+    return base
+
+
+def bench_policy(**overrides):
+    base = {"host_env": "FACTORY_BENCH_HOST", "jobs_env": "FACTORY_BENCH_JOBS",
+            "commands": [{"id": "mark", "argv": [TOUCH, "{name}"], "params": {"name": "^[a-z0-9-]{1,40}$"},
+                          "timeout_seconds": 30}],
+            "max_steps": 10, "wait_seconds": 3600, "poll_seconds": 60, "lock_wait_seconds": 0}
+    base.update(overrides)
+    return base
+
+
+DELIVERY = {"schema_version": 1, "publication": "push", "checks": [{"id": "unit", "argv": [PY, "-V"]}],
+            "qa_allowed_executables": [PY], "allow_device_access": False}
+
+
+def whole_policy(**analyze_overrides):
+    return {"analyze": analyze_policy(**analyze_overrides), "allow_device_access": not ISOLATED}
+
+
+def hypothesis(files, name="sample-a.bin", grade="C", subject="Header block", prop="length", value="16"):
+    return {"subject": subject, "property": prop, "value": value, "grade": grade,
+            "evidence": [{"file": name, "sha256": files[name]}] if name else []}
+
+
+def record(decision="approve", text="", step="loops.approve"):
+    return {"events": [{"event_order": 7, "event_type": "wait_answered", "step_name": step,
+                        "data": {"via": "cli", "occurrence": "occ-2", "answer": {"decision": decision, "text": text}},
+                        "created_at": "2026-01-02T03:00:00.000Z"}]}
+
+
+class MemoryState:
+    def __init__(self):
+        self.revision, self.value = 0, {}
+
+    def get(self):
+        return self.revision, deepcopy(self.value)
+
+    def put(self, revision, value):
+        if revision != self.revision:
+            raise ValueError("CAS conflict")
+        self.revision += 1
+        self.value = deepcopy(value)
+
+
+def conforms(node_id, value):
+    """Problems of a gate's return value against its node's output_format in rcf-analyze.yaml."""
+    doc = contracts.load(HERE.parent / "rcf-analyze" / "rcf-analyze.yaml")
+    node = next(n for n in contracts.nodes(doc["nodes"]) if n["id"] == node_id)
+    schema = node["output_format"]
+    kinds = {"boolean": bool, "integer": int, "string": str, "object": dict, "array": list}
+    problems = ["missing " + k for k in schema.get("required", []) if k not in value]
+    for key, prop in (schema.get("properties") or {}).items():
+        kind = kinds.get(prop.get("type"))
+        if key in value and kind and not (isinstance(value[key], kind) and not (kind is int and isinstance(value[key], bool))):
+            problems.append(key + " is not " + prop["type"])
+        if key in value and "enum" in prop and value[key] not in prop["enum"]:
+            problems.append(key + " is not in its enum")
+    if schema.get("additionalProperties") is False:
+        problems += ["undeclared " + k for k in value if k not in (schema.get("properties") or {})]
+    return problems
+
+
+# ---------------------------------------------------------------- rules
+
+class PolicyTests(unittest.TestCase):
+    def check(self, policy):
+        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+
+    def test_a_good_policy_passes_with_and_without_the_bench(self):
+        self.check(whole_policy())
+        self.check({**whole_policy(bench=True, max_loops=5), "bench": bench_policy()})
+        rcf.validate_policy({**DELIVERY, "analyze": analyze_policy()})  # a delivery policy may hold the key
+
+    def test_every_rule_refuses(self):
+        cases = {
+            "no key": {},
+            "not an object": {"analyze": []},
+            "unknown key": whole_policy(extra=1),
+            "no data_env": whole_policy(data_env=None),
+            "lowercase data_env": whole_policy(data_env="data"),
+            "reserved data_env": whole_policy(data_env="FACTORY_SIGNING_CONFIG"),
+            "no checks": whole_policy(checks=[]),
+            "shell check": whole_policy(checks=[{"id": "x", "argv": ["sh", "-c", "true"]}]),
+            "no coverage": whole_policy(coverage=None),
+            "coverage key": whole_policy(coverage={"argv": [PY], "other": 1}),
+            "shell coverage": whole_policy(coverage={"argv": ["bash", "x"]}),
+            "coverage timeout": whole_policy(coverage={"argv": [PY], "timeout_seconds": 0}),
+            "image tag": whole_policy(rea_image="ghcr.io/example-owner/rea-container:latest"),
+            "image elsewhere": whole_policy(rea_image="docker.io/example-owner/rea@sha256:" + "a" * 64),
+            "image short digest": whole_policy(rea_image="ghcr.io/example-owner/rea@sha256:abc"),
+            "max_hypotheses": whole_policy(max_hypotheses=0),
+            "max_loops": whole_policy(max_loops=6),
+            "max_loops type": whole_policy(max_loops="2"),
+            "no docs_paths": whole_policy(docs_paths=[]),
+            "absolute docs path": whole_policy(docs_paths=["/docs/**"]),
+            "up docs path": whole_policy(docs_paths=["../docs/**"]),
+            "test path over the policy": whole_policy(test_paths=["**"]),
+            "bench type": whole_policy(bench="yes"),
+            "bench without bench key": whole_policy(bench=True),
+            "bad bench key": {**whole_policy(bench=True), "bench": {"host_env": "x"}},
+        }
+        for name, policy in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.check(policy)
+
+    def test_the_delivery_policy_validates_the_key_too(self):
+        with self.assertRaises(ValueError):
+            rcf.validate_policy({**DELIVERY, "analyze": analyze_policy(rea_image="ghcr.io/example-owner/rea:1")})
+        rcf.validate_policy(DELIVERY)
+
+
+class HypothesisTests(unittest.TestCase):
+    FILES = {"sample-a.bin": "1" * 64, "sub/sample-b.bin": "2" * 64}
+
+    def test_a_good_hypothesis_passes(self):
+        self.assertEqual(analyze.hypothesis_problems(hypothesis(self.FILES), self.FILES), [])
+        open_one = hypothesis(self.FILES, name=None, grade="?", value="")
+        self.assertEqual(analyze.hypothesis_problems(open_one, self.FILES), [])
+
+    def test_every_rule_refuses_and_names_no_value(self):
+        good = hypothesis(self.FILES)
+        cases = {
+            "not an object": "text",
+            "extra field": {**good, "note": "x"},
+            "missing field": {k: v for k, v in good.items() if k != "value"},
+            "long subject": {**good, "subject": "s" * 81},
+            "empty subject": {**good, "subject": " "},
+            "line break": {**good, "subject": "a\nb"},
+            "property": {**good, "property": "colour"},
+            "grade": {**good, "grade": "A"},
+            "long value": {**good, "value": "v" * 201},
+            "empty value for C": {**good, "value": ""},
+            "C without evidence": {**good, "evidence": []},
+            "E without evidence": {**good, "grade": "E", "evidence": []},
+            "evidence not a list": {**good, "evidence": "sample-a.bin"},
+            "too much evidence": {**good, "evidence": good["evidence"] * 11},
+            "evidence shape": {**good, "evidence": [{"file": "sample-a.bin"}]},
+            "unknown file": {**good, "evidence": [{"file": "other.bin", "sha256": "1" * 64}]},
+            "wrong hash": {**good, "evidence": [{"file": "sample-a.bin", "sha256": "3" * 64}]},
+            "file twice": {**good, "evidence": good["evidence"] * 2},
+        }
+        for name, item in cases.items():
+            with self.subTest(name):
+                problems = analyze.hypothesis_problems(item, self.FILES)
+                self.assertTrue(problems)
+                self.assertNotIn("sample-a.bin", " ".join(problems))
+
+    def test_a_lane_keeps_the_valid_ones_up_to_the_limit(self):
+        good = hypothesis(self.FILES)
+        output = {"hypotheses": [good, {**good, "grade": "X"}, {**good, "subject": "Second"}, {**good, "subject": "Third"}]}
+        valid, problems = analyze.lane_hypotheses(output, self.FILES, 2)
+        self.assertEqual([h["subject"] for h in valid], ["Header block", "Second"])
+        self.assertEqual([p.split(":")[0] for p in problems], ["hypothesis 2", "hypothesis 4"])
+        for bad in (None, [], {"hypotheses": "x"}, "{}"):
+            self.assertEqual(analyze.lane_hypotheses(bad, self.FILES, 2), ([], ["the output is not {hypotheses: [...]}"]))
+
+    def test_merge_keeps_the_strongest_grade_and_opens_a_conflict(self):
+        weak = {**hypothesis(self.FILES, grade="E"), "lane": "compare", "loop": 1}
+        strong = {**hypothesis(self.FILES), "lane": "static", "loop": 1}
+        merged = analyze.merge([weak, strong, {**weak, "subject": "header  BLOCK"}])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual((merged[0]["grade"], merged[0]["status"], len(merged[0]["sources"])), ("C", "candidate", 3))
+        conflict = analyze.merge([strong, {**strong, "value": "32", "loop": 2}])
+        self.assertEqual((conflict[0]["status"], conflict[0]["conflict"]), ("open", True))
+        questions = analyze.open_questions(conflict + analyze.merge([{**weak, "subject": "Tail"}]))
+        self.assertEqual([q["subject"] for q in questions], ["Header block", "Tail"])
+        self.assertEqual(set(questions[0]), {"subject", "property", "unknown", "observation"})
+        self.assertNotIn("sample-a.bin", json.dumps(questions))
+
+    def test_coverage_output(self):
+        self.assertEqual(analyze.parse_coverage(' {"covered": 2, "total": 5}\n'), {"covered": 2, "total": 5})
+        for text in ("", "2/5", '{"covered": 6, "total": 5}', '{"covered": -1, "total": 5}', '{"covered": 1}',
+                     '{"covered": 1, "total": 5, "x": 1}', '{"covered": true, "total": 5}', '[1, 5]'):
+            with self.subTest(text), self.assertRaises(ValueError):
+                analyze.parse_coverage(text)
+
+
+class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-manifest-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.data = self.root / "data"
+        (self.data / "sub").mkdir(parents=True)
+        (self.data / "a.bin").write_bytes(b"one")
+        (self.data / "sub" / "b.bin").write_bytes(b"two")
+
+    def test_every_file_is_hashed(self):
+        manifest = analyze.build_manifest(self.data)
+        self.assertEqual([(f["path"], f["bytes"]) for f in manifest["files"]], [("a.bin", 3), ("sub/b.bin", 3)])
+        self.assertEqual(manifest["files"][0]["sha256"], hashlib.sha256(b"one").hexdigest())
+        self.assertEqual(manifest["count"], 2)
+        (self.data / "a.bin").write_bytes(b"ONE")
+        self.assertNotEqual(analyze.build_manifest(self.data)["digest"], manifest["digest"])
+
+    def test_a_link_inside_is_hashed_as_its_target(self):
+        (self.data / "link.bin").symlink_to(self.data / "a.bin")
+        (self.data / "sublink").symlink_to(self.data / "sub")
+        manifest = analyze.build_manifest(self.data)
+        self.assertEqual([f["path"] for f in manifest["files"]], ["a.bin", "link.bin", "sub/b.bin"])
+        self.assertTrue(manifest["files"][1]["link"])
+
+    def test_links_that_leave_the_folder_and_special_files_are_refused(self):
+        outside = self.root / "outside.bin"
+        outside.write_bytes(b"secret")
+        cases = {"file link": lambda: (self.data / "out.bin").symlink_to(outside),
+                 "folder link": lambda: (self.data / "out").symlink_to(self.root),
+                 "broken link": lambda: (self.data / "gone.bin").symlink_to(self.data / "missing.bin"),
+                 "pipe": lambda: os.mkfifo(self.data / "pipe")}
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                with self.assertRaises(ValueError) as caught:
+                    analyze.build_manifest(self.data)
+                self.assertNotIn("out", str(caught.exception).replace("outside", ""))
+                for entry in ("out.bin", "out", "gone.bin", "pipe"):
+                    if (self.data / entry).is_symlink() or (self.data / entry).exists():
+                        (self.data / entry).unlink()
+        with self.assertRaises(ValueError):
+            analyze.build_manifest(self.data / "a.bin")
+
+
+# ---------------------------------------------------------------- gates
+
+class AnalyzeCase(unittest.TestCase):
+    """A git checkout with the analyze policy and its checks, a data folder outside it, an automation identity, a
+    podman stand-in and a state in memory."""
+    BENCH = False
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-analyze-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Fixture owner")
+        self.git("config", "user.email", "owner@localhost")
+        self.git("config", "commit.gpgsign", "false")
+        self.write(".gitignore", "__pycache__/\n")
+        self.write("check.py", CHECK)
+        self.write("coverage.py", COVERAGE)
+        self.write("docs/index.md", "# Notes\n")
+        self.write_policy()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+        self.data = self.root / "data"
+        (self.data / "sub").mkdir(parents=True)
+        (self.data / "sample-a.bin").write_bytes(b"header " + SECRET.encode())
+        (self.data / "sub" / "sample-b.bin").write_bytes(b"other")
+        keys = self.root / "keys"
+        keys.mkdir()
+        key = keys / "automation"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        allowed = keys / "allowed_signers"
+        allowed.write_text("auto@localhost " + key.with_suffix(".pub").read_text(), encoding="utf-8")
+        identity = keys / "identity.json"
+        identity.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
+                                        "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(allowed)}),
+                            encoding="utf-8")
+        tools = self.root / "tools"
+        tools.mkdir()
+        self.podman = tools / "podman"
+        self.podman.write_text(FAKE_PODMAN.format(python=PY), encoding="utf-8")
+        self.podman.chmod(0o755)
+        (tools / "image-present").write_text("", encoding="utf-8")
+        self.env = {DATA_ENV: str(self.data)}
+        patched = patch.dict(os.environ, {"ARCHON_HOME": str(self.root / "archon-home"),
+                                          "FACTORY_SIGNING_CONFIG": str(identity), DATA_ENV: str(self.data)})
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.state = MemoryState()
+        self.benches: dict[int, MemoryState] = {}
+        self.now = NOW
+        self.slept: list[float] = []
+        self.notices: list[str] = []
+        self.gates = self.make()
+
+    def make(self):
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.now += timedelta(seconds=seconds)
+        gates = analyze_gates.AnalyzeGates(cwd=self.repo, artifacts=self.root / "artifacts", run_id=RUN_ID,
+                                           state=self.state, archon=None, clock=lambda: self.now, environ=self.env,
+                                           live=lambda run: True, sleep=sleep,
+                                           bench_state=lambda n: self.benches.setdefault(n, MemoryState()),
+                                           podman=str(self.podman))
+        gates.notice = lambda key, text, **labels: self.notices.append(text)
+        return gates
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout
+
+    def write(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def write_policy(self, **overrides):
+        policy = whole_policy(**overrides)
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy))
+
+    def artifact(self, name):
+        return json.loads((self.root / "artifacts" / name).read_text(encoding="utf-8"))
+
+    def files(self):
+        return analyze.manifest_index(self.artifact("manifest.json"))
+
+    def started(self):
+        result = self.gates.analyze_preflight({})
+        self.assertTrue(result["ready"], result["problems"])
+        self.gates.analyze_denials({})
+        self.gates.analyze_intake({})
+        return result
+
+    def lanes(self, static=None, compare=None):
+        files = self.files()
+        return {"static": json.dumps(static if static is not None else {"hypotheses": [hypothesis(files)]}),
+                "compare": compare if compare is not None else {"hypotheses": []}}
+
+    def one_loop(self, **lanes):
+        start = self.gates.analyze_loop_start({"decision": ""})
+        end = self.gates.analyze_session_end({})
+        verified = self.gates.analyze_verify(self.lanes(**lanes)) if end["analyse"] else None
+        planned = self.gates.analyze_plan_result({})
+        return start, end, verified, planned
+
+
+class PreflightTests(AnalyzeCase):
+    def test_preflight_passes_and_records_the_context_without_machine_values(self):
+        result = self.gates.analyze_preflight({})
+        self.assertEqual(conforms("preflight", result), [])
+        self.assertEqual((result["ready"], result["bench"], result["max_loops"], result["max_hypotheses"]), (True, False, 2, 5))
+        self.assertEqual((result["covered"], result["total"]), (1, 2))
+        context = self.state.value["context"]
+        self.assertEqual(context["analyze"]["data_env"], DATA_ENV)
+        self.assertEqual(context["identity_public"]["email"], "auto@localhost")
+        self.assertNotIn(str(self.data), json.dumps(self.state.value))
+
+    def test_a_missing_image_stops_the_run_before_any_agent(self):
+        (self.root / "tools" / "image-present").unlink()
+        result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertIn("rea_image", " ".join(result["problems"]))
+        self.assertEqual(conforms("preflight", result), [])
+        self.assertNotIn("context", self.state.value)
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (False, "PREFLIGHT"))
+
+    def test_problems_are_named_without_values(self):
+        cases = {"unset data": lambda: self.env.pop(DATA_ENV),
+                 "data inside the checkout": lambda: self.env.update({DATA_ENV: str(self.repo / "docs")}),
+                 "data path with a colon": lambda: self.env.update({DATA_ENV: str(self.data) + ":x"}),
+                 "dirty checkout": lambda: self.write("docs/new.md", "x"),
+                 "no podman": lambda: setattr(self.gates, "podman", str(self.root / "missing")),
+                 "invalid policy": lambda: self.write_policy(rea_image="ghcr.io/example-owner/rea:latest"),
+                 "coverage fails": lambda: self.write("coverage.py", "print('no')\n")}
+        for name, make in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                make()
+                if name in ("invalid policy", "coverage fails"):
+                    self.git("commit", "-qam", "change")
+                if name == "no podman":
+                    self.gates.podman = None
+                    with patch.object(analyze_gates.shutil, "which", return_value=None):
+                        result = self.gates.analyze_preflight({})
+                else:
+                    result = self.gates.analyze_preflight({})
+                self.assertFalse(result["ready"], name)
+                self.assertNotIn(str(self.data), json.dumps(result))
+
+    def test_a_bench_policy_is_checked_as_rcf_bench_does(self):
+        with SshStub() as stub:
+            jobs = Path(stub.path("jobs"))
+            jobs.mkdir()
+            self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True), "bench": bench_policy()}))
+            self.git("commit", "-qam", "bench")
+            self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": str(jobs)})
+            self.assertTrue(self.gates.analyze_preflight({})["bench"])
+            self.setUp()
+            self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True), "bench": bench_policy()}))
+            self.git("commit", "-qam", "bench")
+            self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": str(jobs / "missing")})
+            result = self.gates.analyze_preflight({})
+            self.assertFalse(result["ready"])
+            self.assertIn("FACTORY_BENCH_JOBS", " ".join(result["problems"]))
+
+
+class DenialAndIntakeTests(AnalyzeCase):
+    def test_denials_and_the_mcp_configuration_are_written_for_this_run_and_finish_removes_them(self):
+        self.started()
+        config = json.loads((self.repo / analyze_gates.MCP_FILE).read_text(encoding="utf-8"))
+        server = config["mcpServers"]["rea"]
+        self.assertEqual(server["command"], str(self.podman.resolve()))
+        args = server["args"]
+        for flag in ("--rm", "--pull=never", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                     "--read-only"):
+            self.assertIn(flag, args)
+        self.assertIn(str(self.data) + ":/samples:ro", args)
+        self.assertIn("rcf-rea-" + RUN_ID + ":/out:U", args)
+        self.assertEqual(args[-1], IMAGE)
+        self.assertEqual(rcf.changed(self.repo), [])  # git sees neither the settings nor the MCP configuration
+        settings = json.loads((self.repo / rcf.AGENT_SETTINGS).read_text(encoding="utf-8"))
+        self.assertTrue(any("/.ssh" in rule for rule in settings["permissions"]["deny"]))
+        (self.root / "tools" / ("volume-rcf-rea-" + RUN_ID)).write_text("", encoding="utf-8")
+        self.gates.analyze_finish({})
+        self.assertFalse((self.repo / analyze_gates.MCP_DIR).exists())
+        self.assertFalse((self.repo / rcf.AGENT_SETTINGS).exists())
+        self.assertFalse((self.root / "tools" / ("volume-rcf-rea-" + RUN_ID)).exists())
+        self.gates.analyze_finish({})  # a second finish finds nothing to do
+
+    def test_a_tracked_mcp_folder_is_refused(self):
+        self.write(analyze_gates.MCP_DIR + "/notes.txt", "x")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "tracked")
+        result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertIn(analyze_gates.MCP_DIR, " ".join(result["problems"]))
+
+    def test_intake_hashes_the_data_folder_and_a_change_fails_closed(self):
+        self.gates.analyze_preflight({})
+        result = self.gates.analyze_intake({})
+        self.assertEqual(conforms("intake", result), [])
+        self.assertEqual((result["files"], result["data_dir"]), (2, str(self.data)))
+        self.assertEqual(sorted(self.files()), ["sample-a.bin", "sub/sample-b.bin"])
+        self.assertNotIn(SECRET, json.dumps(self.state.value) + "".join(self.notices))
+        (self.data / "sample-a.bin").write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.gates.analyze_intake({})
+        with self.assertRaises(ValueError):
+            self.gates.check_data()
+
+
+class LoopTests(AnalyzeCase):
+    def test_a_loop_without_the_bench_confirms_candidates_and_writes_open_questions(self):
+        self.started()
+        files = self.files()
+        static = {"hypotheses": [hypothesis(files), hypothesis(files, subject="Tail", grade="E"),
+                                 {**hypothesis(files), "evidence": [{"file": "missing.bin", "sha256": "0" * 64}]}]}
+        start, end, verified, planned = self.one_loop(static=static)
+        self.assertEqual(conforms("loop-start", start), [])
+        self.assertEqual(conforms("session-end", end), [])
+        self.assertEqual(conforms("verify", verified), [])
+        self.assertEqual(conforms("plan-result", planned), [])
+        self.assertEqual((start["loop"], start["session"], end["session"], end["analyse"]), (1, False, "NONE", True))
+        self.assertEqual((verified["valid"], verified["refused"], verified["candidates"], verified["open"]), (2, 1, 1, 1))
+        self.assertEqual((verified["checks_pass"], verified["plan"]), (True, False))
+        self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
+        self.assertIn("does not use the bench", planned["reason"])
+        settled = self.gates.analyze_settle({})
+        self.assertEqual(conforms("settle", settled), [])
+        self.assertEqual((settled["write"], settled["candidates"], settled["open"]), (True, 1, 1))
+        questions = self.artifact("open-questions.json")["questions"]
+        self.assertEqual([q["subject"] for q in questions], ["Tail"])
+        problems = self.artifact("loops/1/hypotheses.json")["problems"]
+        self.assertEqual(len(problems), 1)
+        self.assertNotIn("missing.bin", json.dumps(problems))
+        outputs = json.dumps([start, end, verified, planned, settled]) + "".join(self.notices) + json.dumps(self.state.value)
+        for content in (SECRET, "Header block", "sample-a.bin"):
+            self.assertNotIn(content, outputs)
+
+    def test_the_loop_limit_ends_the_loops(self):
+        self.write_policy(bench=True, max_loops=1)
+        self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True, max_loops=1),
+                                                                 "bench": bench_policy()}))
+        self.git("commit", "-qam", "bench")
+        with SshStub() as stub:
+            Path(stub.path("jobs")).mkdir()
+            self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": stub.path("jobs")})
+            self.started()
+            files = self.files()
+            _, _, verified, planned = self.one_loop(static={"hypotheses": [hypothesis(files, grade="E")]})
+        self.assertEqual((verified["open"], verified["plan"]), (1, False))
+        self.assertIn("loop limit", planned["reason"])
+
+    def test_the_data_folder_must_not_change_during_the_run(self):
+        self.started()
+        self.gates.analyze_loop_start({})
+        (self.data / "new.bin").write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            self.gates.analyze_session_end({})
+
+    def test_a_resumed_loop_node_returns_its_record(self):
+        self.started()
+        start = self.gates.analyze_loop_start({})
+        self.assertEqual(self.gates.analyze_loop_start({}), start)
+        end = self.gates.analyze_session_end({})
+        self.assertEqual(self.gates.analyze_session_end({}), end)
+
+
+class ResultTests(AnalyzeCase):
+    def ready_to_write(self):
+        self.started()
+        self.one_loop()
+        self.gates.analyze_settle({})
+
+    def test_a_good_change_is_committed_signed_and_the_run_ends_ok(self):
+        self.ready_to_write()
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long.\n")
+        self.write("tests/test_header.py", "def test_header():\n    assert len(bytes(16)) == 16\n")
+        result = self.gates.analyze_result_check({"report": {"summary": "x", "files": []}})
+        self.assertEqual(conforms("result-check", result), [])
+        self.assertEqual((result["status"], result["confirmed"], result["files"]), ("COMMITTED", 1, 2), result["reason"])
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), result["commit"])
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>").strip(), "Automation <auto@localhost>")
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual((result["covered"], result["total"]), (2, 2))
+        self.gates.analyze_finish({})
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
+        self.assertIn("Coverage before: 1/2, after: 2/2", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_a_change_outside_the_paths_or_without_a_test_is_refused_and_removed(self):
+        for name, files in (("outside", {"docs/header.md": "x\n", "tests/test_x.py": "x = 1\n", "check.py": "x\n"}),
+                            ("no test", {"docs/header.md": "x\n"}),
+                            ("nothing", {})):
+            with self.subTest(name):
+                self.setUp()
+                self.ready_to_write()
+                for path, text in files.items():
+                    self.write(path, text)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual((result["status"], result["commit"], result["confirmed"]), ("REFUSED", "", 0))
+                self.assertEqual(rcf.changed(self.repo), [])
+                self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
+                if files:
+                    self.assertTrue((self.root / "artifacts" / "result" / "withheld" / "docs" / "header.md").is_file())
+
+    def test_the_leak_filter_withholds_raw_data_and_data_names(self):
+        dump = " ".join("%02x" % i for i in range(40))
+        for name, files in (("hex dump", {"docs/header.md": "Bytes: " + dump + "\n", "tests/test_h.py": "x = 1\n"}),
+                            ("path", {"docs/header.md": "See /home/someone/data\n", "tests/test_h.py": "x = 1\n"}),
+                            ("data file in the test", {"docs/header.md": "ok\n",
+                                                       "tests/test_h.py": "open('sample-a.bin')\n"}),
+                            ("data variable in the test", {"docs/header.md": "ok\n",
+                                                           "tests/test_h.py": "import os\nos.environ['" + DATA_ENV + "']\n"}),
+                            ("binary", {"docs/header.md": "ok\n", "tests/test_h.bin": "\0\1"})):
+            with self.subTest(name):
+                self.setUp()
+                self.ready_to_write()
+                for path, text in files.items():
+                    self.write(path, text)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual(result["status"], "REFUSED", name)
+                self.assertIn("leak filter", result["reason"])
+                self.assertEqual(rcf.changed(self.repo), [])
+                leaks = self.artifact("result-check.json")["leaks"]
+                self.assertTrue(leaks)
+                self.assertNotIn("someone", json.dumps(leaks))
+
+    def test_a_failing_check_leaves_everything_open(self):
+        self.ready_to_write()
+        self.write("docs/header.md", "WRONG\n")
+        self.write("tests/test_header.py", "x = 1\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual((result["status"], result["failing"], result["commit"]), ("UNCONFIRMED", ["decode"], ""))
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
+        self.gates.analyze_finish({})
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "UNCONFIRMED"))
+
+    def test_nothing_confirmed_ends_open_without_a_commit(self):
+        self.started()
+        self.one_loop(static={"hypotheses": []})
+        settled = self.gates.analyze_settle({})
+        self.assertFalse(settled["write"])
+        self.gates.analyze_finish({})
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "OPEN"))
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
+
+    def test_a_failed_node_fails_finish_and_result(self):
+        self.started()
+        with patch.object(rcf, "failed_nodes", return_value=[{"node_id": "loops", "error": "boom"}]):
+            with self.assertRaises(ValueError) as caught:
+                self.gates.analyze_finish({})
+            self.assertIn("resume", str(caught.exception))
+            with self.assertRaises(ValueError):
+                self.gates.analyze_result({})
+        self.assertFalse((self.repo / analyze_gates.MCP_DIR).exists())  # cleaned up before it failed
+
+
+class SessionTests(AnalyzeCase):
+    """Loop 1 leaves a question open and plans a batch; the owner answers; loop 2 runs the session with rcf-bench's
+    gates and takes the outputs into the data folder."""
+    def setUp(self):
+        super().setUp()
+        self.stub = SshStub()
+        self.stub.__enter__()
+        self.addCleanup(self.stub.__exit__, None, None, None)
+        self.jobs = Path(self.stub.path("jobs"))
+        self.jobs.mkdir(exist_ok=True)
+        self.env.update({"FACTORY_BENCH_HOST": self.stub.alias, "FACTORY_BENCH_JOBS": str(self.jobs)})
+        self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True), "bench": bench_policy()}))
+        self.git("commit", "-qam", "bench")
+        self.gates = self.make()
+
+    def planned(self):
+        self.started()
+        files = self.files()
+        _, _, verified, _ = None, None, None, None
+        self.gates.analyze_loop_start({"decision": ""})
+        self.gates.analyze_session_end({})
+        verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [hypothesis(files, grade="E")]}))
+        self.assertEqual((verified["open"], verified["plan"]), (1, True))
+        started = self.gates.analyze_plan_start({})
+        self.assertEqual(conforms("plan-start", started), [])
+        self.assertTrue(started["plan"])
+        self.assertEqual(json.loads(started["commands"])[0]["id"], "mark")
+        plan = {"summary": "Read the radio.", "steps": [
+            {"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
+            {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+            {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}]}
+        checked = self.gates.analyze_plan_check({"report": json.dumps(plan)})
+        self.assertEqual(checked["status"], "PASS", checked["problems"])
+        result = self.gates.analyze_plan_result({})
+        self.assertEqual((result["status"], result["continue"]), ("PASS", True))
+        self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+
+    def next_loop(self, decision="approve"):
+        answer = {"decision": decision, "text": ""}
+        with patch.object(bench_gates.BenchGates, "run_record", return_value=record(decision)):
+            start = self.gates.analyze_loop_start({"decision": json.dumps(answer)})
+            self.assertEqual((start["loop"], start["session"], start["vm_start"]), (2, True, False))
+            return self.gates.analyze_dispatch({"decision": answer})
+
+    def job_dir(self):
+        return self.jobs / (RUN_ID[:8] + "-1")
+
+    def vm_agent_done(self):
+        folder = self.job_dir()
+        content = b"image " + SECRET.encode()
+        (folder / "out").mkdir()
+        (folder / "out" / "read-1.img").write_bytes(content)
+        (folder / "CLAIMED").write_text("vm-agent\n", encoding="utf-8")
+        (folder / "RESULT.json").write_text(json.dumps({"schema_version": 1, "job_id": RUN_ID[:8] + "-1", "notes": "",
+            "files": [{"name": "read-1.img", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}]}),
+            encoding="utf-8")
+        (folder / "RESULTS.md").write_text("Read.\nDONE\n", encoding="utf-8")
+
+    def test_an_approved_session_runs_with_the_bench_gates_and_feeds_the_next_loop(self):
+        self.planned()
+        dispatched = self.next_loop()
+        self.assertEqual(conforms("dispatch", dispatched), [])
+        self.assertEqual((dispatched["approved"], dispatched["job_id"]), (True, RUN_ID[:8] + "-1"))
+        owner = json.loads((self.jobs / ".lock" / "owner.json").read_text(encoding="utf-8"))
+        self.assertEqual((owner["run_id"], owner["purpose"]), (RUN_ID, "batch"))
+        first = self.gates.analyze_vm_check({})
+        self.assertEqual((first["state"], first["waiting"]), ("waiting", True))
+        self.assertEqual(self.slept, [])  # the first check does not wait
+        self.vm_agent_done()
+        second = self.gates.analyze_vm_check({})
+        self.assertEqual(conforms("vm-check", second), [])
+        self.assertEqual((second["state"], second["waiting"]), ("done", False))
+        self.assertEqual(self.slept, [60.0])  # it waited until the next check was due
+        collected = self.gates.analyze_collect({})
+        self.assertEqual((collected["status"], collected["outputs"]), ("DONE", 1))
+        end = self.gates.analyze_session_end({})
+        self.assertEqual((end["session"], end["analyse"], end["outputs"], end["files"]), ("DONE", True, 1, 3))
+        taken = self.data / ("bench-" + RUN_ID[:8] + "-1") / "read-1.img"
+        self.assertTrue(taken.is_file())
+        self.assertIn("bench-" + RUN_ID[:8] + "-1/read-1.img", self.files())
+        self.assertFalse(self.job_dir().exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertTrue(Path(self.stub.path("after-1")).exists())
+        self.assertTrue((self.repo / rcf.AGENT_SETTINGS).exists())  # the run owns its denials
+        files = self.files()
+        verified = self.gates.analyze_verify(self.lanes(compare={"hypotheses": [
+            hypothesis(files, name="bench-" + RUN_ID[:8] + "-1/read-1.img")]}))
+        self.assertEqual((verified["loop"], verified["candidates"], verified["open"]), (2, 1, 0))
+        self.assertEqual(self.gates.analyze_plan_result({})["continue"], False)
+        outputs = json.dumps([dispatched, first, second, collected, end, verified]) + "".join(self.notices)
+        self.assertNotIn(SECRET, outputs)
+
+    def test_a_rejected_session_ends_the_loops_and_keeps_the_denials(self):
+        self.planned()
+        before = len(self.stub.calls())
+        dispatched = self.next_loop("reject")
+        self.assertFalse(dispatched["approved"])
+        self.assertEqual(len(self.stub.calls()), before)
+        self.assertTrue((self.repo / rcf.AGENT_SETTINGS).exists())
+        end = self.gates.analyze_session_end({})
+        self.assertEqual((end["session"], end["analyse"]), ("REJECTED", False))
+        planned = self.gates.analyze_plan_result({})
+        self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
+        self.assertIn("rejected", planned["reason"])
+        self.assertIn("rejected", self.gates.analyze_settle({})["reason"])
+
+    def test_a_failed_session_ends_the_loops(self):
+        self.planned()
+        self.next_loop()
+        (self.job_dir() / "FAILED").write_text("The software did not start.\n", encoding="utf-8")
+        self.assertEqual(self.gates.analyze_vm_check({})["state"], "failed")
+        self.assertEqual(self.gates.analyze_collect({})["status"], "FAILED")
+        end = self.gates.analyze_session_end({})
+        self.assertEqual((end["session"], end["analyse"], end["outputs"]), ("FAILED", False, 0))
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertFalse((self.data / ("bench-" + RUN_ID[:8] + "-1")).exists())
+
+    def test_the_answer_must_match_archons_record_of_the_loops_approve_node(self):
+        self.planned()
+        answer = {"decision": "approve", "text": ""}
+        self.gates.analyze_loop_start({"decision": answer})
+        for found in (record("reject"), record(step="approve"), {"events": []}):
+            with self.subTest(found=found), patch.object(bench_gates.BenchGates, "run_record", return_value=found):
+                with self.assertRaises(ValueError):
+                    self.gates.analyze_dispatch({"decision": answer})
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_finish_ends_an_open_session_and_releases_the_lock(self):
+        self.planned()
+        self.next_loop()
+        self.assertTrue((self.jobs / ".lock").exists())
+        self.gates.analyze_finish({})
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertFalse(self.job_dir().exists())
+        self.assertTrue(Path(self.stub.path("after-1")).exists())
+
+
+class EmbeddedBenchTests(unittest.TestCase):
+    """The parameters that let rcf-analyze run rcf-bench's gates; their defaults keep rcf-bench as it is."""
+    def test_parameters_are_checked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            make = lambda **kw: bench_gates.BenchGates(cwd=repo, artifacts=Path(temp) / "a", run_id=RUN_ID,  # noqa: E731
+                                                       state=MemoryState(), **kw)
+            default = make()
+            self.assertEqual((default.approve_node, default.job_number, default.embedded), ("approve", 1, False))
+            self.assertEqual(make(approve_node="loops.approve", job_number=3).job_number, 3)
+            for bad in ({"approve_node": "Loops approve"}, {"approve_node": ""}, {"job_number": 0}, {"job_number": "2"}):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    make(**bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
