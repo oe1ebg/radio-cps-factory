@@ -1,0 +1,29 @@
+# A batch with a VM step: the owner approves, the VM job is done, the outputs are collected and analysed.
+fixture:
+  expect: completed
+  reached: [preflight, denials, plan-start, plan, plan-check, plan-result, approve, dispatch, vm-check, collect, analyse, finish, result]
+  resolved-text-contains:
+    approve: BATCH-TEXT
+    analyse: OUT-FOLDER
+preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+denials: {written: true}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Capture one read of the radio.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
+    - {kind: command, id: capture-stop, params: {}, phase: after}
+plan-check: {status: PASS, done: true, round: 1, problems: []}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST}
+approve: {decision: approve, text: ""}
+dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
+vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
+collect: {status: DONE, outputs: 1, folder: OUT-FOLDER, reason: Every step passed}
+analyse:
+  summary: SUMMARY-TEXT
+  findings:
+    - {statement: STATEMENT-TEXT, evidence: [read-1.img], confidence: C}
+  open_questions: []
+finish: {}
+result: {ok: true, status: DONE, reason: Collected 1 outputs and analysed them, report: REPORT-FILE}

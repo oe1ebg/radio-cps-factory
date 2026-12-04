@@ -1,0 +1,19 @@
+# The owner rejects the batch: dispatch records the rejection and runs nothing; the run is cancelled.
+fixture:
+  expect: cancelled
+  reached: [approve, dispatch, finish, result, stopped]
+preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+denials: {written: true}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Capture one read of the radio.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
+    - {kind: command, id: capture-stop, params: {}, phase: after}
+plan-check: {status: PASS, done: true, round: 1, problems: []}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST}
+approve: {decision: reject, text: Not now.}
+dispatch: {approved: false, vm: false, job_id: "", steps_run: 0, reason: The owner rejected the batch}
+finish: {}
+result: {ok: false, status: REJECTED, reason: The owner rejected the batch}

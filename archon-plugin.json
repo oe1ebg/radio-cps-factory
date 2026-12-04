@@ -9,6 +9,7 @@
   },
   "entrypoints": {
     "deliver": "rcf-deliver/rcf-deliver.yaml",
-    "oracle": "rcf-oracle/rcf-oracle.yaml"
+    "oracle": "rcf-oracle/rcf-oracle.yaml",
+    "bench": "rcf-bench/rcf-bench.yaml"
   }
 }

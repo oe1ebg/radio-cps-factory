@@ -1,0 +1,23 @@
+# A plan without a VM step: nothing goes to the VM agent and the run does not wait. vm-check has no stub.
+fixture:
+  expect: completed
+  reached: [plan-result, approve, dispatch, collect, analyse, finish, result]
+preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+denials: {written: true}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Run one bench command.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+plan-check: {status: PASS, done: true, round: 1, problems: []}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST}
+approve: {decision: approve, text: ""}
+dispatch: {approved: true, vm: false, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
+collect: {status: DONE, outputs: 0, folder: LOG-FOLDER, reason: Every step passed}
+analyse:
+  summary: SUMMARY-TEXT
+  findings:
+    - {statement: STATEMENT-TEXT, evidence: [read-1.img], confidence: C}
+  open_questions: []
+finish: {}
+result: {ok: true, status: DONE, reason: Collected 0 outputs and analysed them, report: REPORT-FILE}

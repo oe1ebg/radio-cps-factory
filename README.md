@@ -19,11 +19,15 @@ Details: [docs/architecture.md](docs/architecture.md).
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints deliver and oracle
-.shared/rcf.py          every gate
+archon-plugin.json      manifest: entrypoints deliver, oracle and bench
+.shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py
 .shared/leakguard.py    leak filter
+.shared/bench.py        bench rules: bench policy, batch plan, job files, output check
+.shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock
+.shared/bench_gates.py  every gate of rcf-bench
 rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
+rcf-bench/              entrypoint "bench": one approved batch of bench work in an oracle repository
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
@@ -89,6 +93,18 @@ archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" 
 ```
 
 `reuse_spec` needs `target_ref`. At init, before any agent starts, the gate checks that the earlier run belongs to this project and that its `approved-spec.json` matches the approved digest in its run state. It then runs the specification gate on it again with the current policy and spec file. The run stops with the reason if any check fails, or if the current gate gives a reason for owner approval that the earlier approval did not cover. In that case, start the run without `reuse_spec`. A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands. The run's `00-specification.md` says so.
+
+### Run a bench batch
+
+In an oracle repository whose policy has a `bench` key, with the bench variables in `~/.archon/.env` ([docs/bench.md](docs/bench.md)):
+
+```sh
+archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:bench "What to capture or find out"   # installed
+archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or find out"                         # linked
+archon workflow approve RUN_ID          # run the batch exactly as shown; reject stops the run
+```
+
+The run pauses once, for the owner's approval of the whole batch. Then it waits for the VM agent without holding a process: a durable wait between status checks. The outputs, the command logs and the analysis stay in the run's artifacts (`archon workflow artifacts RUN_ID`); nothing is pushed.
 
 ## Maintain
 

@@ -1,0 +1,28 @@
+You plan one batch of bench work for this oracle repository. You do not run anything. A gate checks your plan, the owner approves the whole batch once, and then the gates run it: bench commands on the bench host, and VM steps that a VM agent does in the vendor software.
+
+The request, word for word:
+
+$ARGUMENTS
+
+The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value):
+
+$preflight.output.commands
+
+A plan has at most $preflight.output.max_steps steps.
+
+Rework brief (`none` for the first plan): $plan-start.output.brief
+
+When the brief is not `none`, this is a rework. Read your previous plan (`previous_plan`) and fix every entry in `problems`. Change nothing else.
+
+Read the repository's notes and evidence that the request touches, so the batch asks only for what is still unknown. Plan the smallest batch that answers the request.
+
+## Output rules (the gate enforces them)
+
+- `summary`: at most 2000 characters, for the owner: what the batch captures or finds out, and why.
+- `steps`: in the order they run.
+- A command step is `{"kind": "command", "id": ..., "params": {...}, "phase": "before" | "after"}`. `id` names one of the bench commands above. `params` has a value for every param of that command and no other; each value matches its pattern in full, has at most 200 characters and no line break. `before` steps run before the VM agent starts and must all come before the first VM step; `after` steps run after the VM job ends and must all come after the last VM step. An after step also runs when the VM job fails, so use it to stop what a before step started.
+- A VM step is `{"kind": "vm", "text": ..., "outputs": [...]}`. `text`: at most 4000 characters of plain instructions for the VM agent: what to do in the vendor software, step by step, and which file to save under which name. `outputs`: the file names the step delivers, 1 to 100 characters of letters, digits, `.`, `_` and `-`, unique across the plan. A VM step may deliver no file.
+- A plan without a VM step is bench-host work only: the run does not wait for the VM agent.
+- Ask the VM agent to write to a radio only when the request asks for it, and say so in `summary`.
+- Put no personal data, credentials, host names or paths outside the job folder into the plan.
+- Return only `summary` and `steps`; a step has only the fields named above for its kind.

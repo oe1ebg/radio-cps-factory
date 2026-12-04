@@ -30,6 +30,7 @@ import uuid
 from typing import Any, Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench  # noqa: E402
 import leakguard  # noqa: E402
 
 POLICY_FILE = ".archon/radio-cps-factory.json"
@@ -101,7 +102,7 @@ POLICY_KEYS = frozenset((
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
     "ci_checks", "ci_wait_seconds", "always_affected",
-    "commit_trailers"))
+    "commit_trailers", "bench"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -632,6 +633,8 @@ def validate_policy(policy: Any) -> dict[str, Any]:
         validate_commands(policy.get("qa_setup", []), "qa_setup")
         validate_generate(policy.get("generate", []))
         validate_rest(policy)
+        if "bench" in policy:
+            bench.validate_bench(policy["bench"])  # docs/bench.md
         validate_node_timeouts(policy)
     except (TypeError, KeyError, AttributeError) as exc:
         # A value of a shape no rule above names. Refuse it as a policy problem; never let it end preflight unreported.
@@ -814,13 +817,21 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
     radio_ids: set[str] = set()
     for radio in radios(policy):
         name = "radio " + radio["id"]
-        if set(radio) - {"id", "port_env", "setup", "checks", "lock_wait_seconds"}:
-            raise ValueError("Each radio is {id, port_env, setup, checks, lock_wait_seconds}")
+        if set(radio) - {"id", "port_env", "setup", "checks", "lock_wait_seconds", "host_env", "checkouts_env"}:
+            raise ValueError("Each radio is {id, port_env, setup, checks, lock_wait_seconds, host_env, checkouts_env}")
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", radio["id"]) or radio["id"] in radio_ids:
             raise ValueError("Radio ids must be unique lowercase words: " + radio["id"])
         radio_ids.add(radio["id"])
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(radio.get("port_env", ""))):
             raise ValueError(name + " needs port_env: the variable that holds its serial device path")
+        # A radio on the bench host (docs/bench.md): both variables, or neither.
+        if ("host_env" in radio) != ("checkouts_env" in radio):
+            raise ValueError(name + " on the bench host needs both host_env and checkouts_env")
+        if "host_env" in radio and not isinstance(policy.get("bench"), dict):
+            raise ValueError(name + " on the bench host needs the policy's bench key: the bench lock is in its jobs folder")
+        for key in ("host_env", "checkouts_env"):
+            if key in radio and not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(radio[key])):
+                raise ValueError(name + " " + key + " must name an environment variable (A-Z, 0-9, _)")
         if not isinstance(radio.get("setup", ""), str) or not radio.get("setup", "").strip():
             raise ValueError(name + " needs setup: how the operator connects and prepares it")
         validate_commands(radio.get("checks"), name + " checks", required=True)
@@ -1078,10 +1089,15 @@ def deny_files(policy: dict[str, Any]) -> list[str]:
 def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
     """What commands the implementer wrote or influences must not reach: the factory's signing identity and
     credentials, every deny-list and oracle source variable, the radio port variables (except keep_env, the port of the
-    radio that check works with), the folders and files those name, and Archon's environment files. Network access
-    stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
+    radio that check works with), the bench variables, the folders and files those name, and Archon's environment
+    files. Network access stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
     env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e["source_env"] for e in oracles(policy) if e["source_env"]}
     env |= {r["port_env"] for r in radios(policy)}
+    # The bench variables (docs/bench.md): the gates use them; commands never need the bench host's name or paths.
+    env |= {r[key] for r in radios(policy) for key in ("host_env", "checkouts_env") if isinstance(r.get(key), str)}
+    if isinstance(policy.get("bench"), dict):
+        env |= {policy["bench"][key] for key in ("host_env", "jobs_env", "vm_env", "libvirt_uri_env")
+                if isinstance(policy["bench"].get(key), str)}
     env.discard(keep_env)
     paths: list[str] = []
     for path in [*signing_paths(), *deny_files(policy), *archon_env_files()]:
@@ -4825,6 +4841,9 @@ def main() -> int:
             result = oracle_filter(data)
         elif action == "oracle_locate":
             result = oracle_locate(data)
+        elif action.startswith("bench_"):
+            import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
+            result = bench_gates.run_action(action, data)
         elif action in ACTIONS:
             result = getattr(Gates(), action)(data)
         else:

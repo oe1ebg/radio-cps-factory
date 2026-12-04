@@ -1,0 +1,20 @@
+# The plan gate finds problems every time: the plan goes back to the agent until the gate stops after four plans.
+# Nothing after the plan result runs but finish and result; the run is cancelled.
+fixture:
+  expect: cancelled
+  reached: [plan-start, plan, plan-check, plan-result, finish, result, stopped]
+  resolved-text-contains:
+    plan: none
+preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+denials: {written: true}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Capture one read of the radio.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
+    - {kind: command, id: capture-stop, params: {}, phase: after}
+plan-check: {status: REWORK, done: false, round: 1, problems: [PROBLEM-TEXT]}
+plan-result: {status: STOPPED, reason: STOP-REASON, batch: "", plan_file: "", digest: ""}
+finish: {}
+result: {ok: false, status: STOPPED, reason: STOP-REASON}

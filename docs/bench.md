@@ -1,0 +1,148 @@
+# Bench: remote radio host and VM agent
+
+The radios and the vendor software are not on the Archon host. They are on a **bench host**: a Linux machine with the radios on USB and a Windows VM that runs the vendor software. A **VM agent** (a Claude session inside the VM) operates the vendor software. This document is the contract between the pack, the bench host and the VM agent.
+
+Two parts of the pack use the bench:
+
+- `rcf-bench`: one batch of bench work (captures, vendor-software actions, our own read/write tools) in an oracle repository. The owner approves the batch once in Archon.
+- `rcf-deliver` radio checks: a radio may live on the bench host. The radio check then runs there, on the validated commit.
+
+Nothing here names a host, a user, a path, a radio model or oracle content. Machine values are in `~/.archon/.env`; project values are in the repository's policy.
+
+## Machine settings (`~/.archon/.env`)
+
+| Variable | Value |
+| --- | --- |
+| `FACTORY_BENCH_HOST` | An SSH host alias from the Archon user's `~/.ssh/config`. Key login, no password. |
+| `FACTORY_BENCH_JOBS` | Absolute path on the bench host of the jobs folder. The VM agent sees the same folder through a share. |
+| `FACTORY_BENCH_CHECKOUTS` | Absolute path on the bench host where `rcf-deliver` keeps one clone per project for remote radio checks. |
+| `FACTORY_BENCH_VM` | The VM's libvirt domain name, optional. Preflight checks it is running when set. |
+| `FACTORY_BENCH_LIBVIRT_URI` | The libvirt connection URI for `virsh`, optional (for example `qemu:///system`). Set: every `virsh` call passes `-c <uri>`. A value that does not match `^[a-z+]+:///[A-Za-z0-9/_.-]*$` fails preflight. Unset: `virsh` uses its default connection. |
+
+A policy names these variables, never their values. The pack adds them to the secrets of gate-run commands.
+
+## SSH (`.shared/remote.py`)
+
+- Every call is `ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=yes <alias> -- <command>`.
+- SSH hands the remote side one string. The module builds it from an argv array with `shlex.quote` for every element; callers pass argv only, never a shell string. An element with a NUL or newline is refused.
+- Files go over the same connection: write by piping bytes into `cat > <quoted path>` (with `umask 077`), read a folder by `tar -C <dir> -cf - -- <names>`. Extraction on the Archon host uses `tarfile` with `filter="data"`, refuses links, absolute names and `..`, and enforces a size limit.
+- Every call has a timeout. A failed connection is an error, never "nothing there".
+- Output stored in artifacts is the remote command's output only, cut to a limit.
+
+## Jobs folder protocol
+
+One job is one folder `<FACTORY_BENCH_JOBS>/<job-id>/`. `job-id` is `<run id first 8>-<n>`, `[a-z0-9-]` only.
+
+Files the **gate** writes (the VM agent never changes them):
+
+- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at}`. `steps` are the batch's VM steps, each `{n, text, outputs: [names]}`. `expected` lists the output names the job must deliver.
+- `SHEET.md`: the same steps in plain text for the VM agent.
+- `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
+
+Files the **VM agent** writes:
+
+- `CLAIMED`: one line, the agent's name and the time. Written before any action.
+- `out/<name>`: the outputs, flat, names from `expected` or `[A-Za-z0-9._-]+`.
+- `RESULT.json`: `{schema_version: 1, job_id, files: [{name, sha256, bytes}], notes}`.
+- `RESULTS.md`: what was done, in plain text; its last line is `DONE`.
+- or `FAILED`: one paragraph, why the job could not be done.
+
+The gate treats a job as done only when `RESULTS.md` ends with `DONE`, `RESULT.json` parses, lists every file in `out/`, and every hash and size matches after the files are copied. Anything else is a failed job with a reason.
+
+The VM agent runs a job only when `JOB.json` has `approved: true`, `CANCELLED` is absent, and `deadline_at` is in the future. It does not ask the owner again: the approval is in Archon (owner decision). It never writes outside the job folder and never deletes gate files.
+
+## One VM desktop: the bench lock
+
+Only one job may use the VM at a time, and a remote radio check must not run while a job uses the same radio. The lock is the folder `<FACTORY_BENCH_JOBS>/.lock` (made with `mkdir`, atomic) holding `owner.json` `{run_id, job_id, purpose, taken_at}`. The run that took it removes it in its last node. A lock whose owner run is no longer live on this Archon install (`archon workflow status`) is stale; the gate removes it and records that. A lock held by another live run: wait up to `lock_wait_seconds`, then fail with the holder's run ID.
+
+## Policy (`bench` key in `.archon/radio-cps-factory.json`)
+
+```json
+"bench": {
+  "host_env": "FACTORY_BENCH_HOST",
+  "jobs_env": "FACTORY_BENCH_JOBS",
+  "vm_env": "FACTORY_BENCH_VM",
+  "libvirt_uri_env": "FACTORY_BENCH_LIBVIRT_URI",
+  "commands": [
+    {"id": "capture-start", "argv": ["..."], "params": {"name": "^[a-z0-9-]{1,40}$"}, "timeout_seconds": 60},
+    {"id": "capture-stop", "argv": ["..."], "timeout_seconds": 60}
+  ],
+  "max_steps": 20,
+  "wait_seconds": 86400,
+  "poll_seconds": 300,
+  "lock_wait_seconds": 600
+}
+```
+
+- `commands` are the only bench-host commands a batch may use. A batch step names a command by `id` and gives values for its `params`; each value must match its pattern. `{param}` in `argv` is replaced as a whole element or inside one element; nothing else is expanded.
+- Bench commands run on the bench host as the SSH user, without the factory's secrets (they never reach the bench host).
+
+A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_env": "FACTORY_BENCH_CHECKOUTS"`. Its `port_env` then holds the port path on the bench host.
+
+## `rcf-bench` workflow
+
+`rcf-bench/rcf-bench.yaml`, entrypoint `bench`. Runs in an oracle repository, one batch per run, in a worktree. Input: the request (what to capture or find out), as the run's message. The gates are `.shared/bench_gates.py`; `rcf.py` hands every `bench_*` action to it.
+
+1. `preflight`: Archon 0.18, the policy's `bench` key (only that key is checked), the machine variables it names, SSH reachable (`true`), jobs folder a writable folder, VM running when `vm_env` is set (`virsh domstate`, with `-c <uri>` when `libvirt_uri_env` is set), and that the `vm-wait` loop can hold `wait_seconds / poll_seconds` checks. Records the bench policy in the run state.
+2. `denials` (always, also on every resume): the agents' read denials in the checkout's `.claude/settings.json`, as in `rcf-deliver`, plus `~/.ssh`.
+3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait and the before steps fit `dispatch`, and the after steps and the copy fit `collect` and `finish`. Problems go back to `plan`; after the fourth plan the gate stops.
+4. `plan-result`: the whole batch in plain text, with every bench command's argv and the plan's digest. A plan that did not pass ends the run.
+5. `approve` (wait, approval form): the owner's only approval.
+6. `dispatch`: checks the node's answer against Archon's record of it (`archon workflow get <run> --events`, event `wait_answered` of `approve`). A rejection ends the run here; nothing runs on the bench host. An approval takes the bench lock (purpose `batch`), runs the before steps and, when the plan has a VM step, writes `SHEET.md`, then `JOB.json`. `approved_by` is the name Archon recorded for the answer; when it recorded none (an answer from the CLI), it names the channel. `approved_at` is the time of the answer. The approval record is in the run's `approval.json`.
+7. `vm-wait` (loop, only with a VM step): `vm-check` reads the job's status files (`bench.job_status`); while the job waits, `vm-pause` is a durable wait (`wait: until`) to the next check, `poll_seconds` later and never after the deadline. Archon's `wait: duration_ms` takes no runtime value, so the gate computes the time. A bench host that does not answer counts as waiting. At the deadline (`wait_seconds` after the approval) the job is expired.
+8. `collect`: runs the after steps (also for a failed or expired job, so they stop what a before step started), copies `CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md` and `out/` into the run's artifacts (`job/`) and checks the outputs with `bench.verify_outputs`. `DONE` only when every step passed and every output matches.
+9. `analyse` (agent, read-only, only after `DONE`): what the outputs show for the request.
+10. `finish` (always): the after steps if `collect` did not run them, `CANCELLED` when the job is not done, a copy of what exists, then the job folder goes and the lock is released (only while this run holds it); the agents' read denials go. A part that fails fails `finish`.
+11. `result`: writes the analysis into the run's artifacts (`analysis.json`, `report.md`) and decides. A batch without a result (stopped at the plan, rejected, failed, expired) ends the run cancelled with the reason.
+
+The run state is the native state document `rcf/bench/<run id>`. The run's artifacts hold the plans (`plans/<n>.json`, `plan.json`), `batch.txt`, `approval.json`, `job.json`, the command logs (`commands/<step>-<id>.log`), the copy of the job folder (`job/`), `collect.json`, `vm-status.json`, `finish.json`, and the analysis. A resumed `dispatch` after a failed attempt starts again from a clean record and keeps the earlier copy as `job-attempt-<n>/`.
+
+Nothing of a bench run leaves the machine: no push, no PR. Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
+
+## Remote radio checks in `rcf-deliver`
+
+For a radio with `host_env`, the `radio` gate:
+
+1. takes the bench lock (purpose `radio-check`);
+2. pushes the validated commit to `<checkouts>/<project>` on the bench host over SSH (`git push` to a non-bare clone, then `git checkout --detach <sha>` and `git clean -ffdx` there);
+3. runs each check's `argv` there under `bwrap` with only the radio's port device bound (the same isolation as Linux checks on the Archon host);
+4. copies the logs back and releases the lock.
+
+The check's `setup` text and the operator steps are as today.
+
+## Plan format
+
+The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.plan_problems` (`.shared/bench.py`).
+
+```json
+{
+  "summary": "One paragraph for the owner: what the batch captures or finds out.",
+  "steps": [
+    {"kind": "command", "id": "capture-start", "params": {"name": "read-1"}, "phase": "before"},
+    {"kind": "vm", "text": "Read the radio in the vendor software and save the image.", "outputs": ["read-1.img"]},
+    {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"}
+  ]
+}
+```
+
+- `summary` is optional, at most 2000 characters.
+- A `command` step names a bench command by `id` and gives a value for every one of its `params`, and no other. Each value matches its pattern in full, has at most 200 characters and no NUL or line break. `phase` is `before` (runs at `dispatch`) or `after` (runs at `collect`). Every `before` step comes before the first VM step; every `after` step comes after the last VM step.
+- A `vm` step has `text` (at most 4000 characters) for the VM agent and `outputs`: the file names it delivers in `out/`. Names are 1 to 100 characters of `[A-Za-z0-9._-]`, not `.` or `..`, and unique across the plan. `outputs` may be empty.
+- A plan has at most `max_steps` steps. A plan without a VM step is bench-host work only: no job goes to the VM agent, and the run does not wait.
+- In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param. Other braces are literal text. The executable (`argv[0]`) is fixed.
+- Problems name the step number, the command id and the param name, never the value.
+
+`JOB.json` holds only the VM steps, numbered from 1. The command steps stay with the gate.
+
+Bench settings: `max_steps` 1–100 (default 20), `wait_seconds` 60–604800 (default 86400), `poll_seconds` 10–3600 (default 300, at most `wait_seconds`), `lock_wait_seconds` 0–14400 (default 600). A command's `timeout_seconds` is 1–7200 (default 300). `vm_env` and `libvirt_uri_env` are optional; `host_env` and `jobs_env` are required.
+
+## Job state
+
+`vm-wait` reads `CANCELLED`, `FAILED`, `RESULTS.md` and `CLAIMED` (`bench.job_status`), in this order:
+
+1. `CANCELLED` exists: cancelled.
+2. `FAILED` exists: failed, also when `RESULTS.md` ends with `DONE`.
+3. `RESULTS.md` ends with `DONE` (its last non-empty line): done, but failed when `CLAIMED` is missing or `RESULTS.md` is not UTF-8.
+4. `CLAIMED` exists: claimed. Otherwise: waiting.
+
+The reason names files and rules, never their content.
