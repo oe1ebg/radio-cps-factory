@@ -190,8 +190,12 @@ def nodes(items):
         yield from nodes((node.get("loop_group") or {}).get("nodes", []))
 
 
+APPROVAL_FIELDS = {"decision", "text"}  # what Archon's approval form answers with (an approval wait has no output_format)
+
+
 def declared_fields(doc):
-    return {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys()) for n in nodes(doc["nodes"])}
+    return {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys())
+            | (APPROVAL_FIELDS if (n.get("wait") or {}).get("form") == "approval" else set()) for n in nodes(doc["nodes"])}
 
 
 def references(declared, text):
@@ -350,7 +354,7 @@ class LimitTests(unittest.TestCase):
                 problems, checked = limit_problems(text, node.get("output_format") or {})
                 self.assertEqual(problems, [], workflow.name + ": " + node["id"])
                 checked_by_command[command] = checked_by_command.get(command, 0) + checked
-        for command in ("oracle", "oracle-questions", "specification", "implement"):
+        for command in ("oracle", "oracle-questions", "specification", "implement", "plan", "analyse"):
             self.assertGreater(checked_by_command.get(command, 0), 0, command + ": no limit was compared")
 
     def test_a_limit_above_the_schema_is_found(self):
@@ -498,6 +502,89 @@ class AgentSettingsTests(unittest.TestCase):
             expected = [n["id"] for n in nodes(doc["nodes"])
                         if ("command" in n or "prompt" in n) and n.get("settingSources") != ["project"]]
             self.assertEqual(rcf.unprojected_agent_nodes(workflow.read_text(encoding="utf-8")), expected)
+
+
+class BenchWorkflowTests(unittest.TestCase):
+    """rcf-bench (docs/bench.md): read-only agents with project settings only and no network, denials on every
+    resume, the gates' bounds tied to the workflow, the durable wait at the end of the VM loop, and finish after
+    every path that can hold the bench lock or a job."""
+    @staticmethod
+    def doc():
+        return load(ROOT / "rcf-bench" / "rcf-bench.yaml")
+
+    @staticmethod
+    def gates():
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import bench_gates
+        return bench_gates
+
+    def test_agents_read_only_with_project_settings_and_no_network(self):
+        doc = self.doc()
+        agents = {n["id"]: n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n}
+        self.assertEqual(sorted(agents), ["analyse", "plan"])
+        for node in agents.values():
+            self.assertEqual(node.get("settingSources"), ["project"], node["id"])
+            self.assertEqual(node.get("allowed_tools"), ["Read", "Grep", "Glob"], node["id"])
+            self.assertIs(node.get("mutates_checkout"), False, node["id"])
+        self.assertEqual(doc["sandbox"]["network"]["allowedDomains"], [])
+        self.assertFalse(doc["sandbox"]["allowUnsandboxedCommands"])
+        for path in ("/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing", "~/.ssh"):
+            self.assertIn(path, doc["sandbox"]["filesystem"]["denyRead"])
+        rcf = NodeTimeoutTests.rcf()
+        self.assertEqual(rcf.unprojected_agent_nodes((ROOT / "rcf-bench" / "rcf-bench.yaml").read_text(encoding="utf-8")), [])
+
+    def test_the_denials_run_first_and_again_on_every_resume(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        self.assertEqual([i for i, n in top.items() if n.get("always_run")], ["denials"])
+        self.assertEqual(top["denials"]["depends_on"], ["preflight"])
+        self.assertEqual(top["planning"]["depends_on"], ["denials"])
+
+    def test_bounds_match_the_gates(self):
+        gates = self.gates()
+        by_id = {n["id"]: n for n in nodes(self.doc()["nodes"])}
+        self.assertEqual(by_id["planning"]["loop_group"]["max_iterations"], gates.PLAN_ROUNDS)
+        self.assertEqual(by_id["vm-wait"]["loop_group"]["max_iterations"], gates.VM_WAIT_ITERATIONS)
+        for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
+            self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
+        self.assertEqual(sorted("bench_" + n.replace("-", "_") for n in
+                                [p.stem for p in (ROOT / "rcf-bench" / "scripts").glob("*.ts")]), sorted(gates.ACTIONS))
+
+    def test_the_vm_loop_ends_with_a_durable_wait_until_the_next_check(self):
+        loop = {n["id"]: n for n in self.doc()["nodes"]}["vm-wait"]
+        body = loop["loop_group"]["nodes"]
+        self.assertEqual([n["id"] for n in body], ["vm-check", "vm-pause"])
+        self.assertEqual(body[-1]["wait"], {"until": "$vm-check.output.next_at"})
+        self.assertEqual(body[-1]["when"], "$vm-check.output.waiting == true")
+        self.assertEqual(loop["when"], "$dispatch.output.vm == true")
+
+    def test_vm_start_runs_for_an_approved_batch_the_gate_marked_and_dispatch_waits_for_it(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        order = [n["id"] for n in self.doc()["nodes"]]
+        self.assertLess(order.index("approve"), order.index("vm-start"))
+        self.assertLess(order.index("vm-start"), order.index("dispatch"))
+        # The route is a gate output (the decision, and vm_start from the checked plan), never an agent's.
+        self.assertEqual(top["vm-start"]["when"],
+                         "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true")
+        self.assertIn("vm_start", top["plan-result"]["output_format"]["required"])
+        self.assertEqual(top["vm-start"]["with"], {"decision": "$approve.output"})
+        self.assertEqual(top["dispatch"]["depends_on"], ["approve", "vm-start"])
+        self.assertEqual(top["dispatch"]["trigger_rule"], "none_failed_min_one_success")
+        self.assertEqual(top["vm-start"]["output_format"]["required"],
+                         ["vm_started", "agent_started", "run_level", "logon_type", "seconds"])
+
+    def test_finish_follows_every_node_that_can_hold_the_lock_or_a_job(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        self.assertEqual(top["finish"]["trigger_rule"], "all_done")
+        self.assertLessEqual({"plan-result", "approve", "vm-start", "dispatch", "vm-wait", "collect", "analyse"},
+                             set(top["finish"]["depends_on"]))
+        self.assertEqual(top["result"]["depends_on"], ["finish"])
+        self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
+        self.assertEqual(top["dispatch"]["with"], {"decision": "$approve.output"})
+        self.assertEqual(top["approve"]["wait"]["form"], "approval")
+
+    def test_the_manifest_names_the_bench_entrypoint(self):
+        manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["entrypoints"]["bench"], "rcf-bench/rcf-bench.yaml")
 
 
 class CiOrderTests(unittest.TestCase):

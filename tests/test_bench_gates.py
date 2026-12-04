@@ -1,0 +1,1039 @@
+"""Gate actions of the rcf-bench workflow (docs/bench.md, "rcf-bench workflow"). The bench host is tests/sshstub.py:
+no network, no real SSH. Names and values are invented."""
+from __future__ import annotations
+
+import base64
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / ".shared"))
+from sshstub import SshStub  # noqa: E402
+import bench_gates  # noqa: E402
+import rcf  # noqa: E402
+
+RUN_ID = "abcdef01-2345-6789-abcd-ef0123456789"
+OTHER_RUN = "99999999-0000-0000-0000-000000000000"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+TOUCH = shutil.which("touch") or "/usr/bin/touch"
+FALSE = shutil.which("false") or "/usr/bin/false"
+SECRET = "INVENTED-OUTPUT-CONTENT"
+
+
+# A stand-in for virsh and the QEMU guest agent behind it. It reads and writes the scenario in $VIRSH_SCENARIO (JSON)
+# and logs each call, as argv after "-c <uri>", in $VIRSH_SCENARIO.log. Scenario keys: domain (a domstate text, or
+# null for a missing domain), start_fails, ping_failures (calls that fail before the first ping answers), task (State,
+# RunLevel, LogonType; null for a missing task), starts_task (Start-ScheduledTask makes the task Running),
+# read_failures (task reads that exit with 1), slow_status (status calls that say "not exited"), raw_out (text
+# the task read prints instead), raw_answer (what the guest agent prints instead of JSON), start_exit (exit code of
+# Start-ScheduledTask).
+FAKE_VIRSH = """#!{python} -I
+import base64, json, os, sys
+path = os.environ["VIRSH_SCENARIO"]
+with open(path, encoding="utf-8") as f:
+    sc = json.load(f)
+args = sys.argv[1:]
+uri = None
+if args[:1] == ["-c"]:
+    uri, args = args[1], args[2:]
+with open(path + ".log", "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"uri": uri, "args": args}}) + "\\n")
+
+def save():
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(sc, f)
+
+def answer(value):
+    print(json.dumps({{"return": value}}))
+    sys.exit(0)
+
+if args[0] == "domstate":
+    if sc["domain"] is None:
+        sys.stderr.write("error: failed to get domain\\n")
+        sys.exit(1)
+    print(sc["domain"])
+elif args[0] == "start":
+    if sc.get("start_fails"):
+        sys.stderr.write("error: cannot start\\n")
+        sys.exit(1)
+    sc["domain"] = "running"
+    save()
+elif args[0] == "qemu-agent-command":
+    command = json.loads(args[2])
+    if sc["domain"] != "running" or sc.get("ping_failures", 0) > 0 and command["execute"] == "guest-ping":
+        if command["execute"] == "guest-ping" and sc.get("ping_failures", 0) > 0:
+            sc["ping_failures"] -= 1
+            save()
+        sys.stderr.write("error: Guest agent is not responding\\n")
+        sys.exit(1)
+    if sc.get("raw_answer") is not None:
+        print(sc["raw_answer"])
+        sys.exit(0)
+    if command["execute"] == "guest-ping":
+        answer({{}})
+    elif command["execute"] == "guest-exec":
+        script = command["arguments"]["arg"][-1]
+        sc["pid"] = sc.get("pid", 100) + 1
+        sc.setdefault("execs", {{}})[str(sc["pid"])] = "start" if "Start-ScheduledTask" in script else "read"
+        save()
+        answer({{"pid": sc["pid"]}})
+    elif command["execute"] == "guest-exec-status":
+        kind = sc["execs"][str(command["arguments"]["pid"])]
+        if sc.get("slow_status", 0) > 0:
+            sc["slow_status"] -= 1
+            save()
+            answer({{"exited": False}})
+        code, out = 0, ""
+        if kind == "start":
+            code = sc.get("start_exit", 0)
+            if sc.get("starts_task") and sc["task"]:
+                sc["task"]["State"] = "Running"
+        elif sc.get("read_failures", 0) > 0:
+            sc["read_failures"] -= 1
+            code = 1
+        elif sc.get("raw_out") is not None:
+            out = sc["raw_out"]
+        elif sc["task"] is None:
+            out = json.dumps({{"found": False}})
+        else:
+            out = json.dumps({{"found": True, **sc["task"]}})
+        save()
+        answer({{"exited": True, "exitcode": code, "out-data": base64.b64encode(out.encode()).decode()}})
+    else:
+        sys.exit(2)
+else:
+    sys.exit(2)
+"""
+
+
+class MemoryState:
+    def __init__(self):
+        self.revision, self.value = 0, {}
+
+    def get(self):
+        return self.revision, deepcopy(self.value)
+
+    def put(self, revision, value):
+        if revision != self.revision:
+            raise ValueError("CAS conflict")
+        self.revision += 1
+        self.value = deepcopy(value)
+
+
+def bench_policy(**overrides):
+    base = {"host_env": "FACTORY_BENCH_HOST", "jobs_env": "FACTORY_BENCH_JOBS",
+            "commands": [{"id": "mark", "argv": [TOUCH, "{name}"], "params": {"name": "^[a-z0-9-]{1,40}$"},
+                          "timeout_seconds": 30},
+                         {"id": "fail", "argv": [FALSE], "timeout_seconds": 30}],
+            "max_steps": 10, "wait_seconds": 3600, "poll_seconds": 60, "lock_wait_seconds": 0}
+    base.update(overrides)
+    return base
+
+
+def vm_plan(**overrides):
+    base = {"summary": "Mark, read, mark again.",
+            "steps": [{"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
+                      {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+                      {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}]}
+    base.update(overrides)
+    return base
+
+
+def record(decision="approve", text="", by=None, via="cli"):
+    data = {"via": via, "occurrence": "occ-1", "answer": {"decision": decision, "text": text}}
+    if by is not None:
+        data["by"] = by
+    return {"events": [{"event_order": 3, "event_type": "wait_answered", "step_name": "approve", "data": data,
+                        "created_at": "2026-01-02T03:00:00.000Z"},
+                       {"event_order": 1, "event_type": "wait_answered", "step_name": "other", "data": {}}]}
+
+
+class BenchCase(unittest.TestCase):
+    """A git checkout with the bench policy, a stub bench host with a jobs folder, a state in memory."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-bench-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write_policy(bench_policy())
+        self.git("add", "-A")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", "init")
+        self.stub = SshStub()
+        self.stub.__enter__()
+        self.addCleanup(self.stub.__exit__, None, None, None)
+        self.jobs = Path(self.stub.path("jobs"))
+        self.jobs.mkdir()
+        self.env = {"FACTORY_BENCH_HOST": self.stub.alias, "FACTORY_BENCH_JOBS": str(self.jobs)}
+        # Archon's environment files and the signing variable must not come from this machine.
+        home = patch.dict(os.environ, {"ARCHON_HOME": str(self.root / "archon-home")})
+        home.start()
+        self.addCleanup(home.stop)
+        os.environ.pop("FACTORY_SIGNING_CONFIG", None)
+        self.state = MemoryState()
+        self.now = NOW
+        self.live = {}
+        self.notices: list[str] = []
+        self.gates = self.make()
+
+    def make(self, archon=None):
+        gates = bench_gates.BenchGates(cwd=self.repo, artifacts=self.root / "artifacts", run_id=RUN_ID, state=self.state,
+                                       archon=archon, clock=lambda: self.now, environ=self.env,
+                                       live=lambda run: self.live.get(run, True))
+        gates.notice = lambda key, text, **labels: self.notices.append(text)
+        return gates
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout
+
+    def write_policy(self, bench, extra=None):
+        folder = self.repo / ".archon"
+        folder.mkdir(exist_ok=True)
+        (folder / "radio-cps-factory.json").write_text(json.dumps({"bench": bench, **(extra or {})}), encoding="utf-8")
+
+    def artifact(self, name):
+        return (self.root / "artifacts" / name).read_text(encoding="utf-8")
+
+    # -- steps of a run
+    def planned(self, plan=None):
+        self.gates.bench_preflight({})
+        self.gates.bench_plan_start({})
+        self.assertEqual(self.gates.bench_plan_check({"report": plan or vm_plan()})["status"], "PASS")
+        return self.gates.bench_plan_result({})
+
+    def dispatched(self, plan=None, **answer):
+        self.planned(plan)
+        with patch.object(self.gates, "run_record", return_value=record(**answer)):
+            return self.gates.bench_dispatch({"decision": {"decision": answer.get("decision", "approve"),
+                                                           "text": answer.get("text", "")}})
+
+    def job_dir(self):
+        return self.jobs / (RUN_ID[:8] + "-1")
+
+    def vm_agent_done(self, content=b"image bytes " + SECRET.encode(), listed=None):
+        folder = self.job_dir()
+        (folder / "out").mkdir()
+        (folder / "out" / "read-1.img").write_bytes(content)
+        entry = listed or {"name": "read-1.img", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
+        (folder / "CLAIMED").write_text("vm-agent 2026-01-02\n", encoding="utf-8")
+        (folder / "RESULT.json").write_text(json.dumps({"schema_version": 1, "job_id": RUN_ID[:8] + "-1",
+                                                        "files": [entry], "notes": SECRET}), encoding="utf-8")
+        (folder / "RESULTS.md").write_text("Read the radio. " + SECRET + "\nDONE\n", encoding="utf-8")
+
+
+class PreflightTests(BenchCase):
+    def test_preflight_passes_and_records_the_policy_without_machine_values(self):
+        result = self.gates.bench_preflight({})
+        self.assertTrue(result["ready"])
+        self.assertEqual([c["id"] for c in json.loads(result["commands"])], ["mark", "fail"])
+        self.assertEqual(result["max_steps"], 10)
+        self.assertEqual(self.state.value["context"]["bench"], bench_policy())
+        for text in (self.artifact("preflight.json"), json.dumps(self.state.value)):
+            self.assertNotIn(self.stub.alias, text)
+            self.assertNotIn(str(self.jobs), text)
+
+    def refused(self, *parts):
+        with self.assertRaises(ValueError) as caught:
+            self.gates.bench_preflight({})
+        for part in parts:
+            self.assertIn(part, str(caught.exception))
+        self.assertNotIn("context", self.state.value)
+        return str(caught.exception)
+
+    def test_a_policy_without_bench_is_refused(self):
+        (self.repo / ".archon" / "radio-cps-factory.json").write_text("{}", encoding="utf-8")
+        self.refused("has no bench key")
+
+    def test_an_invalid_bench_policy_is_refused(self):
+        self.write_policy(bench_policy(poll_seconds=5))
+        self.refused("Bench policy", "poll_seconds")
+
+    def test_a_wait_the_loop_cannot_hold_is_refused(self):
+        self.write_policy(bench_policy(wait_seconds=604800, poll_seconds=10))
+        self.refused("status checks", str(bench_gates.VM_WAIT_ITERATIONS))
+
+    def test_unset_machine_variables_are_named(self):
+        del self.env["FACTORY_BENCH_HOST"]
+        self.refused("FACTORY_BENCH_HOST")
+
+    def test_a_failed_ssh_connection_is_refused(self):
+        self.stub.set_mode("fail")
+        message = self.refused("SSH to the bench host (FACTORY_BENCH_HOST) failed")
+        self.assertNotIn(self.stub.alias, message)
+
+    def test_a_missing_jobs_folder_is_refused(self):
+        self.jobs.rmdir()
+        self.refused("jobs folder (FACTORY_BENCH_JOBS) is missing or not writable")
+
+    def test_a_vm_that_is_not_running_is_refused(self):
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM"))
+        self.env["FACTORY_BENCH_VM"] = "bench-vm"
+        tools = self.root / "tools"
+        tools.mkdir()
+        virsh = tools / "virsh"
+        virsh.write_text("#!/bin/sh\necho \"$VIRSH_STATE\"\n", encoding="utf-8")
+        virsh.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"], "VIRSH_STATE": "shut off"}):
+            self.refused("VM (FACTORY_BENCH_VM) is not running")
+            os.environ["VIRSH_STATE"] = "running"
+            self.assertTrue(self.gates.bench_preflight({})["ready"])
+
+    def libvirt(self, uri_env=True):
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", **({"libvirt_uri_env": "FACTORY_BENCH_LIBVIRT_URI"}
+                                                                      if uri_env else {})))
+        self.env["FACTORY_BENCH_VM"] = "bench-vm"
+        tools = self.root / "tools"
+        tools.mkdir()
+        virsh = tools / "virsh"  # "running" only for the expected arguments
+        virsh.write_text('#!/bin/sh\nif [ "$*" = "$VIRSH_EXPECT" ]; then echo running; else echo "shut off"; fi\n',
+                         encoding="utf-8")
+        virsh.chmod(0o755)
+        return patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]})
+
+    def test_a_libvirt_uri_is_passed_to_virsh(self):
+        with self.libvirt():
+            self.env["FACTORY_BENCH_LIBVIRT_URI"] = "qemu:///system"
+            os.environ["VIRSH_EXPECT"] = "-c qemu:///system domstate bench-vm"
+            self.assertTrue(self.gates.bench_preflight({})["ready"])
+
+    def test_without_a_libvirt_uri_virsh_uses_its_default(self):
+        with self.libvirt(uri_env=False):
+            os.environ["VIRSH_EXPECT"] = "domstate bench-vm"
+            self.assertTrue(self.gates.bench_preflight({})["ready"])
+
+    def test_an_invalid_or_unset_libvirt_uri_is_refused(self):
+        with self.libvirt():
+            os.environ["VIRSH_EXPECT"] = "never"
+            self.refused("FACTORY_BENCH_LIBVIRT_URI")  # named by the policy, not set
+            for bad in ("qemu+ssh://host/system", "qemu:///system; true", "-c x", "QEMU:///system"):
+                with self.subTest(bad):
+                    self.env["FACTORY_BENCH_LIBVIRT_URI"] = bad
+                    self.refused("FACTORY_BENCH_LIBVIRT_URI must be a libvirt URI")
+        self.assertFalse(any("domstate" in (c["command"] or "") for c in self.stub.calls()))
+
+    def test_the_policy_names_the_libvirt_variable_correctly(self):
+        bench_gates.bench.validate_bench(bench_policy(libvirt_uri_env="FACTORY_BENCH_LIBVIRT_URI"))
+        for bad in ("qemu:///system", "", 3):
+            with self.subTest(bad), self.assertRaises(ValueError) as caught:
+                bench_gates.bench.validate_bench(bench_policy(libvirt_uri_env=bad))
+            self.assertIn("libvirt_uri_env must name an environment variable", str(caught.exception))
+
+    def test_a_tracked_agent_settings_file_is_refused(self):
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+        self.git("add", "-A")
+        self.refused("tracks .claude/settings.json")
+
+
+class DenialTests(BenchCase):
+    def test_denials_cover_ssh_and_finish_removes_them(self):
+        self.gates.bench_preflight({})
+        self.assertEqual(self.gates.bench_denials({}), {"written": True})
+        rules = json.loads((self.repo / ".claude" / "settings.json").read_text(encoding="utf-8"))["permissions"]["deny"]
+        ssh = os.path.realpath(os.path.expanduser("~/.ssh"))
+        self.assertIn("Read(/" + ssh + "/**)", rules)
+        self.assertIn("Read(/" + str(Path(os.environ["ARCHON_HOME"]) / ".env") + "/**)", rules)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.gates.bench_finish({})
+        self.assertFalse((self.repo / ".claude").exists())
+
+
+class PlanTests(BenchCase):
+    def setUp(self):
+        super().setUp()
+        self.gates.bench_preflight({})
+
+    def test_problems_go_back_to_the_agent_then_a_good_plan_passes(self):
+        self.assertEqual(self.gates.bench_plan_start({}), {"plan": True, "round": 1, "brief": "none: this is the first plan"})
+        bad = vm_plan(steps=[{"kind": "command", "id": "mark", "params": {"name": "NOT VALID"}, "phase": "before"},
+                             {"kind": "command", "id": "nope", "params": {}, "phase": "after"}])
+        checked = self.gates.bench_plan_check({"report": json.dumps(bad)})
+        self.assertEqual((checked["status"], checked["done"], checked["round"]), ("REWORK", False, 1))
+        self.assertTrue(any("param name" in p for p in checked["problems"]))
+        self.assertTrue(all("NOT VALID" not in p for p in checked["problems"]))  # problems never hold a value
+        started = self.gates.bench_plan_start({})
+        self.assertEqual((started["plan"], started["round"]), (True, 2))
+        brief = json.loads(started["brief"])
+        self.assertEqual(brief["problems"], checked["problems"])
+        self.assertTrue(brief["previous_plan"].endswith("plans/1.json"))
+        self.assertEqual(self.gates.bench_plan_check({"report": vm_plan()}),
+                         {"status": "PASS", "done": True, "round": 2, "problems": []})
+        result = self.gates.bench_plan_result({})
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+        self.assertIn("VM agent: Read the radio and save the image.", result["batch"])
+        self.assertIn("Outputs: read-1.img", result["batch"])
+        self.assertIn(result["digest"][:16], result["batch"])
+        self.assertEqual(self.state.value["stage"], "APPROVAL")
+
+    def test_the_gate_stops_after_four_plans(self):
+        for number in range(1, bench_gates.PLAN_ROUNDS + 1):
+            self.assertEqual(self.gates.bench_plan_start({})["round"], number)
+            checked = self.gates.bench_plan_check({"report": {"steps": []}})
+            self.assertEqual(checked["done"], number == bench_gates.PLAN_ROUNDS)
+        self.assertEqual(checked["status"], "STOPPED")
+        result = self.gates.bench_plan_result({})
+        self.assertEqual((result["status"], result["batch"]), ("STOPPED", ""))
+        self.assertIn("after 4 plans", result["reason"])
+
+    def test_a_plan_changed_after_its_check_is_refused(self):
+        self.gates.bench_plan_start({})
+        self.gates.bench_plan_check({"report": vm_plan()})
+        (self.root / "artifacts" / "plan.json").write_text(json.dumps(vm_plan(summary="Other.")), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.gates.bench_plan_result({})
+
+    def test_commands_that_could_outlast_the_gate_nodes_are_refused(self):
+        slow = bench_policy(lock_wait_seconds=14400, commands=[
+            {"id": "mark", "argv": [TOUCH, "{name}"], "params": {"name": "^[a-z0-9-]{1,40}$"}, "timeout_seconds": 7200}])
+        plan = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "a"}, "phase": "before"}]}
+        self.assertTrue(any("dispatch allows" in p for p in bench_gates.timing_problems(plan, slow)))
+        after = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "a"}, "phase": "after"}] * 3}
+        self.assertTrue(any("collect allows" in p for p in bench_gates.timing_problems(after, slow)))
+        self.assertEqual(bench_gates.timing_problems(plan, bench_policy()), [])
+
+
+class DispatchTests(BenchCase):
+    def test_a_rejection_runs_nothing_on_the_bench_host(self):
+        self.planned()
+        before = len(self.stub.calls())
+        with patch.object(self.gates, "run_record", return_value=record("reject", "Not now.")):
+            result = self.gates.bench_dispatch({"decision": json.dumps({"decision": "reject", "text": "Not now."})})
+        self.assertEqual(result, {"approved": False, "vm": False, "job_id": "", "steps_run": 0,
+                                  "reason": "The owner rejected the batch"})
+        self.assertEqual(len(self.stub.calls()), before)
+        self.assertEqual(self.state.value["stage"], "REJECTED")
+        self.assertEqual(self.gates.bench_result({})["status"], "REJECTED")
+
+    def test_the_answer_must_match_archons_record(self):
+        self.planned()
+        for answer, found in (({"decision": "approve", "text": ""}, record("reject")),
+                              ({"decision": "approve", "text": ""}, record("approve", "other text")),
+                              ({"decision": "approve", "text": ""}, {"events": []}),
+                              ({"text": ""}, record())):
+            with self.subTest(found=found), patch.object(self.gates, "run_record", return_value=found):
+                with self.assertRaises(ValueError):
+                    self.gates.bench_dispatch({"decision": answer})
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_an_approval_takes_the_lock_runs_before_steps_and_writes_the_job(self):
+        result = self.dispatched(by={"declared": "owner-a"})
+        self.assertEqual(result, {"approved": True, "vm": True, "job_id": RUN_ID[:8] + "-1", "steps_run": 1,
+                                  "reason": "Dispatched: the VM job is written"})
+        owner = json.loads((self.jobs / ".lock" / "owner.json").read_text(encoding="utf-8"))
+        self.assertEqual((owner["run_id"], owner["job_id"], owner["purpose"]), (RUN_ID, RUN_ID[:8] + "-1", "batch"))
+        self.assertTrue(Path(self.stub.path("before-1")).exists())  # the before step ran on the bench host
+        self.assertFalse(Path(self.stub.path("after-1")).exists())
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        self.assertEqual((job["approved"], job["approved_by"], job["approved_at"]), (True, "owner-a", "2026-01-02T03:00:00Z"))
+        self.assertEqual([s["n"] for s in job["steps"]], [1])  # VM steps only
+        self.assertEqual(job["expected"], ["read-1.img"])
+        self.assertEqual(job["deadline_at"], "2026-01-02T04:04:05Z")
+        self.assertIn("Approved in Archon by owner-a", (self.job_dir() / "SHEET.md").read_text(encoding="utf-8"))
+        self.assertTrue(self.artifact("commands/1-mark.log").startswith("$ " + TOUCH + " before-1"))
+        approval = json.loads(self.artifact("approval.json"))
+        self.assertEqual((approval["decision"], approval["via"], approval["occurrence"]), ("approve", "cli", "occ-1"))
+        # JOB.json is written last: the VM agent picks a job by it.
+        writes = [c["command"] for c in self.stub.calls() if c["ok"] and "partial" in c["command"]]
+        self.assertTrue(writes[-1].rstrip("'").endswith("/JOB.json"), writes[-1])
+        # A resume returns the same result and runs nothing again.
+        calls = len(self.stub.calls())
+        self.assertEqual(self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}}), result)
+        self.assertEqual(len(self.stub.calls()), calls)
+
+    def test_without_a_recorded_name_the_channel_is_the_approver(self):
+        self.dispatched()
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        self.assertEqual(job["approved_by"], "the owner (answered via cli; Archon recorded no name)")
+
+    def test_a_plan_without_vm_steps_writes_no_job(self):
+        plan = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "only"}, "phase": "before"}]}
+        result = self.dispatched(plan)
+        self.assertEqual((result["vm"], result["steps_run"]), (False, 1))
+        self.assertFalse(self.job_dir().exists())
+        collected = self.gates.bench_collect({})
+        self.assertEqual((collected["status"], collected["outputs"]), ("DONE", 0))
+
+    def test_a_failed_before_step_fails_dispatch_and_finish_cleans_up(self):
+        plan = vm_plan(steps=[{"kind": "command", "id": "fail", "params": {}, "phase": "before"},
+                              {"kind": "vm", "text": "Read.", "outputs": []},
+                              {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}])
+        with self.assertRaises(ValueError) as caught:
+            self.dispatched(plan)
+        self.assertIn("Step 1 (fail) exited with 1", str(caught.exception))
+        self.assertFalse(self.job_dir().exists())
+        self.assertTrue((self.jobs / ".lock").exists())
+        self.gates.bench_finish({})
+        self.assertTrue(Path(self.stub.path("after-1")).exists())  # the after step cleans up what a before step began
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_a_lock_of_another_live_run_stops_dispatch(self):
+        (self.jobs / ".lock").mkdir()
+        (self.jobs / ".lock" / "owner.json").write_text(json.dumps({"run_id": OTHER_RUN}), encoding="utf-8")
+        with self.assertRaises(ValueError) as caught:
+            self.dispatched()
+        self.assertIn(OTHER_RUN, str(caught.exception))
+        self.assertFalse(self.job_dir().exists())
+        self.gates.bench_finish({})  # finish never removes another run's lock
+        self.assertTrue((self.jobs / ".lock" / "owner.json").exists())
+
+    def test_a_stale_lock_is_removed_and_recorded(self):
+        (self.jobs / ".lock").mkdir()
+        (self.jobs / ".lock" / "owner.json").write_text(json.dumps({"run_id": OTHER_RUN}), encoding="utf-8")
+        self.live[OTHER_RUN] = False
+        self.dispatched()
+        self.assertEqual(self.state.value["lock"]["stale_removed"], OTHER_RUN)
+
+    def test_liveness_fails_closed(self):
+        with patch.object(bench_gates.rcf, "run_is_live", create=True, side_effect=RuntimeError("unknown")):
+            self.assertTrue(bench_gates.is_live(OTHER_RUN))
+        with patch.object(bench_gates.rcf, "run_is_live", create=True, return_value=False):
+            self.assertFalse(bench_gates.is_live(OTHER_RUN))
+        with patch.object(bench_gates, "rcf", object()):
+            self.assertTrue(bench_gates.is_live(OTHER_RUN))
+
+
+class VmCheckTests(BenchCase):
+    def setUp(self):
+        super().setUp()
+        self.dispatched()
+
+    def check(self):
+        return self.gates.bench_vm_check({})
+
+    def test_states_follow_the_job_files(self):
+        first = self.check()
+        self.assertEqual((first["state"], first["waiting"], first["next_at"]), ("waiting", True, "2026-01-02T03:05:05Z"))
+        (self.job_dir() / "CLAIMED").write_text("vm-agent\n", encoding="utf-8")
+        self.assertEqual((self.check()["state"]), "claimed")
+        (self.job_dir() / "RESULTS.md").write_text(SECRET + "\nDONE\n", encoding="utf-8")
+        done = self.check()
+        self.assertEqual((done["state"], done["waiting"]), ("done", False))
+        self.assertNotIn(SECRET, json.dumps(done) + json.dumps(self.state.value) + "".join(self.notices))
+        self.assertEqual(self.state.value["vm"]["checks"], 3)
+
+    def test_failed(self):
+        (self.job_dir() / "FAILED").write_text(SECRET, encoding="utf-8")
+        result = self.check()
+        self.assertEqual((result["state"], result["waiting"]), ("failed", False))
+        self.assertNotIn(SECRET, json.dumps(result))
+
+    def test_the_deadline_ends_the_wait(self):
+        self.now = NOW + timedelta(seconds=3590)
+        self.assertEqual(self.check()["next_at"], "2026-01-02T04:04:05Z")  # never later than the deadline
+        self.now = NOW + timedelta(seconds=3600)
+        result = self.check()
+        self.assertEqual((result["state"], result["waiting"]), ("expired", False))
+
+    def test_an_unreachable_host_waits_until_the_deadline(self):
+        self.stub.set_mode("fail")
+        result = self.check()
+        self.assertEqual((result["state"], result["waiting"]), ("unreachable", True))
+        self.now = NOW + timedelta(seconds=4000)
+        self.assertEqual(self.check()["state"], "expired")
+
+    def test_a_status_file_that_is_not_a_file_fails_the_job(self):
+        (self.job_dir() / "FAILED").mkdir()
+        self.assertEqual(self.check()["state"], "failed")
+
+
+class CollectAndFinishTests(BenchCase):
+    def setUp(self):
+        super().setUp()
+        self.dispatched()
+
+    def test_a_done_job_is_collected_verified_and_cleaned_up(self):
+        self.vm_agent_done()
+        self.gates.bench_vm_check({})
+        result = self.gates.bench_collect({})
+        self.assertEqual((result["status"], result["outputs"]), ("DONE", 1))
+        self.assertTrue(Path(result["folder"], "read-1.img").is_file())
+        self.assertTrue(Path(self.stub.path("after-1")).exists())
+        self.assertNotIn(SECRET, json.dumps(result) + json.dumps(self.state.value) + "".join(self.notices))
+        self.gates.bench_finish({})
+        self.assertFalse(self.job_dir().exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertFalse(any("partial" in (c["command"] or "") and "/CANCELLED" in c["command"] for c in self.stub.calls()))
+        self.gates.bench_finish({})  # a resumed finish finds nothing left to do
+        analysis = {"summary": "The image holds one block.", "open_questions": [],
+                    "findings": [{"statement": "One block.", "evidence": ["read-1.img"], "confidence": "C"}]}
+        final = self.gates.bench_result({"analysis": json.dumps(analysis)})
+        self.assertEqual((final["ok"], final["status"]), (True, "DONE"))
+        self.assertIn("- [C] One block. (read-1.img)", self.artifact("report.md"))
+
+    def test_outputs_that_do_not_match_fail_the_batch(self):
+        self.vm_agent_done(listed={"name": "read-1.img", "sha256": "0" * 64, "bytes": 3})
+        self.gates.bench_vm_check({})
+        result = self.gates.bench_collect({})
+        self.assertEqual(result["status"], "FAILED")
+        self.assertIn("1 problems", result["reason"])
+        self.assertIn("read-1.img has", self.artifact("collect.json"))
+        self.assertFalse(self.gates.bench_result({"analysis": None})["ok"])
+
+    def test_an_expired_job_is_cancelled_copied_and_removed(self):
+        (self.job_dir() / "CLAIMED").write_text("vm-agent\n", encoding="utf-8")
+        self.now = NOW + timedelta(seconds=3601)
+        self.assertEqual(self.gates.bench_vm_check({})["state"], "expired")
+        result = self.gates.bench_collect({})
+        self.assertEqual(result["status"], "EXPIRED")
+        self.assertTrue(Path(self.stub.path("after-1")).exists())  # after steps run also for an expired job
+        self.gates.bench_finish({})
+        self.assertTrue(any("partial" in (c["command"] or "") and "/CANCELLED" in c["command"] for c in self.stub.calls()))
+        self.assertTrue((self.root / "artifacts" / "job" / "CLAIMED").is_file())
+        self.assertFalse(self.job_dir().exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+        self.assertEqual(self.gates.bench_result({})["status"], "EXPIRED")
+
+    def test_a_failed_job_is_failed(self):
+        (self.job_dir() / "FAILED").write_text("The software did not start.", encoding="utf-8")
+        self.gates.bench_vm_check({})
+        result = self.gates.bench_collect({})
+        self.assertEqual(result["status"], "FAILED")
+        self.assertIn("ended failed", result["reason"])
+
+    def test_finish_runs_the_after_steps_once_when_collect_did_not(self):
+        self.gates.bench_finish({})
+        self.assertTrue(Path(self.stub.path("after-1")).exists())
+        os.remove(self.stub.path("after-1"))
+        self.gates.bench_finish({})
+        self.assertFalse(Path(self.stub.path("after-1")).exists())
+
+    def test_finish_fails_when_the_bench_host_is_gone_and_names_no_host(self):
+        self.stub.set_mode("fail")
+        with self.assertRaises(ValueError) as caught:
+            self.gates.bench_finish({})
+        self.assertIn("Check the jobs folder and the bench lock by hand", str(caught.exception))
+        self.assertNotIn(self.stub.alias, str(caught.exception))
+        self.assertNotIn(str(self.jobs), str(caught.exception))
+
+    def test_a_resumed_dispatch_after_a_failed_attempt_starts_clean(self):
+        self.gates.bench_finish({})  # the first attempt's job and lock are gone
+        self.state.value.pop("dispatch")
+        with patch.object(self.gates, "run_record", return_value=record()):
+            again = self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}})
+        self.assertTrue(again["vm"])
+        self.assertEqual(self.state.value["attempt"], 2)
+        self.assertTrue((self.job_dir() / "JOB.json").is_file())
+        self.assertTrue((self.jobs / ".lock").exists())
+
+
+class ResultTests(BenchCase):
+    def test_a_stopped_plan_and_a_failed_node(self):
+        self.gates.bench_preflight({})
+        self.state.value.update(stage="STOPPED", stopped="no plan")
+        self.assertEqual(self.gates.bench_result({})["status"], "STOPPED")
+        with patch.object(bench_gates.rcf, "failed_nodes", return_value=[{"node_id": "dispatch", "error": "boom"}]):
+            with self.assertRaises(ValueError) as caught:
+                self.gates.bench_result({})
+        self.assertIn("Node dispatch failed", str(caught.exception))
+
+    def test_no_analysis_is_no_result(self):
+        self.dispatched(plan={"steps": [{"kind": "command", "id": "mark", "params": {"name": "x"}, "phase": "before"}]})
+        self.gates.bench_collect({})
+        self.assertEqual(self.gates.bench_result({"analysis": None})["status"], "UNANALYSED")
+
+
+class NoticeTests(BenchCase):
+    def test_notices_carry_states_and_counts_only(self):
+        sent = []
+
+        def execute(argv, cwd, timeout=300, **kwargs):
+            if "notice" in argv:
+                sent.append(argv)
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+        self.gates = bench_gates.BenchGates(cwd=self.repo, artifacts=self.root / "artifacts", run_id=RUN_ID,
+                                            state=self.state, archon=["archon-stand-in"], clock=lambda: self.now,
+                                            environ=self.env, live=lambda run: True)
+        with patch.object(bench_gates.rcf, "execute", side_effect=execute), \
+                patch.object(bench_gates.rcf, "archon_supported", return_value=True):
+            self.dispatched()
+            self.vm_agent_done()
+            self.gates.bench_vm_check({})
+            self.gates.bench_collect({})
+        texts = [a[a.index("notice") + 1] for a in sent]
+        self.assertEqual(texts, ["Bench batch planned: 3 steps; the owner's approval is next",
+                                 "Bench batch dispatched: 1 bench commands ran, 1 VM steps",
+                                 "Bench VM job done after 1 checks", "Bench batch collected: DONE, 1 outputs"])
+        self.assertNotIn(SECRET, json.dumps(sent))
+
+
+TASK_OK = {"State": "Ready", "RunLevel": "Highest", "LogonType": "Interactive", "Admin": True}
+APPROVE = {"decision": "approve", "text": ""}
+
+
+class VmCase(BenchCase):
+    """A bench policy with a VM and the VM agent's task, a fake virsh with a scenario, a clock that tests advance
+    (the gate's pause never sleeps)."""
+    def setUp(self):
+        super().setUp()
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", agent_task="Bench Agent", agent_start_seconds=60))
+        self.env["FACTORY_BENCH_VM"] = "bench-vm"
+        tools = self.root / "tools"
+        tools.mkdir()
+        virsh = tools / "virsh"
+        virsh.write_text(FAKE_VIRSH.format(python=sys.executable), encoding="utf-8")
+        virsh.chmod(0o755)
+        self.scenario_file = self.root / "scenario.json"
+        patcher = patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                                          "VIRSH_SCENARIO": str(self.scenario_file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.scenario(domain="shut off", task=dict(TASK_OK), starts_task=True)
+        self.pauses = []
+        self.gates.pause = self.pause
+
+    def pause(self, seconds):
+        self.pauses.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+    def scenario(self, **values):
+        base = {"domain": "running", "task": dict(TASK_OK), "starts_task": True}
+        if self.scenario_file.exists():
+            base = json.loads(self.scenario_file.read_text(encoding="utf-8"))
+        base.update(values)
+        self.scenario_file.write_text(json.dumps(base), encoding="utf-8")
+
+    def now_scenario(self):
+        return json.loads(self.scenario_file.read_text(encoding="utf-8"))
+
+    def virsh_calls(self):
+        log = Path(str(self.scenario_file) + ".log")
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    def clear_log(self):
+        log = Path(str(self.scenario_file) + ".log")
+        if log.exists():
+            log.unlink()
+
+    def kinds(self):
+        """The calls as short words: domstate, start, ping, read, start-task, status."""
+        scenario, words, kinds = self.now_scenario(), [], {}
+        for call in self.virsh_calls():
+            args = call["args"]
+            if args[0] != "qemu-agent-command":
+                words.append(args[0])
+                continue
+            command = json.loads(args[2])
+            if command["execute"] == "guest-exec":
+                script = command["arguments"]["arg"][-1]
+                words.append("start-task" if "Start-ScheduledTask" in script else "read")
+            else:
+                words.append({"guest-ping": "ping", "guest-exec-status": "status"}[command["execute"]])
+        return words
+
+    def started(self, plan=None):
+        self.planned(plan)
+        self.clear_log()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            return self.gates.bench_vm_start({"decision": dict(APPROVE)})
+
+    def refused(self, *parts, plan=None):
+        with self.assertRaises(ValueError) as caught:
+            self.started(plan)
+        for part in parts:
+            self.assertIn(part, str(caught.exception))
+        self.assertNotIn("agent_start", self.state.value)
+        self.assertFalse((self.root / "artifacts" / "vm-start.json").exists())
+        return str(caught.exception)
+
+
+class AgentSettingTests(unittest.TestCase):
+    def check(self, **overrides):
+        bench_gates.bench.validate_bench(bench_policy(vm_env="FACTORY_BENCH_VM", **overrides))
+
+    def test_good_settings(self):
+        for name in ("Bench Agent", "a", "x" * 100, "Agent_1.2-b", "A b"):
+            with self.subTest(name):
+                self.check(agent_task=name)
+        for seconds in (60, 600, 3600):
+            with self.subTest(seconds):
+                self.check(agent_task="t", agent_start_seconds=seconds)
+        self.assertEqual(bench_gates.bench.setting(bench_policy(), "agent_start_seconds"), 600)
+
+    def test_bad_task_names(self):
+        for name in ("", " a", "a ", "x" * 101, "it's", 'a"b', "a\\b", "a\nb", "a/b", "a;b", "a*", "ä", None, 3, ["a"]):
+            with self.subTest(name), self.assertRaises(ValueError) as caught:
+                self.check(agent_task=name)
+            self.assertIn("agent_task", str(caught.exception))
+
+    def test_a_task_needs_the_vm(self):
+        with self.assertRaises(ValueError) as caught:
+            bench_gates.bench.validate_bench(bench_policy(agent_task="Bench Agent"))
+        self.assertIn("agent_task needs vm_env", str(caught.exception))
+
+    def test_bad_start_seconds(self):
+        for seconds in (59, 3601, 0, -1, "60", 60.0, True, None):
+            with self.subTest(seconds), self.assertRaises(ValueError) as caught:
+                self.check(agent_task="t", agent_start_seconds=seconds)
+            self.assertIn("agent_start_seconds", str(caught.exception))
+
+    def test_the_script_never_holds_a_quote_from_the_name(self):
+        for name in ("it's", 'a"b', "a'; Remove-Item x; '", ""):
+            with self.subTest(name), self.assertRaises(ValueError):
+                bench_gates.task_script(name)
+        script = bench_gates.task_script("Bench Agent")
+        self.assertIn("'Bench Agent'", script)
+        self.assertNotIn('"', script)
+        self.assertIn("Start-ScheduledTask -TaskName 'Bench Agent'", bench_gates.task_script("Bench Agent", start=True))
+
+
+class VmPreflightTests(VmCase):
+    def test_a_shut_off_vm_passes_with_a_task(self):
+        self.assertTrue(self.gates.bench_preflight({})["ready"])
+        self.assertEqual(self.kinds(), ["domstate"])
+
+    def test_a_running_vm_passes(self):
+        self.scenario(domain="running")
+        self.assertTrue(self.gates.bench_preflight({})["ready"])
+
+    def test_other_states_and_a_missing_domain_are_refused(self):
+        for domain in ("paused", "crashed", "in shutdown", None):
+            with self.subTest(domain):
+                self.scenario(domain=domain)
+                with self.assertRaises(ValueError) as caught:
+                    self.gates.bench_preflight({})
+                self.assertIn("neither running nor shut off", str(caught.exception))
+                self.assertIn("FACTORY_BENCH_VM", str(caught.exception))
+                self.assertNotIn("bench-vm", str(caught.exception))
+
+    def test_without_a_task_a_shut_off_vm_is_still_refused(self):
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM"))
+        with self.assertRaises(ValueError) as caught:
+            self.gates.bench_preflight({})
+        self.assertIn("is not running", str(caught.exception))
+
+
+class VmStartTests(VmCase):
+    def test_from_shut_off_the_vm_and_the_task_are_started(self):
+        self.scenario(ping_failures=2)
+        result = self.started()
+        self.assertEqual(result, {"vm_started": True, "agent_started": True, "run_level": "Highest",
+                                  "logon_type": "Interactive", "seconds": 15})  # two pings failed, then one pause for the task
+        self.assertEqual(self.kinds()[:4], ["domstate", "start", "ping", "ping"])
+        self.assertEqual(self.kinds().count("start-task"), 1)
+        self.assertEqual(self.pauses, [5, 5, 5])
+        self.assertEqual(json.loads(self.artifact("vm-start.json")), result)
+        self.assertEqual(self.state.value["agent_start"], result)
+        self.assertEqual(self.notices[-1], "Bench VM agent running: VM started, agent started, " + str(result["seconds"]) + " seconds")
+        self.assertNotIn("Bench Agent", self.artifact("vm-start.json"))
+
+    def test_a_running_vm_and_a_running_task_start_nothing(self):
+        self.scenario(domain="running", task={**TASK_OK, "State": "Running"})
+        result = self.started()
+        self.assertEqual((result["vm_started"], result["agent_started"]), (False, False))
+        self.assertEqual(self.kinds(), ["domstate", "ping", "read", "status"])
+        self.assertEqual(self.pauses, [])
+
+    def test_a_running_vm_with_a_ready_task_starts_only_the_task(self):
+        self.scenario(domain="running")
+        result = self.started()
+        self.assertEqual((result["vm_started"], result["agent_started"]), (False, True))
+        self.assertNotIn("start", self.kinds())
+
+    def test_the_calls_are_argv_arrays_and_the_guest_commands_are_json(self):
+        self.started()
+        calls = self.virsh_calls()
+        self.assertTrue(all(c["uri"] is None for c in calls))
+        reads = [json.loads(c["args"][2]) for c in calls if c["args"][0] == "qemu-agent-command"
+                 and json.loads(c["args"][2])["execute"] == "guest-exec"]
+        self.assertEqual(reads[0]["arguments"]["path"], bench_gates.POWERSHELL)
+        self.assertEqual(reads[0]["arguments"]["arg"][:3], ["-NoProfile", "-NonInteractive", "-Command"])
+        self.assertIs(reads[0]["arguments"]["capture-output"], True)
+        self.assertIn("'Bench Agent'", reads[0]["arguments"]["arg"][3])
+        self.assertIn("Start-ScheduledTask -TaskName 'Bench Agent'", reads[1]["arguments"]["arg"][3])
+        for call in calls:
+            self.assertIn(call["args"][1], ("bench-vm",))
+
+    def test_the_libvirt_uri_is_passed_to_every_call(self):
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", libvirt_uri_env="FACTORY_BENCH_LIBVIRT_URI",
+                                       agent_task="Bench Agent", agent_start_seconds=60))
+        self.env["FACTORY_BENCH_LIBVIRT_URI"] = "qemu:///system"
+        self.started()
+        self.assertTrue(self.virsh_calls())
+        self.assertTrue(all(c["uri"] == "qemu:///system" for c in self.virsh_calls()))
+
+    def test_a_resume_returns_the_record_and_calls_nothing(self):
+        result = self.started()
+        calls = len(self.virsh_calls())
+        self.assertEqual(self.gates.bench_vm_start({"decision": dict(APPROVE)}), result)
+        self.assertEqual(len(self.virsh_calls()), calls)
+
+    def test_a_task_with_limited_rights_is_refused(self):
+        self.scenario(task={**TASK_OK, "RunLevel": "Limited"})
+        message = self.refused("(agent_task) must run with highest privileges", "administrator rights")
+        self.assertNotIn("start-task", self.kinds())
+        self.assertNotIn("Bench Agent", message)
+
+    def test_a_task_whose_user_is_no_administrator_is_refused(self):
+        self.scenario(task={**TASK_OK, "Admin": False})
+        self.refused("must run as a member of the local Administrators group", "administrator rights")
+        self.assertNotIn("start-task", self.kinds())
+
+    def test_a_task_with_a_stored_password_is_refused(self):
+        self.scenario(task={**TASK_OK, "LogonType": "Password"})
+        self.refused("(agent_task) must run only when the user is logged on")
+        self.assertNotIn("start-task", self.kinds())
+
+    def test_a_missing_task_is_refused(self):
+        self.scenario(task=None)
+        self.refused("(agent_task) does not exist in the VM")
+
+    def test_a_disabled_task_is_refused(self):
+        self.scenario(task={**TASK_OK, "State": "Disabled"})
+        self.refused("is disabled")
+        self.assertNotIn("start-task", self.kinds())
+
+    def test_a_guest_agent_that_never_answers_fails_at_the_deadline(self):
+        self.scenario(ping_failures=10 ** 6)
+        message = self.refused("did not answer within agent_start_seconds (60)", "QEMU guest agent")
+        self.assertEqual(self.now, NOW + timedelta(seconds=60))
+        self.assertEqual(self.kinds().count("ping"), 13)  # at 0, 5, ... 60 seconds
+        self.assertNotIn("read", self.kinds())
+        self.assertNotIn("bench-vm", message)
+
+    def test_a_task_that_never_runs_fails_with_the_autologon_hint(self):
+        self.scenario(starts_task=False)
+        self.refused("did not reach the state Running within agent_start_seconds (60)", "autologon")
+        self.assertGreaterEqual(self.now, NOW + timedelta(seconds=60))
+        self.assertEqual(self.kinds().count("start-task"), 1)
+
+    def test_a_failing_start_of_the_task_is_refused(self):
+        self.scenario(start_exit=1)
+        self.refused("Starting the VM agent task (agent_task) failed")
+
+    def test_malformed_guest_output_fails_closed(self):
+        for raw in ("not json", "[]", "{}", '{"found": "yes"}', json.dumps({"found": True, "State": "Ready"}),
+                    json.dumps({"found": True, "State": "Ready", "RunLevel": 1, "LogonType": "Interactive"}),
+                    json.dumps({"found": True, "State": "Ready", "RunLevel": "Highest; x", "LogonType": "Interactive"}),
+                    json.dumps({"found": True, "State": "Ready", "RunLevel": "Highest", "LogonType": "Interactive"}),
+                    json.dumps({"found": True, "State": "Ready", "RunLevel": "Highest", "LogonType": "Interactive",
+                                "Admin": "true"}),
+                    "\xff\xfe"):
+            with self.subTest(raw):
+                self.setUp_again()
+                self.scenario(domain="running", raw_out=raw)
+                self.refused("Reading the VM agent task (agent_task) failed")
+
+    def setUp_again(self):
+        """A fresh run state for the next case of a subtest loop."""
+        self.state.revision, self.state.value = 0, {}
+        shutil.rmtree(self.root / "artifacts", ignore_errors=True)
+
+    def test_a_guest_answer_that_is_not_json_or_not_an_object_fails_closed(self):
+        self.scenario(domain="running", raw_answer="garbage " + SECRET)
+        message = self.refused("The guest agent")
+        self.assertNotIn(SECRET, message)
+        self.assertNotIn("read", self.kinds())
+
+    def test_a_guest_answer_without_a_return_fails_closed(self):
+        self.scenario(domain="running", raw_answer=json.dumps({"error": {"desc": SECRET}}))
+        self.assertNotIn(SECRET, self.refused("The guest agent"))
+
+    def test_the_task_read_retries_only_after_this_run_started_the_vm(self):
+        self.scenario(read_failures=2)
+        self.assertEqual(self.started()["vm_started"], True)
+        self.assertEqual(self.kinds().count("read"), 3 + 1)  # three reads, then one to see Running
+        self.setUp_again()
+        self.scenario(domain="running", read_failures=2, task=dict(TASK_OK))
+        self.refused("Reading the VM agent task (agent_task) failed")
+
+    def test_a_task_read_that_keeps_failing_stops_at_the_deadline(self):
+        self.scenario(read_failures=10 ** 6)
+        self.refused("Reading the VM agent task (agent_task) failed")
+        self.assertGreaterEqual(self.now, NOW + timedelta(seconds=60))
+
+    def test_a_command_that_never_exits_stops_at_the_deadline(self):
+        self.scenario(domain="running", slow_status=10 ** 6)
+        self.refused("did not end in time")
+        self.assertGreaterEqual(self.now, NOW + timedelta(seconds=60))
+
+    def test_a_failed_start_is_forgiven_when_the_vm_runs_after_all(self):
+        self.scenario(domain="running", start_fails=True)
+        with patch.object(self.gates, "domstate", side_effect=["shut off", "running"]):
+            result = self.started()
+        self.assertEqual(result["vm_started"], False)
+
+    def test_a_failed_start_of_a_vm_that_stays_off_is_refused(self):
+        self.scenario(start_fails=True)
+        self.refused("Starting the VM (FACTORY_BENCH_VM) failed")
+
+    def test_other_states_are_refused(self):
+        for domain in ("paused", "crashed", None):
+            with self.subTest(domain):
+                self.setUp_again()
+                self.scenario(domain=domain)
+                self.refused("neither running nor shut off")
+                self.assertNotIn("start", self.kinds())
+
+    def test_the_owners_approval_is_checked_against_archons_record(self):
+        self.planned()
+        self.clear_log()
+        calls = 0
+        for answer, found in (({"decision": "approve", "text": ""}, record("reject")),
+                              ({"decision": "reject", "text": ""}, record("reject")),
+                              ({"decision": "approve", "text": ""}, {"events": []}),
+                              ({"text": ""}, record())):
+            with self.subTest(found=found), patch.object(self.gates, "run_record", return_value=found):
+                with self.assertRaises(ValueError):
+                    self.gates.bench_vm_start({"decision": answer})
+        self.assertEqual(len(self.virsh_calls()), calls)
+
+    def test_a_batch_without_a_vm_step_or_a_task_starts_nothing(self):
+        self.planned({"steps": [{"kind": "command", "id": "mark", "params": {"name": "x"}, "phase": "before"}]})
+        self.clear_log()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            with self.assertRaises(ValueError) as caught:
+                self.gates.bench_vm_start({"decision": dict(APPROVE)})
+        self.assertIn("nothing to start", str(caught.exception))
+        self.assertNotIn("start", self.kinds())
+
+    def test_the_route_of_vm_start_comes_from_the_plan_and_the_policy(self):
+        self.assertIs(self.planned()["vm_start"], True)
+        self.setUp_again()
+        self.assertIs(self.planned({"steps": [{"kind": "command", "id": "mark", "params": {"name": "x"},
+                                               "phase": "before"}]})["vm_start"], False)
+        self.setUp_again()
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM"))
+        self.scenario(domain="running")
+        self.assertIs(self.planned()["vm_start"], False)
+
+    def test_the_node_timeout_covers_the_longest_start(self):
+        longest = bench_gates.bench.LIMITS["agent_start_seconds"][2]
+        self.assertGreaterEqual(bench_gates.NODE_TIMEOUT_SECONDS["vm-start"],
+                                longest + bench_gates.rcf.GATE_MARGIN_SECONDS)
+
+    def test_a_started_batch_dispatches_as_before(self):
+        self.started()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            result = self.gates.bench_dispatch({"decision": dict(APPROVE)})
+        self.assertTrue(result["vm"])
+        self.assertTrue((self.job_dir() / "JOB.json").is_file())
+
+
+class MainTests(unittest.TestCase):
+    def test_main_hands_bench_actions_to_the_bench_gates(self):
+        with patch.object(sys, "argv", ["rcf.py", "bench_nothing"]), patch.dict(os.environ, {"INPUTS_DATA": "{}"}):
+            with patch("sys.stderr") as err:
+                self.assertEqual(rcf.main(), 1)
+        self.assertIn("Unknown action: bench_nothing", "".join(str(c.args[0]) for c in err.write.call_args_list))
+        with patch.object(sys, "argv", ["rcf.py", "bench_result"]), patch.dict(os.environ, {"INPUTS_DATA": "{}"}), \
+                patch.object(bench_gates, "run_action", return_value={"ok": True}) as action, patch("sys.stdout"):
+            self.assertEqual(rcf.main(), 0)
+        action.assert_called_once_with("bench_result", {})
+
+
+if __name__ == "__main__":
+    unittest.main()

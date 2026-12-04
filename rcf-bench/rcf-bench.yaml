@@ -1,0 +1,518 @@
+name: rcf-bench
+description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, verify and copy the outputs into the run's artifacts, and an agent analyses them read-only. Nothing of the run leaves the machine."
+provider: claude
+worktree:
+  enabled: true
+sandbox:
+  enabled: true
+  autoAllowBashIfSandboxed: true
+  allowUnsandboxedCommands: false
+  filesystem:
+    denyRead: ["/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing", "~/.ssh"]
+    denyWrite: ["/dev/cu.*", "/dev/tty.*"]
+  network:
+    # The agents read files only; they need no network.
+    allowedDomains: []
+display:
+  label: Bench batch
+  short: Bench
+  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs verified into the run's artifacts and analysed. Nothing leaves the machine."
+  phases:
+    - label: "Preflight"
+      cards:
+        - title: "Bench and policy"
+          text: "Checks the bench policy, SSH to the bench host, the jobs folder and the VM, then writes the agents' read denials."
+          icon: check
+          kind: gate
+          covers:
+            - preflight
+            - denials
+    - label: "Plan"
+      cards:
+        - title: "Plan"
+          text: "An agent plans the batch from the policy's bench commands."
+          icon: document
+          kind: agent
+          covers:
+            - planning.plan
+        - title: "Plan gate"
+          text: "Checks the plan against the bench policy and stops after four plans."
+          icon: check
+          kind: gate
+          covers:
+            - planning
+            - planning.plan-start
+            - planning.plan-check
+            - plan-result
+    - label: "Approval"
+      cards:
+        - title: "Approve"
+          text: "The owner approves the whole batch once, or rejects it."
+          icon: person
+          kind: owner
+          covers:
+            - approve
+    - label: "Bench"
+      cards:
+        - title: "VM and agent"
+          text: "Starts the VM and the VM agent when the batch has a VM step, and checks the agent's task runs as administrator."
+          icon: radio
+          kind: gate
+          covers:
+            - vm-start
+        - title: "Dispatch"
+          text: "Takes the bench lock, runs the before steps and writes the job for the VM agent."
+          icon: upload
+          kind: gate
+          covers:
+            - dispatch
+        - title: "VM job"
+          text: "Checks the job folder until the VM agent is done, fails, or the deadline passes."
+          icon: radio
+          kind: gate
+          covers:
+            - vm-wait
+            - vm-wait.vm-check
+            - vm-wait.vm-pause
+        - title: "Collect"
+          text: "Runs the after steps, then copies and verifies the outputs into the run's artifacts."
+          icon: check
+          kind: gate
+          covers:
+            - collect
+    - label: "Analysis"
+      cards:
+        - title: "Analyse"
+          text: "An agent reports what the outputs show, read-only."
+          icon: question
+          kind: agent
+          covers:
+            - analyse
+    - label: "End"
+      cards:
+        - title: "Finish"
+          text: "Cancels an unfinished job, removes the job folder, releases the bench lock and decides the result."
+          icon: stop
+          kind: gate
+          covers:
+            - finish
+            - result
+            - stopped
+nodes:
+  - id: preflight
+    display:
+      label: "Preflight"
+      text: "Checks Archon, the bench policy, SSH to the bench host, the jobs folder and the VM before an agent starts."
+    mutates_checkout: false
+    script: preflight
+    runtime: bun
+    timeout: 300000
+    output_format:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        problems:
+          type: array
+          items:
+            type: string
+        commands:
+          type: string
+        max_steps:
+          type: integer
+      required: [ready, commands, max_steps]
+      additionalProperties: true
+
+  # The agents' read denials (as in rcf-deliver): always_run, because finish removes the file and a resume must write
+  # it again before an agent runs.
+  - id: denials
+    display:
+      label: "Read denials"
+      text: "Writes the agents' read denials into the checkout, again on every resume."
+    depends_on: [preflight]
+    always_run: true
+    script: denials
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        written:
+          type: boolean
+      required: [written]
+      additionalProperties: false
+
+  # ---------------------------------------------------------------- plan
+  # One loop: plan, check. Gate problems go back to the plan agent; the gate stops after PLAN_ROUNDS (4) plans.
+  - id: planning
+    display:
+      label: "Planning rounds"
+      text: "Plans and checks the batch, at most four times."
+    depends_on: [denials]
+    loop_group:
+      max_iterations: 4
+      on_exhausted: complete
+      fresh_context: true
+      until_bash: "done=$plan-check.output.done; test \"$done\" = \"true\""
+      nodes:
+        - id: plan-start
+          display:
+            label: "Plan round"
+            text: "Opens a planning round, with the plan gate's problems after the first."
+          mutates_checkout: false
+          script: plan-start
+          runtime: bun
+          timeout: 60000
+          output_format:
+            type: object
+            properties:
+              plan:
+                type: boolean
+              round:
+                type: integer
+              brief:
+                type: string
+            required: [plan, round, brief]
+            additionalProperties: false
+
+        - id: plan
+          display:
+            label: "Plan"
+            text: "An agent writes the batch: bench commands by id with params, VM steps as text with their outputs."
+          mutates_checkout: false
+          depends_on: [plan-start]
+          when: "$plan-start.output.plan == true"
+          command: plan
+          model: sonnet
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 600000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              summary:
+                type: string
+                maxLength: 2000
+              steps:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    kind:
+                      type: string
+                      enum: [command, vm]
+                    id:
+                      type: string
+                    params:
+                      type: object
+                      additionalProperties:
+                        type: string
+                    phase:
+                      type: string
+                      enum: [before, after]
+                    text:
+                      type: string
+                      maxLength: 4000
+                    outputs:
+                      type: array
+                      items:
+                        type: string
+                  required: [kind]
+                  additionalProperties: false
+            required: [summary, steps]
+            additionalProperties: false
+
+        - id: plan-check
+          display:
+            label: "Plan gate"
+            text: "Checks every command id, param, step order, output name and the step count against the bench policy."
+          mutates_checkout: false
+          depends_on: [plan]
+          script: plan-check
+          runtime: bun
+          timeout: 60000
+          with:
+            report: $plan.output
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [PASS, REWORK, STOPPED]
+              done:
+                type: boolean
+              round:
+                type: integer
+              problems:
+                type: array
+                items:
+                  type: string
+            required: [status, done, round, problems]
+            additionalProperties: false
+
+  - id: plan-result
+    display:
+      label: "Plan result"
+      text: "Passes only a plan that passed the plan gate, as plain text for the owner."
+    mutates_checkout: false
+    depends_on: [planning]
+    script: plan-result
+    runtime: bun
+    timeout: 60000
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [PASS, STOPPED]
+        reason:
+          type: string
+        batch:
+          type: string
+        plan_file:
+          type: string
+        digest:
+          type: string
+        vm_start:
+          type: boolean
+      required: [status, reason, batch, plan_file, digest, vm_start]
+      additionalProperties: false
+
+  # ---------------------------------------------------------------- approval, the owner's only decision
+  - id: approve
+    display:
+      label: "Approve the batch"
+      text: "The owner approves the whole batch once, or rejects it."
+    depends_on: [plan-result]
+    when: "$plan-result.output.status == 'PASS'"
+    wait:
+      attention: "A bench batch needs your approval. Approve to run it on the bench host and in the VM exactly as written below; the VM agent will not ask again. Reject to stop the run. Your text is recorded, not executed.\n\n$plan-result.output.batch"
+      form: approval
+
+  # ---------------------------------------------------------------- bench
+  # Only for an approved batch with a VM step when the policy names the VM agent's task (agent_task). plan-result
+  # computes vm_start from the checked plan and the policy. The VM and the agent stay up when the run ends.
+  - id: vm-start
+    display:
+      label: "Start the VM agent"
+      text: "Starts the VM and the VM agent's scheduled task through the QEMU guest agent; refuses a task without highest privileges."
+    mutates_checkout: false
+    depends_on: [approve, plan-result]
+    when: "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true"
+    script: vm-start
+    runtime: bun
+    timeout: 4200000  # NODE_TIMEOUT_SECONDS["vm-start"] in .shared/bench_gates.py
+    with:
+      decision: $approve.output
+    output_format:
+      type: object
+      properties:
+        vm_started:
+          type: boolean
+        agent_started:
+          type: boolean
+        run_level:
+          type: string
+        logon_type:
+          type: string
+        seconds:
+          type: integer
+      required: [vm_started, agent_started, run_level, logon_type, seconds]
+      additionalProperties: false
+
+  - id: dispatch
+    display:
+      label: "Dispatch"
+      text: "Checks the owner's answer against Archon's record, takes the bench lock, runs the before steps and writes the job."
+    mutates_checkout: false
+    depends_on: [approve, vm-start]
+    trigger_rule: none_failed_min_one_success
+    script: dispatch
+    runtime: bun
+    timeout: 21600000  # NODE_TIMEOUT_SECONDS["dispatch"] in .shared/bench_gates.py
+    with:
+      decision: $approve.output
+    output_format:
+      type: object
+      properties:
+        approved:
+          type: boolean
+        vm:
+          type: boolean
+        job_id:
+          type: string
+        steps_run:
+          type: integer
+        reason:
+          type: string
+      required: [approved, vm, job_id, steps_run, reason]
+      additionalProperties: false
+
+  # Each iteration checks the job once; while it waits, a durable wait until the next check (poll_seconds later, at
+  # the latest the deadline). Archon: the wait must end the body. The gate ends the loop at the deadline
+  # (wait_seconds); max_iterations only bounds it.
+  - id: vm-wait
+    display:
+      label: "VM job"
+      text: "Checks the job folder every poll_seconds until the job is done, failed or past its deadline."
+    depends_on: [dispatch]
+    when: "$dispatch.output.vm == true"
+    loop_group:
+      max_iterations: 10000  # VM_WAIT_ITERATIONS in .shared/bench_gates.py
+      on_exhausted: complete
+      fresh_context: true
+      until_bash: "waiting=$vm-check.output.waiting; test \"$waiting\" != \"true\""
+      nodes:
+        - id: vm-check
+          display:
+            label: "Job status"
+            text: "Reads the job's status files on the bench host; states only, never their content."
+          mutates_checkout: false
+          script: vm-check
+          runtime: bun
+          timeout: 600000
+          output_format:
+            type: object
+            properties:
+              state:
+                type: string
+                enum: [waiting, claimed, unreachable, done, failed, cancelled, expired]
+              waiting:
+                type: boolean
+              next_at:
+                type: string
+              reason:
+                type: string
+            required: [state, waiting, next_at, reason]
+            additionalProperties: false
+
+        - id: vm-pause
+          display:
+            label: "Wait"
+            text: "Waits until the next status check."
+          depends_on: [vm-check]
+          when: "$vm-check.output.waiting == true"
+          wait:
+            until: $vm-check.output.next_at
+
+  - id: collect
+    display:
+      label: "Collect"
+      text: "Runs the after steps, then copies the job's files into the run's artifacts and verifies every output."
+    mutates_checkout: false
+    depends_on: [dispatch, vm-wait]
+    when: "$dispatch.output.approved == true"
+    trigger_rule: none_failed_min_one_success
+    script: collect
+    runtime: bun
+    timeout: 21600000  # NODE_TIMEOUT_SECONDS["collect"] in .shared/bench_gates.py
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [DONE, FAILED, EXPIRED]
+        outputs:
+          type: integer
+        folder:
+          type: string
+        reason:
+          type: string
+      required: [status, outputs, folder, reason]
+      additionalProperties: false
+
+  - id: analyse
+    display:
+      label: "Analyse"
+      text: "An agent reports what the outputs show for the request, read-only."
+    mutates_checkout: false
+    depends_on: [collect]
+    when: "$collect.output.status == 'DONE'"
+    command: analyse
+    model: opus
+    context: fresh
+    settingSources: [project]
+    allowed_tools: [Read, Grep, Glob]
+    idle_timeout: 900000
+    maxBudgetUsd: 6
+    output_format:
+      type: object
+      properties:
+        summary:
+          type: string
+          maxLength: 4000
+        findings:
+          type: array
+          maxItems: 30
+          items:
+            type: object
+            properties:
+              statement:
+                type: string
+                maxLength: 1000
+              evidence:
+                type: array
+                items:
+                  type: string
+              confidence:
+                type: string
+                enum: [C, E, "?"]
+            required: [statement, evidence, confidence]
+            additionalProperties: false
+        open_questions:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+      required: [summary, findings, open_questions]
+      additionalProperties: false
+
+  # ---------------------------------------------------------------- end
+  - id: finish
+    display:
+      label: "Finish"
+      text: "Runs after success and failure: cancels an unfinished job, copies what exists, removes the job folder and releases the bench lock."
+    depends_on: [plan-result, approve, vm-start, dispatch, vm-wait, collect, analyse]
+    trigger_rule: all_done
+    script: finish
+    runtime: bun
+    timeout: 21600000  # NODE_TIMEOUT_SECONDS["finish"] in .shared/bench_gates.py
+
+  - id: result
+    display:
+      label: "Result"
+      text: "Writes the analysis into the run's artifacts and decides whether the batch has a result."
+    mutates_checkout: false
+    depends_on: [finish]
+    trigger_rule: all_done
+    script: result
+    runtime: bun
+    timeout: 120000
+    with:
+      analysis:
+        from: $analyse.output
+        if_skipped: null
+    output_format:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        status:
+          type: string
+        reason:
+          type: string
+        report:
+          type: string
+      required: [ok, status, reason]
+      additionalProperties: true
+
+  - id: stopped
+    display:
+      label: "Stopped"
+      text: "Ends a batch without a result: stopped at the plan, rejected, failed or expired."
+    depends_on: [result]
+    when: "$result.output.ok != true"
+    cancel: "Bench batch ended without a result: $result.output.reason"

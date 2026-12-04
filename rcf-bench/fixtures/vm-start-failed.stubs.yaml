@@ -1,0 +1,21 @@
+# vm-start fails (a node without a stub fails in a dry run; for example a task without highest privileges in a real
+# run). dispatch is skipped and has no stub: a fixture fails when it reaches it. finish and result still run. A dry
+# run cannot make them fail like a real run, so result is stubbed ok (no "stopped" card); only vm-start fails.
+fixture:
+  expect: failed
+  fail-node: vm-start
+  reached: [approve, finish, result]
+preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+denials: {written: true}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Capture one read of the radio.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
+    - {kind: command, id: capture-stop, params: {}, phase: after}
+plan-check: {status: PASS, done: true, round: 1, problems: []}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
+approve: {decision: approve, text: ""}
+finish: {}
+result: {ok: true, status: INCOMPLETE, reason: The batch was not collected}
