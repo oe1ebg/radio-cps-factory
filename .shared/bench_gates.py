@@ -29,6 +29,7 @@ import remote  # noqa: E402
 STATE_PREFIX = "rcf/bench/"
 PLAN_ROUNDS = 4  # the first plan and at most 3 reworks; max_iterations of the planning loop in rcf-bench.yaml
 VM_WAIT_ITERATIONS = 10000  # max_iterations of the vm-wait loop in rcf-bench.yaml
+QUEUE_ITERATIONS = 10000  # max_iterations of the queue loop in rcf-bench.yaml
 # Timeouts of the gate nodes that run bench commands (rcf-bench.yaml, in seconds). plan-check refuses a plan whose
 # commands could outlast them: the lock wait and the commands, plus the copy of the outputs and the gate margin.
 # vm-start: agent_start_seconds at most (3600), plus the last calls and the gate margin.
@@ -52,7 +53,7 @@ PROBLEMS_MAX = 50
 # configuration that reach the bench host.
 EXTRA_DENIALS = ("~/.ssh",)
 ACTIONS = ("bench_preflight", "bench_denials", "bench_plan_start", "bench_plan_check", "bench_plan_result",
-           "bench_vm_start", "bench_dispatch", "bench_vm_check", "bench_collect", "bench_finish", "bench_result")
+           "bench_vm_start", "bench_queue_check", "bench_dispatch", "bench_vm_check", "bench_collect", "bench_finish", "bench_result")
 
 
 def iso(moment: datetime) -> str:
@@ -328,6 +329,10 @@ class BenchGates:
             if rounds > VM_WAIT_ITERATIONS:
                 problems.append("Bench wait_seconds / poll_seconds needs " + str(rounds) + " status checks; the vm-wait "
                                 "loop allows " + str(VM_WAIT_ITERATIONS) + ". Raise poll_seconds")
+            rounds = math.ceil(bench.setting(policy, "queue_wait_seconds") / bench.setting(policy, "poll_seconds")) + 2
+            if rounds > QUEUE_ITERATIONS:
+                problems.append("Bench queue_wait_seconds / poll_seconds needs " + str(rounds) + " queue checks; the queue "
+                                "loop allows " + str(QUEUE_ITERATIONS) + ". Raise poll_seconds or lower queue_wait_seconds")
             problems += self.remote_problems(policy)
         try:
             denial_settings(self.cwd)
@@ -668,6 +673,114 @@ class BenchGates:
                     stage="vm-start", status="running")
         return result
 
+    # -- the bench queue
+    def queue_holder(self, alias: str, jobs: str) -> str | None:
+        """The run ID in the bench lock's owner file, for a message; None when there is none or it cannot be read."""
+        try:
+            raw = remote.read_file(alias, remote.lock_path(jobs) + "/" + remote.LOCK_OWNER, remote.LOCK_OWNER_MAX)
+            return remote.lock_holder(raw) if raw is not None else None
+        except ValueError:
+            return None
+
+    def queue_drop(self, alias: str, jobs: str, queue: dict[str, Any]) -> bool:
+        """Remove this run's own ticket. True when it is gone; False when the removal failed (finish tries again)."""
+        try:
+            remote.remove_file(alias, remote.queue_path(jobs), queue["ticket"])
+            return True
+        except ValueError:
+            return False
+
+    def bench_queue_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """One check of this run's place in the bench queue (docs/bench.md, "The bench queue"). The first call checks
+        the owner's approval and records the ticket's name and time; every call makes sure the ticket exists, drops
+        the tickets of runs that have ended, and takes the bench lock when this ticket is the oldest and the lock is
+        free. Then the ticket goes and the lock stays with this run for dispatch. Otherwise the run waits (waiting,
+        next_at). At queue_wait_seconds after the first call the check fails. Notices carry counts only."""
+        policy = self.policy()
+        queue = self.get()[1].get("queue")
+        if isinstance(queue, dict) and queue.get("state") == "ready":
+            return {"state": "ready", "waiting": False, "position": 0, "next_at": "",
+                    "reason": "This run holds the bench lock"}  # a resume: the lock was taken
+        now = self.clock()
+        if not isinstance(queue, dict):
+            approval = self.approval(as_object(data.get("decision")))
+            if approval["decision"] != "approve":
+                raise ValueError("The owner did not approve the batch")
+            queue = {"ticket": remote.ticket_name(now, self.run_id), "queued_at": iso(now), "checks": 0,
+                     "state": "queued", "position": None, "ticket_removed": False, "lock": False}
+        # Recorded before the ticket exists: a resume reuses this ticket name and never makes a second ticket.
+        queue["checks"] += 1
+        self.update(stage="QUEUE", queue=queue)
+        alias, jobs = self.host(policy), self.jobs(policy)
+        wait = bench.setting(policy, "queue_wait_seconds")
+        deadline = parse_time(queue["queued_at"]) + timedelta(seconds=wait)
+        next_at = iso(max(now + timedelta(seconds=1), min(now + timedelta(seconds=bench.setting(policy, "poll_seconds")), deadline)))
+
+        def expire(holder: str | None) -> None:
+            queue.update(state="expired", ticket_removed=self.queue_drop(alias, jobs, queue))
+            self.update(queue=queue)
+            self.notice("queue-expired", "Bench queue wait ended after " + str(wait) + " seconds",
+                        stage="queue", status="expired")
+            raise ValueError("The bench queue wait ended after " + str(wait) + " seconds (queue_wait_seconds): "
+                             + ("run " + holder + " holds the bench lock" if holder else "the bench lock was not free in turn")
+                             + ". Start the batch again when the bench is free, or raise queue_wait_seconds")
+
+        if remote.run(alias, ["true"], PROBE_SECONDS)["exit_code"] != 0:
+            if now >= deadline:
+                expire(None)
+            queue["state"] = "unreachable"
+            self.update(queue=queue)
+            return {"state": "unreachable", "waiting": True, "position": queue["position"] if queue["position"] is not None else 0,
+                    "next_at": next_at, "reason": "The bench host did not answer"}
+        folder = remote.queue_path(jobs)
+        names = remote.list_names(alias, folder)
+        if queue["ticket"] not in names:
+            remote.make_dir(alias, folder)
+            created = {"run_id": self.run_id, "created_at": queue["queued_at"]}
+            remote.write_file(alias, folder + "/" + queue["ticket"], (json.dumps(created, sort_keys=True) + "\n").encode("utf-8"))
+            names = remote.list_names(alias, folder)  # list again: this ticket takes its place among the others
+            if queue["ticket"] not in names:
+                raise ValueError("The queue ticket was written but cannot be found on the bench host")
+        older = 0
+        for name in names:
+            run = remote.ticket_run(name)
+            if run is None or run == self.run_id or name > queue["ticket"]:
+                continue  # not a ticket, this run's own, or a later arrival
+            if self.live(run):
+                older += 1
+            else:
+                try:  # a run that has ended: its ticket is stale and goes, like a stale lock
+                    remote.remove_file(alias, folder, name)
+                except ValueError:
+                    pass
+        holder = None
+        if older == 0:
+            owner = {"run_id": self.run_id, "job_id": None, "purpose": LOCK_PURPOSE, "taken_at": iso(now)}
+            attempt = remote.try_lock(alias, jobs, owner, self.live)
+            if attempt["taken"]:
+                queue.update(state="ready", position=0, lock=True)
+                self.update(queue=queue)
+                queue.update(ticket_removed=self.queue_drop(alias, jobs, queue))
+                self.update(queue=queue)
+                if attempt["stale_removed"]:
+                    self.update(queue_stale_removed=attempt["stale_removed"])
+                if queue["checks"] > 1:
+                    self.notice("queue-ready", "Bench batch left the queue after " + str(queue["checks"]) + " checks: the bench lock is taken",
+                                stage="queue", status="ready")
+                return {"state": "ready", "waiting": False, "position": 0, "next_at": "",
+                        "reason": "This run is the oldest in the queue and took the bench lock"}
+            holder = attempt["holder"]
+        if now >= deadline:
+            expire(holder or self.queue_holder(alias, jobs))
+        previous = queue["position"]
+        queue.update(state="queued", position=older)
+        self.update(queue=queue)
+        if previous != older:
+            self.notice("queue-" + str(older), "Bench batch queued: " + (str(older) + " runs ahead" if older else "next in line, waiting for the bench lock"),
+                        stage="queue", status="queued", position=older)
+        return {"state": "queued", "waiting": True, "position": older, "next_at": next_at,
+                "reason": (str(older) + " runs ahead in the queue") if older else "The bench lock is not free"}
+
     def bench_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock, runs the
         before steps on the bench host and writes the job for the VM agent (JOB.json last)."""
@@ -871,15 +984,19 @@ class BenchGates:
         except ValueError:
             state = {}
         started = state.get("started") or {}
-        if started and state.get("context"):
+        queue = state.get("queue") if isinstance(state.get("queue"), dict) else {}
+        if (started or queue) and state.get("context"):
             policy = self.policy()
             job = state.get("job") or {}
             steps: list[tuple[str, Callable[[], Any]]] = []
-            if state.get("lock"):  # the lock was taken, so the before steps may have run: the after steps clean up
+            if queue.get("ticket") and not queue.get("ticket_removed"):  # a failure, a cancel or a rejection in the queue
+                steps.append(("ticket", lambda: remote.remove_file(self.host(policy), remote.queue_path(self.jobs(policy)), queue["ticket"])))
+            if started and state.get("lock"):  # the lock was taken, so the before steps may have run: the after steps clean up
                 steps.append(("after steps", self.run_after))
             if job.get("written"):
                 steps.append(("job", lambda: self.end_job(job["job_id"], (state.get("collect") or {}).get("status") == "DONE")))
-            steps.append(("lock", lambda: remote.release_lock(self.host(policy), self.jobs(policy), self.run_id)))
+            if started or queue.get("lock"):  # the queue check takes the lock before dispatch records the start
+                steps.append(("lock", lambda: remote.release_lock(self.host(policy), self.jobs(policy), self.run_id)))
             for name, step in steps:
                 try:
                     step()

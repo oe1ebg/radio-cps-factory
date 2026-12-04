@@ -506,6 +506,284 @@ class DispatchTests(BenchCase):
             self.assertTrue(bench_gates.is_live(OTHER_RUN))
 
 
+class QueueTests(BenchCase):
+    """The bench queue (docs/bench.md, "The bench queue"): tickets in <jobs>/.queue, the lock taken by the oldest."""
+    def setUp(self):
+        super().setUp()
+        self.planned()
+        self.runs = 0
+        self.answer = {"decision": "approve", "text": ""}
+
+    def restart(self, **bench):
+        """A new run state under another bench policy, planned again."""
+        self.state.revision, self.state.value = 0, {}
+        self.write_policy(bench_policy(**bench))
+        self.planned()
+
+    def check(self, gates=None):
+        def counted(*args, **kwargs):
+            self.runs += 1
+            return record()
+        with patch.object(gates or self.gates, "run_record", side_effect=counted):
+            return (gates or self.gates).bench_queue_check({"decision": self.answer})
+
+    @property
+    def queue_dir(self):
+        return self.jobs / ".queue"
+
+    def tickets(self):
+        return sorted(p.name for p in self.queue_dir.iterdir()) if self.queue_dir.exists() else []
+
+    def ticket(self, run_id, seconds_before=10):
+        name = bench_gates.remote.ticket_name(NOW - timedelta(seconds=seconds_before), run_id)
+        self.queue_dir.mkdir(exist_ok=True)
+        (self.queue_dir / name).write_text("{}", encoding="utf-8")
+        return name
+
+    def lock_owner(self):
+        path = self.jobs / ".lock" / "owner.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def hold(self, run_id=OTHER_RUN, purpose="batch"):
+        (self.jobs / ".lock").mkdir()
+        (self.jobs / ".lock" / "owner.json").write_text(json.dumps({"run_id": run_id, "purpose": purpose}), encoding="utf-8")
+
+    def test_the_first_call_writes_one_ticket_and_a_resume_writes_none(self):
+        self.hold()
+        first = self.check()
+        self.assertEqual((first["state"], first["waiting"], first["position"]), ("queued", True, 0))
+        name = self.state.value["queue"]["ticket"]
+        self.assertEqual(self.tickets(), [name])
+        self.assertEqual(name, bench_gates.remote.ticket_name(NOW, RUN_ID))
+        content = json.loads((self.queue_dir / name).read_text(encoding="utf-8"))
+        self.assertEqual(content, {"created_at": "2026-01-02T03:04:05Z", "run_id": RUN_ID})
+        self.now = NOW + timedelta(seconds=60)  # a resume, later: the same ticket, no second one, no second approval check
+        self.check()
+        self.assertEqual(self.tickets(), [name])
+        self.assertEqual(self.runs, 1)
+        self.assertEqual(self.state.value["queue"]["checks"], 2)
+
+    def test_the_oldest_ticket_with_a_free_lock_takes_the_lock_and_drops_its_ticket(self):
+        result = self.check()
+        self.assertEqual(result, {"state": "ready", "waiting": False, "position": 0, "next_at": "",
+                                  "reason": "This run is the oldest in the queue and took the bench lock"})
+        self.assertEqual(self.tickets(), [])
+        owner = self.lock_owner()
+        self.assertEqual((owner["run_id"], owner["purpose"], owner["job_id"]), (RUN_ID, "batch", None))
+        self.assertEqual(self.state.value["queue"]["state"], "ready")
+        self.assertTrue(self.state.value["queue"]["ticket_removed"])
+        calls = len(self.stub.calls())
+        self.assertEqual(self.check()["state"], "ready")  # a resume of the finished loop asks nobody
+        self.assertEqual(len(self.stub.calls()), calls)
+        # dispatch takes the lock again as its holder, without waiting, and the run goes on as before
+        with patch.object(self.gates, "run_record", return_value=record()):
+            done = self.gates.bench_dispatch({"decision": self.answer})
+        self.assertTrue(done["vm"])
+        self.assertEqual(self.lock_owner()["job_id"], RUN_ID[:8] + "-1")
+        self.gates.bench_finish({})
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_an_older_live_ticket_keeps_this_run_waiting_and_the_lock_free(self):
+        self.ticket(OTHER_RUN)
+        self.ticket("77777777-0000-0000-0000-000000000000", seconds_before=5)
+        result = self.check()
+        self.assertEqual((result["state"], result["waiting"], result["position"]), ("queued", True, 2))
+        self.assertEqual(result["next_at"], "2026-01-02T03:05:05Z")  # poll_seconds (60 in this policy) later
+        self.assertIsNone(self.lock_owner())
+        self.assertEqual(len(self.tickets()), 3)
+        self.assertEqual(self.state.value["queue"]["position"], 2)
+
+    def test_a_later_arrival_does_not_hold_this_run_back(self):
+        self.ticket(OTHER_RUN, seconds_before=-10)
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertEqual(len(self.tickets()), 1)  # the later ticket stays for its run
+
+    def test_the_ticket_of_an_ended_run_is_removed(self):
+        stale = self.ticket(OTHER_RUN)
+        self.live[OTHER_RUN] = False
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertNotIn(stale, self.tickets())
+        self.assertEqual(self.tickets(), [])
+
+    def test_the_ticket_of_a_run_of_unknown_state_stays(self):
+        kept = self.ticket(OTHER_RUN)
+        self.gates.live = bench_gates.is_live
+        with patch.object(bench_gates.rcf, "run_is_live", create=True, side_effect=RuntimeError("unknown")):
+            result = self.check()
+        self.assertEqual((result["state"], result["position"]), ("queued", 1))
+        self.assertIn(kept, self.tickets())
+        self.assertIsNone(self.lock_owner())
+
+    def test_a_lock_held_by_a_radio_check_without_a_ticket_keeps_the_run_waiting(self):
+        self.hold(purpose="radio-check")
+        result = self.check()
+        self.assertEqual((result["state"], result["waiting"], result["position"]), ("queued", True, 0))
+        self.assertEqual(self.lock_owner()["run_id"], OTHER_RUN)
+        self.assertEqual(len(self.tickets()), 1)
+        self.gates.notice = lambda key, text, **labels: self.notices.append(text)
+        (self.jobs / ".lock" / "owner.json").unlink()
+        (self.jobs / ".lock").rmdir()  # the radio check ends
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertEqual(self.lock_owner()["run_id"], RUN_ID)
+
+    def test_the_lock_of_an_ended_run_is_removed_as_before(self):
+        self.hold()
+        self.live[OTHER_RUN] = False
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertEqual(self.state.value["queue_stale_removed"], OTHER_RUN)
+
+    def test_names_that_are_not_tickets_are_ignored(self):
+        self.queue_dir.mkdir()
+        for name in ("README", ".hidden.json", "garbage.json", "20260102T030405Z-run.json", "20260102T030405123456Z-run.txt",
+                     "20260102T030405123456Z-.json", ".20260102T030405123456Z-" + OTHER_RUN + ".json.partial"):
+            (self.queue_dir / name).write_text("x", encoding="utf-8")
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertEqual(len(self.tickets()), 7)  # none of them was touched
+
+    def test_the_queue_limit_fails_the_check_and_removes_the_own_ticket(self):
+        self.restart(queue_wait_seconds=120)
+        self.hold()
+        self.assertEqual(self.check()["state"], "queued")
+        self.now = NOW + timedelta(seconds=119)
+        result = self.check()
+        self.assertEqual(result["next_at"], "2026-01-02T03:06:05Z")  # never later than the limit
+        self.assertEqual(len(self.tickets()), 1)
+        self.now = NOW + timedelta(seconds=120)
+        with self.assertRaises(ValueError) as caught:
+            self.check()
+        self.assertIn(OTHER_RUN, str(caught.exception))
+        self.assertIn("queue_wait_seconds", str(caught.exception))
+        self.assertIn("120", str(caught.exception))
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(self.lock_owner()["run_id"], OTHER_RUN)  # the lock of another run is never touched
+        self.assertEqual(self.state.value["queue"]["state"], "expired")
+
+    def test_the_queue_limit_names_the_lock_holder_when_older_tickets_wait_too(self):
+        self.restart(queue_wait_seconds=60)
+        self.hold()
+        self.ticket("77777777-0000-0000-0000-000000000000")
+        self.check()
+        self.now = NOW + timedelta(seconds=60)
+        with self.assertRaises(ValueError) as caught:
+            self.check()
+        self.assertIn(OTHER_RUN, str(caught.exception))
+        self.assertEqual(self.tickets(), [bench_gates.remote.ticket_name(NOW - timedelta(seconds=10), "77777777-0000-0000-0000-000000000000")])
+
+    def test_a_limit_without_a_holder_says_the_lock_was_not_free(self):
+        self.restart(queue_wait_seconds=60)
+        self.ticket(OTHER_RUN)
+        self.check()
+        self.now = NOW + timedelta(seconds=60)
+        with self.assertRaises(ValueError) as caught:
+            self.check()
+        self.assertIn("the bench lock was not free in turn", str(caught.exception))
+
+    def test_an_unreachable_bench_host_waits_until_the_limit(self):
+        self.restart(queue_wait_seconds=60)
+        self.stub.set_mode("fail")
+        result = self.check()
+        self.assertEqual((result["state"], result["waiting"]), ("unreachable", True))
+        self.assertNotIn(self.stub.alias, json.dumps(result))
+        self.stub.set_mode("ok")
+        self.assertEqual(self.check()["state"], "ready")  # the same ticket name, written now
+        self.assertEqual(self.tickets(), [])
+        self.state.value.pop("queue")
+        self.stub.set_mode("fail")
+        self.check()
+        self.now = NOW + timedelta(seconds=60)
+        with self.assertRaises(ValueError) as caught:
+            self.check()
+        self.assertIn("queue_wait_seconds", str(caught.exception))
+
+    def test_a_missing_own_ticket_is_written_again_under_the_same_name(self):
+        self.hold()
+        self.check()
+        name = self.state.value["queue"]["ticket"]
+        (self.queue_dir / name).unlink()
+        self.check()
+        self.assertEqual(self.tickets(), [name])
+
+    def test_a_rejection_takes_no_place_in_the_queue(self):
+        self.answer = {"decision": "reject", "text": ""}
+        with patch.object(self.gates, "run_record", return_value=record("reject")):
+            with self.assertRaises(ValueError):
+                self.gates.bench_queue_check({"decision": self.answer})
+        self.assertFalse(self.queue_dir.exists())
+        self.assertNotIn("queue", self.state.value)
+
+    def test_the_answer_must_match_archons_record(self):
+        with patch.object(self.gates, "run_record", return_value=record("reject")):
+            with self.assertRaises(ValueError):
+                self.gates.bench_queue_check({"decision": self.answer})
+        self.assertFalse(self.queue_dir.exists())
+
+    def test_notices_come_on_the_first_check_and_when_the_position_changes_with_counts_only(self):
+        self.notices.clear()
+        self.hold()
+        other = self.ticket(OTHER_RUN)
+        gates = self.gates
+        sent = []
+        gates.notice = lambda key, text, **labels: sent.append((key, text))
+        self.check()
+        self.check()
+        self.assertEqual(sent, [("queue-1", "Bench batch queued: 1 runs ahead")])
+        (self.queue_dir / other).unlink()
+        self.check()
+        self.assertEqual([k for k, _ in sent], ["queue-1", "queue-0"])
+        for _, text in sent:
+            self.assertNotIn(OTHER_RUN, text)
+
+    def test_finish_removes_a_leftover_ticket_and_keeps_the_lock_of_another_run(self):
+        self.hold()
+        self.check()
+        self.assertEqual(len(self.tickets()), 1)
+        result = self.gates.bench_finish({})
+        self.assertIn("ticket", result["done"])
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(self.lock_owner()["run_id"], OTHER_RUN)
+        self.gates.bench_finish({})  # a resumed finish finds nothing left to do
+
+    def test_finish_releases_a_lock_taken_in_the_queue_before_dispatch_started(self):
+        self.assertEqual(self.check()["state"], "ready")
+        self.assertEqual(self.lock_owner()["run_id"], RUN_ID)
+        result = self.gates.bench_finish({})
+        self.assertIn("lock", result["done"])
+        self.assertNotIn("after steps", result["done"])  # no before step ran
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_finish_fails_when_the_ticket_cannot_be_removed_and_names_no_host(self):
+        self.hold()
+        self.check()
+        self.stub.set_mode("fail")
+        with self.assertRaises(ValueError) as caught:
+            self.gates.bench_finish({})
+        self.assertIn("ticket", str(caught.exception))
+        self.assertNotIn(self.stub.alias, str(caught.exception))
+
+    def test_an_expired_queue_wait_leaves_nothing_for_finish_to_do(self):
+        self.restart(queue_wait_seconds=60)
+        self.hold()
+        self.check()
+        self.now = NOW + timedelta(seconds=60)
+        with self.assertRaises(ValueError):
+            self.check()
+        result = self.gates.bench_finish({})
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(self.lock_owner()["run_id"], OTHER_RUN)
+
+    def test_a_wait_the_loop_cannot_hold_is_refused_at_preflight(self):
+        self.state.revision, self.state.value = 0, {}
+        self.write_policy(bench_policy(queue_wait_seconds=604800, poll_seconds=10))
+        with self.assertRaises(ValueError) as caught:
+            self.gates.bench_preflight({})
+        self.assertIn("queue checks", str(caught.exception))
+        self.assertIn(str(bench_gates.QUEUE_ITERATIONS), str(caught.exception))
+        self.restart(queue_wait_seconds=86400, poll_seconds=10)  # 8642 checks fit
+
+    def test_the_queue_loop_bound_is_the_vm_loop_bound(self):
+        self.assertEqual(bench_gates.QUEUE_ITERATIONS, bench_gates.VM_WAIT_ITERATIONS)
+
+
 class VmCheckTests(BenchCase):
     def setUp(self):
         super().setUp()

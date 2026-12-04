@@ -1,7 +1,7 @@
 # The deadline passes before the VM job ends: collect reports EXPIRED, finish cancels the job, the run is cancelled.
 fixture:
   expect: cancelled
-  reached: [dispatch, vm-check, collect, finish, result, stopped]
+  reached: [queue-check, dispatch, vm-check, collect, finish, result, stopped]
 preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
 denials: {written: true}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
@@ -14,6 +14,7 @@ plan:
 plan-check: {status: PASS, done: true, round: 1, problems: []}
 plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: false}
 approve: {decision: approve, text: ""}
+queue-check: {state: ready, waiting: false, position: 0, next_at: "", reason: This run is the oldest in the queue and took the bench lock}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
 vm-check: {state: expired, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: The job did not end before its deadline}
 collect: {status: EXPIRED, outputs: 0, folder: OUT-FOLDER, reason: The VM job did not end before its deadline}

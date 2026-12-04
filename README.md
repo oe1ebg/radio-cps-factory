@@ -23,7 +23,7 @@ archon-plugin.json      manifest: entrypoints deliver, oracle and bench
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
-.shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock
+.shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
 rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)

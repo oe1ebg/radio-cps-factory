@@ -38,11 +38,12 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 
 BENCH_KEYS = {"host_env", "jobs_env", "vm_env", "libvirt_uri_env", "commands", "max_steps", "wait_seconds",
-              "poll_seconds", "lock_wait_seconds", "agent_task", "agent_start_seconds"}
+              "poll_seconds", "lock_wait_seconds", "queue_wait_seconds", "agent_task", "agent_start_seconds"}
 COMMAND_KEYS = {"id", "argv", "params", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_steps": (20, 1, 100), "wait_seconds": (86400, 60, 604800), "poll_seconds": (300, 10, 3600),
-          "lock_wait_seconds": (600, 0, 14400), "agent_start_seconds": (600, 60, 3600)}
+          "lock_wait_seconds": (600, 0, 14400), "queue_wait_seconds": (86400, 60, 604800),
+          "agent_start_seconds": (600, 60, 3600)}
 # The name of the Windows scheduled task that starts the VM agent (docs/bench.md, "VM agent start"). The pattern also
 # keeps a quote out of the PowerShell text the gate builds from it.
 AGENT_TASK = re.compile(r"(?! )[A-Za-z0-9 ._-]{1,100}(?<! )")

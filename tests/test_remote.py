@@ -400,5 +400,147 @@ class LockTests(unittest.TestCase):
             self.assertFalse(self.lock(stub).exists())
 
 
+    def test_try_lock_never_waits_and_names_a_live_holder(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            self.plant(stub, "run-b")
+            started = time.monotonic()
+            result = remote.try_lock(stub.alias, jobs, owner(), LIVE)
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(result, {"taken": False, "stale_removed": None, "holder": "run-b"})
+            self.assertEqual(json.loads((self.lock(stub) / "owner.json").read_text(encoding="utf-8"))["run_id"], "run-b")
+
+    def test_try_lock_takes_a_free_lock_removes_a_stale_one_and_retakes_its_own(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            self.assertEqual(remote.try_lock(stub.alias, jobs, owner(), LIVE),
+                             {"taken": True, "stale_removed": None, "holder": None})
+            self.assertTrue(remote.release_lock(stub.alias, jobs, "run-a"))
+            self.plant(stub, "run-b")
+            self.assertEqual(remote.try_lock(stub.alias, jobs, owner(), DEAD),
+                             {"taken": True, "stale_removed": "run-b", "holder": None})
+            again = owner(job_id="run-a-2")
+            self.assertEqual(remote.try_lock(stub.alias, jobs, again, LIVE)["taken"], True)
+            self.assertEqual(json.loads((self.lock(stub) / "owner.json").read_text(encoding="utf-8")), again)
+
+    def test_try_lock_keeps_a_lock_it_cannot_judge(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            self.lock(stub).mkdir()
+            self.assertEqual(remote.try_lock(stub.alias, jobs, owner(), LIVE),
+                             {"taken": False, "stale_removed": None, "holder": None})  # a lock being taken
+            (self.lock(stub) / "owner.json").write_text("not json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "cannot be read"):
+                remote.try_lock(stub.alias, jobs, owner(), DEAD)
+            self.assertTrue((self.lock(stub) / "owner.json").exists())
+
+
+class QueueTests(unittest.TestCase):
+    def jobs(self, stub):
+        (stub.root / "jobs").mkdir()
+        return stub.path("jobs")
+
+    def test_ticket_names_sort_in_arrival_order_and_parse_back(self):
+        from datetime import datetime, timedelta, timezone
+        first = datetime(2026, 1, 2, 3, 4, 5, 999999, tzinfo=timezone.utc)
+        later = [first + timedelta(microseconds=1), first + timedelta(seconds=1), first + timedelta(days=400)]
+        names = [remote.ticket_name(t, "run-a") for t in [first, *later]]
+        self.assertEqual(names[0], "20260102T030405999999Z-run-a.json")
+        self.assertEqual(names, sorted(names))
+        self.assertEqual(sorted(reversed(names)), names)
+        self.assertEqual([remote.ticket_run(n) for n in names], ["run-a"] * 4)
+        self.assertEqual(remote.ticket_name(datetime(2026, 1, 2, 5, 4, 5, tzinfo=timezone(timedelta(hours=2))), "r"),
+                         "20260102T030405000000Z-r.json")
+        for bad in (datetime(2026, 1, 2), "2026", None):
+            with self.assertRaises(ValueError):
+                remote.ticket_name(bad, "run-a")
+        for bad in ("", "a b", "a/b", "x" * 101, None, 5):
+            with self.assertRaises(ValueError):
+                remote.ticket_name(first, bad)
+
+    def test_only_ticket_names_parse(self):
+        good = "20260102T030405123456Z-abc.def_1-2.json"
+        self.assertEqual(remote.ticket_run(good), "abc.def_1-2")
+        for bad in ("", "README", ".20260102T030405123456Z-a.json.partial", "20260102T030405Z-a.json",
+                    "20260102T030405123456Z-a.txt", "20260102T030405123456Z-.json", "20260102T030405123456Z-a b.json",
+                    "x20260102T030405123456Z-a.json", "../20260102T030405123456Z-a.json", None, 5):
+            self.assertIsNone(remote.ticket_run(bad), repr(bad))
+
+    def test_make_dir_write_list_and_remove(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            folder = remote.queue_path(jobs)
+            self.assertEqual(remote.list_names(stub.alias, folder), [])  # a missing folder has no names
+            remote.make_dir(stub.alias, folder)
+            remote.make_dir(stub.alias, folder)  # again: fine
+            self.assertEqual(stat.S_IMODE((stub.root / "jobs" / ".queue").stat().st_mode), 0o700)
+            for name in ("b.json", "a.json", ".hidden"):
+                remote.write_file(stub.alias, folder + "/" + name, b"{}")
+            self.assertEqual(remote.list_names(stub.alias, folder), [".hidden", "a.json", "b.json"])
+            self.assertTrue(remote.remove_file(stub.alias, folder, "a.json"))
+            self.assertFalse(remote.remove_file(stub.alias, folder, "a.json"))
+            self.assertEqual(remote.list_names(stub.alias, folder), [".hidden", "b.json"])
+
+    def test_remove_file_takes_one_exact_name_and_never_a_folder(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            folder = remote.queue_path(jobs)
+            remote.make_dir(stub.alias, folder + "/sub")
+            remote.write_file(stub.alias, folder + "/keep.json", b"{}")
+            (stub.root / "outside").write_text("x", encoding="utf-8")
+            os.symlink(stub.root / "outside", stub.root / "jobs" / ".queue" / "link.json")
+            for bad in ("", ".", "..", "a/b", "../outside", "a b", "*", "a;b", None, 5):
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    remote.remove_file(stub.alias, folder, bad)
+            with self.assertRaisesRegex(ValueError, "is a folder"):
+                remote.remove_file(stub.alias, folder, "sub")
+            self.assertTrue((stub.root / "jobs" / ".queue" / "sub").is_dir())
+            self.assertTrue(remote.remove_file(stub.alias, folder, "link.json"))  # the link goes, not its target
+            self.assertTrue((stub.root / "outside").exists())
+            self.assertEqual(remote.list_names(stub.alias, folder), ["keep.json", "sub"])
+            for bad_folder in ("queue", "/a/../b", ""):
+                with self.assertRaises(ValueError):
+                    remote.remove_file(stub.alias, bad_folder, "keep.json")
+
+    def test_listing_is_bounded_and_refuses_a_link_or_a_file(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            folder = remote.queue_path(jobs)
+            remote.make_dir(stub.alias, folder)
+            for n in range(5):
+                (stub.root / "jobs" / ".queue" / f"n{n}.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(len(remote.list_names(stub.alias, folder, limit=5)), 5)
+            with self.assertRaisesRegex(ValueError, "more than 4 names"):
+                remote.list_names(stub.alias, folder, limit=4)
+            for bad in (0, -1, True, "5", None):
+                with self.assertRaises(ValueError):
+                    remote.list_names(stub.alias, folder, limit=bad)
+            (stub.root / "file").write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not a folder"):
+                remote.list_names(stub.alias, stub.path("file"))
+            os.symlink(stub.root / "jobs", stub.root / "link")
+            with self.assertRaisesRegex(ValueError, "not a folder"):
+                remote.list_names(stub.alias, stub.path("link"))
+
+    def test_bad_paths_are_refused_before_any_call(self):
+        with SshStub() as stub:
+            for bad in ("relative", "/a/../b", "/a\nb", "", None):
+                for call in (lambda: remote.list_names(stub.alias, bad), lambda: remote.make_dir(stub.alias, bad),
+                             lambda: remote.queue_path(bad)):
+                    with self.assertRaises(ValueError, msg=repr(bad)):
+                        call()
+            self.assertEqual(stub.calls(), [])
+
+    def test_a_failed_connection_is_an_error_not_an_empty_queue(self):
+        with SshStub() as stub:
+            jobs = self.jobs(stub)
+            folder = remote.queue_path(jobs)
+            stub.set_mode("fail")
+            for call in (lambda: remote.list_names(stub.alias, folder), lambda: remote.make_dir(stub.alias, folder),
+                         lambda: remote.remove_file(stub.alias, folder, "a.json")):
+                with self.assertRaisesRegex(ValueError, "SSH connection"):
+                    call()
+
+
 if __name__ == "__main__":
     unittest.main()
