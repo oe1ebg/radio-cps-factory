@@ -597,7 +597,7 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertEqual(top["dispatch"]["depends_on"], ["approve", "queue", "vm-start"])
         self.assertEqual(top["dispatch"]["trigger_rule"], "none_failed_min_one_success")
         self.assertEqual(top["vm-start"]["output_format"]["required"],
-                         ["vm_started", "agent_started", "run_level", "logon_type", "seconds"])
+                         ["agent", "vm_started", "agent_started", "run_level", "logon_type", "seconds"])
 
     def test_finish_follows_every_node_that_can_hold_the_lock_or_a_job(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}

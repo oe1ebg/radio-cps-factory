@@ -59,6 +59,34 @@ class ValidateBenchTests(unittest.TestCase):
         minimal = {"host_env": "H", "jobs_env": "J", "commands": [{"id": "x", "argv": ["/bin/true"]}]}
         bench.validate_bench(minimal)
 
+    def test_agents(self):
+        two = [{"id": "cli", "task": "Bench CLI"}, {"id": "gui", "task": "Bench GUI"}]
+        bench.validate_bench(policy_bench(agents=two))
+        bench.validate_bench(policy_bench(agents=two[:1]))
+        bench.validate_bench(policy_bench(agents=[{"id": "a" + str(n), "task": "t" + str(n)} for n in range(4)]))
+        bench.validate_bench(policy_bench(agents=[{"id": "a" + "b-1" * 6 + "c", "task": "t"}]))  # 20 characters
+        self.assertEqual(bench.agents(policy_bench(agents=two)), two)
+        self.assertEqual(bench.agents(policy_bench(agent_task="Bench Agent")), [{"id": "default", "task": "Bench Agent"}])
+        self.assertEqual(bench.agents(policy_bench()), [])
+
+    def test_agents_refused(self):
+        task = {"id": "cli", "task": "Bench CLI"}
+        self.refused(policy_bench(agents=[task], agent_task="Bench Agent"), "both agent_task and agents")
+        self.refused(policy_bench(agents=[]), "agents must be a list of 1..4")
+        self.refused(policy_bench(agents="cli"), "agents must be a list of 1..4")
+        self.refused(policy_bench(agents=[{"id": "a" + str(n), "task": "t"} for n in range(5)]), "agents must be a list of 1..4")
+        self.refused(policy_bench(agents=[task, dict(task, task="Other")]), "Duplicate bench agent id: cli")
+        for bad in ("", "Cli", "1a", "-a", "a_b", "a b", "a" * 21, None, 3):
+            self.refused(policy_bench(agents=[dict(task, id=bad)]), "agent ids")
+        for bad in ("", " a", "a ", "it's", 'a"b', "a" * 101, None, 3):
+            self.refused(policy_bench(agents=[dict(task, task=bad)]), "Bench agent cli task")
+        self.refused(policy_bench(agents=[{"id": "cli"}]), "{id, task}")
+        self.refused(policy_bench(agents=[dict(task, extra=1)]), "{id, task}")
+        self.refused(policy_bench(agents=["cli"]), "{id, task}")
+        value = policy_bench(agents=[task])
+        del value["vm_env"]
+        self.refused(value, "agents needs vm_env")
+
     def test_shape_refused(self):
         self.refused([], "must be an object")
         self.refused(policy_bench(extra=1), "Unknown bench key: extra")
@@ -287,6 +315,49 @@ class PlanTests(unittest.TestCase):
         steps.insert(2, {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"})
         self.assertProblem(plan(steps=steps), "Step 3: an after step")
 
+    def agents(self, *ids):
+        return policy_bench(agents=[{"id": i, "task": "Task " + i} for i in ids])
+
+    def test_the_agent_of_a_vm_step(self):
+        one, two = self.agents("cli"), self.agents("cli", "gui")
+        step = {"kind": "vm", "text": "Do it.", "outputs": []}
+        self.assertEqual(self.problems({"steps": [step]}, one), [])  # one agent: the step may leave it out
+        self.assertEqual(self.problems({"steps": [dict(step, agent="cli")]}, one), [])
+        self.assertEqual(self.problems({"steps": [dict(step, agent="gui")]}, two), [])
+        self.assertEqual(self.problems({"steps": [step]}, policy_bench()), [])  # no agents named: as before
+        self.assertEqual(self.problems({"steps": [step]}, policy_bench(agent_task="Bench Agent")), [])
+        self.assertEqual(self.problems({"steps": [dict(step, agent="default")]}, policy_bench(agent_task="Bench Agent")), [])
+
+    def test_the_agent_of_a_vm_step_refused(self):
+        one, two = self.agents("cli"), self.agents("cli", "gui")
+        step = {"kind": "vm", "text": "Do it.", "outputs": []}
+        self.assertProblem({"steps": [dict(step, agent="gui")]}, "Step 1: agent must be one of: cli", one)
+        self.assertProblem({"steps": [dict(step, agent="")]}, "agent must be one of", one)
+        self.assertProblem({"steps": [dict(step, agent=None)]}, "agent must be one of", one)
+        self.assertProblem({"steps": [dict(step, agent=["cli"])]}, "agent must be one of", one)
+        self.assertProblem({"steps": [dict(step, agent="cli")]}, "none (the policy names no agent)", policy_bench())
+        self.assertProblem({"steps": [dict(step, agent="default")]}, "agent must be one of", policy_bench())
+        self.assertProblem({"steps": [step]}, "Step 1: the policy has several agents; the step must name one of: cli, gui", two)
+
+    def test_one_batch_is_one_job_for_one_agent(self):
+        two = self.agents("cli", "gui")
+        a = {"kind": "vm", "text": "A.", "outputs": ["a.bin"], "agent": "cli"}
+        b = {"kind": "vm", "text": "B.", "outputs": ["b.bin"], "agent": "gui"}
+        self.assertEqual(self.problems({"steps": [a, dict(b, agent="cli")]}, two), [])
+        self.assertProblem({"steps": [a, b]}, "name several agents (cli, gui); one batch is one job for one agent", two)
+        # One step without an agent and one with: the policy has one agent, so both mean it.
+        one = self.agents("cli")
+        self.assertEqual(self.problems({"steps": [dict(a), {"kind": "vm", "text": "B.", "outputs": []}]}, one), [])
+        # With several agents a step that leaves it out is refused, so it cannot hide a second agent.
+        self.assertProblem({"steps": [a, {"kind": "vm", "text": "B.", "outputs": []}]}, "must name one of", two)
+
+    def test_plan_agent(self):
+        step = {"kind": "vm", "text": "Do it.", "outputs": []}
+        self.assertEqual(bench.plan_agent({"steps": [dict(step, agent="gui")]}, self.agents("cli", "gui")), "gui")
+        self.assertEqual(bench.plan_agent({"steps": [step]}, self.agents("cli")), "cli")
+        self.assertEqual(bench.plan_agent({"steps": [step]}, policy_bench(agent_task="Bench Agent")), "default")
+        self.assertIsNone(bench.plan_agent({"steps": [step]}, policy_bench()))
+
     def test_vm_steps(self):
         def vm(**fields):
             step = {"kind": "vm", "text": "Do it.", "outputs": ["a.bin"]}
@@ -297,7 +368,7 @@ class PlanTests(unittest.TestCase):
         self.assertProblem(vm(outputs="a.bin"), "outputs must be a list")
         for name in ("a/b", "..", ".", "", "a b", "x" * 101, 5):
             self.assertProblem(vm(outputs=[name]), "output names are")
-        self.assertProblem(vm(extra=1), "a VM step is")
+        self.assertProblem(vm(extra=1), "a VM step is {kind, text, outputs, agent}")
         steps = [{"kind": "vm", "text": "A.", "outputs": ["a.bin"]}, {"kind": "vm", "text": "B.", "outputs": ["a.bin"]}]
         self.assertProblem(plan(steps=steps), "Step 2: output a.bin is named twice")
         self.assertProblem(plan(steps=[{"kind": "shell", "text": "x"}]), "kind must be command or vm")
@@ -321,6 +392,18 @@ class JobTests(unittest.TestCase):
                                         {"n": 2, "text": "Save the log.", "outputs": ["read-1.log"]}])
         self.assertEqual(job["expected"], ["read-1.img", "read-1.log"])
         json.dumps(job)
+
+    def test_the_job_names_its_agent(self):
+        self.assertNotIn("agent", self.job())
+        job = self.job(agent="gui")
+        self.assertEqual(job["agent"], "gui")
+        json.dumps(job)
+        text = bench.sheet_text(job)
+        self.assertIn("This job is for the agent gui. Any other agent leaves it alone.", text)
+        self.assertNotIn("for the agent", bench.sheet_text(self.job()))
+        for bad in ("", "GUI", "a b", 3, "x" * 21):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.job(agent=bad)
 
     def test_other_time_zone_is_stored_as_utc(self):
         local = NOW.astimezone(timezone(timedelta(hours=2)))

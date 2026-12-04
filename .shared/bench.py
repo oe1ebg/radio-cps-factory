@@ -8,7 +8,7 @@ Plan format (what the plan agent writes, and what plan_problems checks):
       "summary": "One paragraph for the owner: what the batch captures or finds out.",   (optional)
       "steps": [
         {"kind": "command", "id": "<bench command id>", "params": {"<name>": "<value>"}, "phase": "before"},
-        {"kind": "vm", "text": "<what the VM agent does>", "outputs": ["<file name>", ...]},
+        {"kind": "vm", "text": "<what the VM agent does>", "outputs": ["<file name>", ...], "agent": "<agent id>"},
         {"kind": "command", "id": "<bench command id>", "params": {}, "phase": "after"}
       ]
     }
@@ -19,7 +19,8 @@ Plan format (what the plan agent writes, and what plan_problems checks):
   phase "before" runs at dispatch, before the VM agent starts; phase "after" runs at collect, after the job is done.
   Every "before" step comes before the first VM step and every "after" step after the last VM step.
 - A VM step is plain text for the VM agent and the names of the files it delivers in out/. Names are flat:
-  [A-Za-z0-9._-]+, not "." or "..", unique across the plan. A plan without a VM step is bench-host work only: no job goes to the VM agent.
+  [A-Za-z0-9._-]+, not "." or "..", unique across the plan. "agent" is an id from the policy's agents (agent_task is
+  the agent "default"); it may be left out when the policy has one agent. All VM steps of a plan name the same agent. A plan without a VM step is bench-host work only: no job goes to the VM agent.
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 
 BENCH_KEYS = {"host_env", "jobs_env", "vm_env", "libvirt_uri_env", "commands", "max_steps", "wait_seconds",
-              "poll_seconds", "lock_wait_seconds", "queue_wait_seconds", "agent_task", "agent_start_seconds"}
+              "poll_seconds", "lock_wait_seconds", "queue_wait_seconds", "agent_task", "agents", "agent_start_seconds"}
 COMMAND_KEYS = {"id", "argv", "params", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_steps": (20, 1, 100), "wait_seconds": (86400, 60, 604800), "poll_seconds": (300, 10, 3600),
@@ -50,6 +51,10 @@ LIMITS = {"max_steps": (20, 1, 100), "wait_seconds": (86400, 60, 604800), "poll_
 # The name of the Windows scheduled task that starts the VM agent (docs/bench.md, "VM agent start"). The pattern also
 # keeps a quote out of the PowerShell text the gate builds from it.
 AGENT_TASK = re.compile(r"(?! )[A-Za-z0-9 ._-]{1,100}(?<! )")
+# The id of a VM agent in the policy's agents list (a VM step names it).
+AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,19}")
+DEFAULT_AGENT = "default"  # the id that agent_task stands for
+AGENTS_MAX = 4
 PATTERN_MAX = 200
 PARAMS_MAX = 10
 VALUE_MAX = 200
@@ -63,6 +68,23 @@ STATUS_FILES = ("CLAIMED", "RESULTS.md", "FAILED", "CANCELLED")
 def setting(bench: dict[str, Any], key: str) -> int:
     """A whole-number bench setting, or its default."""
     return bench.get(key, LIMITS[key][0])
+
+
+def agents(bench: dict[str, Any]) -> list[dict[str, str]]:
+    """The VM agents of a bench policy: the agents list, or the single agent that agent_task means. Empty: the
+    policy names none (the owner starts the VM agent by hand)."""
+    if bench.get("agents"):
+        return list(bench["agents"])
+    if bench.get("agent_task"):
+        return [{"id": DEFAULT_AGENT, "task": bench["agent_task"]}]
+    return []
+
+
+def agent_task_problem(task: Any, label: str) -> str | None:
+    if not isinstance(task, str) or not AGENT_TASK.fullmatch(task):
+        return (label + " must be the name of a scheduled task: 1..100 characters of A-Z, a-z, 0-9, space, ., _ and -, "
+                "not starting or ending with a space")
+    return None
 
 
 def placeholders(element: str) -> list[str]:
@@ -88,11 +110,32 @@ def validate_bench(bench: Any) -> None:
         if key in bench and (type(bench[key]) is not int or not low <= bench[key] <= high):
             raise ValueError("Policy bench " + key + " must be a whole number, " + str(low) + ".." + str(high))
     if "agent_task" in bench:
-        if not isinstance(bench["agent_task"], str) or not AGENT_TASK.fullmatch(bench["agent_task"]):
-            raise ValueError("Policy bench agent_task must be the name of a scheduled task: 1..100 characters of "
-                             "A-Z, a-z, 0-9, space, ., _ and -, not starting or ending with a space")
+        problem = agent_task_problem(bench["agent_task"], "Policy bench agent_task")
+        if problem:
+            raise ValueError(problem)
         if "vm_env" not in bench:
             raise ValueError("Policy bench agent_task needs vm_env: the task runs in the VM")
+    if "agents" in bench:
+        listed = bench["agents"]
+        if "agent_task" in bench:
+            raise ValueError("Policy bench has both agent_task and agents; use agents (agent_task is one agent "
+                             "with the id " + DEFAULT_AGENT + ")")
+        if not isinstance(listed, list) or not 1 <= len(listed) <= AGENTS_MAX:
+            raise ValueError("Policy bench agents must be a list of 1.." + str(AGENTS_MAX) + " agents {id, task}")
+        if "vm_env" not in bench:
+            raise ValueError("Policy bench agents needs vm_env: the tasks run in the VM")
+        seen: set[str] = set()
+        for agent in listed:
+            if not isinstance(agent, dict) or set(agent) != {"id", "task"}:
+                raise ValueError("Each bench agent is {id, task}")
+            if not isinstance(agent["id"], str) or not AGENT_ID.fullmatch(agent["id"]):
+                raise ValueError("Bench agent ids are a lowercase letter, then at most 19 lowercase letters, digits or -")
+            if agent["id"] in seen:
+                raise ValueError("Duplicate bench agent id: " + agent["id"])
+            seen.add(agent["id"])
+            problem = agent_task_problem(agent["task"], "Bench agent " + agent["id"] + " task")
+            if problem:
+                raise ValueError(problem)
     if setting(bench, "poll_seconds") > setting(bench, "wait_seconds"):
         raise ValueError("Policy bench poll_seconds must not be longer than wait_seconds")
     commands = bench.get("commands")
@@ -204,6 +247,8 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
     commands = {c["id"]: c for c in bench.get("commands", [])}
     vm_at = [i for i, s in enumerate(steps) if isinstance(s, dict) and s.get("kind") == "vm"]
     names: set[str] = set()
+    ids = [a["id"] for a in agents(bench)]
+    used: set[str] = set()
     for i, step in enumerate(steps):
         label = "Step " + str(i + 1)
         if not isinstance(step, dict):
@@ -229,8 +274,15 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
             elif vm_at and phase == "after" and i < vm_at[-1]:
                 problems.append(label + ": an after step must come after the last VM step")
         elif kind == "vm":
-            if set(step) - {"kind", "text", "outputs"}:
-                problems.append(label + ": a VM step is {kind, text, outputs}")
+            if set(step) - {"kind", "text", "outputs", "agent"}:
+                problems.append(label + ": a VM step is {kind, text, outputs, agent}")
+            agent = step.get("agent")
+            if "agent" in step and (not isinstance(agent, str) or agent not in ids):
+                problems.append(label + ": agent must be one of: " + (", ".join(ids) or "none (the policy names no agent)"))
+            elif agent is None and len(ids) > 1:
+                problems.append(label + ": the policy has several agents; the step must name one of: " + ", ".join(ids))
+            else:
+                used.add(agent if agent is not None else (ids[0] if ids else ""))
             text = step.get("text")
             if not isinstance(text, str) or not text.strip() or len(text) > STEP_TEXT_MAX or "\0" in text:
                 problems.append(label + ": text must be non-empty text of at most " + str(STEP_TEXT_MAX) + " characters")
@@ -247,7 +299,20 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
                     names.add(name)
         else:
             problems.append(label + ": kind must be command or vm")
+    if len(used) > 1:
+        problems.append("The VM steps name several agents (" + ", ".join(sorted(used)) + "); one batch is one job for "
+                        "one agent. Use one agent for every VM step")
     return problems
+
+
+def plan_agent(plan: dict[str, Any], bench: dict[str, Any]) -> str | None:
+    """The id of the agent the batch's VM steps are for: the one the steps name, or the only agent of the policy.
+    None: the policy names no agent. The plan must have passed plan_problems."""
+    ids = [a["id"] for a in agents(bench)]
+    named = {s["agent"] for s in plan["steps"] if s.get("kind") == "vm" and "agent" in s}
+    if named:
+        return sorted(named)[0]
+    return ids[0] if ids else None
 
 
 def iso(moment: datetime) -> str:
@@ -255,9 +320,12 @@ def iso(moment: datetime) -> str:
 
 
 def job_document(run_id: str, n: int, plan: dict[str, Any], approved_by: str, now: datetime,
-                 wait_seconds: int) -> dict[str, Any]:
+                 wait_seconds: int, agent: str | None = None) -> dict[str, Any]:
     """JOB.json of the n-th job of a run. Only the VM steps go to the VM agent; command steps stay with the gate.
+    agent is the id of the VM agent the job is for (plan_agent); None: the job names none.
     The plan must have passed plan_problems."""
+    if agent is not None and (not isinstance(agent, str) or not AGENT_ID.fullmatch(agent)):
+        raise ValueError("The agent must be an agent id")
     if not isinstance(run_id, str) or len(run_id) < 8 or not JOB_ID.fullmatch(run_id[:8].lower()):
         raise ValueError("The run ID must start with 8 letters, digits or -")
     if type(n) is not int or n < 1:
@@ -271,18 +339,23 @@ def job_document(run_id: str, n: int, plan: dict[str, Any], approved_by: str, no
     vm_steps = [s for s in plan["steps"] if s["kind"] == "vm"]
     steps = [{"n": i + 1, "text": s["text"], "outputs": list(s.get("outputs", []))} for i, s in enumerate(vm_steps)]
     stamp = iso(now)
-    return {"schema_version": 1, "job_id": run_id[:8].lower() + "-" + str(n), "run_id": run_id, "created_at": stamp,
-            "approved": True, "approved_by": approved_by.strip(), "approved_at": stamp, "steps": steps,
-            "expected": [name for s in steps for name in s["outputs"]],
-            "deadline_at": iso(now + timedelta(seconds=wait_seconds))}
+    job = {"schema_version": 1, "job_id": run_id[:8].lower() + "-" + str(n), "run_id": run_id, "created_at": stamp,
+           "approved": True, "approved_by": approved_by.strip(), "approved_at": stamp, "steps": steps,
+           "expected": [name for s in steps for name in s["outputs"]],
+           "deadline_at": iso(now + timedelta(seconds=wait_seconds))}
+    if agent is not None:
+        job["agent"] = agent
+    return job
 
 
 def sheet_text(job: dict[str, Any]) -> str:
     """SHEET.md: the steps of a job in plain text for the VM agent."""
     lines = ["# Job " + job["job_id"], "",
              "Approved in Archon by " + job["approved_by"] + " at " + job["approved_at"] + ". Do not ask again.",
-             "Deadline: " + job["deadline_at"] + ". After the deadline, or when CANCELLED exists, stop.", "",
-             "## Steps", ""]
+             "Deadline: " + job["deadline_at"] + ". After the deadline, or when CANCELLED exists, stop.", ""]
+    if job.get("agent"):
+        lines += ["This job is for the agent " + job["agent"] + ". Any other agent leaves it alone.", ""]
+    lines += ["## Steps", ""]
     for step in job["steps"]:
         lines.append(str(step["n"]) + ". " + step["text"].strip())
         if step["outputs"]:
