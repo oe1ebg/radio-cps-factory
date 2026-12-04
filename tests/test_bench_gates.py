@@ -1227,7 +1227,7 @@ class VmStartTests(VmCase):
     def test_from_shut_off_the_vm_and_the_task_are_started(self):
         self.scenario(ping_failures=2)
         result = self.started()
-        self.assertEqual(result, {"vm_started": True, "agent_started": True, "run_level": "Highest",
+        self.assertEqual(result, {"agent": "default", "vm_started": True, "agent_started": True, "run_level": "Highest",
                                   "logon_type": "Interactive", "seconds": 15})  # two pings failed, then one pause for the task
         self.assertEqual(self.kinds()[:4], ["domstate", "start", "ping", "ping"])
         self.assertEqual(self.kinds().count("start-task"), 1)
@@ -1336,7 +1336,7 @@ class VmStartTests(VmCase):
 
     def test_a_failing_start_of_the_task_is_refused(self):
         self.scenario(start_exit=1)
-        self.refused("Starting the VM agent task (agent_task) failed")
+        self.refused("Starting the VM agent task of default (agent_task) failed")
 
     def test_malformed_guest_output_fails_closed(self):
         for raw in ("not json", "[]", "{}", '{"found": "yes"}', json.dumps({"found": True, "State": "Ready"}),
@@ -1349,7 +1349,7 @@ class VmStartTests(VmCase):
             with self.subTest(raw):
                 self.setUp_again()
                 self.scenario(domain="running", raw_out=raw)
-                self.refused("Reading the VM agent task (agent_task) failed")
+                self.refused("Reading the VM agent task of default (agent_task) failed")
 
     def setUp_again(self):
         """A fresh run state for the next case of a subtest loop."""
@@ -1372,11 +1372,11 @@ class VmStartTests(VmCase):
         self.assertEqual(self.kinds().count("read"), 3 + 1)  # three reads, then one to see Running
         self.setUp_again()
         self.scenario(domain="running", read_failures=2, task=dict(TASK_OK))
-        self.refused("Reading the VM agent task (agent_task) failed")
+        self.refused("Reading the VM agent task of default (agent_task) failed")
 
     def test_a_task_read_that_keeps_failing_stops_at_the_deadline(self):
         self.scenario(read_failures=10 ** 6)
-        self.refused("Reading the VM agent task (agent_task) failed")
+        self.refused("Reading the VM agent task of default (agent_task) failed")
         self.assertGreaterEqual(self.now, NOW + timedelta(seconds=60))
 
     def test_a_command_that_never_exits_stops_at_the_deadline(self):
@@ -1445,6 +1445,111 @@ class VmStartTests(VmCase):
             result = self.gates.bench_dispatch({"decision": dict(APPROVE)})
         self.assertTrue(result["vm"])
         self.assertTrue((self.job_dir() / "JOB.json").is_file())
+
+
+def agent_plan(agent=None, **overrides):
+    step = {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]}
+    if agent is not None:
+        step["agent"] = agent
+    return vm_plan(steps=[step], **overrides)
+
+
+class TwoAgentsTests(VmCase):
+    """A policy with a command agent and a GUI agent: the job names one, vm-start starts that one's task only."""
+    def setUp(self):
+        super().setUp()
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", agent_start_seconds=60,
+                                       agents=[{"id": "cli", "task": "Task CLI"}, {"id": "gui", "task": "Task GUI"}]))
+
+    def setUp_again(self):
+        self.state.revision, self.state.value = 0, {}
+        shutil.rmtree(self.root / "artifacts", ignore_errors=True)
+
+    def task_names(self):
+        """The task names in the guest commands of the calls, in order."""
+        names = []
+        for call in self.virsh_calls():
+            if call["args"][0] != "qemu-agent-command":
+                continue
+            command = json.loads(call["args"][2])
+            if command["execute"] == "guest-exec":
+                script = command["arguments"]["arg"][-1]
+                names += [n for n in ("Task CLI", "Task GUI") if "'" + n + "'" in script]
+        return names
+
+    def test_vm_start_starts_the_task_of_the_agent_the_plan_names(self):
+        result = self.started(agent_plan("gui"))
+        self.assertEqual(result["agent"], "gui")
+        self.assertEqual(json.loads(self.artifact("vm-start.json"))["agent"], "gui")
+        self.assertEqual(self.state.value["agent_start"], result)
+        self.assertEqual(set(self.task_names()), {"Task GUI"})
+        self.assertEqual(self.task_names().count("Task GUI"), 3)  # read, start, read again
+        self.assertNotIn("Task GUI", self.artifact("vm-start.json"))
+
+    def test_the_other_agent_gets_its_own_task(self):
+        self.assertEqual(self.started(agent_plan("cli"))["agent"], "cli")
+        self.assertEqual(set(self.task_names()), {"Task CLI"})
+
+    def test_the_checks_hold_for_the_task_of_that_agent(self):
+        self.scenario(task={**TASK_OK, "RunLevel": "Limited"})
+        message = self.refused("The VM agent task of gui (agents) must run with highest privileges", plan=agent_plan("gui"))
+        self.assertNotIn("Task GUI", message)
+        self.assertEqual(set(self.task_names()), {"Task GUI"})
+
+    def test_a_missing_task_names_the_agent(self):
+        self.scenario(task=None)
+        self.refused("The VM agent task of cli (agents) does not exist in the VM", plan=agent_plan("cli"))
+
+    def test_the_plan_gate_refuses_a_plan_without_an_agent_or_with_two(self):
+        self.gates.bench_preflight({})
+        self.gates.bench_plan_start({})
+        result = self.gates.bench_plan_check({"report": agent_plan()})
+        self.assertEqual(result["status"], "REWORK")
+        self.assertIn("the policy has several agents", result["problems"][0])
+        steps = agent_plan("cli")["steps"] + [{"kind": "vm", "text": "More.", "outputs": [], "agent": "gui"}]
+        self.gates.bench_plan_start({})
+        result = self.gates.bench_plan_check({"report": vm_plan(steps=steps)})
+        self.assertEqual(result["status"], "REWORK")
+        self.assertIn("one batch is one job for one agent", result["problems"][0])
+
+    def test_vm_start_is_for_a_batch_with_a_vm_step_and_a_policy_with_agents(self):
+        self.assertIs(self.planned(agent_plan("gui"))["vm_start"], True)
+        self.setUp_again()
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM",
+                                       agents=[{"id": "cli", "task": "Task CLI"}, {"id": "gui", "task": "Task GUI"}]))
+        plan = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "x"}, "phase": "before"}]}
+        self.assertIs(self.planned(plan)["vm_start"], False)
+
+    def test_the_owner_reads_the_agent_in_the_batch_text(self):
+        batch = self.planned(agent_plan("gui"))["batch"]
+        self.assertIn("1. VM agent gui: Read the radio and save the image.", batch)
+
+    def test_the_job_and_the_sheet_name_the_agent(self):
+        self.started(agent_plan("gui"))
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.gates.bench_dispatch({"decision": dict(APPROVE)})
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        self.assertEqual(job["agent"], "gui")
+        sheet = (self.job_dir() / "SHEET.md").read_text(encoding="utf-8")
+        self.assertIn("This job is for the agent gui.", sheet)
+
+
+class SingleAgentJobTests(VmCase):
+    def test_agent_task_is_the_agent_default_and_the_job_names_it(self):
+        self.started()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.gates.bench_dispatch({"decision": dict(APPROVE)})
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        self.assertEqual(job["agent"], "default")
+        self.assertEqual(json.loads(self.artifact("vm-start.json"))["agent"], "default")
+
+    def test_a_policy_without_agents_writes_a_job_without_agent(self):
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM"))
+        self.scenario(domain="running")
+        self.dispatched()
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        self.assertNotIn("agent", job)
+        self.assertNotIn("for the agent", (self.job_dir() / "SHEET.md").read_text(encoding="utf-8"))
 
 
 class MainTests(unittest.TestCase):

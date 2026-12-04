@@ -6,7 +6,7 @@ fixture:
   expect: failed
   fail-node: vm-start
   reached: [approve, queue-check, finish, result]
-preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
 plan:

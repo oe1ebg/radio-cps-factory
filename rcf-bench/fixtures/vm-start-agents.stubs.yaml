@@ -1,0 +1,33 @@
+# A policy with two agents (cli and gui): the plan names the GUI agent, the plan prompt lists both ids, vm-start starts
+# the task of that agent only (its output names it), then the job runs to DONE.
+fixture:
+  expect: completed
+  reached: [preflight, denials, plan-start, plan, plan-check, plan-result, approve, vm-start, queue-check, dispatch, vm-check, collect, analyse, finish, result]
+  resolved-text-contains:
+    plan: '["cli","gui"]'
+    approve: BATCH-TEXT
+    analyse: OUT-FOLDER
+preflight: {ready: true, problems: [], commands: "[]", agents: '["cli","gui"]', max_steps: 20}
+denials: {written: true}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Capture one read of the radio.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img], agent: gui}
+    - {kind: command, id: capture-stop, params: {}, phase: after}
+plan-check: {status: PASS, done: true, round: 1, problems: []}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
+approve: {decision: approve, text: ""}
+vm-start: {agent: gui, vm_started: true, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 90}
+queue-check: {state: ready, waiting: false, position: 0, next_at: "", reason: This run is the oldest in the queue and took the bench lock}
+dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
+vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
+collect: {status: DONE, outputs: 1, folder: OUT-FOLDER, reason: Every step passed}
+analyse:
+  summary: SUMMARY-TEXT
+  findings:
+    - {statement: STATEMENT-TEXT, evidence: [read-1.img], confidence: C}
+  open_questions: []
+finish: {}
+result: {ok: true, status: DONE, reason: Collected 1 outputs and analysed them, report: REPORT-FILE}

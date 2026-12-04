@@ -8,6 +8,8 @@ The bench commands of the policy, as JSON. These are the only commands the batch
 
 $preflight.output.commands
 
+The VM agents of the policy, as a JSON list of ids (`[]`: the policy names none): $preflight.output.agents
+
 A plan has at most $preflight.output.max_steps steps.
 
 Rework brief (`none` for the first plan): $plan-start.output.brief
@@ -21,7 +23,7 @@ Read the repository's notes and evidence that the request touches, so the batch 
 - `summary`: at most 2000 characters, for the owner: what the batch captures or finds out, and why.
 - `steps`: in the order they run.
 - A command step is `{"kind": "command", "id": ..., "params": {...}, "phase": "before" | "after"}`. `id` names one of the bench commands above. `params` has a value for every param of that command and no other; each value matches its pattern in full, has at most 200 characters and no line break. `before` steps run before the VM agent starts and must all come before the first VM step; `after` steps run after the VM job ends and must all come after the last VM step. An after step also runs when the VM job fails, so use it to stop what a before step started.
-- A VM step is `{"kind": "vm", "text": ..., "outputs": [...]}`. `text`: at most 4000 characters of plain instructions for the VM agent: what to do in the vendor software, step by step, and which file to save under which name. `outputs`: the file names the step delivers, 1 to 100 characters of letters, digits, `.`, `_` and `-`, unique across the plan. A VM step may deliver no file.
+- A VM step is `{"kind": "vm", "text": ..., "outputs": [...], "agent": ...}`. `text`: at most 4000 characters of plain instructions for the VM agent: what to do in the vendor software, step by step, and which file to save under which name. `agent`: the id of the VM agent that does the step, one of the ids above. Leave it out only when there is one id. Use a command agent for builds and commands, and a GUI agent for work that needs the desktop; the ids say which is which. One batch is one job for one agent: every VM step of the plan names the same id. Split work for two agents into two batches. `outputs`: the file names the step delivers, 1 to 100 characters of letters, digits, `.`, `_` and `-`, unique across the plan. A VM step may deliver no file.
 - A plan without a VM step is bench-host work only: the run does not wait for the VM agent.
 - Ask the VM agent to write to a radio only when the request asks for it, and say so in `summary`.
 - Put no personal data, credentials, host names or paths outside the job folder into the plan.

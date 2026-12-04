@@ -126,9 +126,11 @@ nodes:
             type: string
         commands:
           type: string
+        agents:
+          type: string
         max_steps:
           type: integer
-      required: [ready, commands, max_steps]
+      required: [ready, commands, agents, max_steps]
       additionalProperties: true
 
   # The agents' read denials (as in rcf-deliver): always_run, because finish removes the file and a resume must write
@@ -186,7 +188,7 @@ nodes:
         - id: plan
           display:
             label: "Plan"
-            text: "An agent writes the batch: bench commands by id with params, VM steps as text with their outputs."
+            text: "An agent writes the batch: bench commands by id with params, VM steps as text with their outputs and the VM agent they are for."
           mutates_checkout: false
           depends_on: [plan-start]
           when: "$plan-start.output.plan == true"
@@ -224,6 +226,8 @@ nodes:
                     text:
                       type: string
                       maxLength: 4000
+                    agent:
+                      type: string
                     outputs:
                       type: array
                       items:
@@ -236,7 +240,7 @@ nodes:
         - id: plan-check
           display:
             label: "Plan gate"
-            text: "Checks every command id, param, step order, output name and the step count against the bench policy."
+            text: "Checks every command id, param, step order, output name, VM agent and the step count against the bench policy."
           mutates_checkout: false
           depends_on: [plan]
           script: plan-check
@@ -354,13 +358,13 @@ nodes:
           wait:
             until: $queue-check.output.next_at
 
-  # Only for an approved batch with a VM step when the policy names the VM agent's task (agent_task). plan-result
+  # Only for an approved batch with a VM step when the policy names a VM agent (agents or agent_task). plan-result
   # computes vm_start from the checked plan and the policy. The VM and the agent stay up when the run ends. It runs
   # after the queue, so this run holds the bench lock while it starts the VM; finish releases the lock after a failure.
   - id: vm-start
     display:
       label: "Start the VM agent"
-      text: "Starts the VM and the VM agent's scheduled task through the QEMU guest agent; refuses a task without highest privileges."
+      text: "Starts the VM and the scheduled task of the agent the job is for through the QEMU guest agent; refuses a task without highest privileges."
     mutates_checkout: false
     depends_on: [approve, plan-result, queue]
     when: "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true"
@@ -372,6 +376,8 @@ nodes:
     output_format:
       type: object
       properties:
+        agent:
+          type: string
         vm_started:
           type: boolean
         agent_started:
@@ -382,7 +388,7 @@ nodes:
           type: string
         seconds:
           type: integer
-      required: [vm_started, agent_started, run_level, logon_type, seconds]
+      required: [agent, vm_started, agent_started, run_level, logon_type, seconds]
       additionalProperties: false
 
   - id: dispatch

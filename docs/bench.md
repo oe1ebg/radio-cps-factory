@@ -1,6 +1,6 @@
 # Bench: remote radio host and VM agent
 
-The radios and the vendor software are not on the Archon host. They are on a **bench host**: a Linux machine with the radios on USB and a Windows VM that runs the vendor software. A **VM agent** (a Claude session inside the VM) operates the vendor software. This document is the contract between the pack, the bench host and the VM agent.
+The radios and the vendor software are not on the Archon host. They are on a **bench host**: a Linux machine with the radios on USB and a Windows VM that runs the vendor software. A **VM agent** (a Claude session inside the VM) operates the vendor software. There are two kinds: a **command agent** (Claude Code in a terminal: it runs commands and builds) and a **GUI agent** (the Claude desktop app: it operates a program's window). A policy names one or several; each job names the one it needs. This document is the contract between the pack, the bench host and the VM agent.
 
 Two parts of the pack use the bench:
 
@@ -16,7 +16,7 @@ Nothing here names a host, a user, a path, a radio model or oracle content. Mach
 | `FACTORY_BENCH_HOST` | An SSH host alias from the Archon user's `~/.ssh/config`. Key login, no password. |
 | `FACTORY_BENCH_JOBS` | Absolute path on the bench host of the jobs folder. The VM agent sees the same folder through a share. |
 | `FACTORY_BENCH_CHECKOUTS` | Absolute path on the bench host where `rcf-deliver` keeps one clone per project for remote radio checks. |
-| `FACTORY_BENCH_VM` | The VM's libvirt domain name, optional. Preflight checks it is running when set; with the `agent_task` setting it may also be shut off (the run starts it, see [VM agent start](#vm-agent-start)). |
+| `FACTORY_BENCH_VM` | The VM's libvirt domain name, optional. Preflight checks it is running when set; with `agents` or `agent_task` it may also be shut off (the run starts it, see [VM agent start](#vm-agent-start)). |
 | `FACTORY_BENCH_LIBVIRT_URI` | The libvirt connection URI for `virsh`, optional (for example `qemu:///system`). Set: every `virsh` call passes `-c <uri>`. A value that does not match `^[a-z+]+:///[A-Za-z0-9/_.-]*$` fails preflight. Unset: `virsh` uses its default connection. |
 
 A policy names these variables, never their values. The pack adds them to the secrets of gate-run commands.
@@ -37,8 +37,8 @@ One job is one folder `<FACTORY_BENCH_JOBS>/<job-id>/`. `job-id` is `<run id fir
 
 Files the **gate** writes (the VM agent never changes them):
 
-- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at}`. `steps` are the batch's VM steps, each `{n, text, outputs: [names]}`. `expected` lists the output names the job must deliver.
-- `SHEET.md`: the same steps in plain text for the VM agent.
+- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`. `agent` is the id of the VM agent the job is for (see `agents` under Policy); it is left out only when the policy names no agent. `steps` are the batch's VM steps, each `{n, text, outputs: [names]}`. `expected` lists the output names the job must deliver.
+- `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for.
 - `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
 - Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under Policy). The VM agent reads them as the steps say. `collect` does not copy them.
 
@@ -52,7 +52,7 @@ Files the **VM agent** writes:
 
 The gate treats a job as done only when `RESULTS.md` ends with `DONE`, `RESULT.json` parses, lists every file in `out/`, and every hash and size matches after the files are copied. Anything else is a failed job with a reason.
 
-The VM agent runs a job only when `JOB.json` has `approved: true`, `CANCELLED` is absent, and `deadline_at` is in the future. It does not ask the owner again: the approval is in Archon (owner decision). It never writes outside the job folder and never deletes gate files.
+The VM agent runs a job only when `JOB.json` names it (`agent` is its id; a job without `agent` only when it is the only agent), has `approved: true`, `CANCELLED` is absent, and `deadline_at` is in the future. It does not ask the owner again: the approval is in Archon (owner decision). It never writes outside the job folder and never deletes gate files.
 
 ## One VM desktop: the bench lock
 
@@ -80,7 +80,7 @@ A batch does not poll for the lock. It takes a place in a queue and waits withou
   "jobs_env": "FACTORY_BENCH_JOBS",
   "vm_env": "FACTORY_BENCH_VM",
   "libvirt_uri_env": "FACTORY_BENCH_LIBVIRT_URI",
-  "agent_task": "Bench VM agent",
+  "agents": [{"id": "cli", "task": "Bench CLI agent"}, {"id": "gui", "task": "Bench GUI agent"}],
   "agent_start_seconds": 600,
   "commands": [
     {"id": "capture-start", "argv": ["..."], "params": {"name": "^[a-z0-9-]{1,40}$"}, "timeout_seconds": 60},
@@ -94,6 +94,8 @@ A batch does not poll for the lock. It takes a place in a queue and waits withou
 }
 ```
 
+- `agents` (optional, needs `vm_env`) lists the VM agents: 1 to 4 entries `{id, task}`. `id` is a lowercase letter, then at most 19 lowercase letters, digits or `-`, and unique. `task` is the name of that agent's Windows scheduled task (same rule as `agent_task` below). The example has a command agent (`cli`) and a GUI agent (`gui`); the ids are the owner's choice, the plan agent sees only the ids.
+- `agent_task` (optional) is the older form for one agent. It means `agents: [{"id": "default", "task": <agent_task>}]`. A policy with both is refused.
 - `commands` are the only bench-host commands a batch may use. A batch step names a command by `id` and gives values for its `params`; each value must match its pattern. `{param}` in `argv` is replaced as a whole element or inside one element; nothing else is expanded.
 - `{job}` in `argv` is reserved: it is replaced by the absolute path of this run's job folder on the bench host, `<FACTORY_BENCH_JOBS>/<job id>`. A command that uses it declares nothing for it. A policy that declares a param named `job` is refused, and a plan cannot set it: the gate supplies it. The executable (`argv[0]`) cannot be `{job}`. The owner's text shows `{job}` as written.
 - Bench commands run on the bench host as the SSH user, without the factory's secrets (they never reach the bench host).
@@ -120,7 +122,7 @@ A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_e
 4. `plan-result`: the whole batch in plain text, with every bench command's argv and the plan's digest. A plan that did not pass ends the run.
 5. `approve` (wait, approval form): the owner's only approval.
 6. `queue` (loop, only for an approved batch, directly after `approve`): `queue-check` checks the owner's answer against Archon's record on the first call, writes this run's ticket, drops tickets of ended runs, and takes the bench lock (purpose `batch`) when its ticket is the oldest and the lock is free (see [The bench queue](#the-bench-queue)). While the batch waits, `queue-pause` is a durable wait to the next check, `poll_seconds` later. At `queue_wait_seconds` the check fails and `vm-start` and `dispatch` do not run; `finish` and `result` do.
-7. `vm-start` (only for an approved batch with a VM step, when the policy sets `agent_task`; after `queue`, so under the bench lock): starts the VM and the VM agent and checks the agent's task. `plan-result` decides this from the checked plan and the policy (its output `vm_start`), never from an agent's output. Details: [VM agent start](#vm-agent-start). A failed `vm-start` stops the batch: `dispatch` does not run, `finish` and `result` do, and `finish` releases the lock. The VM and the agent stay up when the run ends.
+7. `vm-start` (only for an approved batch with a VM step, when the policy names a VM agent (`agents` or `agent_task`); after `queue`, so under the bench lock): starts the VM and the task of the agent the job is for, and checks that task. `plan-result` decides this from the checked plan and the policy (its output `vm_start`), never from an agent's output. Details: [VM agent start](#vm-agent-start). A failed `vm-start` stops the batch: `dispatch` does not run, `finish` and `result` do, and `finish` releases the lock. The VM and the agent stay up when the run ends.
 8. `dispatch`: checks the node's answer against Archon's record of it (`archon workflow get <run> --events`, event `wait_answered` of `approve`). A rejection ends the run here; nothing runs on the bench host. An approval takes the bench lock again (the queue check holds it, so this does not wait; `lock_wait_seconds` matters only when the queue check did not run), makes the job folder (removes a leftover of an earlier attempt of this run first) when the plan has a VM step or any command uses `{job}`, runs the before steps and, when the plan has a VM step, writes `SHEET.md`, then `JOB.json`. A batch without a VM step and without `{job}` makes no folder. With `{job}` and no VM step the folder holds only what the commands put there. `approved_by` is the name Archon recorded for the answer; when it recorded none (an answer from the CLI), it names the channel. `approved_at` is the time of the answer. The approval record is in the run's `approval.json`.
 9. `vm-wait` (loop, only with a VM step): `vm-check` reads the job's status files (`bench.job_status`); while the job waits, `vm-pause` is a durable wait (`wait: until`) to the next check, `poll_seconds` later and never after the deadline. Archon's `wait: duration_ms` takes no runtime value, so the gate computes the time. A bench host that does not answer counts as waiting. At the deadline (`wait_seconds` after the approval) the job is expired.
 10. `collect`: runs the after steps (also for a failed or expired job, so they stop what a before step started), copies `CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md` and `out/` into the run's artifacts (`job/`) and checks the outputs with `bench.verify_outputs`. `DONE` only when every step passed and every output matches.
@@ -134,21 +136,21 @@ Nothing of a bench run leaves the machine: no push, no PR. Node outputs and noti
 
 ## VM agent start
 
-With `agent_task` in the policy, the run starts the VM and the VM agent itself. The VM agent must run as administrator: the vendor software often fails to start without it. The gate checks this; it never trusts the agent's word.
+With `agents` (or `agent_task`) in the policy, the run starts the VM and the VM agent itself: the task of the agent the job names, and no other. The VM agent must run as administrator: the vendor software often fails to start without it. The gate checks this; it never trusts the agent's word.
 
-Inside the VM, the owner registers a Windows scheduled task once ([bench-agent.md](bench-agent.md), "Set up the VM"). The task starts Claude Code in a terminal with the standing instructions as its first prompt and Remote Control on. It runs with the highest privileges and only when the user is logged on (interactive logon; the VM uses autologon). The pack holds no Windows password and runs no network service in Windows.
+Inside the VM, the owner registers a Windows scheduled task once ([bench-agent.md](bench-agent.md), "Set up the VM"). A command agent's task starts Claude Code in a terminal with the standing instructions as its first prompt and Remote Control on. A GUI agent's task starts the Claude desktop app, which takes no prompt: the owner opens its session once (see [bench-agent.md](bench-agent.md)). Each agent has its own task; `vm-start` reads and starts only the task of the agent the job names. The task runs with the highest privileges and only when the user is logged on (interactive logon; the VM uses autologon). The pack holds no Windows password and runs no network service in Windows.
 
 `vm-start` (gate action `bench_vm_start`) talks to the VM through the QEMU guest agent: `virsh [-c <uri>] qemu-agent-command <domain> '<json>'` over SSH on the bench host. It checks the owner's approval against Archon's record first, as `dispatch` does. Then:
 
 1. Reads the domain state (`virsh domstate`). `shut off`: `virsh start`. `running`: goes on. Any other state fails. When `virsh start` fails, the gate reads the state again and goes on if the domain is `running`.
 2. Pings the guest agent (`guest-ping`) every 5 seconds until it answers.
 3. Reads the task through the guest agent: `guest-exec` of Windows PowerShell with `-NoProfile -NonInteractive -Command <script>`, then `guest-exec-status` until the command exits. The script prints the task's `State`, `Principal.RunLevel` and `Principal.LogonType` as enum names, and `Admin`: whether the task's user is a member of the local Administrators group (by its well-known SID `S-1-5-32-544`), in one JSON object. It never reads `schtasks` text, so the guest's language does not matter. While this run has just started the VM, a failed read is tried again (the Task Scheduler may not be ready), within the deadline.
-4. Fails unless `RunLevel` is `Highest`, `Admin` is true and `LogonType` is `Interactive`. Highest privileges elevate only an administrator: for another user the task would run without administrator rights. Membership through a nested or domain group does not count; make the user a direct member. A missing or disabled task fails too. The message names the setting and the rule.
+4. Fails unless `RunLevel` is `Highest`, `Admin` is true and `LogonType` is `Interactive`. Highest privileges elevate only an administrator: for another user the task would run without administrator rights. Membership through a nested or domain group does not count; make the user a direct member. A missing or disabled task fails too. The gate checks that the task runs elevated and is running; it does not check that a session inside the app or terminal is working (for a GUI agent, that the owner's session is open). The message names the setting and the rule.
 5. `State` `Running`: done, the agent was already started. Otherwise runs `Start-ScheduledTask` and reads the state every 5 seconds until it is `Running`. When it is not running at the deadline, the run fails with a hint to check that autologon is set up, because the task runs only when its user is logged on.
 
 All steps share one deadline: `agent_start_seconds` from the start of the node. The calls are argv arrays; the guest agent's JSON is built with `json.dumps` and passed as one argument. The task name matches `[A-Za-z0-9 ._-]` only, so it is safe inside single quotes in the script; the gate checks it again before it builds the script. Every answer that is not what the gate expects fails closed, with a short reason and none of the guest's output.
 
-`vm-start.json` in the run's artifacts holds `vm_started` (this run started the domain), `agent_started`, `run_level`, `logon_type` and `seconds`. Nothing else of the guest's output is stored. The notice carries states only. The step is idempotent: the VM and the agent stay up when the run ends, and the next batch finds them and starts nothing. `vm-start` runs after the batch took the bench lock, so the VM's start time does not change the order of approval. The lock is held while the VM boots, up to `agent_start_seconds`; `finish` releases it also when the start fails.
+`vm-start.json` in the run's artifacts holds `agent` (the id), `vm_started` (this run started the domain), `agent_started`, `run_level`, `logon_type` and `seconds`. Nothing else of the guest's output is stored. The notice carries states only. The step is idempotent: the VM and the agent stay up when the run ends, and the next batch finds them and starts nothing. `vm-start` runs after the batch took the bench lock, so the VM's start time does not change the order of approval. The lock is held while the VM boots, up to `agent_start_seconds`; `finish` releases it also when the start fails.
 
 ## Remote radio checks in `rcf-deliver`
 
@@ -180,7 +182,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
   "summary": "One paragraph for the owner: what the batch captures or finds out.",
   "steps": [
     {"kind": "command", "id": "capture-start", "params": {"name": "read-1"}, "phase": "before"},
-    {"kind": "vm", "text": "Read the radio in the vendor software and save the image.", "outputs": ["read-1.img"]},
+    {"kind": "vm", "agent": "gui", "text": "Read the radio in the vendor software and save the image.", "outputs": ["read-1.img"]},
     {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"}
   ]
 }
@@ -188,14 +190,14 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
 
 - `summary` is optional, at most 2000 characters.
 - A `command` step names a bench command by `id` and gives a value for every one of its `params`, and no other. Each value matches its pattern in full, has at most 200 characters and no NUL or line break. `phase` is `before` (runs at `dispatch`) or `after` (runs at `collect`). Every `before` step comes before the first VM step; every `after` step comes after the last VM step.
-- A `vm` step has `text` (at most 4000 characters) for the VM agent and `outputs`: the file names it delivers in `out/`. Names are 1 to 100 characters of `[A-Za-z0-9._-]`, not `.` or `..`, and unique across the plan. `outputs` may be empty.
+- A `vm` step has `agent`: the id of the VM agent that does it, from the policy's `agents` (`default` for `agent_task`). It may be left out when the policy has one agent; with several it is required. A policy without `agents` and `agent_task` accepts no `agent`. All `vm` steps of one plan name the same agent: a batch is one job for one agent, so work for two agents goes in two batches. It has `text` (at most 4000 characters) for the VM agent and `outputs`: the file names it delivers in `out/`. Names are 1 to 100 characters of `[A-Za-z0-9._-]`, not `.` or `..`, and unique across the plan. `outputs` may be empty.
 - A plan has at most `max_steps` steps. A plan without a VM step is bench-host work only: no job goes to the VM agent, and the run does not wait.
 - In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param, except the reserved `{job}`, which the gate fills (a plan cannot give it). Other braces are literal text. The executable (`argv[0]`) is fixed.
 - Problems name the step number, the command id and the param name, never the value.
 
-`JOB.json` holds only the VM steps, numbered from 1. The command steps stay with the gate.
+`JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The owner's batch text names the agent in front of each VM step.
 
-Bench settings: `max_steps` 1–100 (default 20), `wait_seconds` 60–604800 (default 86400), `poll_seconds` 10–3600 (default 300, at most `wait_seconds`), `lock_wait_seconds` 0–14400 (default 600; the wait of a radio check in `rcf-deliver` and of `dispatch` when the queue check did not take the lock), `queue_wait_seconds` 60–604800 (default 86400: how long a batch waits in the bench queue), `agent_start_seconds` 60–3600 (default 600: the time for the VM to boot and the agent to start). `agent_task` is the name of the VM agent's scheduled task: 1 to 100 characters of `[A-Za-z0-9 ._-]`, not starting or ending with a space; it needs `vm_env`. A command's `timeout_seconds` is 1–7200 (default 300). `vm_env` and `libvirt_uri_env` are optional; `host_env` and `jobs_env` are required.
+Bench settings: `max_steps` 1–100 (default 20), `wait_seconds` 60–604800 (default 86400), `poll_seconds` 10–3600 (default 300, at most `wait_seconds`), `lock_wait_seconds` 0–14400 (default 600; the wait of a radio check in `rcf-deliver` and of `dispatch` when the queue check did not take the lock), `queue_wait_seconds` 60–604800 (default 86400: how long a batch waits in the bench queue), `agent_start_seconds` 60–3600 (default 600: the time for the VM to boot and the agent to start). `agent_task` (or the `task` of an agent in `agents`) is the name of a VM agent's scheduled task: 1 to 100 characters of `[A-Za-z0-9 ._-]`, not starting or ending with a space; both need `vm_env`. A command's `timeout_seconds` is 1–7200 (default 300). `vm_env` and `libvirt_uri_env` are optional; `host_env` and `jobs_env` are required.
 
 ## Job state
 

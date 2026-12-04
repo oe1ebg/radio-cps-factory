@@ -137,7 +137,8 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
             if bench.uses_job(commands[step["id"]]):
                 lines += ["   {job} is this run's job folder on the bench host."]
         else:
-            lines += [str(n) + ". VM agent: " + step["text"].strip(),
+            agent = bench.plan_agent(plan, policy)
+            lines += [str(n) + ". VM agent" + (" " + agent if agent else "") + ": " + step["text"].strip(),
                       "   Outputs: " + (", ".join(step.get("outputs", [])) or "none")]
     wait = bench.setting(policy, "wait_seconds")
     if numbered(plan, "vm"):
@@ -361,7 +362,8 @@ class BenchGates:
         ready = not problems
         commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy.get("commands", [])]
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy_digest": rcf.sha(policy) if policy else None,
-                  "commands": json.dumps(commands, ensure_ascii=False), "max_steps": bench.setting(policy, "max_steps") if policy else 0,
+                  "commands": json.dumps(commands, ensure_ascii=False),
+                  "agents": json.dumps([a["id"] for a in bench.agents(policy)]), "max_steps": bench.setting(policy, "max_steps") if policy else 0,
                   "vm_check": bool(policy.get("vm_env")), "archon": version["stdout"].strip()[:80] if version else None,
                   "checked_at": rcf.now()}
         self.save("preflight.json", result)
@@ -374,7 +376,8 @@ class BenchGates:
             self.state.put(revision, state)
         elif state["context"].get("policy_digest") != result["policy_digest"]:
             raise ValueError("The bench policy changed since this run started; start a new run")
-        return {"ready": True, "problems": [], "commands": result["commands"], "max_steps": result["max_steps"]}
+        return {"ready": True, "problems": [], "commands": result["commands"], "agents": result["agents"],
+                "max_steps": result["max_steps"]}
 
     def remote_problems(self, policy: dict[str, Any]) -> list[str]:
         try:
@@ -396,7 +399,7 @@ class BenchGates:
         if vm is not None:
             state = remote.run(alias, ["virsh", *(["-c", uri] if uri else []), "domstate", vm], PROBE_SECONDS)
             found = state["stdout"].strip() if state["exit_code"] == 0 else None
-            if policy.get("agent_task"):
+            if bench.agents(policy):
                 # vm-start starts a VM that is shut off; any other state is a problem it cannot repair.
                 if found not in ("running", "shut off"):
                     problems.append("The VM (" + policy["vm_env"] + ") does not exist on the bench host, or is neither "
@@ -480,7 +483,7 @@ class BenchGates:
         # The route of vm-start comes from the checked plan and the policy, never from an agent's output.
         return {"status": "PASS", "reason": "The plan passed the plan gate", "batch": text,
                 "plan_file": str(self.artifacts / "plan.json"), "digest": digest,
-                "vm_start": bool(numbered(plan, "vm")) and bool(policy.get("agent_task"))}
+                "vm_start": bool(numbered(plan, "vm")) and bool(bench.agents(policy))}
 
     # -- approval and dispatch
     def run_record(self) -> dict[str, Any]:
@@ -579,10 +582,10 @@ class BenchGates:
         except (ValueError, UnicodeError):
             raise GuestError("A command in the VM gave output that is not text") from None
 
-    def read_task(self, policy: dict[str, Any], vm: str, deadline: datetime) -> dict[str, Any] | None:
+    def read_task(self, policy: dict[str, Any], vm: str, task_name: str, deadline: datetime) -> dict[str, Any] | None:
         """The agent task's State, RunLevel and LogonType as enum names, and Admin: whether its user is a member of the
         local Administrators group. None when the task does not exist."""
-        text = self.guest_powershell(policy, vm, task_script(policy["agent_task"]), deadline)
+        text = self.guest_powershell(policy, vm, task_script(task_name), deadline)
         try:
             found = json.loads(text)
         except ValueError:
@@ -612,8 +615,12 @@ class BenchGates:
         plan = self.read("plan.json")
         if rcf.sha(plan) != planning.get("digest") or bench.plan_problems(plan, policy):
             raise ValueError("The plan changed after its check")
-        if not numbered(plan, "vm") or not policy.get("agent_task"):
-            raise ValueError("The batch has no VM step, or the policy sets no agent_task: there is nothing to start")
+        agent = bench.plan_agent(plan, policy)
+        if not numbered(plan, "vm") or agent is None:
+            raise ValueError("The batch has no VM step, or the policy names no VM agent (agent_task or agents): there "
+                             "is nothing to start")
+        task_name = {a["id"]: a["task"] for a in bench.agents(policy)}[agent]
+        what = "The VM agent task of " + agent + " (" + ("agent_task" if "agent_task" in policy else "agents") + ")"
         approval = self.approval(as_object(data.get("decision")))
         if approval["decision"] != "approve":
             raise ValueError("The owner did not approve the batch")
@@ -643,47 +650,47 @@ class BenchGates:
                 self.pause(GUEST_PAUSE_SECONDS)
         while True:
             try:
-                task = self.read_task(policy, vm, deadline)
+                task = self.read_task(policy, vm, task_name, deadline)
                 break
             except GuestError as exc:
                 # Right after a boot the Task Scheduler may not be ready: retry, but only for a VM this run started.
                 if not vm_started or self.clock() >= deadline:
-                    raise ValueError("Reading the VM agent task (agent_task) failed: " + str(exc)) from None
+                    raise ValueError("Reading " + what[0].lower() + what[1:] + " failed: " + str(exc)) from None
                 self.pause(GUEST_PAUSE_SECONDS)
         if task is None:
-            raise ValueError("The VM agent task (agent_task) does not exist in the VM; register it once (docs/bench-agent.md)")
+            raise ValueError(what + " does not exist in the VM; register it once (docs/bench-agent.md)")
         if task["RunLevel"] != "Highest":
-            raise ValueError("The VM agent task (agent_task) must run with highest privileges; the vendor software "
+            raise ValueError(what + " must run with highest privileges; the vendor software "
                              "needs administrator rights")
         if task["Admin"] is not True:
-            raise ValueError("The VM agent task (agent_task) must run as a member of the local Administrators group: "
+            raise ValueError(what + " must run as a member of the local Administrators group: "
                              "highest privileges elevate only an administrator, and the vendor software needs "
                              "administrator rights")
         if task["LogonType"] != "Interactive":
-            raise ValueError("The VM agent task (agent_task) must run only when the user is logged on (interactive "
+            raise ValueError(what + " must run only when the user is logged on (interactive "
                              "logon): the vendor software needs the user's desktop")
         if task["State"] == "Disabled":
-            raise ValueError("The VM agent task (agent_task) is disabled")
+            raise ValueError(what + " is disabled")
         if task["State"] != "Running":
             try:
-                self.guest_powershell(policy, vm, task_script(policy["agent_task"], start=True), deadline)
+                self.guest_powershell(policy, vm, task_script(task_name, start=True), deadline)
             except GuestError as exc:
-                raise ValueError("Starting the VM agent task (agent_task) failed: " + str(exc)) from None
+                raise ValueError("Starting " + what[0].lower() + what[1:] + " failed: " + str(exc)) from None
             agent_started = True
             while True:
                 self.pause(GUEST_PAUSE_SECONDS)
                 try:
-                    task = self.read_task(policy, vm, deadline)
+                    task = self.read_task(policy, vm, task_name, deadline)
                 except GuestError:
                     task = None
                 if task is not None and task["State"] == "Running":
                     break
                 if self.clock() >= deadline:
-                    raise ValueError("The VM agent task (agent_task) did not reach the state Running within " + window
+                    raise ValueError(what + " did not reach the state Running within " + window
                                      + ". Check that autologon is set up in the VM: the task runs only when its user "
                                      "is logged on")
         seconds = max(0, int((self.clock() - begin).total_seconds()))
-        result = {"vm_started": vm_started, "agent_started": agent_started, "run_level": task["RunLevel"],
+        result = {"agent": agent, "vm_started": vm_started, "agent_started": agent_started, "run_level": task["RunLevel"],
                   "logon_type": task["LogonType"], "seconds": seconds}
         self.save("vm-start.json", result)
         self.update(agent_start=result)
@@ -834,7 +841,8 @@ class BenchGates:
             state["attempt"] = attempt
             self.state.put(revision, state)
         now = self.clock()
-        job = bench.job_document(self.run_id, self.job_number, plan, approval["approved_by"], now, bench.setting(policy, "wait_seconds"))
+        job = bench.job_document(self.run_id, self.job_number, plan, approval["approved_by"], now, bench.setting(policy, "wait_seconds"),
+                                 bench.plan_agent(plan, policy))
         job["approved_at"] = approval["at"]
         vm = bool(numbered(plan, "vm"))
         alias, jobs = self.host(policy), self.jobs(policy)

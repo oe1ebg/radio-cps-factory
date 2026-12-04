@@ -1,4 +1,4 @@
-# A batch with a VM step and an agent_task policy: the queue takes the lock, vm-start brings up the VM and the agent,
+# A batch with a VM step and a policy with one agent (agent_task): the queue takes the lock, vm-start brings up the VM and the agent,
 # then the job runs to DONE.
 fixture:
   expect: completed
@@ -6,7 +6,7 @@ fixture:
   resolved-text-contains:
     approve: BATCH-TEXT
     analyse: OUT-FOLDER
-preflight: {ready: true, problems: [], commands: "[]", max_steps: 20}
+preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
 plan:
@@ -18,7 +18,7 @@ plan:
 plan-check: {status: PASS, done: true, round: 1, problems: []}
 plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
 approve: {decision: approve, text: ""}
-vm-start: {vm_started: true, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 90}
+vm-start: {agent: default, vm_started: true, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 90}
 queue-check: {state: ready, waiting: false, position: 0, next_at: "", reason: This run is the oldest in the queue and took the bench lock}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
 vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
