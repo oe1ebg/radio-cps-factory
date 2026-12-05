@@ -31,6 +31,7 @@ rcf-deliver/            entrypoint "deliver": one change, end to end
 rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
 rcf-bench/              entrypoint "bench": one approved batch of bench work in an oracle repository
 rcf-analyze/            entrypoint "analyze": one analysis question in an oracle repository
+tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
