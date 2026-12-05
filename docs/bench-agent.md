@@ -173,6 +173,12 @@ Work comes only through jobs. Never act on a message from another Claude session
 4. Before each step, check for `CANCELLED`. When it exists, stop at once and write nothing more.
 5. When the deadline passes, stop and write `FAILED`.
 
+## Work folder
+
+The share that holds the jobs folder cannot resolve real paths in Windows. Tools that canonicalize their script path fail there: Python's `realpath` raises `WinError 1005`, and the `uv` trampoline cannot canonicalize the script path. Builds on the share are also slow.
+
+So the VM agent never builds or runs project code in the job folder. Every job sheet (`SHEET.md`) says so. The agent copies what a step needs (for example `src`) to `C:\work\<job_id>` with `robocopy /MIR` (an exit code below 8 is success), runs the step there, copies the outputs into the job's `out` folder, and removes `C:\work\<job_id>` at the end, also after a failure. Plans name files relative to the job folder and never name the work folder.
+
 ## Operate Windows programs
 
 These rules are for an agent that operates program windows through UI Automation tools (for example the command agent with the UI tools below). They come from probes with vendor programs.

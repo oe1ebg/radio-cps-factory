@@ -353,6 +353,15 @@ def job_document(run_id: str, n: int, plan: dict[str, Any], approved_by: str, no
     return job
 
 
+# The VM agent's local work folder for one job (docs/bench-agent.md, "Work folder"). The share that holds the jobs
+# folder cannot resolve real paths in Windows, so builds and scripts never run there.
+WORK_ROOT = "C:\\work"
+
+
+def work_folder(job_id: str) -> str:
+    return WORK_ROOT + "\\" + job_id
+
+
 def sheet_text(job: dict[str, Any]) -> str:
     """SHEET.md: the steps of a job in plain text for the VM agent."""
     lines = ["# Job " + job["job_id"], "",
@@ -360,6 +369,11 @@ def sheet_text(job: dict[str, Any]) -> str:
              "Deadline: " + job["deadline_at"] + ". After the deadline, or when CANCELLED exists, stop.", ""]
     if job.get("agent"):
         lines += ["This job is for the agent " + job["agent"] + ". Any other agent leaves it alone.", ""]
+    lines += ["## Work folder", "",
+              "Never build or run project code in the job folder on the share: the share cannot resolve real paths.",
+              "Copy what a step needs (for example src) to " + work_folder(job["job_id"]) + " (robocopy /MIR; an exit code "
+              "below 8 is success), run the step there, and copy its outputs into out/. Remove "
+              + work_folder(job["job_id"]) + " at the end, also after a failure.", ""]
     lines += ["## Steps", ""]
     for step in job["steps"]:
         lines.append(str(step["n"]) + ". " + step["text"].strip())

@@ -40,7 +40,7 @@ One job is one folder `<FACTORY_BENCH_JOBS>/<job-id>/`. `job-id` is `<run id fir
 Files the **gate** writes (the VM agent never changes them):
 
 - `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`. `agent` is the id of the VM agent the job is for (see `agents` under Policy); it is left out only when the policy names no agent. `steps` are the batch's VM steps, each `{n, text, outputs: [names]}`. `expected` lists the output names the job must deliver.
-- `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for.
+- `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for and the rule to build and run in a local work folder, not on the share ([Work folder](bench-agent.md#work-folder)).
 - `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
 - Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under Policy). The VM agent reads them as the steps say. `collect` does not copy them.
 
