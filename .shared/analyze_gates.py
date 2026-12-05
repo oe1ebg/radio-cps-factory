@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import analyze  # noqa: E402
 import bench  # noqa: E402
 import bench_gates  # noqa: E402
+import intake  # noqa: E402
 import leakguard  # noqa: E402
 import rcf  # noqa: E402
 
@@ -53,7 +54,7 @@ PODMAN_SECONDS = 60
 SESSION_FOLDER = "bench-"  # outputs of a session go to <data folder>/bench-<job id>/
 DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # raw data in an added line
 PROBLEMS_MAX = 50
-ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
+ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
            "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
            "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
            "analyze_result_check", "analyze_finish", "analyze_result")
@@ -429,6 +430,12 @@ class AnalyzeGates:
         bench_gates.write_denials(self.cwd)
         self.write_rea_config()
         return {"written": True}
+
+    # -- request
+    def analyze_request(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The question of the run for the agents: the run's message, or the title and body of the issue the intake gate
+        checked (.shared/intake.py). The agents read this output, never the issue tracker."""
+        return intake.request(data, "analyze", self.cwd)
 
     # -- intake
     def analyze_intake(self, data: dict[str, Any]) -> dict[str, Any]:

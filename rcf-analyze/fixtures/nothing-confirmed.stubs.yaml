@@ -2,9 +2,12 @@
 # the result gate have no stub: a dry run fails when it reaches them.
 fixture:
   expect: completed
-  reached: [preflight, intake, loop-start, session-end, static, compare, verify, plan-result, settle, finish, result]
+  resolved-text-contains:
+    survey: Read the channel table.
+  reached: [preflight, request, intake, loop-start, session-end, static, compare, verify, plan-result, settle, finish, result]
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
   summary: The repository documents nothing about the question.

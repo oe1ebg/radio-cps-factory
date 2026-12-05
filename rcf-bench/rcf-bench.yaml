@@ -21,12 +21,13 @@ display:
     - label: "Preflight"
       cards:
         - title: "Bench and policy"
-          text: "Checks the bench policy, SSH to the bench host, the jobs folder and the VM, then writes the agents' read denials."
+          text: "Checks the bench policy, SSH, the jobs folder and the VM, writes the read denials, and takes the request from the message or a labelled issue."
           icon: check
           kind: gate
           covers:
             - preflight
             - denials
+            - request
     - label: "Plan"
       cards:
         - title: "Plan"
@@ -106,6 +107,10 @@ display:
             - finish
             - result
             - stopped
+inputs:
+  issue:
+    default: ""
+    description: "Optional number of an issue in the target repository that carries the label factory:bench. Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
 nodes:
   - id: preflight
     display:
@@ -152,13 +157,39 @@ nodes:
       required: [written]
       additionalProperties: false
 
+  - id: request
+    display:
+      label: "Request"
+      text: "Takes the run's message as the request, or the title and body of an open issue with the label factory:bench."
+    mutates_checkout: false
+    depends_on: [denials]
+    script: request
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        request:
+          type: string
+        issue:
+          type: integer
+        source:
+          type: string
+          enum: [message, issue]
+        label_actor:
+          type: string
+        labeled_at:
+          type: string
+      required: [request, issue, source]
+      additionalProperties: false
+
   # ---------------------------------------------------------------- plan
   # One loop: plan, check. Gate problems go back to the plan agent; the gate stops after PLAN_ROUNDS (4) plans.
   - id: planning
     display:
       label: "Planning rounds"
       text: "Plans and checks the batch, at most four times."
-    depends_on: [denials]
+    depends_on: [request]
     loop_group:
       max_iterations: 4
       on_exhausted: complete
@@ -543,7 +574,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: cancels an unfinished job, copies what exists, removes the job folder and any queue ticket and releases the bench lock."
-    depends_on: [plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
+    depends_on: [request, plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
     trigger_rule: all_done
     script: finish
     runtime: bun

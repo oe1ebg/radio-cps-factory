@@ -181,7 +181,7 @@ def load(path):
 
 
 def workflows():
-    return sorted(ROOT.glob("*/*.yaml"))
+    return sorted(p for p in ROOT.glob("*/*.yaml") if not p.parent.name.startswith("."))  # .pack/pack.yaml holds bindings
 
 
 def nodes(items):
@@ -548,7 +548,8 @@ class BenchWorkflowTests(unittest.TestCase):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual([i for i, n in top.items() if n.get("always_run")], ["denials"])
         self.assertEqual(top["denials"]["depends_on"], ["preflight"])
-        self.assertEqual(top["planning"]["depends_on"], ["denials"])
+        self.assertEqual(top["request"]["depends_on"], ["denials"])
+        self.assertEqual(top["planning"]["depends_on"], ["request"])
 
     def test_bounds_match_the_gates(self):
         gates = self.gates()
@@ -619,7 +620,7 @@ class BenchWorkflowTests(unittest.TestCase):
 
     def test_the_manifest_names_the_bench_entrypoint(self):
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["entrypoints"]["bench"], "rcf-bench/rcf-bench.yaml")
+        self.assertEqual(manifest["entrypoints"]["rcf-bench"], "rcf-bench/rcf-bench.yaml")
 
 
 class AnalyzeWorkflowTests(unittest.TestCase):
@@ -662,7 +663,8 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(top["denials"]["depends_on"], ["preflight"])
         self.assertEqual(top["denials"]["when"], "$preflight.output.ready == true")
         self.assertEqual(top["intake"]["depends_on"], ["denials"])
-        self.assertEqual(top["survey"]["depends_on"], ["intake"])
+        self.assertEqual(top["request"]["depends_on"], ["denials"])
+        self.assertEqual(top["survey"]["depends_on"], ["intake", "request"])
 
     def test_bounds_match_the_gates(self):
         gates = self.gates()
@@ -727,7 +729,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
 
     def test_the_manifest_names_the_analyze_entrypoint(self):
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["entrypoints"]["analyze"], "rcf-analyze/rcf-analyze.yaml")
+        self.assertEqual(manifest["entrypoints"]["rcf-analyze"], "rcf-analyze/rcf-analyze.yaml")
 
 
 class CiOrderTests(unittest.TestCase):

@@ -1,0 +1,29 @@
+# Recommended trigger bindings (docs/intake.md). Declares nothing live: `archon pack bindings` turns each one into a
+# binding file for one repository, and the operator registers it.
+bindings:
+  bench-from-label:
+    workflow: rcf-bench
+    resource: bench
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates:
+        - { field: subject.kind, equals: issue }
+        - { field: label.name, equals: "factory:bench" }
+    item: { field: subject.number, prefix: issue- }
+    inputs:
+      issue: { event: subject.number }
+  analyze-from-label:
+    workflow: rcf-analyze
+    resource: analyze
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates:
+        - { field: subject.kind, equals: issue }
+        - { field: label.name, equals: "factory:analyze" }
+    item: { field: subject.number, prefix: issue- }
+    inputs:
+      issue: { event: subject.number }

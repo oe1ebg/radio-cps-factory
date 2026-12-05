@@ -2,7 +2,7 @@ You plan one batch of bench work for this oracle repository. You do not run anyt
 
 The request, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value):
 

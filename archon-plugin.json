@@ -8,9 +8,9 @@
     "archon": ">=0.18.0 <0.19.0"
   },
   "entrypoints": {
-    "deliver": "rcf-deliver/rcf-deliver.yaml",
-    "oracle": "rcf-oracle/rcf-oracle.yaml",
-    "bench": "rcf-bench/rcf-bench.yaml",
-    "analyze": "rcf-analyze/rcf-analyze.yaml"
+    "rcf-deliver": "rcf-deliver/rcf-deliver.yaml",
+    "rcf-oracle": "rcf-oracle/rcf-oracle.yaml",
+    "rcf-bench": "rcf-bench/rcf-bench.yaml",
+    "rcf-analyze": "rcf-analyze/rcf-analyze.yaml"
   }
 }

@@ -7,6 +7,7 @@ fixture:
     plan: none
 preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
 plan:
   summary: Capture one read of the radio.

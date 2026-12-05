@@ -1,0 +1,25 @@
+# The run starts from issue 7: the request node's output (the issue text) reaches the plan agent. The bench lock is taken or an older batch is queued: queue-check says waiting, so the run pauses at the durable wait
+# until the next queue check. vm-start (the plan has a VM step) and dispatch are behind the queue and have no stub:
+# a fixture fails when it reaches either, so a batch does not boot the VM before its turn. A dry
+# run gives a node one stub for every iteration, so the round after the wait (ready, then vm-start and dispatch) is in the
+# fixtures that end in DONE.
+fixture:
+  expect: paused
+  inputs: {issue: "7"}
+  reached: [request, approve, queue-check]
+  resolved-text-contains:
+    plan: ISSUE-BODY-TEXT
+preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
+denials: {written: true}
+request: {request: "# Capture the channel table\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
+plan:
+  summary: Capture one read of the radio.
+  steps:
+    - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
+    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
+    - {kind: command, id: capture-stop, params: {}, phase: after}
+plan-check: {status: PASS, done: true, round: 1, problems: []}
+plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
+approve: {decision: approve, text: ""}
+queue-check: {state: queued, waiting: true, position: 1, next_at: "2026-01-01T00:05:00Z", reason: 1 runs ahead in the queue}
