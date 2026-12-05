@@ -4,7 +4,7 @@ The standing instructions of the agents in the bench VM: the text below the line
 
 ## Set up the VM (once)
 
-With `agents` (or `agent_task`) in the bench policy, the run starts the VM and the agent the job needs itself ([VM agent start](bench.md#vm-agent-start)). A policy names one agent or several. There are two kinds, and a job names the agent it needs:
+With `agents` in the bench policy, the run starts the VM and the agent the job needs itself ([VM agent start](bench.md#vm-agent-start)). A policy names one agent or several. There are two kinds, and a job names the agent it needs:
 
 - the **command agent**: Claude Code in a terminal. It runs commands and builds. It has no desktop-control tool on Windows, so it cannot operate a program's window.
 - the **GUI agent**: the Claude desktop app with computer use. It operates windows (for example the vendor software).
@@ -71,7 +71,7 @@ In the agents' user settings (`%USERPROFILE%\.claude\settings.json`; UTF-8 witho
 
 ### Scheduled tasks
 
-One Windows scheduled task per agent, under the name in its `task` (`agent_task` for a single agent). Both use the same principal and settings: the gate refuses a task that does not run with highest privileges (`-RunLevel Highest`), whose user is not a member of the local Administrators group, or that is not interactive (`-LogonType Interactive`). The vendor software needs administrator rights and the user's desktop. The gate never reads a task's password, because the task has none. The gate counts an agent as running while its task is `Running`, so each task's program must keep running as long as the agent does.
+One Windows scheduled task per agent, under the name in its `task`. Both use the same principal and settings: the gate refuses a task that does not run with highest privileges (`-RunLevel Highest`), whose user is not a member of the local Administrators group, or that is not interactive (`-LogonType Interactive`). The vendor software needs administrator rights and the user's desktop. The gate never reads a task's password, because the task has none. The gate counts an agent as running while its task is `Running`, so each task's program must keep running as long as the agent does.
 
 ```powershell
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "<user>"
@@ -108,9 +108,21 @@ The desktop app takes no prompt argument and opens no session by itself; `CLAUDE
 
 After every app start (a reboot, an app restart), the owner opens a session in `<GUI working folder>` and types `start`, then allows each program once when computer use asks. Do not use a desktop scheduled task for the GUI agent: its runs claim jobs and then fail them, because they cannot get computer-use approval.
 
+### Tools for the build (VM tools)
+
+A project can name the tools its jobs need in a WinGet configuration file with pinned versions (policy field `vm_tools`, see [VM tools](bench.md#vm-tools)). `vm-start` checks that the VM has the fingerprint of that file and never installs. The owner, or a coordinating session, applies the file once with the helper, while no batch runs:
+
+1. In the VM: choose the fingerprint folder `<tools folder>\applied`, for example `C:\BenchTools\applied`, and let only administrators write to `<tools folder>` (the helper puts the copy of the file in `<tools folder>\tools`). Set `FACTORY_BENCH_VM_TOOLS_DIR` on the bench host machine settings to the fingerprint folder (see [bench.md](bench.md#machine-settings-archonenv)). Letters, digits, `.`, `_` and `-` only, no spaces.
+2. Make sure the VM runs, the guest agent answers and the agents' user is logged on (the task runs only then).
+3. Run `python3 tools/bench_vm_tools.py <path of the vm_tools file in the target checkout>`. The flags default to the `FACTORY_BENCH_*` settings (`--host`, `--vm`, `--libvirt-uri`, `--jobs`, `--tools-dir`); the VM account comes from `--vm-user` or `FACTORY_BENCH_VM_USER` (the helper only). `--timeout-seconds` limits the apply (default 3 hours).
+
+The helper takes the bench lock (it refuses when a batch or a radio check holds it, and never breaks a lock), snapshots the VM (`pre_tools_<12 hex of the SHA256>`), copies the file into the VM, runs `winget configure --enable` and then `winget configure -f <file>` in a one-off scheduled task as the VM user (highest run level, interactive logon; winget does not work reliably as SYSTEM), and tries the configure once more when the first run fails. After a successful configure the task runs `winget configure test -f <file>`: exit 0 means every unit of the file is in its wanted state. The helper prints that output. Only when both exit with 0 does it write `<sha256>.applied` in the fingerprint folder and take the snapshot `tools_<12 hex>`. On a failure of either it prints the end of the winget log, writes no fingerprint and leaves `pre_tools_<12 hex>` as the way back.
+
+One VM can serve several projects: each applied file has its own fingerprint, and `vm-start` checks only the file of the project that runs. The helper does not compare pins. Two projects that pin conflicting versions of one tool are the owner's problem: the last file applied wins in the VM, and the other project's fingerprint still says "applied".
+
 ### What the gate checks, and what it does not
 
-The gate checks that the agent's task runs elevated, interactively, as an administrator, and that it is `Running`. It does not check that an agent session is working. A job that no agent claims stays unclaimed until its deadline, and the run then ends as expired.
+The gate checks that the agent's task runs elevated, interactively, as an administrator, and that it is `Running`. With `vm_tools` in the policy it also checks that the VM holds the fingerprint of the tools file; it does not check that the tools still work. It does not check that an agent session is working. A job that no agent claims stays unclaimed until its deadline, and the run then ends as expired.
 
 ---
 

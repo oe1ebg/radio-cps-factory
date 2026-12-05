@@ -310,7 +310,7 @@ nodes:
             required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all]
             additionalProperties: false
 
-        # Only for an approved batch with a VM step when the bench policy names the VM agent's task (agent_task).
+        # Only for an approved batch with a VM step when the bench policy names a VM agent (agents).
         - id: vm-start
           display:
             label: "Start the VM agent"

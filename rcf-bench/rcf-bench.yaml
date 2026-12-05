@@ -358,13 +358,13 @@ nodes:
           wait:
             until: $queue-check.output.next_at
 
-  # Only for an approved batch with a VM step when the policy names a VM agent (agents or agent_task). plan-result
+  # Only for an approved batch with a VM step when the policy names a VM agent (agents). plan-result
   # computes vm_start from the checked plan and the policy. The VM and the agent stay up when the run ends. It runs
   # after the queue, so this run holds the bench lock while it starts the VM; finish releases the lock after a failure.
   - id: vm-start
     display:
       label: "Start the VM agent"
-      text: "Starts the VM and the scheduled task of the agent the job is for through the QEMU guest agent; refuses a task without highest privileges."
+      text: "Starts the VM, checks the project's VM tools fingerprint, then starts the agent's scheduled task; refuses a task without highest privileges."
     mutates_checkout: false
     depends_on: [approve, plan-result, queue]
     when: "$approve.output.decision == 'approve' && $plan-result.output.vm_start == true"

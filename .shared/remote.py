@@ -37,6 +37,7 @@ LOCK_OWNER = "owner.json"
 LOCK_OWNER_MAX = 4096
 ORPHAN_MINUTES = 1  # a lock folder without owner.json older than this is left over from a broken take
 UNKNOWN_HOLDER = "unknown"
+JOB_ID = re.compile(r"[a-z0-9-]+")  # the rule of bench.JOB_ID: a job folder name (tests check that they agree)
 STOP_WAIT = 5  # seconds to wait for a stopped ssh and its readers
 
 
@@ -399,11 +400,15 @@ def check_owner(owner: Any) -> str:
 def try_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bool]) -> dict:
     """One attempt to take the bench lock for owner ({run_id, job_id, purpose, taken_at}); it never waits. A lock of
     a run that is_live says has ended is stale: it is removed ("unknown" for a lock left without an owner) and the
-    attempt goes on. A lock this run already holds is taken again. Returns taken, stale_removed and holder (the run
-    ID of the live holder; None when the lock is free or being taken by another run). ValueError for a failure."""
+    attempt goes on. A lock this run already holds is taken again. Returns taken, stale_removed, stale_jobs (the valid
+    job_id of each stale lock's owner file, for clean_stale_jobs), stale_jobs_refused (how many stale owner files
+    held a job_id that is not a job folder name) and holder (the run ID of the live holder; None when the lock is
+    free or being taken by another run). ValueError for a failure."""
     lock = lock_path(jobs_dir)
     text = check_owner(owner)
     stale: str | None = None
+    jobs: list[str] = []
+    refused = 0
     while True:
         sink = io.BytesIO()
         result = call(alias, ["sh", "-c", TAKE_SCRIPT, "sh", lock, text], 60, sink=sink, cap=LOCK_OWNER_MAX + 16)
@@ -413,7 +418,7 @@ def try_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bo
             raise failure(result, "Taking the bench lock failed")
         answer = sink.getvalue()
         if answer == b"TAKEN":
-            return {"taken": True, "stale_removed": stale, "holder": None}
+            return {"taken": True, "stale_removed": stale, "stale_jobs": jobs, "stale_jobs_refused": refused, "holder": None}
         if answer == b"ORPHAN":
             if remove_lock(alias, lock, "", owner["run_id"]) == "REMOVED":
                 stale = UNKNOWN_HOLDER
@@ -423,15 +428,69 @@ def try_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bo
             holder = lock_holder(raw)
             if holder == owner["run_id"]:
                 write_file(alias, lock + "/" + LOCK_OWNER, text.encode("utf-8") + b"\n")
-                return {"taken": True, "stale_removed": stale, "holder": None}
+                return {"taken": True, "stale_removed": stale, "stale_jobs": jobs, "stale_jobs_refused": refused, "holder": None}
             if not is_live(holder):
                 if remove_lock(alias, lock, raw.decode("utf-8").rstrip("\n"), owner["run_id"]) == "REMOVED":
                     stale = holder
+                    job = stale_job_id(raw)
+                    if job is False:
+                        refused += 1
+                    elif job:
+                        jobs.append(job)
                 continue
-            return {"taken": False, "stale_removed": stale, "holder": holder}
+            return {"taken": False, "stale_removed": stale, "stale_jobs": jobs, "stale_jobs_refused": refused, "holder": holder}
         if answer != b"NEW":
             raise ValueError("Taking the bench lock failed: the answer has an unknown form")
-        return {"taken": False, "stale_removed": stale, "holder": None}
+        return {"taken": False, "stale_removed": stale, "stale_jobs": jobs, "stale_jobs_refused": refused, "holder": None}
+
+
+def stale_job_id(raw: bytes) -> str | None | bool:
+    """The job_id in a lock's owner file: a job folder name, None when the owner has no job (a radio check, the queue),
+    False when the field holds anything else (a path such as ../x): nothing may be touched for it."""
+    try:
+        job = json.loads(raw.decode("utf-8")).get("job_id")
+    except (ValueError, AttributeError, UnicodeDecodeError):
+        return None
+    if job is None:
+        return None
+    return job if isinstance(job, str) and len(job) <= 100 and JOB_ID.fullmatch(job) else False
+
+
+# Removes the job folder $1/$2 (a real folder, not a link); a missing folder is fine.
+JOB_REMOVE_SCRIPT = 'p="$1/$2"; if [ -L "$p" ]; then exit 4; fi; [ -e "$p" ] || exit 0; [ -d "$p" ] || exit 4; rm -rf -- "$p"'
+
+
+def clean_stale_jobs(alias: str, jobs_dir: str, found: dict) -> dict:
+    """For the answer of try_lock or take_lock: the job of each stale lock's owner is cancelled (CANCELLED written, so
+    a VM agent stops) and its folder removed. The caller decided the owner run has ended (a lock is stale only then),
+    never on doubt. Returns removed (job ids), failed (job ids) and refused (count of owner files with a job_id that
+    is no job folder name; nothing was touched for them). Never raises for a remote failure."""
+    root = check_path(jobs_dir).rstrip("/")
+    removed: list[str] = []
+    failed: list[str] = []
+    for job in found.get("stale_jobs") or []:
+        if not JOB_ID.fullmatch(job):
+            raise ValueError("Invalid job ID")
+        folder = root + "/" + job
+        try:
+            probe = call(alias, ["sh", "-c", '[ -d "$1" ] && [ ! -L "$1" ]', "sh", folder], 60)
+            if probe["exit_code"] != 0:
+                continue  # no job folder: nothing to clean
+            write_file(alias, folder + "/CANCELLED", b"The run of this job ended without cleaning up\n")
+            if call(alias, ["sh", "-c", JOB_REMOVE_SCRIPT, "sh", root, job], 300)["exit_code"] != 0:
+                raise ValueError("remove failed")
+            removed.append(job)
+        except ValueError:
+            failed.append(job)
+    return {"removed": removed, "failed": failed, "refused": int(found.get("stale_jobs_refused") or 0)}
+
+
+def stale_job_record(cleaned: dict) -> dict:
+    """The fields that record clean_stale_jobs next to bench_lock_stale_removed: bench_job_stale_removed (job ids),
+    bench_job_stale_failed (job ids) and bench_job_stale_refused (a count), each only when not empty."""
+    fields = {"bench_job_stale_removed": cleaned["removed"], "bench_job_stale_failed": cleaned["failed"],
+              "bench_job_stale_refused": cleaned["refused"]}
+    return {key: value for key, value in fields.items() if value}
 
 
 def take_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], bool], wait_seconds: int,
@@ -445,11 +504,15 @@ def take_lock(alias: str, jobs_dir: str, owner: dict, is_live: Callable[[str], b
         raise ValueError("The lock poll interval must be positive")
     deadline = time.monotonic() + wait_seconds
     stale: str | None = None
+    stale_jobs: list[str] = []
+    refused = 0
     while True:
         attempt = try_lock(alias, jobs_dir, owner, is_live)
         stale = attempt["stale_removed"] or stale
+        stale_jobs += attempt["stale_jobs"]
+        refused += attempt["stale_jobs_refused"]
         if attempt["taken"]:
-            return {"taken": True, "stale_removed": stale}
+            return {"taken": True, "stale_removed": stale, "stale_jobs": stale_jobs, "stale_jobs_refused": refused}
         if time.monotonic() + poll_seconds > deadline:
             raise ValueError(f"The bench is in use by run {attempt['holder']}" if attempt["holder"]
                              else "The bench lock is being taken by another run")

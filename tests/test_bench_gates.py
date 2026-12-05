@@ -37,7 +37,8 @@ SECRET = "INVENTED-OUTPUT-CONTENT"
 # RunLevel, LogonType; null for a missing task), starts_task (Start-ScheduledTask makes the task Running),
 # read_failures (task reads that exit with 1), slow_status (status calls that say "not exited"), raw_out (text
 # the task read prints instead), raw_answer (what the guest agent prints instead of JSON), start_exit (exit code of
-# Start-ScheduledTask).
+# Start-ScheduledTask), fingerprint (the answer of the fingerprint check, "present" or "absent"), tools_failures (checks
+# that exit with 1).
 FAKE_VIRSH = """#!{python} -I
 import base64, json, os, sys
 path = os.environ["VIRSH_SCENARIO"]
@@ -85,7 +86,8 @@ elif args[0] == "qemu-agent-command":
     elif command["execute"] == "guest-exec":
         script = command["arguments"]["arg"][-1]
         sc["pid"] = sc.get("pid", 100) + 1
-        sc.setdefault("execs", {{}})[str(sc["pid"])] = "start" if "Start-ScheduledTask" in script else "read"
+        sc.setdefault("execs", {{}})[str(sc["pid"])] = ("start" if "Start-ScheduledTask" in script
+                                                         else "tools" if "Test-Path" in script else "read")
         save()
         answer({{"pid": sc["pid"]}})
     elif command["execute"] == "guest-exec-status":
@@ -99,6 +101,12 @@ elif args[0] == "qemu-agent-command":
             code = sc.get("start_exit", 0)
             if sc.get("starts_task") and sc["task"]:
                 sc["task"]["State"] = "Running"
+        elif kind == "tools":
+            if sc.get("tools_failures", 0) > 0:
+                sc["tools_failures"] -= 1
+                code = 1
+            else:
+                out = sc.get("fingerprint", "absent")
         elif sc.get("read_failures", 0) > 0:
             sc["read_failures"] -= 1
             code = 1
@@ -605,6 +613,95 @@ class DispatchTests(BenchCase):
         self.dispatched()
         self.assertEqual(self.state.value["lock"]["stale_removed"], OTHER_RUN)
 
+    # -- the job of a stale lock (an abandoned run skips finish)
+    OLD_JOB = "99999999-1"
+
+    def stale_job(self, job_id=None, run=OTHER_RUN):
+        """A lock of another run whose owner file names a job, and that job's folder with a source file in it."""
+        lock = self.jobs / ".lock"
+        lock.mkdir()
+        (lock / "owner.json").write_text(json.dumps({"run_id": run, "job_id": job_id or self.OLD_JOB}), encoding="utf-8")
+        folder = self.jobs / (job_id or self.OLD_JOB)
+        folder.mkdir()
+        (folder / "JOB.json").write_text("{}", encoding="utf-8")
+        (folder / "src").mkdir()
+        (folder / "src" / "file.c").write_text("x", encoding="utf-8")
+        return folder
+
+    def test_the_job_of_a_stale_lock_is_cancelled_removed_and_recorded(self):
+        folder = self.stale_job()
+        self.live[OTHER_RUN] = False
+        written = []
+        real = bench_gates.remote.write_file
+        with patch.object(bench_gates.remote, "write_file", side_effect=lambda alias, path, data, *a, **k: (
+                written.append((path, (folder / "JOB.json").exists())), real(alias, path, data, *a, **k))[1]):
+            self.dispatched()
+        self.assertEqual(self.state.value["lock"]["stale_removed"], OTHER_RUN)
+        self.assertIn((str(folder) + "/CANCELLED", True), written)  # CANCELLED first, while the folder was still there
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.state.value["bench_job_stale_removed"], [self.OLD_JOB])
+        self.assertNotIn("bench_job_stale_refused", self.state.value)
+        self.assertTrue(self.job_dir().exists())  # this run's own job is made
+
+    def test_the_job_of_a_live_runs_lock_is_untouched(self):
+        folder = self.stale_job()
+        with self.assertRaises(ValueError):
+            self.dispatched()
+        self.assertTrue((folder / "JOB.json").exists())
+        self.assertFalse((folder / "CANCELLED").exists())
+        self.assertNotIn("bench_job_stale_removed", self.state.value)
+
+    def test_the_job_is_untouched_when_liveness_is_unknown(self):
+        folder = self.stale_job()
+        self.gates.live = bench_gates.is_live  # the gates' own rule: an answer that is not clear counts as live
+        with patch.object(rcf, "run_is_live", side_effect=RuntimeError("archon did not answer")):
+            with self.assertRaises(ValueError):
+                self.dispatched()
+        self.assertTrue((folder / "src" / "file.c").exists())
+        self.assertFalse((folder / "CANCELLED").exists())
+
+    def test_a_job_id_that_is_no_job_name_is_refused_and_nothing_is_touched(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        lock = self.jobs / ".lock"
+        lock.mkdir()
+        (lock / "owner.json").write_text(json.dumps({"run_id": OTHER_RUN, "job_id": "../outside"}), encoding="utf-8")
+        self.live[OTHER_RUN] = False
+        self.dispatched()
+        self.assertEqual(self.state.value["lock"]["stale_removed"], OTHER_RUN)
+        self.assertEqual(self.state.value["bench_job_stale_refused"], 1)
+        self.assertNotIn("bench_job_stale_removed", self.state.value)
+        self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "keep")
+        self.assertFalse((outside / "CANCELLED").exists())
+
+    def test_a_stale_lock_without_a_job_cleans_nothing(self):
+        (self.jobs / ".lock").mkdir()
+        (self.jobs / ".lock" / "owner.json").write_text(json.dumps({"run_id": OTHER_RUN, "job_id": None}), encoding="utf-8")
+        self.live[OTHER_RUN] = False
+        self.dispatched()
+        for key in ("bench_job_stale_removed", "bench_job_stale_failed", "bench_job_stale_refused"):
+            self.assertNotIn(key, self.state.value)
+
+    def test_a_stale_lock_whose_job_folder_is_gone_is_fine(self):
+        folder = self.stale_job()
+        shutil.rmtree(folder)
+        self.live[OTHER_RUN] = False
+        self.dispatched()
+        self.assertNotIn("bench_job_stale_removed", self.state.value)
+
+    def test_the_queue_check_cleans_the_job_of_a_stale_lock_too(self):
+        folder = self.stale_job()
+        self.live[OTHER_RUN] = False
+        self.planned()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.assertEqual(self.gates.bench_queue_check({"decision": dict(APPROVE)})["state"], "ready")
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.state.value["bench_job_stale_removed"], [self.OLD_JOB])
+
+    def test_the_job_id_rule_is_the_job_folder_rule(self):
+        self.assertEqual(bench_gates.remote.JOB_ID.pattern, bench_gates.bench.JOB_ID.pattern)
+
     def test_liveness_fails_closed(self):
         with patch.object(bench_gates.rcf, "run_is_live", create=True, side_effect=RuntimeError("unknown")):
             self.assertTrue(bench_gates.is_live(OTHER_RUN))
@@ -1086,7 +1183,7 @@ class VmCase(BenchCase):
     (the gate's pause never sleeps)."""
     def setUp(self):
         super().setUp()
-        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", agent_task="Bench Agent", agent_start_seconds=60))
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", agents=[{"id": "cli", "task": "Bench Agent"}], agent_start_seconds=60))
         self.env["FACTORY_BENCH_VM"] = "bench-vm"
         tools = self.root / "tools"
         tools.mkdir()
@@ -1136,7 +1233,7 @@ class VmCase(BenchCase):
             command = json.loads(args[2])
             if command["execute"] == "guest-exec":
                 script = command["arguments"]["arg"][-1]
-                words.append("start-task" if "Start-ScheduledTask" in script else "read")
+                words.append("start-task" if "Start-ScheduledTask" in script else "tools" if "Test-Path" in script else "read")
             else:
                 words.append({"guest-ping": "ping", "guest-exec-status": "status"}[command["execute"]])
         return words
@@ -1164,27 +1261,27 @@ class AgentSettingTests(unittest.TestCase):
     def test_good_settings(self):
         for name in ("Bench Agent", "a", "x" * 100, "Agent_1.2-b", "A b"):
             with self.subTest(name):
-                self.check(agent_task=name)
+                self.check(agents=[{"id": "cli", "task": name}])
         for seconds in (60, 600, 3600):
             with self.subTest(seconds):
-                self.check(agent_task="t", agent_start_seconds=seconds)
+                self.check(agents=[{"id": "cli", "task": "t"}], agent_start_seconds=seconds)
         self.assertEqual(bench_gates.bench.setting(bench_policy(), "agent_start_seconds"), 600)
 
     def test_bad_task_names(self):
         for name in ("", " a", "a ", "x" * 101, "it's", 'a"b', "a\\b", "a\nb", "a/b", "a;b", "a*", "ä", None, 3, ["a"]):
             with self.subTest(name), self.assertRaises(ValueError) as caught:
-                self.check(agent_task=name)
-            self.assertIn("agent_task", str(caught.exception))
+                self.check(agents=[{"id": "cli", "task": name}])
+            self.assertIn("Bench agent cli task", str(caught.exception))
 
     def test_a_task_needs_the_vm(self):
         with self.assertRaises(ValueError) as caught:
-            bench_gates.bench.validate_bench(bench_policy(agent_task="Bench Agent"))
-        self.assertIn("agent_task needs vm_env", str(caught.exception))
+            bench_gates.bench.validate_bench(bench_policy(agents=[{"id": "cli", "task": "Bench Agent"}]))
+        self.assertIn("agents needs vm_env", str(caught.exception))
 
     def test_bad_start_seconds(self):
         for seconds in (59, 3601, 0, -1, "60", 60.0, True, None):
             with self.subTest(seconds), self.assertRaises(ValueError) as caught:
-                self.check(agent_task="t", agent_start_seconds=seconds)
+                self.check(agents=[{"id": "cli", "task": "t"}], agent_start_seconds=seconds)
             self.assertIn("agent_start_seconds", str(caught.exception))
 
     def test_the_script_never_holds_a_quote_from_the_name(self):
@@ -1227,7 +1324,7 @@ class VmStartTests(VmCase):
     def test_from_shut_off_the_vm_and_the_task_are_started(self):
         self.scenario(ping_failures=2)
         result = self.started()
-        self.assertEqual(result, {"agent": "default", "vm_started": True, "agent_started": True, "run_level": "Highest",
+        self.assertEqual(result, {"agent": "cli", "vm_started": True, "agent_started": True, "run_level": "Highest",
                                   "logon_type": "Interactive", "seconds": 15})  # two pings failed, then one pause for the task
         self.assertEqual(self.kinds()[:4], ["domstate", "start", "ping", "ping"])
         self.assertEqual(self.kinds().count("start-task"), 1)
@@ -1266,7 +1363,7 @@ class VmStartTests(VmCase):
 
     def test_the_libvirt_uri_is_passed_to_every_call(self):
         self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", libvirt_uri_env="FACTORY_BENCH_LIBVIRT_URI",
-                                       agent_task="Bench Agent", agent_start_seconds=60))
+                                       agents=[{"id": "cli", "task": "Bench Agent"}], agent_start_seconds=60))
         self.env["FACTORY_BENCH_LIBVIRT_URI"] = "qemu:///system"
         self.started()
         self.assertTrue(self.virsh_calls())
@@ -1297,7 +1394,7 @@ class VmStartTests(VmCase):
 
     def test_a_task_with_limited_rights_is_refused(self):
         self.scenario(task={**TASK_OK, "RunLevel": "Limited"})
-        message = self.refused("(agent_task) must run with highest privileges", "administrator rights")
+        message = self.refused("(agents) must run with highest privileges", "administrator rights")
         self.assertNotIn("start-task", self.kinds())
         self.assertNotIn("Bench Agent", message)
 
@@ -1308,12 +1405,12 @@ class VmStartTests(VmCase):
 
     def test_a_task_with_a_stored_password_is_refused(self):
         self.scenario(task={**TASK_OK, "LogonType": "Password"})
-        self.refused("(agent_task) must run only when the user is logged on")
+        self.refused("(agents) must run only when the user is logged on")
         self.assertNotIn("start-task", self.kinds())
 
     def test_a_missing_task_is_refused(self):
         self.scenario(task=None)
-        self.refused("(agent_task) does not exist in the VM")
+        self.refused("(agents) does not exist in the VM")
 
     def test_a_disabled_task_is_refused(self):
         self.scenario(task={**TASK_OK, "State": "Disabled"})
@@ -1336,7 +1433,7 @@ class VmStartTests(VmCase):
 
     def test_a_failing_start_of_the_task_is_refused(self):
         self.scenario(start_exit=1)
-        self.refused("Starting the VM agent task of default (agent_task) failed")
+        self.refused("Starting the VM agent task of cli (agents) failed")
 
     def test_malformed_guest_output_fails_closed(self):
         for raw in ("not json", "[]", "{}", '{"found": "yes"}', json.dumps({"found": True, "State": "Ready"}),
@@ -1349,7 +1446,7 @@ class VmStartTests(VmCase):
             with self.subTest(raw):
                 self.setUp_again()
                 self.scenario(domain="running", raw_out=raw)
-                self.refused("Reading the VM agent task of default (agent_task) failed")
+                self.refused("Reading the VM agent task of cli (agents) failed")
 
     def setUp_again(self):
         """A fresh run state for the next case of a subtest loop."""
@@ -1372,11 +1469,11 @@ class VmStartTests(VmCase):
         self.assertEqual(self.kinds().count("read"), 3 + 1)  # three reads, then one to see Running
         self.setUp_again()
         self.scenario(domain="running", read_failures=2, task=dict(TASK_OK))
-        self.refused("Reading the VM agent task of default (agent_task) failed")
+        self.refused("Reading the VM agent task of cli (agents) failed")
 
     def test_a_task_read_that_keeps_failing_stops_at_the_deadline(self):
         self.scenario(read_failures=10 ** 6)
-        self.refused("Reading the VM agent task of default (agent_task) failed")
+        self.refused("Reading the VM agent task of cli (agents) failed")
         self.assertGreaterEqual(self.now, NOW + timedelta(seconds=60))
 
     def test_a_command_that_never_exits_stops_at_the_deadline(self):
@@ -1452,6 +1549,104 @@ def agent_plan(agent=None, **overrides):
     if agent is not None:
         step["agent"] = agent
     return vm_plan(steps=[step], **overrides)
+
+
+class VmToolsTests(VmCase):
+    TOOLS = "tools/vm.winget.yaml"
+    DIR = "C:\\BenchTools\\applied"
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "tools").mkdir()
+        self.tools_file = self.repo / self.TOOLS
+        self.tools_file.write_text("properties:\n  resources: []\n", encoding="utf-8")
+        self.sha = hashlib.sha256(self.tools_file.read_bytes()).hexdigest()
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", agents=[{"id": "cli", "task": "Bench Agent"}], agent_start_seconds=60,
+                                       vm_tools=self.TOOLS))
+        self.env["FACTORY_BENCH_VM_TOOLS_DIR"] = self.DIR
+        self.scenario(domain="running", fingerprint="present")
+
+    def checks(self):
+        """The fingerprint scripts the gate sent."""
+        found = []
+        for call in self.virsh_calls():
+            if call["args"][0] == "qemu-agent-command":
+                command = json.loads(call["args"][2])
+                if command["execute"] == "guest-exec" and "Test-Path" in command["arguments"]["arg"][-1]:
+                    found.append(command["arguments"]["arg"][-1])
+        return found
+
+    def test_a_recorded_fingerprint_passes_and_the_check_is_one_read_only_call(self):
+        result = self.started()
+        self.assertEqual(result["agent"], "cli")
+        self.assertEqual(self.checks(), ["$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath '" + self.DIR + "\\"
+                                         + self.sha + ".applied' -PathType Leaf) { 'present' } else { 'absent' }"])
+        self.assertEqual(self.kinds(), ["domstate", "ping", "tools", "status", "read", "status", "start-task", "status", "read", "status"])
+        self.assertNotIn('"', self.checks()[0])
+
+    def test_a_missing_fingerprint_stops_the_batch_and_names_the_step(self):
+        self.scenario(fingerprint="absent")
+        message = self.refused("The VM tools are not applied", self.sha + ".applied", "tools/bench_vm_tools.py", self.TOOLS)
+        self.assertNotIn("start-task", self.kinds())
+        self.assertNotIn("read", self.kinds())  # the agent task is not touched
+
+    def test_a_changed_file_has_another_fingerprint(self):
+        self.tools_file.write_text("properties:\n  resources: [x]\n", encoding="utf-8")
+        self.scenario(fingerprint="absent")
+        self.refused(hashlib.sha256(self.tools_file.read_bytes()).hexdigest() + ".applied")
+        self.assertIn(hashlib.sha256(self.tools_file.read_bytes()).hexdigest(), self.checks()[0])
+
+    def test_a_missing_file_in_the_checkout_fails_before_the_vm_is_used(self):
+        self.tools_file.unlink()
+        self.refused("is not a regular file in the checkout")
+        self.assertEqual(self.kinds(), [])
+
+    def test_a_link_as_the_file_is_refused(self):
+        self.tools_file.unlink()
+        outside = self.root / "outside.yaml"
+        outside.write_text("x", encoding="utf-8")
+        self.tools_file.symlink_to(outside)
+        self.refused("is not a regular file in the checkout")
+
+    def test_a_missing_machine_setting_fails_closed_before_the_vm_is_used(self):
+        del self.env["FACTORY_BENCH_VM_TOOLS_DIR"]
+        self.refused("FACTORY_BENCH_VM_TOOLS_DIR", "is not set")
+        self.assertEqual(self.kinds(), [])
+
+    def test_a_setting_that_is_no_plain_windows_folder_is_refused(self):
+        for bad in ("applied", "C:\\a b", "C:\\a'b", "C:\\..\\x", "C:\\"):
+            self.env["FACTORY_BENCH_VM_TOOLS_DIR"] = bad
+            self.refused("must be a Windows folder")
+
+    def test_a_guest_error_fails_closed(self):
+        self.scenario(tools_failures=1)
+        self.refused("Checking the VM tools failed")
+        self.assertNotIn("start-task", self.kinds())
+
+    def test_an_answer_that_is_neither_present_nor_absent_fails_closed(self):
+        self.scenario(fingerprint="True")
+        self.refused("Checking the VM tools failed", "unknown form")
+
+    def test_a_vm_this_run_started_gets_another_try_for_the_check(self):
+        self.scenario(domain="shut off", tools_failures=1)
+        result = self.started()
+        self.assertTrue(result["vm_started"])
+        self.assertEqual(self.kinds().count("tools"), 2)
+
+    def test_without_vm_tools_nothing_is_checked(self):
+        self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM", agents=[{"id": "cli", "task": "Bench Agent"}], agent_start_seconds=60))
+        del self.env["FACTORY_BENCH_VM_TOOLS_DIR"]
+        self.scenario(fingerprint="absent")
+        self.started()
+        self.assertEqual(self.checks(), [])
+        self.assertNotIn("tools", self.kinds())
+
+    def test_the_resume_of_a_started_agent_checks_nothing_again(self):
+        self.started()
+        self.scenario(fingerprint="absent")
+        self.clear_log()
+        self.gates.bench_vm_start({"decision": dict(APPROVE)})
+        self.assertEqual(self.virsh_calls(), [])
 
 
 class TwoAgentsTests(VmCase):
@@ -1535,13 +1730,13 @@ class TwoAgentsTests(VmCase):
 
 
 class SingleAgentJobTests(VmCase):
-    def test_agent_task_is_the_agent_default_and_the_job_names_it(self):
+    def test_a_single_agent_is_the_agent_of_the_job_and_the_job_names_it(self):
         self.started()
         with patch.object(self.gates, "run_record", return_value=record()):
             self.gates.bench_dispatch({"decision": dict(APPROVE)})
         job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
-        self.assertEqual(job["agent"], "default")
-        self.assertEqual(json.loads(self.artifact("vm-start.json"))["agent"], "default")
+        self.assertEqual(job["agent"], "cli")
+        self.assertEqual(json.loads(self.artifact("vm-start.json"))["agent"], "cli")
 
     def test_a_policy_without_agents_writes_a_job_without_agent(self):
         self.write_policy(bench_policy(vm_env="FACTORY_BENCH_VM"))

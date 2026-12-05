@@ -216,6 +216,14 @@ def task_script(name: str, start: bool = False) -> str:
             "[pscustomobject]$o | ConvertTo-Json -Compress")
 
 
+def fingerprint_script(folder: str, sha: str) -> str:
+    """The PowerShell text that tells whether the VM holds the fingerprint of an applied tools file. Read-only. The
+    folder and the name are checked here again because they go inside single quotes; no double quote anywhere."""
+    path = bench.vm_tools_dir(folder) + "\\" + bench.fingerprint_name(sha)
+    return ("$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath '" + path + "' -PathType Leaf) "
+            "{ 'present' } else { 'absent' }")
+
+
 class BenchGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
@@ -600,8 +608,42 @@ class BenchGates:
             raise GuestError("The task description is malformed")
         return {**words, "Admin": found["Admin"]}
 
+    def vm_tools_wanted(self, policy: dict[str, Any]) -> tuple[str, str, str] | None:
+        """For a policy with vm_tools: (relative path, SHA256 of that file in this run's checkout, the VM folder of
+        the fingerprints). None without vm_tools. ValueError when the file or the host setting is missing."""
+        relative = policy.get("vm_tools")
+        if relative is None:
+            return None
+        sha = bench.file_sha256(bench.vm_tools_file(self.cwd, relative))
+        value = self.environ.get(bench.VM_TOOLS_DIR_ENV, "").strip()
+        if not value:
+            raise ValueError("The machine variable " + bench.VM_TOOLS_DIR_ENV + " (the VM folder of the tools fingerprints) "
+                             "is not set; the policy has vm_tools")
+        return relative, sha, bench.vm_tools_dir(value)
+
+    def vm_tools_check(self, policy: dict[str, Any], vm: str, tools: tuple[str, str, str], deadline: datetime,
+                       retry: bool) -> None:
+        """Read-only: the VM must hold <sha256>.applied for the policy's vm_tools file. Never installs. retry: the VM
+        was started by this run, so PowerShell may need a moment (tried again within the deadline)."""
+        relative, sha, folder = tools
+        while True:
+            try:
+                answer = self.guest_powershell(policy, vm, fingerprint_script(folder, sha), deadline).strip()
+                break
+            except GuestError as exc:
+                if not retry or self.clock() >= deadline:
+                    raise ValueError("Checking the VM tools failed: " + str(exc)) from None
+                self.pause(GUEST_PAUSE_SECONDS)
+        if answer == "present":
+            return
+        if answer != "absent":
+            raise ValueError("Checking the VM tools failed: the answer has an unknown form")
+        raise ValueError("The VM tools are not applied: the VM has no fingerprint " + bench.fingerprint_name(sha) + " for vm_tools "
+                         + relative + " (the file changed, or it was never applied). Apply it, then start the batch "
+                         "again: python3 " + bench.VM_TOOLS_HELPER + " <path of " + relative + " in the target checkout>")
+
     def bench_vm_start(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Before dispatch, for a batch with a VM step and a policy with agent_task: start the VM when it is shut off,
+        """Before dispatch, for a batch with a VM step and a policy with agents: start the VM when it is shut off,
         wait for the QEMU guest agent, check the VM agent's scheduled task (it must run with highest privileges, in the
         user's interactive session) and start it unless it runs. Every step is idempotent: the VM and the agent stay
         up when the run ends, and the next batch reuses them. Only the gate's own reads decide; fails closed."""
@@ -617,16 +659,17 @@ class BenchGates:
             raise ValueError("The plan changed after its check")
         agent = bench.plan_agent(plan, policy)
         if not numbered(plan, "vm") or agent is None:
-            raise ValueError("The batch has no VM step, or the policy names no VM agent (agent_task or agents): there "
+            raise ValueError("The batch has no VM step, or the policy names no VM agent (agents): there "
                              "is nothing to start")
         task_name = {a["id"]: a["task"] for a in bench.agents(policy)}[agent]
-        what = "The VM agent task of " + agent + " (" + ("agent_task" if "agent_task" in policy else "agents") + ")"
+        what = "The VM agent task of " + agent + " (agents)"
         approval = self.approval(as_object(data.get("decision")))
         if approval["decision"] != "approve":
             raise ValueError("The owner did not approve the batch")
         vm = self.env_value(policy, "vm_env")
         if not remote.NAME.fullmatch(vm):
             raise ValueError(policy["vm_env"] + " must be a libvirt domain name of [A-Za-z0-9._-]")
+        tools = self.vm_tools_wanted(policy)  # before the VM starts: a missing file or setting needs no VM
         begin = self.clock()
         deadline = begin + timedelta(seconds=bench.setting(policy, "agent_start_seconds"))
         window = "agent_start_seconds (" + str(bench.setting(policy, "agent_start_seconds")) + ")"
@@ -648,6 +691,8 @@ class BenchGates:
                     raise ValueError("The guest agent in the VM did not answer within " + window
                                      + ". Check that the QEMU guest agent is installed and running in the VM") from None
                 self.pause(GUEST_PAUSE_SECONDS)
+        if tools is not None:
+            self.vm_tools_check(policy, vm, tools, deadline, vm_started)
         while True:
             try:
                 task = self.read_task(policy, vm, task_name, deadline)
@@ -716,6 +761,16 @@ class BenchGates:
         except ValueError:
             return False
 
+    def clean_stale(self, alias: str, jobs: str, took: dict[str, Any]) -> None:
+        """A stale lock was removed (its owner run has ended): cancel and remove the job of its owner file and record it
+        (bench_job_stale_removed, _failed, _refused) in the run state. Nothing is touched for a job_id that is no job
+        folder name. A failure is recorded, not raised: the lock is already gone."""
+        if not (took.get("stale_jobs") or took.get("stale_jobs_refused")):
+            return
+        record = remote.stale_job_record(remote.clean_stale_jobs(alias, jobs, took))
+        if record:
+            self.update(**record)
+
     def bench_queue_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """One check of this run's place in the bench queue (docs/bench.md, "The bench queue"). The first call checks
         the owner's approval and records the ticket's name and time; every call makes sure the ticket exists, drops
@@ -783,6 +838,7 @@ class BenchGates:
         if older == 0:
             owner = {"run_id": self.run_id, "job_id": None, "purpose": LOCK_PURPOSE, "taken_at": iso(now)}
             attempt = remote.try_lock(alias, jobs, owner, self.live)
+            self.clean_stale(alias, jobs, attempt)
             if attempt["taken"]:
                 queue.update(state="ready", position=0, lock=True)
                 self.update(queue=queue)
@@ -851,6 +907,7 @@ class BenchGates:
         owner = {"run_id": self.run_id, "job_id": job["job_id"], "purpose": LOCK_PURPOSE, "taken_at": iso(now)}
         taken = remote.take_lock(alias, jobs, owner, self.live, bench.setting(policy, "lock_wait_seconds"))
         self.update(lock={"taken_at": iso(now), "stale_removed": taken.get("stale_removed")})
+        self.clean_stale(alias, jobs, taken)
         folder = self.job_dir(job["job_id"])
         if needs_job_folder(plan, policy):
             # Before the before steps, so what they put in the folder stays. The folder of this run's own job: left

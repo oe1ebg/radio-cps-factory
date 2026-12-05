@@ -19,8 +19,7 @@ Plan format (what the plan agent writes, and what plan_problems checks):
   phase "before" runs at dispatch, before the VM agent starts; phase "after" runs at collect, after the job is done.
   Every "before" step comes before the first VM step and every "after" step after the last VM step.
 - A VM step is plain text for the VM agent and the names of the files it delivers in out/. Names are flat:
-  [A-Za-z0-9._-]+, not "." or "..", unique across the plan. "agent" is an id from the policy's agents (agent_task is
-  the agent "default"); it may be left out when the policy has one agent. All VM steps of a plan name the same agent. A plan without a VM step is bench-host work only: no job goes to the VM agent.
+  [A-Za-z0-9._-]+, not "." or "..", unique across the plan. "agent" is an id from the policy's agents; it may be left out when the policy has one agent. All VM steps of a plan name the same agent. A plan without a VM step is bench-host work only: no job goes to the VM agent.
 """
 from __future__ import annotations
 
@@ -42,7 +41,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 
 BENCH_KEYS = {"host_env", "jobs_env", "vm_env", "libvirt_uri_env", "commands", "max_steps", "wait_seconds",
-              "poll_seconds", "lock_wait_seconds", "queue_wait_seconds", "agent_task", "agents", "agent_start_seconds"}
+              "poll_seconds", "lock_wait_seconds", "queue_wait_seconds", "agent_task", "agents", "agent_start_seconds", "vm_tools"}
 COMMAND_KEYS = {"id", "argv", "params", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_steps": (20, 1, 100), "wait_seconds": (86400, 60, 604800), "poll_seconds": (300, 10, 3600),
@@ -51,9 +50,16 @@ LIMITS = {"max_steps": (20, 1, 100), "wait_seconds": (86400, 60, 604800), "poll_
 # The name of the Windows scheduled task that starts the VM agent (docs/bench.md, "VM agent start"). The pattern also
 # keeps a quote out of the PowerShell text the gate builds from it.
 AGENT_TASK = re.compile(r"(?! )[A-Za-z0-9 ._-]{1,100}(?<! )")
+# vm_tools: a repo-relative path of a WinGet configuration file. The characters keep a quote and a space out.
+VM_TOOLS_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+# The bench host setting for vm_tools: the Windows folder in the VM that holds one <sha256>.applied file per applied
+# tools file (docs/bench.md, "VM tools"). Fixed name, not named by the policy: it belongs to the machine.
+VM_TOOLS_DIR_ENV = "FACTORY_BENCH_VM_TOOLS_DIR"
+# A Windows folder as the helper and the gate accept it: a drive, then names. No quote, no space, no "..".
+VM_TOOLS_DIR = re.compile(r"[A-Za-z]:\\(?:[A-Za-z0-9._-]+\\)*[A-Za-z0-9._-]+")
+VM_TOOLS_HELPER = "tools/bench_vm_tools.py"
 # The id of a VM agent in the policy's agents list (a VM step names it).
 AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,19}")
-DEFAULT_AGENT = "default"  # the id that agent_task stands for
 AGENTS_MAX = 4
 PATTERN_MAX = 200
 PARAMS_MAX = 10
@@ -71,13 +77,9 @@ def setting(bench: dict[str, Any], key: str) -> int:
 
 
 def agents(bench: dict[str, Any]) -> list[dict[str, str]]:
-    """The VM agents of a bench policy: the agents list, or the single agent that agent_task means. Empty: the
-    policy names none (the owner starts the VM agent by hand)."""
-    if bench.get("agents"):
-        return list(bench["agents"])
-    if bench.get("agent_task"):
-        return [{"id": DEFAULT_AGENT, "task": bench["agent_task"]}]
-    return []
+    """The VM agents of a bench policy: its agents list. Empty: the policy names none (the owner starts the VM agent
+    by hand)."""
+    return list(bench.get("agents") or [])
 
 
 def agent_task_problem(task: Any, label: str) -> str | None:
@@ -110,16 +112,11 @@ def validate_bench(bench: Any) -> None:
         if key in bench and (type(bench[key]) is not int or not low <= bench[key] <= high):
             raise ValueError("Policy bench " + key + " must be a whole number, " + str(low) + ".." + str(high))
     if "agent_task" in bench:
-        problem = agent_task_problem(bench["agent_task"], "Policy bench agent_task")
-        if problem:
-            raise ValueError(problem)
-        if "vm_env" not in bench:
-            raise ValueError("Policy bench agent_task needs vm_env: the task runs in the VM")
+        raise ValueError("Policy bench agent_task is no longer supported. Use agents: "
+                         + json.dumps([{"id": "<id>", "task": bench["agent_task"]}])
+                         + " (choose the id: the VM agent's setup and the jobs use it)")
     if "agents" in bench:
         listed = bench["agents"]
-        if "agent_task" in bench:
-            raise ValueError("Policy bench has both agent_task and agents; use agents (agent_task is one agent "
-                             "with the id " + DEFAULT_AGENT + ")")
         if not isinstance(listed, list) or not 1 <= len(listed) <= AGENTS_MAX:
             raise ValueError("Policy bench agents must be a list of 1.." + str(AGENTS_MAX) + " agents {id, task}")
         if "vm_env" not in bench:
@@ -136,6 +133,14 @@ def validate_bench(bench: Any) -> None:
             problem = agent_task_problem(agent["task"], "Bench agent " + agent["id"] + " task")
             if problem:
                 raise ValueError(problem)
+    if "vm_tools" in bench:
+        tools = bench["vm_tools"]
+        if (not isinstance(tools, str) or not VM_TOOLS_PATH.fullmatch(tools) or tools.startswith("/")
+                or any(part in ("", ".", "..") for part in tools.split("/"))):
+            raise ValueError("Policy bench vm_tools must be a relative path in the repository (A-Z, a-z, 0-9, . _ - /), "
+                             "without . or .. parts")
+        if not agents(bench):
+            raise ValueError("Policy bench vm_tools needs a VM agent (agents): the tools are for the VM")
     if setting(bench, "poll_seconds") > setting(bench, "wait_seconds"):
         raise ValueError("Policy bench poll_seconds must not be longer than wait_seconds")
     commands = bench.get("commands")
@@ -395,6 +400,31 @@ def job_status(files: dict[str, bytes | None]) -> dict[str, str]:
     if "CLAIMED" in present:
         return {"state": "claimed", "reason": "The VM agent claimed the job"}
     return {"state": "waiting", "reason": "No VM agent has claimed the job yet"}
+
+
+def vm_tools_dir(value: Any) -> str:
+    """The VM tools folder from the bench host setting. ValueError when it is not a plain Windows folder."""
+    text = value.strip().rstrip("\\") if isinstance(value, str) else ""
+    if not VM_TOOLS_DIR.fullmatch(text) or any(part in (".", "..") for part in text.split("\\")):
+        raise ValueError(VM_TOOLS_DIR_ENV + " must be a Windows folder such as C:\\BenchTools\\applied "
+                         "(letters, digits, . _ - only, no spaces)")
+    return text
+
+
+def fingerprint_name(sha: str) -> str:
+    """The name of the file that records an applied tools file: <sha256>.applied, lowercase hex."""
+    if not isinstance(sha, str) or not SHA256.fullmatch(sha):
+        raise ValueError("A fingerprint needs a lowercase SHA256")
+    return sha + ".applied"
+
+
+def vm_tools_file(repo: Path, relative: str) -> Path:
+    """The policy's vm_tools file in the checkout, a regular file that stays inside it. ValueError otherwise."""
+    root = repo.resolve()
+    path = root / relative
+    if path.is_symlink() or not path.is_file() or root not in path.resolve().parents:
+        raise ValueError("The vm_tools file " + relative + " is not a regular file in the checkout")
+    return path
 
 
 def file_sha256(path: Path) -> str:

@@ -1087,6 +1087,10 @@ class bench_lock:
         self.taken = True
         if took.get("stale_removed"):
             self.record.setdefault("bench_lock_stale_removed", []).append(took["stale_removed"])
+        if took.get("stale_jobs") or took.get("stale_jobs_refused"):
+            for key, value in remote.stale_job_record(remote.clean_stale_jobs(
+                    self.place.alias, self.place.jobs, took)).items():
+                self.record[key] = value
         return ""
 
     def __exit__(self, *exc: Any) -> None:

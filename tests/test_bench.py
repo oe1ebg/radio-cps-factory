@@ -66,12 +66,38 @@ class ValidateBenchTests(unittest.TestCase):
         bench.validate_bench(policy_bench(agents=[{"id": "a" + str(n), "task": "t" + str(n)} for n in range(4)]))
         bench.validate_bench(policy_bench(agents=[{"id": "a" + "b-1" * 6 + "c", "task": "t"}]))  # 20 characters
         self.assertEqual(bench.agents(policy_bench(agents=two)), two)
-        self.assertEqual(bench.agents(policy_bench(agent_task="Bench Agent")), [{"id": "default", "task": "Bench Agent"}])
         self.assertEqual(bench.agents(policy_bench()), [])
+
+    def test_vm_tools(self):
+        bench.validate_bench(policy_bench(agents=[{"id": "cli", "task": "Bench Agent"}], vm_tools="tools/vm.winget.yaml"))
+        bench.validate_bench(policy_bench(agents=[{"id": "cli", "task": "t"}], vm_tools="vm.yaml"))
+
+    def test_vm_tools_refused(self):
+        ok = {"agents": [{"id": "cli", "task": "Bench Agent"}]}
+        self.refused(policy_bench(vm_tools="tools/vm.yaml"), "vm_tools needs a VM agent")
+        for bad in ("/tools/vm.yaml", "../vm.yaml", "tools/../vm.yaml", "tools//vm.yaml", "./vm.yaml", "tools/", "", "a b.yaml",
+                    "tools\\vm.yaml", "vm'.yaml", 5, None, ["vm.yaml"]):
+            self.refused(policy_bench(vm_tools=bad, **ok), "vm_tools must be a relative path")
+
+    def test_vm_tools_helpers(self):
+        self.assertEqual(bench.vm_tools_dir(" C:\\BenchTools\\applied\\ "), "C:\\BenchTools\\applied")
+        for bad in ("", "applied", "C:\\a b", "C:\\..", "C:\\a\\..\\b", "C:\\a'b", 'C:\\a"b', "C:\\", None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                bench.vm_tools_dir(bad)
+        self.assertEqual(bench.fingerprint_name("a" * 64), "a" * 64 + ".applied")
+        for bad in ("A" * 64, "a" * 63, "", None):
+            with self.assertRaises(ValueError):
+                bench.fingerprint_name(bad)
+
+    def test_agent_task_is_refused_with_its_replacement(self):
+        with self.assertRaises(ValueError) as caught:
+            bench.validate_bench(policy_bench(agent_task="Bench Agent"))
+        self.assertIn('Use agents: [{"id": "<id>", "task": "Bench Agent"}]', str(caught.exception))
+        self.refused(policy_bench(agent_task="Bench Agent", agents=[{"id": "cli", "task": "t"}]), "agent_task is no longer supported")
+        self.refused(policy_bench(agent_task=5), "agent_task is no longer supported")
 
     def test_agents_refused(self):
         task = {"id": "cli", "task": "Bench CLI"}
-        self.refused(policy_bench(agents=[task], agent_task="Bench Agent"), "both agent_task and agents")
         self.refused(policy_bench(agents=[]), "agents must be a list of 1..4")
         self.refused(policy_bench(agents="cli"), "agents must be a list of 1..4")
         self.refused(policy_bench(agents=[{"id": "a" + str(n), "task": "t"} for n in range(5)]), "agents must be a list of 1..4")
@@ -325,8 +351,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.problems({"steps": [dict(step, agent="cli")]}, one), [])
         self.assertEqual(self.problems({"steps": [dict(step, agent="gui")]}, two), [])
         self.assertEqual(self.problems({"steps": [step]}, policy_bench()), [])  # no agents named: as before
-        self.assertEqual(self.problems({"steps": [step]}, policy_bench(agent_task="Bench Agent")), [])
-        self.assertEqual(self.problems({"steps": [dict(step, agent="default")]}, policy_bench(agent_task="Bench Agent")), [])
 
     def test_the_agent_of_a_vm_step_refused(self):
         one, two = self.agents("cli"), self.agents("cli", "gui")
@@ -355,7 +379,6 @@ class PlanTests(unittest.TestCase):
         step = {"kind": "vm", "text": "Do it.", "outputs": []}
         self.assertEqual(bench.plan_agent({"steps": [dict(step, agent="gui")]}, self.agents("cli", "gui")), "gui")
         self.assertEqual(bench.plan_agent({"steps": [step]}, self.agents("cli")), "cli")
-        self.assertEqual(bench.plan_agent({"steps": [step]}, policy_bench(agent_task="Bench Agent")), "default")
         self.assertIsNone(bench.plan_agent({"steps": [step]}, policy_bench()))
 
     def test_vm_steps(self):
