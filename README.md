@@ -36,6 +36,7 @@ tools/rcf_release.py    link this checkout or a signed tag (development, private
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
 tools/rcf_refresh.py    merge the target into one project's open factory PRs that it left behind
+tools/rcf_labels.py     create or recolour the shared issue label palette in one repository (docs/labels.md)
 tests/                  gate, filter, contract and tool tests
 ```
 

@@ -1,0 +1,338 @@
+[
+ {
+  "family": "Start",
+  "name": "archon-triage",
+  "color": "5319E7",
+  "description": "Intake: a request to triage this item; intake removes it when done",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Start",
+  "name": "factory:deliver",
+  "color": "6E40C9",
+  "description": "Start rcf-deliver from this issue",
+  "source": "Pack",
+  "everywhere": true
+ },
+ {
+  "family": "Start",
+  "name": "factory:bench",
+  "color": "8A63D2",
+  "description": "Start rcf-bench from this issue",
+  "source": "Pack",
+  "everywhere": true
+ },
+ {
+  "family": "Start",
+  "name": "factory:analyze",
+  "color": "A371F7",
+  "description": "Start rcf-analyze from this issue",
+  "source": "Pack",
+  "everywhere": true
+ },
+ {
+  "family": "Start",
+  "name": "full-ci",
+  "color": "8250DF",
+  "description": "Run the full CI matrix on this pull request",
+  "source": "Repo",
+  "everywhere": false
+ },
+ {
+  "family": "Go",
+  "name": "archon-ready",
+  "color": "1A7F37",
+  "description": "Triage: ready to deliver",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Go",
+  "name": "archon-plan",
+  "color": "0969DA",
+  "description": "Triage: ready; a plan comes before delivery",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Go",
+  "name": "archon-investigate",
+  "color": "218BFF",
+  "description": "Triage: ready; an investigation comes before delivery",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Go",
+  "name": "archon-split",
+  "color": "1B7C83",
+  "description": "Triage: ready; a large item to split into issues",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Go",
+  "name": "archon-prd",
+  "color": "0E4F5C",
+  "description": "Split: a PRD split into issues; open until its hypothesis has a verdict",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "A person must answer",
+  "name": "archon-needs-contract",
+  "color": "BF8700",
+  "description": "Triage: no route can start until the author answers its questions",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "A person must answer",
+  "name": "archon-needs-maintainer",
+  "color": "E3B341",
+  "description": "Intake: an outside item waits for a maintainer to promote it",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Blocked",
+  "name": "archon-blocked",
+  "color": "CF222E",
+  "description": "Triage: a prerequisite or human decision must land first",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Not now",
+  "name": "parked",
+  "color": "D0D7DE",
+  "description": "Waits on purpose; not dropped",
+  "source": "Repo",
+  "everywhere": false
+ },
+ {
+  "family": "Not now",
+  "name": "deferred",
+  "color": "D0D7DE",
+  "description": "Waits on purpose; not dropped",
+  "source": "Repo",
+  "everywhere": false
+ },
+ {
+  "family": "Not now",
+  "name": "follow-up",
+  "color": "B6C2CF",
+  "description": "Work that comes after this item",
+  "source": "Repo",
+  "everywhere": false
+ },
+ {
+  "family": "Closed",
+  "name": "archon-close",
+  "color": "6E7781",
+  "description": "Triage: a duplicate, or already delivered",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Closed",
+  "name": "duplicate",
+  "color": "6E7781",
+  "description": "This issue or pull request already exists",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Closed",
+  "name": "invalid",
+  "color": "6E7781",
+  "description": "This doesn't seem right",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Closed",
+  "name": "wontfix",
+  "color": "6E7781",
+  "description": "This will not be worked on",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "archon-type-bug",
+  "color": "FFCECB",
+  "description": "Triage: something that worked is broken",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Type",
+  "name": "bug",
+  "color": "FFCECB",
+  "description": "Something isn't working",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "archon-type-feature",
+  "color": "C5F0F3",
+  "description": "Triage: new behavior",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Type",
+  "name": "enhancement",
+  "color": "C5F0F3",
+  "description": "New feature or request",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "archon-type-refactor",
+  "color": "DDE3FF",
+  "description": "Triage: same behavior, better structure",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Type",
+  "name": "archon-type-docs",
+  "color": "D6E9FF",
+  "description": "Triage: documentation only",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Type",
+  "name": "documentation",
+  "color": "D6E9FF",
+  "description": "Improvements or additions to documentation",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "archon-type-question",
+  "color": "F8D8EF",
+  "description": "Triage: a question for a person",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Type",
+  "name": "question",
+  "color": "F8D8EF",
+  "description": "Further information is requested",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "analysis",
+  "color": "CDEFE8",
+  "description": "Analysis of captures or behaviour",
+  "source": "Repo",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "archon-type-maintenance",
+  "color": "EAE3D2",
+  "description": "Triage: dependencies, tooling, CI, or upkeep",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Type",
+  "name": "dependencies",
+  "color": "EAE3D2",
+  "description": "Pull requests that update a dependency file",
+  "source": "Dependabot",
+  "everywhere": false
+ },
+ {
+  "family": "Type",
+  "name": "github_actions",
+  "color": "EAE3D2",
+  "description": "Pull requests that update GitHub Actions code",
+  "source": "Dependabot",
+  "everywhere": false
+ },
+ {
+  "family": "Size",
+  "name": "archon-size-s",
+  "color": "F5ECDC",
+  "description": "Triage: a few files on one surface",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Size",
+  "name": "archon-size-m",
+  "color": "E9CFA3",
+  "description": "Triage: several files or two surfaces",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Size",
+  "name": "archon-size-l",
+  "color": "D9AE6B",
+  "description": "Triage: several packages, schemas, or surfaces",
+  "source": "Archon",
+  "everywhere": true
+ },
+ {
+  "family": "Stack",
+  "name": "rust",
+  "color": "EEF1F4",
+  "description": "Pull requests that update Rust code",
+  "source": "Dependabot",
+  "everywhere": false
+ },
+ {
+  "family": "Stack",
+  "name": "javascript",
+  "color": "EEF1F4",
+  "description": "Pull requests that update JavaScript code",
+  "source": "Dependabot",
+  "everywhere": false
+ },
+ {
+  "family": "Stack",
+  "name": "python:uv",
+  "color": "EEF1F4",
+  "description": "Pull requests that update python:uv code",
+  "source": "Dependabot",
+  "everywhere": false
+ },
+ {
+  "family": "Stack",
+  "name": "docker",
+  "color": "EEF1F4",
+  "description": "Pull requests that update Docker code",
+  "source": "Dependabot",
+  "everywhere": false
+ },
+ {
+  "family": "Community",
+  "name": "good first issue",
+  "color": "D6F5DD",
+  "description": "Good for newcomers",
+  "source": "GitHub",
+  "everywhere": false
+ },
+ {
+  "family": "Community",
+  "name": "help wanted",
+  "color": "D6F5DD",
+  "description": "Extra attention is needed",
+  "source": "GitHub",
+  "everywhere": false
+ }
+]
