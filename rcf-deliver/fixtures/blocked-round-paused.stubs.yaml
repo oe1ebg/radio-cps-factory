@@ -29,3 +29,6 @@ start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, 
 implement: {status: BLOCKED, summary: The tone format is not specified.}
 checkpoint: {qa: false, failing: []}
 verdict: {ready: false, stop: false, ask: true, reason: The implementer is blocked and needs the owner's answer, paths_review: BLOCKED-REVIEW-TEXT}
+request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+issue-start: {posted: false, reason: not_from_issue}
+issue-path-ask: {posted: false, reason: not_from_issue}

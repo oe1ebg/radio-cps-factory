@@ -49,7 +49,7 @@ display:
     - label: "Preflight"
       cards:
         - title: "Machine and policy"
-          text: "Checks the machine and the policy, then stacks on open PRs."
+          text: "Checks the machine and the policy, stacks on open PRs, takes the request from the message or a labelled issue and comments on that issue."
           icon: check
           kind: gate
           covers:
@@ -57,6 +57,8 @@ display:
             - init
             - denials
             - baseline
+            - request
+            - issue-start
     - label: "Oracle"
       cards:
         - title: "Questions"
@@ -91,11 +93,13 @@ display:
             - specify.spec-check
             - spec-result
             - spec-stopped
+            - issue-spec-stopped
         - title: "Review"
           text: "The owner approves the specification or sends it back."
           icon: person
           kind: owner
           covers:
+            - specify.issue-spec-ask
             - specify.spec-review
     - label: "Build rounds"
       cards:
@@ -134,6 +138,7 @@ display:
           icon: person
           kind: owner
           covers:
+            - rounds.issue-path-ask
             - rounds.path-review
     - label: "Radio"
       cards:
@@ -148,6 +153,7 @@ display:
           icon: person
           kind: operator
           covers:
+            - issue-radio-ask
             - radio-session
         - title: "Checks"
           text: "Runs the fixed radio checks on the physical radio."
@@ -166,6 +172,7 @@ display:
             - result
             - publish
             - ci
+            - issue-end
         - title: "Escalation"
           text: "A run without a ready candidate ends; its notice tells the owner."
           icon: stop
@@ -173,6 +180,9 @@ display:
           covers:
             - escalated-stop
 inputs:
+  issue:
+    default: ""
+    description: "Optional number of an issue in the target repository that carries the label factory:deliver. Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
   target_ref:
     default: ""
     description: "Optional full local branch ref to build on and integrate with. Empty: stack on the last PR of the open rcf-deliver PR stack (several independent stacks stop the run), or use the policy target."
@@ -275,13 +285,62 @@ nodes:
       required: [status, failing]
       additionalProperties: true
 
+  - id: request
+    display:
+      label: "Request"
+      text: "Takes the run's message as the request, or the title and body of an open issue with the label factory:deliver."
+    mutates_checkout: false
+    depends_on: [baseline]
+    script: request
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        request:
+          type: string
+        issue:
+          type: integer
+        source:
+          type: string
+          enum: [message, issue]
+        label_actor:
+          type: string
+        labeled_at:
+          type: string
+      required: [request, issue, source]
+      additionalProperties: false
+
+  - id: issue-start
+    display:
+      label: "Comment: started"
+      text: "Posts a fixed comment on the issue that started the run. A run without an issue posts nothing; a failed comment is recorded and never stops the run."
+    mutates_checkout: false
+    depends_on: [request]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: started
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   # ---------------------------------------------------------------- oracle desk
   - id: oracle-questions
     display:
       label: "Oracle questions"
       text: "An agent lists the protocol questions the change needs answered from the oracle."
     mutates_checkout: false
-    depends_on: [init, baseline]
+    depends_on: [init, baseline, request]
     when: "$init.output.oracle == true"
     command: oracle-questions
     model: sonnet
@@ -565,11 +624,35 @@ nodes:
             required: [status, approval_required, owner, review]
             additionalProperties: true
 
+        - id: issue-spec-ask
+          display:
+            label: "Comment: waiting"
+            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+          mutates_checkout: false
+          depends_on: [spec-check]
+          when: "$spec-check.output.owner == true"
+          script: issue-comment
+          runtime: bun
+          timeout: 120000
+          with:
+            event: waiting
+            issue: $request.output.issue
+            source: $request.output.source
+          output_format:
+            type: object
+            properties:
+              posted:
+                type: boolean
+              reason:
+                type: string
+            required: [posted, reason]
+            additionalProperties: false
+
         - id: spec-review
           display:
             label: "Specification review"
             text: "The owner approves the specification or sends it back with text."
-          depends_on: [spec-check]
+          depends_on: [spec-check, issue-spec-ask]
           when: "$spec-check.output.owner == true"
           wait:
             attention: "The specification needs you before code is written (reasons at the top). Approve, with your decisions or answers as text, to continue. Reject with text to get a reworked specification; reject without text to stop. Approval does not authorize merging.\n\n$spec-check.output.review"
@@ -595,11 +678,35 @@ nodes:
       required: [status, reason]
       additionalProperties: false
 
+  - id: issue-spec-stopped
+    display:
+      label: "Comment: ended"
+      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [spec-result]
+    when: "$spec-result.output.status != 'PASS'"
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: ended
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: spec-stopped
     display:
       label: "Stopped at specification"
       text: "Ends the run when no specification passed."
-    depends_on: [spec-result]
+    depends_on: [spec-result, issue-spec-stopped]
     when: "$spec-result.output.status != 'PASS'"
     cancel: "Stopped at the specification: $spec-result.output.reason"
 
@@ -1047,11 +1154,35 @@ nodes:
         # or needed by a blocked implementer), or any other blocked round. Approval continues the run; approval text
         # goes to the next round's brief. A refused text asks again (start returns reask, checkpoint is skipped).
         # Archon: the wait must end the body; the next round's start reads the answer.
+        - id: issue-path-ask
+          display:
+            label: "Comment: waiting"
+            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+          mutates_checkout: false
+          depends_on: [verdict]
+          when: "$verdict.output.ask == true"
+          script: issue-comment
+          runtime: bun
+          timeout: 120000
+          with:
+            event: waiting
+            issue: $request.output.issue
+            source: $request.output.source
+          output_format:
+            type: object
+            properties:
+              posted:
+                type: boolean
+              reason:
+                type: string
+            required: [posted, reason]
+            additionalProperties: false
+
         - id: path-review
           display:
             label: "Path review"
             text: "The owner approves paths outside the specification's scope."
-          depends_on: [verdict]
+          depends_on: [verdict, issue-path-ask]
           when: "$verdict.output.ask == true"
           wait:
             attention: "$verdict.output.paths_review"
@@ -1079,11 +1210,35 @@ nodes:
       required: [ready, reason, session]
       additionalProperties: false
 
+  - id: issue-radio-ask
+    display:
+      label: "Comment: waiting"
+      text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [radio-plan]
+    when: "$radio-plan.output.ready == true"
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: waiting
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: radio-session
     display:
       label: "Radio session"
       text: "The operator connects the radio and approves the session."
-    depends_on: [radio-plan]
+    depends_on: [radio-plan, issue-radio-ask]
     when: "$radio-plan.output.ready == true"
     wait:
       attention: "Radio session needed.\n\n$radio-plan.output.session"
@@ -1144,6 +1299,36 @@ nodes:
       required: [ready, detail]
       additionalProperties: true
 
+  - id: issue-end
+    display:
+      label: "Comment: ended"
+      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [result]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: ended
+      issue:
+        from: $request.output.issue
+        if_skipped: 0
+      source:
+        from: $request.output.source
+        if_skipped: message
+      ok:
+        from: $result.output.ready
+        if_skipped: false
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: publish
     display:
       label: "Publish"
@@ -1192,6 +1377,6 @@ nodes:
     display:
       label: "Escalated stop"
       text: "Ends a run without a ready candidate; nothing was pushed."
-    depends_on: [result]
+    depends_on: [result, issue-end]
     when: "$result.output.ready != true"
     cancel: "Escalated: no ready candidate."

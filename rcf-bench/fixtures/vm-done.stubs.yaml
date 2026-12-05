@@ -29,3 +29,6 @@ analyse:
   open_questions: []
 finish: {}
 result: {ok: true, status: DONE, reason: Collected 1 outputs and analysed them, report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-ask: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

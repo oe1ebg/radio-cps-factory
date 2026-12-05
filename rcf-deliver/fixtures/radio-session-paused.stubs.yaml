@@ -35,3 +35,6 @@ qa:
 qa-run: {status: PASS}
 verdict: {ready: true, stop: true, reason: ready}
 radio-plan: {ready: true, reason: radio requirement, session: SESSION-TEXT}
+request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+issue-start: {posted: false, reason: not_from_issue}
+issue-radio-ask: {posted: false, reason: not_from_issue}

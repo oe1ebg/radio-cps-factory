@@ -19,3 +19,5 @@ plan-check: {status: REWORK, done: false, round: 1, problems: [PROBLEM-TEXT]}
 plan-result: {status: STOPPED, reason: STOP-REASON, batch: "", plan_file: "", digest: "", vm_start: false}
 finish: {}
 result: {ok: false, status: STOPPED, reason: STOP-REASON}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

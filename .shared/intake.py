@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-LABELS = {"bench": "factory:bench", "analyze": "factory:analyze"}
+LABELS = {"deliver": "factory:deliver", "bench": "factory:bench", "analyze": "factory:analyze"}
 BODY_LIMIT = 20000  # characters of the issue body; the title has its own, smaller limit
 TITLE_LIMIT = 300
 GH_SECONDS = 60
@@ -144,3 +146,61 @@ def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..
         raise refuse("issue_too_long")
     approval = read_history(number, LABELS[workflow], cwd, execute)
     return {"request": "# " + title + "\n\n" + body, "issue": number, "source": "issue", **approval}
+
+
+# -- comments back on the issue (docs/intake.md)
+# The comment is a fixed template per event. It holds the workflow's name, the run ID, the event, one fixed status word
+# and, for a wait, the two commands that answer it. Nothing else goes into it: no agent text, no plan, no path.
+EVENTS = ("started", "waiting", "ended")
+END_WORDS = ("completed", "stopped")
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+COMMENT_FAILED = "issue_comment_failed"
+NOT_FROM_ISSUE = "not_from_issue"
+TEMPLATES = {
+    "started": "rcf-{workflow} run {run_id} started for this issue.",
+    "waiting": ("rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: `archon workflow approve {run_id}`\n"
+                "Reject: `archon workflow reject {run_id}`"),
+    "ended": "rcf-{workflow} run {run_id} ended: {status}.",
+}
+
+
+def comment_text(workflow: str, run_id: str, event: str, ok: Any = None) -> str:
+    """The comment for one event. ok (event ended only) is the gate's own verdict: true is `completed`, anything else `stopped`."""
+    if workflow not in LABELS or event not in EVENTS or not RUN_ID.fullmatch(run_id):
+        raise ValueError("Not a comment of this pack")
+    return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1])
+
+
+def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
+            execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
+    repository. data: event, issue and source (the request node's output), ok (event ended). Posts nothing for a run that
+    did not start from an issue. It never raises and never blocks the run: a failure is the reason code
+    issue_comment_failed in the output."""
+    if data.get("source") != "issue":
+        return {"posted": False, "reason": NOT_FROM_ISSUE}
+    try:
+        number = issue_number(data.get("issue"))
+        if number is None:
+            raise ValueError("No issue")
+        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"))
+        if execute is None:
+            import rcf
+            execute = rcf.forge_execute
+        got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
+        if got.get("exit_code") != 0:
+            raise ValueError("gh failed")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"posted": False, "reason": COMMENT_FAILED}
+    return {"posted": True, "reason": ""}
+
+
+def run_comment(data: dict[str, Any]) -> dict[str, Any]:
+    """The gate action issue_comment (the scripts of the workflows call it): the workflow comes from the script, the run ID from Archon."""
+    import rcf
+    workflow = str(data.get("workflow"))
+    try:
+        cwd = Path(rcf.git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    except ValueError:
+        return {"posted": False, "reason": COMMENT_FAILED if data.get("source") == "issue" else NOT_FROM_ISSUE}
+    return comment(data, workflow, os.environ.get("WORKFLOW_ID", ""), cwd)

@@ -21,3 +21,6 @@ vm-check: {state: failed, waiting: false, next_at: "2026-01-01T00:05:00Z", reaso
 collect: {status: FAILED, outputs: 0, folder: OUT-FOLDER, reason: The VM job ended failed}
 finish: {}
 result: {ok: false, status: FAILED, reason: The VM job ended failed}
+issue-start: {posted: false, reason: not_from_issue}
+issue-ask: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

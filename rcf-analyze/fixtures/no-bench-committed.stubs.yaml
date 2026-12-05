@@ -37,3 +37,5 @@ result-write:
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
 finish: {}
 result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

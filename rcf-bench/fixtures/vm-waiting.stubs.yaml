@@ -18,3 +18,5 @@ approve: {decision: approve, text: ""}
 queue-check: {state: ready, waiting: false, position: 0, next_at: "", reason: This run is the oldest in the queue and took the bench lock}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
 vm-check: {state: claimed, waiting: true, next_at: "2026-01-01T00:05:00Z", reason: The VM agent claimed the job}
+issue-start: {posted: false, reason: not_from_issue}
+issue-ask: {posted: false, reason: not_from_issue}

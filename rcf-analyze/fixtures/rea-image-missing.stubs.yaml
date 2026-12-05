@@ -5,3 +5,4 @@ fixture:
 preflight: {ready: false, problems: ["The rea-container image (analyze rea_image) is not on this machine. Pull it by its digest first; the run never pulls"], bench: false, max_loops: 0, max_hypotheses: 0, covered: 0, total: 0}
 finish: {}
 result: {ok: false, status: PREFLIGHT, reason: "Preflight: the rea-container image is not on this machine", report: REPORT-FILE}
+issue-end: {posted: false, reason: not_from_issue}

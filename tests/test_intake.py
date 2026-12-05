@@ -14,11 +14,16 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / ".shared"))
 import intake  # noqa: E402
 import test_rcf_contracts as contracts  # noqa: E402  (the module: discovery would run its classes again)
+import test_rcf as contracts_rcf  # noqa: E402  (the module: its Repo fixture)
 
 FAKE_GH = """#!{python} -I
 import json, os, sys
 with open(os.environ["GH_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1:3] == ["issue", "comment"]:
+    # The body comes on standard input; the log of bodies also records the folder gh ran in.
+    with open(os.environ["GH_BODIES"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"cwd": os.getcwd(), "body": sys.stdin.read()}}) + "\\n")
 if os.environ.get("GH_FAIL"):
     sys.stderr.write("gh: not found\\n")
     sys.exit(1)
@@ -49,8 +54,9 @@ class IntakeCase(unittest.TestCase):
         gh.write_text(FAKE_GH.format(python=sys.executable), encoding="utf-8")
         gh.chmod(0o755)
         self.log = self.root / "gh.log"
+        self.bodies = self.root / "bodies.log"
         env = patch.dict(os.environ, {"PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"],
-                                      "GH_LOG": str(self.log), "GH_ANSWER": "", "GH_GRAPHQL": json.dumps(history()),
+                                      "GH_LOG": str(self.log), "GH_BODIES": str(self.bodies), "GH_ANSWER": "", "GH_GRAPHQL": json.dumps(history()),
                                       "FACTORY_GH_TOKEN": ""})
         env.start()
         self.addCleanup(env.stop)
@@ -64,6 +70,9 @@ class IntakeCase(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def posted(self):
+        return [json.loads(line) for line in self.bodies.read_text().splitlines()] if self.bodies.exists() else []
 
     def get(self, data, workflow="bench"):
         return intake.request(data, workflow, self.root)
@@ -219,7 +228,7 @@ class RoutingTests(unittest.TestCase):
         return contracts.load(ROOT / name / (name + ".yaml"))
 
     def test_the_labels_are_the_documented_constants(self):
-        self.assertEqual(intake.LABELS, {"bench": "factory:bench", "analyze": "factory:analyze"})
+        self.assertEqual(intake.LABELS, {"deliver": "factory:deliver", "bench": "factory:bench", "analyze": "factory:analyze"})
 
     def test_each_workflow_declares_the_optional_input_and_a_request_node_before_the_agents(self):
         for key, (name, action, label) in self.PACKS.items():
@@ -238,7 +247,7 @@ class RoutingTests(unittest.TestCase):
             self.assertIn(action, ACTIONS[key]())
 
     def test_prompts_read_the_request_node_and_not_the_message(self):
-        for name in ("rcf-bench", "rcf-analyze"):
+        for name in ("rcf-deliver", "rcf-bench", "rcf-analyze"):
             for command in (ROOT / name / "commands").glob("*.md"):
                 text = command.read_text(encoding="utf-8")
                 self.assertNotIn("$ARGUMENTS", text, command.name)
@@ -247,20 +256,20 @@ class RoutingTests(unittest.TestCase):
     def test_the_pack_declares_one_label_binding_per_workflow(self):
         text = (ROOT / ".pack" / "pack.yaml").read_text(encoding="utf-8")
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))["entrypoints"]
-        for name, label in (("rcf-bench", "factory:bench"), ("rcf-analyze", "factory:analyze")):
+        for name, label in (("rcf-deliver", "factory:deliver"), ("rcf-bench", "factory:bench"), ("rcf-analyze", "factory:analyze")):
             self.assertIn("workflow: " + name + "\n", text)
             self.assertIn(name, manifest)  # pack bindings refuse a workflow that no entrypoint names
             self.assertIn('{ field: label.name, equals: "' + label + '" }', text)
-        self.assertEqual(text.count("kind: label.changed"), 2)
-        self.assertEqual(text.count("actions: [added]"), 2)
-        self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 2)
-        self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 2)
-        self.assertEqual(text.count("issue: { event: subject.number }"), 2)
-        self.assertEqual(text.count("overlap: queue"), 2)
+        self.assertEqual(text.count("kind: label.changed"), 3)
+        self.assertEqual(text.count("actions: [added]"), 3)
+        self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 3)
+        self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 3)
+        self.assertEqual(text.count("issue: { event: subject.number }"), 3)
+        self.assertEqual(text.count("overlap: queue"), 3)
         self.assertNotIn("label.actor", text)  # the operator adds the logins with --labellers
 
     def test_the_request_node_is_on_a_card(self):
-        for name in ("rcf-bench", "rcf-analyze"):
+        for name in ("rcf-deliver", "rcf-bench", "rcf-analyze"):
             covers = [c for p in self.doc(name)["display"]["phases"] for card in p["cards"] for c in card["covers"]]
             self.assertEqual(covers.count("request"), 1)
 
@@ -298,6 +307,250 @@ class GateActionTests(IntakeCase):
         self.answer(issue(labels=("factory:analyze",)))
         self.graphql(history(label="factory:analyze"))
         self.assertEqual(analyze.analyze_request({"issue": 7})["issue"], 7)
+
+
+class DeliverRoutingTests(unittest.TestCase):
+    """rcf-deliver takes the same optional input and request node as the other workflows (issue #232)."""
+    def doc(self):
+        return contracts.load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
+
+    def test_the_input_and_the_request_node_come_before_the_first_agent(self):
+        doc = self.doc()
+        self.assertEqual(doc["inputs"]["issue"]["default"], "")
+        self.assertIn("factory:deliver", doc["inputs"]["issue"]["description"])
+        top = {n["id"]: n for n in doc["nodes"]}
+        self.assertEqual((top["request"]["script"], top["request"]["depends_on"]), ("request", ["baseline"]))
+        self.assertNotIn("with", top["request"])
+        self.assertEqual(top["request"]["output_format"]["properties"]["source"]["enum"], ["message", "issue"])
+        self.assertIn("request", top["oracle-questions"]["depends_on"])  # the first agent, and so the ancestor of every other
+        script = (ROOT / "rcf-deliver" / "scripts" / "request.ts").read_text(encoding="utf-8")
+        self.assertIn('run("request", { message: process.env.ARGUMENTS ?? "" })', script)
+
+    def test_no_prompt_reads_the_message(self):
+        for command in (ROOT / "rcf-deliver" / "commands").glob("*.md"):
+            self.assertNotIn("$ARGUMENTS", command.read_text(encoding="utf-8"), command.name)
+        for name in ("specification", "oracle-questions"):
+            self.assertIn("$request.output.request", (ROOT / "rcf-deliver" / "commands" / (name + ".md")).read_text(encoding="utf-8"))
+        self.assertNotIn("ARGUMENTS", (ROOT / "rcf-deliver" / "rcf-deliver.yaml").read_text(encoding="utf-8"))
+
+
+import rcf  # noqa: E402
+
+
+class DeliverGateTests(contracts_rcf.Repo):
+    """The request gate of rcf-deliver records the issue; the PR body carries `Fixes #<n>` from that record only."""
+    def issue_request(self, number):
+        return {"request": "# T\n\nB", "issue": number, "source": "issue", "label_actor": "o", "labeled_at": "2026-01-01T00:00:00Z"}
+
+    def body(self, **spec):
+        self.start()
+        self.gates.save("rounds/1/qa.json", {"coverage": {}, "tests": []})
+        self.gates.save("rounds/1/checkpoint.json", {"checks": [], "fixtures_unchanged": True})
+        self.gates.save("approved-spec.json", {"summary": "s", "requirements": [], "decisions": []})
+        return self.gates.pr_body({"summary": "The summary names issue 99.", "requirements": [], **spec}, {"commit": "c" * 40, "round": 1}, "main")
+
+    def test_a_run_from_an_issue_records_it_and_the_pr_body_closes_it(self):
+        self.start()
+        with patch.object(intake, "request", return_value=self.issue_request(7)) as called:
+            got = self.gates.request({"issue": 7, "message": "m"})
+        self.assertEqual((got["source"], got["issue"]), ("issue", 7))
+        self.assertEqual(called.call_args.args[1], "deliver")
+        self.assertEqual(self.gates.state.get()[1]["intake"], {"issue": 7})
+        body = self.body()
+        self.assertEqual(body.count("Fixes #7"), 1)
+        self.assertIn("\nFixes #7\n", body)
+
+    def test_a_run_without_an_issue_has_no_fixes_line(self):
+        self.start()
+        got = self.gates.request({"message": "Add a field."})
+        self.assertEqual(got, {"request": "Add a field.", "issue": 0, "source": "message", "label_actor": "", "labeled_at": ""})
+        self.assertNotIn("intake", self.gates.state.get()[1])
+        self.assertNotIn("Fixes", self.body())
+
+    def test_the_line_never_comes_from_agent_text_or_a_bad_record(self):
+        self.start()
+        for record in ({"issue": 0}, {"issue": -3}, {"issue": "7"}, {"issue": True}, {"issue": None}, {}):
+            self.gates.update(intake=record)
+            self.assertNotIn("Fixes", self.body(), record)
+
+    def test_a_refused_issue_fails_the_gate_and_records_nothing(self):
+        self.start()
+        with patch.object(intake, "request", side_effect=ValueError("Intake refused (label_missing)")):
+            with self.assertRaisesRegex(ValueError, "label_missing"):
+                self.gates.request({"issue": 7})
+        self.assertNotIn("intake", self.gates.state.get()[1])
+
+
+class CommentTests(IntakeCase):
+    """The comments back on the issue: a fixed template per event, only for a run that started from an issue."""
+    RUN = "abcd1234efgh"
+
+    def post(self, data, workflow="bench", run=RUN):
+        return intake.comment(data, workflow, run, self.root)
+
+    def test_each_event_posts_its_fixed_template_through_stdin_in_the_checkout(self):
+        base = {"issue": 7, "source": "issue"}
+        want = {
+            "started": "rcf-bench run abcd1234efgh started for this issue.",
+            "waiting": "rcf-bench run abcd1234efgh waits for an owner decision.\n\nApprove: `archon workflow approve abcd1234efgh`\n"
+                       "Reject: `archon workflow reject abcd1234efgh`",
+            "ended": "rcf-bench run abcd1234efgh ended: completed.",
+        }
+        for event, text in want.items():
+            self.assertEqual(self.post({**base, "event": event, "ok": True}), {"posted": True, "reason": ""})
+            self.assertEqual(self.posted()[-1], {"cwd": str(self.root), "body": text})
+        self.assertEqual(self.calls(), [["issue", "comment", "7", "--body-file", "-"]] * 3)
+
+    def test_the_end_status_is_one_of_two_fixed_words(self):
+        base = {"issue": 7, "source": "issue", "event": "ended"}
+        for ok, word in ((True, "completed"), (False, "stopped"), (None, "stopped"), ("true", "stopped"), (1, "stopped"), ("MARK-STATUS", "stopped")):
+            self.post({**base, "ok": ok})
+            self.assertEqual(self.posted()[-1]["body"], "rcf-bench run abcd1234efgh ended: " + word + ".")
+
+    def test_every_workflow_names_itself_and_only_a_known_workflow_posts(self):
+        for name in ("deliver", "bench", "analyze"):
+            self.post({"issue": 7, "source": "issue", "event": "started"}, name)
+            self.assertTrue(self.posted()[-1]["body"].startswith("rcf-" + name + " run "))
+        before = len(self.posted())
+        self.assertEqual(self.post({"issue": 7, "source": "issue", "event": "started"}, "oracle"), {"posted": False, "reason": "issue_comment_failed"})
+        self.assertEqual(len(self.posted()), before)
+
+    def test_the_body_holds_nothing_but_the_template(self):
+        mark = "AGENT-MARKER-TEXT /srv/work/secret.bin plan-step"
+        for event in intake.EVENTS:
+            self.post({"issue": 7, "source": "issue", "event": event, "ok": True, "request": mark, "text": mark, "reason": mark,
+                       "batch": mark, "plan": mark, "status": mark, "label_actor": mark, "report": mark})
+            body = self.posted()[-1]["body"]
+            self.assertNotIn("AGENT-MARKER", body)
+            self.assertNotIn("/", body.replace("`archon workflow approve abcd1234efgh`", "").replace("`archon workflow reject abcd1234efgh`", ""))
+            self.assertEqual(body, intake.comment_text("bench", self.RUN, event, True))
+
+    def test_a_run_that_did_not_start_from_an_issue_posts_nothing(self):
+        for data in ({"event": "started", "issue": 0, "source": "message"}, {"event": "started", "issue": 7, "source": "message"},
+                     {"event": "started", "issue": 7}, {"event": "started"}, {}):
+            self.assertEqual(self.post(data), {"posted": False, "reason": "not_from_issue"})
+        self.assertEqual(self.calls(), [])
+
+    def test_a_failing_gh_is_a_reason_code_and_never_an_error(self):
+        os.environ["GH_FAIL"] = "1"
+        self.assertEqual(self.post({"issue": 7, "source": "issue", "event": "started"}), {"posted": False, "reason": "issue_comment_failed"})
+        os.environ.pop("GH_FAIL")
+
+    def test_bad_input_is_a_reason_code_and_gh_is_not_called(self):
+        good = {"issue": 7, "source": "issue", "event": "started"}
+        for data in ({**good, "issue": 0}, {**good, "issue": "x"}, {**good, "issue": -1}, {**good, "issue": True}, {**good, "event": "done"},
+                     {**good, "event": None}, {**good, "issue": None}):
+            self.assertEqual(self.post(data), {"posted": False, "reason": "issue_comment_failed"}, data)
+        for run in ("", "-x", "a b", "a/../b", "x" * 101):
+            self.assertEqual(self.post(good, run=run), {"posted": False, "reason": "issue_comment_failed"}, run)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_action_exits_zero_for_a_failed_comment_and_for_no_issue(self):
+        import subprocess
+        repo = self.root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        for fail, issue_number, source, want in ((True, 7, "issue", {"posted": False, "reason": "issue_comment_failed"}),
+                                                 (False, 7, "issue", {"posted": True, "reason": ""}),
+                                                 (True, 0, "message", {"posted": False, "reason": "not_from_issue"})):
+            env = {**os.environ, "WORKFLOW_ID": self.RUN, "PYTHONDONTWRITEBYTECODE": "1",
+                   "INPUTS_DATA": json.dumps({"workflow": "bench", "event": "started", "issue": issue_number, "source": source})}
+            env.pop("GH_FAIL", None)
+            if fail:
+                env["GH_FAIL"] = "1"
+            done = subprocess.run([sys.executable, "-I", str(ROOT / ".shared" / "rcf.py"), "issue_comment"], cwd=repo, env=env,
+                                  capture_output=True, text=True)
+            self.assertEqual((done.returncode, json.loads(done.stdout)), (0, want), done.stderr)
+
+    def test_the_comment_goes_through_the_forge_command(self):
+        # The default executor is rcf.forge_execute: gh gets the automation account's token and the body on stdin.
+        seen = []
+
+        def fake(argv, cwd, timeout=None, host=None, stdin=None):
+            seen.append((argv, cwd, stdin))
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+        with patch.object(rcf, "forge_execute", fake):
+            intake.comment({"issue": 7, "source": "issue", "event": "started"}, "analyze", self.RUN, self.root)
+        self.assertEqual(seen, [(["gh", "issue", "comment", "7", "--body-file", "-"], self.root, "rcf-analyze run abcd1234efgh started for this issue.")])
+
+
+class CommentWiringTests(unittest.TestCase):
+    """Where the comments post: after the request gate, before every owner approval, and before the run's end."""
+    NAMES = {"rcf-deliver": "deliver", "rcf-bench": "bench", "rcf-analyze": "analyze"}
+
+    def by_id(self, name):
+        doc = contracts.load(ROOT / name / (name + ".yaml"))
+        return {n["id"]: n for n in contracts.nodes(doc["nodes"])}
+
+    def comments(self, name):
+        return {i: n for i, n in self.by_id(name).items() if n.get("script") == "issue-comment"}
+
+    def test_every_comment_node_has_the_fixed_shape(self):
+        for name, short in self.NAMES.items():
+            script = (ROOT / name / "scripts" / "issue-comment.ts").read_text(encoding="utf-8")
+            self.assertIn('run("issue_comment", { workflow: "' + short + '" })', script)
+            self.assertEqual(sorted(p.stem for p in (ROOT / name / "scripts").glob("issue-comment.ts")), ["issue-comment"])
+            for ident, node in self.comments(name).items():
+                self.assertIn(node["with"]["event"], intake.EVENTS, ident)
+                self.assertFalse(node.get("mutates_checkout", False), ident)
+                self.assertEqual(sorted(node["output_format"]["properties"]), ["posted", "reason"], ident)
+                for key in ("issue", "source"):
+                    value = node["with"][key]
+                    self.assertIn("$request.output." + key, value if isinstance(value, str) else value["from"], ident)
+                self.assertTrue(node["display"]["label"] and node["display"]["text"], ident)
+                self.assertNotIn("command", node)  # no agent
+                self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok"}, set(), ident)  # nothing else reaches the gate
+
+    def test_the_start_comment_follows_the_request_gate(self):
+        for name in self.NAMES:
+            node = self.by_id(name)["issue-start"]
+            self.assertEqual((node["depends_on"], node["with"]["event"]), (["request"], "started"))
+
+    def test_every_owner_approval_has_a_waiting_comment_before_it(self):
+        waits = {"rcf-deliver": {"spec-review", "path-review", "radio-session"}, "rcf-bench": {"approve"}, "rcf-analyze": {"approve"}}
+        for name, expected in waits.items():
+            nodes = self.by_id(name)
+            found = {i for i, n in nodes.items() if (n.get("wait") or {}).get("form") == "approval"}
+            self.assertEqual(found, expected, name)
+            for ident in found:
+                before = [nodes[d] for d in nodes[ident]["depends_on"] if nodes.get(d, {}).get("script") == "issue-comment"]
+                self.assertEqual([b["with"]["event"] for b in before], ["waiting"], (name, ident))
+                self.assertEqual(before[0].get("when"), nodes[ident].get("when"), (name, ident))  # the same condition: no comment without a wait
+            asks = {i for i, n in self.comments(name).items() if n["with"]["event"] == "waiting"}
+            self.assertEqual(len(asks), len(expected), name)
+
+    def test_the_end_comment_follows_the_result_and_comes_before_every_stop(self):
+        ok = {"rcf-deliver": "$result.output.ready", "rcf-bench": "$result.output.ok", "rcf-analyze": "$result.output.ok"}
+        for name in self.NAMES:
+            nodes = self.by_id(name)
+            end = nodes["issue-end"]
+            self.assertEqual((end["depends_on"], end["with"]["event"]), (["result"], "ended"))
+            self.assertEqual(end["with"]["ok"]["from"], ok[name])
+            # A skipped producer (a run that stopped before the request) reads as no issue, not as a failed node.
+            self.assertEqual(end["with"]["source"]["if_skipped"], "message")
+            self.assertEqual(end["with"]["issue"]["if_skipped"], 0)
+            # A comment never gates publishing: publish waits for the result only.
+            if "publish" in nodes:
+                self.assertNotIn("issue-end", nodes["publish"]["depends_on"])
+            later = [i for i, n in nodes.items() if "cancel" in n]
+            for ident in later:
+                if ident == "spec-stopped":
+                    self.assertIn("issue-spec-stopped", nodes[ident]["depends_on"])
+                else:
+                    self.assertIn("issue-end", nodes[ident]["depends_on"], (name, ident))
+
+    def test_the_deliver_specification_stop_comments_before_it_cancels(self):
+        nodes = self.by_id("rcf-deliver")
+        node = nodes["issue-spec-stopped"]
+        self.assertEqual((node["depends_on"], node["when"], node["with"]["event"]), (["spec-result"], nodes["spec-stopped"]["when"], "ended"))
+        self.assertNotIn("ok", node["with"])  # no verdict: the status word is `stopped`
+
+    def test_the_comment_nodes_are_on_cards(self):
+        for name in self.NAMES:
+            covered = [c.split(".")[-1] for p in contracts.load(ROOT / name / (name + ".yaml"))["display"]["phases"]
+                       for card in p["cards"] for c in card["covers"]]
+            for ident in self.comments(name):
+                self.assertEqual(covered.count(ident), 1, (name, ident))
 
 
 if __name__ == "__main__":

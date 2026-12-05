@@ -447,7 +447,9 @@ class ReadOnlyNodeTests(unittest.TestCase):
     """Archon fails a node that declares mutates_checkout: false and changes the checkout (issue #157). Only nodes that
     write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
-                 "spec-result", "verdict", "result", "radio-plan", "ci"}
+                 "spec-result", "verdict", "result", "radio-plan", "ci",
+                 # The intake request and the comments on the issue touch the tracker and the run state, never the checkout.
+                 "request", "issue-start", "issue-spec-ask", "issue-spec-stopped", "issue-path-ask", "issue-radio-ask", "issue-end"}
     WRITES = {"init", "denials", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
               "finish", "publish"}
 
@@ -478,7 +480,7 @@ class BaselineOrderTests(unittest.TestCase):
     def test_the_baseline_is_on_the_card_of_preflight_and_init(self):
         doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
         cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "baseline" in c["covers"]]
-        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "denials", "baseline"]])
+        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "denials", "baseline", "request", "issue-start"]])
 
 
 class AgentSettingsTests(unittest.TestCase):
@@ -560,7 +562,7 @@ class BenchWorkflowTests(unittest.TestCase):
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
         self.assertEqual(sorted("bench_" + n.replace("-", "_") for n in
-                                [p.stem for p in (ROOT / "rcf-bench" / "scripts").glob("*.ts")]), sorted(gates.ACTIONS))
+                                [p.stem for p in (ROOT / "rcf-bench" / "scripts").glob("*.ts") if p.stem != "issue-comment"]), sorted(gates.ACTIONS))
 
     def test_the_vm_loop_ends_with_a_durable_wait_until_the_next_check(self):
         loop = {n["id"]: n for n in self.doc()["nodes"]}["vm-wait"]
@@ -675,7 +677,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
         self.assertEqual(sorted("analyze_" + n.replace("-", "_") for n in
-                                [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts")]), sorted(gates.ACTIONS))
+                                [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts") if p.stem != "issue-comment"]), sorted(gates.ACTIONS))
 
     def test_the_owners_answer_ends_the_loop_body_and_the_next_loop_reads_it(self):
         gates = self.gates()
@@ -703,7 +705,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
     def test_finish_follows_every_node_and_the_result_decides(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual(top["finish"]["trigger_rule"], "all_done")
-        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "result", "stopped"})
+        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "result", "stopped", "issue-end"})
         self.assertEqual(top["result"]["depends_on"], ["finish"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
         self.assertEqual(top["result-write"]["when"], "$settle.output.write == true")

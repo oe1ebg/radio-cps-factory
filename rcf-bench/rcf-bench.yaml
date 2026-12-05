@@ -28,6 +28,7 @@ display:
             - preflight
             - denials
             - request
+            - issue-start
     - label: "Plan"
       cards:
         - title: "Plan"
@@ -52,6 +53,7 @@ display:
           icon: person
           kind: owner
           covers:
+            - issue-ask
             - approve
     - label: "Bench"
       cards:
@@ -106,6 +108,7 @@ display:
           covers:
             - finish
             - result
+            - issue-end
             - stopped
 inputs:
   issue:
@@ -181,6 +184,29 @@ nodes:
         labeled_at:
           type: string
       required: [request, issue, source]
+      additionalProperties: false
+
+  - id: issue-start
+    display:
+      label: "Comment: started"
+      text: "Posts a fixed comment on the issue that started the run. A run without an issue posts nothing; a failed comment is recorded and never stops the run."
+    mutates_checkout: false
+    depends_on: [request]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: started
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
       additionalProperties: false
 
   # ---------------------------------------------------------------- plan
@@ -325,11 +351,35 @@ nodes:
       additionalProperties: false
 
   # ---------------------------------------------------------------- approval, the owner's only decision
+  - id: issue-ask
+    display:
+      label: "Comment: waiting"
+      text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [plan-result]
+    when: "$plan-result.output.status == 'PASS'"
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: waiting
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: approve
     display:
       label: "Approve the batch"
       text: "The owner approves the whole batch once, or rejects it."
-    depends_on: [plan-result]
+    depends_on: [plan-result, issue-ask]
     when: "$plan-result.output.status == 'PASS'"
     wait:
       attention: "A bench batch needs your approval. Approve to run it on the bench host and in the VM exactly as written below; the VM agent will not ask again. Reject to stop the run. Your text is recorded, not executed.\n\n$plan-result.output.batch"
@@ -574,7 +624,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: cancels an unfinished job, copies what exists, removes the job folder and any queue ticket and releases the bench lock."
-    depends_on: [request, plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
+    depends_on: [request, issue-start, plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
     trigger_rule: all_done
     script: finish
     runtime: bun
@@ -608,10 +658,40 @@ nodes:
       required: [ok, status, reason]
       additionalProperties: true
 
+  - id: issue-end
+    display:
+      label: "Comment: ended"
+      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [result]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: ended
+      issue:
+        from: $request.output.issue
+        if_skipped: 0
+      source:
+        from: $request.output.source
+        if_skipped: message
+      ok:
+        from: $result.output.ok
+        if_skipped: false
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: stopped
     display:
       label: "Stopped"
       text: "Ends a batch without a result: stopped at the plan, rejected, failed or expired."
-    depends_on: [result]
+    depends_on: [result, issue-end]
     when: "$result.output.ok != true"
     cancel: "Bench batch ended without a result: $result.output.reason"

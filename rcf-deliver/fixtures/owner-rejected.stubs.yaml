@@ -22,3 +22,7 @@ spec-check: {status: READY, approval_required: true, owner: true, review: REVIEW
 spec-review: {decision: reject, text: Not this way.}
 spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
 spec-result: {status: REJECTED, reason: Specification rejected by the owner}
+request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+issue-start: {posted: false, reason: not_from_issue}
+issue-spec-ask: {posted: false, reason: not_from_issue}
+issue-spec-stopped: {posted: false, reason: not_from_issue}

@@ -27,3 +27,16 @@ bindings:
     item: { field: subject.number, prefix: issue- }
     inputs:
       issue: { event: subject.number }
+  deliver-from-label:
+    workflow: rcf-deliver
+    resource: deliver
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates:
+        - { field: subject.kind, equals: issue }
+        - { field: label.name, equals: "factory:deliver" }
+    item: { field: subject.number, prefix: issue- }
+    inputs:
+      issue: { event: subject.number }

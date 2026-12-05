@@ -132,7 +132,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 
 Radios and vendor software on another machine: see [Bench: remote radio host and VM agent](bench.md).
 
-**Issue intake.** `rcf-bench` and `rcf-analyze` take an optional input `issue`. A gate before the first agent reads that issue with `gh`, checks it and passes its title and body to the agents as the request; the agents never read the tracker. `.pack/pack.yaml` declares the recommended label bindings. See [Issue intake](intake.md).
+**Issue intake.** `rcf-deliver`, `rcf-bench` and `rcf-analyze` take an optional input `issue`. A gate before the first agent reads that issue with `gh`, checks it and passes its title and body to the agents as the request; the agents never read the tracker. A run from an issue comments on it at its start, before each approval and at its end, from fixed templates through `issue_comment`; a failed comment never stops the run. A delivery PR body gets `Fixes #<n>` from the number the gate recorded. `.pack/pack.yaml` declares the recommended label bindings. See [Issue intake](intake.md).
 
 ## Analysis in an oracle repository
 

@@ -30,3 +30,5 @@ plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
 settle: {write: false, candidates: 0, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
 finish: {}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: nothing is open", report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

@@ -30,3 +30,6 @@ finish: {}
 result: {ready: true, detail: ready}
 publish: {status: PR_OPEN, ci_due: true}
 ci: {status: GREEN, draft: false}
+request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

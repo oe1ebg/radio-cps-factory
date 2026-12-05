@@ -25,7 +25,7 @@ archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
-.shared/intake.py       intake gate: the request from the run's message or from a labelled issue (rcf-bench, rcf-analyze)
+.shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
 .pack/pack.yaml         recommended trigger bindings: one label starts rcf-bench or rcf-analyze
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
@@ -125,7 +125,7 @@ The run commits the docs and one data-free test on its local branch only when ev
 
 ### Start a run from an issue label
 
-A label on an issue of the target repository can start `rcf-bench` (`factory:bench`) or `rcf-analyze` (`factory:analyze`). The issue's title and body are the request. Every approval stays in Archon. Setup: [docs/intake.md](docs/intake.md).
+A label on an issue of the target repository can start `rcf-deliver` (`factory:deliver`), `rcf-bench` (`factory:bench`) or `rcf-analyze` (`factory:analyze`). The issue's title and body are the request. Every approval stays in Archon. The run comments on the issue when it starts, before each approval and when it ends, with fixed text only; a delivery PR carries `Fixes #<n>`. Setup: [docs/intake.md](docs/intake.md).
 
 ## Maintain
 

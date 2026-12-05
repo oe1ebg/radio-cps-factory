@@ -1,0 +1,53 @@
+# Green path from issue 7: no oracle, no owner decision, one sonnet round, QA passes, PR opened. The run comments at its start and at its end, and the end comment comes before `publish`.
+# A reached node without a stub fails the fixture (Archon tolerates only an unstubbed `all_done` join).
+# So this fixture also proves what stays unreached: the oracle desk, the specification wait (spec-review),
+# the safety handoff and implement-opus,
+# the radio session and the escalation. `publish` says its PR is due for the checks gate, so `ci` has a stub here.
+# The oracle fan-out (node `oracle`, a `workflow:` node) is not covered by any fixture:
+# a reachable `workflow:` node fails a dry run by design. A live run covers it.
+fixture:
+  expect: completed
+  inputs: {issue: "7"}
+  reached: [denials, request, issue-start, baseline, spec-decide, spec-result, implement, checkpoint, qa, qa-run, verdict, radio-plan, finish, issue-end, publish, ci]
+  resolved-text-contains:
+    implement: BRIEF-TEXT
+    specification: ISSUE-BODY-TEXT
+    qa: COMMIT-ID
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
+baseline: {status: PASS, failing: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field.}
+checkpoint: {qa: true, failing: []}
+qa-prepare: {commit: COMMIT-ID, executables: [python3]}
+qa:
+  status: PASS
+  tests:
+    - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
+  defects: []
+qa-run: {status: PASS}
+verdict: {ready: true, stop: true, reason: ready}
+radio-plan: {ready: false, reason: no radio requirement, session: ""}
+finish: {}
+result: {ready: true, detail: ready}
+publish: {status: PR_OPEN, ci_due: true}
+ci: {status: GREEN, draft: false}
+request: {request: "# Add a tone field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+issue-start: {posted: true, reason: ""}
+issue-end: {posted: true, reason: ""}
