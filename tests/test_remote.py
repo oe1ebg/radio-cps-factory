@@ -481,6 +481,142 @@ class LockTests(unittest.TestCase):
             self.assertTrue((self.lock(stub) / "owner.json").exists())
 
 
+class OrphanJobTests(unittest.TestCase):
+    """scan_orphan_jobs: the job folders of ended runs that no gate cleaned."""
+    def setUp(self):
+        self.stub = SshStub()
+        self.stub.__enter__()
+        self.addCleanup(self.stub.__exit__, None, None, None)
+        self.root = self.stub.root / "jobs"
+        self.root.mkdir()
+        self.jobs = self.stub.path("jobs")
+        self.live: dict[str, bool] = {}
+
+    def is_live(self, run_id):
+        return self.live.get(run_id, True)
+
+    def job(self, name, run="run-b", content=None, **files):
+        folder = self.root / name
+        folder.mkdir()
+        (folder / "JOB.json").write_text(json.dumps({"job_id": name, "run_id": run}) if content is None else content,
+                                         encoding="utf-8")
+        for file, text in files.items():
+            (folder / file.replace("_md", ".md")).write_text(text, encoding="utf-8")
+        return folder
+
+    def scan(self, holder=None, limit=None):
+        return remote.scan_orphan_jobs(self.stub.alias, self.jobs, "run-a", holder, self.is_live, limit)
+
+    def test_an_ended_run_is_cancelled_and_removed(self):
+        folder = self.job("run-b-1")
+        (folder / "src").mkdir()
+        self.live["run-b"] = False
+        written = []
+        real = remote.write_file
+        remote.write_file = lambda alias, path, data, *a, **k: (written.append((path, folder.exists())), real(alias, path, data, *a, **k))[1]
+        try:
+            got = self.scan()
+        finally:
+            remote.write_file = real
+        self.assertEqual(got, {"removed": ["run-b-1"], "failed": [], "refused": {}, "scan_failed": False})
+        self.assertEqual(written, [(str(folder) + "/CANCELLED", True)])
+        self.assertFalse(folder.exists())
+        self.assertEqual(remote.orphan_job_record(got), {"bench_job_orphan_removed": ["run-b-1"]})
+
+    def test_a_job_with_a_result_gets_no_cancelled(self):
+        self.job("run-b-1", RESULTS_md="x\nDONE\n")
+        self.job("run-b-2", FAILED="no")
+        self.live["run-b"] = False
+        written = []
+        real = remote.write_file
+        remote.write_file = lambda alias, path, data, *a, **k: (written.append(path), real(alias, path, data, *a, **k))[1]
+        try:
+            got = self.scan()
+        finally:
+            remote.write_file = real
+        self.assertEqual(got["removed"], ["run-b-1", "run-b-2"])
+        self.assertEqual(written, [])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_a_live_run_and_an_unclear_answer_leave_the_folder(self):
+        live = self.job("run-b-1")
+        self.job("run-c-1", run="run-c")
+        self.live["run-c"] = True
+        got = remote.scan_orphan_jobs(self.stub.alias, self.jobs, "run-a", None, lambda run: True)
+        self.assertEqual((got["removed"], got["refused"]), ([], {"live": 2}))
+        self.assertTrue(live.is_dir())
+        self.assertFalse((live / "CANCELLED").exists())
+
+    def test_a_folder_that_does_not_check_out_is_refused_and_untouched(self):
+        self.live["run-b"] = False
+        (self.root / "no-json").mkdir()
+        self.job("bad-json", content="not json")
+        self.job("not-object", content="[1]")
+        self.job("other-id", content=json.dumps({"job_id": "x", "run_id": "run-b"}))
+        self.job("bad-run", content=json.dumps({"job_id": "bad-run", "run_id": "a b"}))
+        self.job("dash-run", content=json.dumps({"job_id": "dash-run", "run_id": "-x"}))
+        self.job("big", content=json.dumps({"job_id": "big", "run_id": "run-b", "pad": "x" * 5000}))
+        self.job("UPPER", content=json.dumps({"job_id": "UPPER", "run_id": "run-b"}))
+        (self.root / "link-job").symlink_to(self.stub.root)
+        (self.root / "a-file").write_text("x", encoding="utf-8")
+        (self.root / "linked-json").mkdir()
+        (self.root / "linked-json" / "JOB.json").symlink_to(self.stub.root / "jobs" / "bad-json" / "JOB.json")
+        (self.root / ".lock").mkdir()
+        (self.root / ".queue").mkdir()
+        before = sorted(p.name for p in self.root.iterdir())
+        got = self.scan()
+        self.assertEqual(got["removed"], [])
+        self.assertEqual(got["refused"], {"no_job_file": 1, "unreadable": 6, "mismatch": 1, "bad_run": 2, "name": 1})
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)
+        self.assertEqual(list(self.stub.root.glob("CANCELLED")), [])
+        for folder in self.root.iterdir():
+            self.assertFalse((folder / "CANCELLED").exists(), folder.name)
+
+    def test_the_lock_holders_job_and_this_runs_jobs_are_untouched(self):
+        self.live.update({"run-a": False, "run-b": False})
+        held = self.job("run-b-1")
+        mine = self.job("run-a-1", run="run-a")
+        got = self.scan(holder="run-b-1")
+        self.assertEqual((got["removed"], got["refused"]), ([], {"own": 2}))
+        self.assertTrue(held.is_dir() and mine.is_dir())
+
+    def test_more_names_than_the_limit_touch_nothing(self):
+        self.live["run-b"] = False
+        for n in range(3):
+            self.job(f"run-b-{n}")
+        got = self.scan(limit=2)
+        self.assertEqual(got, {"removed": [], "failed": [], "refused": {"limit": 1}, "scan_failed": True})
+        self.assertEqual(len(list(self.root.iterdir())), 3)
+        self.assertEqual(self.scan(limit=3)["removed"], ["run-b-0", "run-b-1", "run-b-2"])  # dot names do not count
+
+    def test_a_remote_failure_is_returned_not_raised(self):
+        self.job("run-b-1")
+        self.live["run-b"] = False
+        self.stub.set_mode("fail")
+        got = self.scan()
+        self.assertEqual(got, {"removed": [], "failed": [], "refused": {}, "scan_failed": True})
+        self.assertEqual(remote.orphan_job_record(got), {"bench_job_orphan_scan_failed": True})
+
+    def test_a_scan_makes_two_calls_and_three_per_orphan(self):
+        self.job("run-b-1")
+        self.job("run-c-1", run="run-c")
+        self.scan()  # nothing ended
+        self.assertEqual(len(self.stub.calls()), 2)
+        self.live["run-b"] = False
+        before = len(self.stub.calls())
+        self.scan()
+        self.assertEqual(len(self.stub.calls()) - before, 2 + 3)
+
+    def test_the_read_script_frames_each_file_by_its_length(self):
+        self.job("one", content="{}\n")
+        self.job("two", content="a b\nc d\n")
+        (self.root / "none").mkdir()
+        self.assertEqual(remote.read_job_files(self.stub.alias, self.jobs, ["none", "one", "two"]),
+                         {"none": -1, "one": b"{}\n", "two": b"a b\nc d\n"})
+        with self.assertRaises(ValueError):
+            remote.read_job_files(self.stub.alias, self.jobs, ["../x"])
+
+
 class QueueTests(unittest.TestCase):
     def jobs(self, stub):
         (stub.root / "jobs").mkdir()

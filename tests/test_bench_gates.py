@@ -699,6 +699,73 @@ class DispatchTests(BenchCase):
         self.assertFalse(folder.exists())
         self.assertEqual(self.state.value["bench_job_stale_removed"], [self.OLD_JOB])
 
+    # -- job folders of ended runs that nothing cleaned (a failed finish)
+    def orphan(self, name="99999999-5", run=OTHER_RUN, **files):
+        folder = self.jobs / name
+        folder.mkdir()
+        (folder / "JOB.json").write_text(json.dumps({"job_id": name, "run_id": run}), encoding="utf-8")
+        for file, text in files.items():
+            (folder / file.replace("_md", ".md")).write_text(text, encoding="utf-8")
+        return folder
+
+    def test_dispatch_removes_the_job_of_an_ended_run_and_records_it(self):
+        folder = self.orphan()
+        self.live[OTHER_RUN] = False
+        self.dispatched()
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.state.value["bench_job_orphan_removed"], ["99999999-5"])
+        self.assertTrue(self.job_dir().exists())  # this run's own job
+
+    def test_the_queue_check_removes_it_too_and_a_finished_job_gets_no_cancelled(self):
+        folder = self.orphan(RESULTS_md="x\nDONE\n")
+        self.live[OTHER_RUN] = False
+        self.planned()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.assertEqual(self.gates.bench_queue_check({"decision": dict(APPROVE)})["state"], "ready")
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.state.value["bench_job_orphan_removed"], ["99999999-5"])
+        self.assertFalse(any("/CANCELLED" in (c["command"] or "") for c in self.stub.calls()))
+
+    def test_the_job_of_a_live_or_unclear_run_is_untouched(self):
+        folder = self.orphan()
+        self.dispatched()  # live by default
+        self.assertTrue((folder / "JOB.json").exists())
+        self.assertFalse((folder / "CANCELLED").exists())
+        self.assertEqual(self.state.value["bench_job_orphan_refused"], {"live": 1})
+        self.assertNotIn("bench_job_orphan_removed", self.state.value)
+
+    def test_a_folder_without_a_matching_job_file_is_refused(self):
+        self.live[OTHER_RUN] = False
+        (self.jobs / "no-file").mkdir()
+        self.orphan("wrong-name", run=OTHER_RUN)
+        (self.jobs / "wrong-name" / "JOB.json").write_text(json.dumps({"job_id": "else", "run_id": OTHER_RUN}), encoding="utf-8")
+        self.dispatched()
+        self.assertTrue((self.jobs / "no-file").is_dir() and (self.jobs / "wrong-name" / "JOB.json").exists())
+        self.assertEqual(self.state.value["bench_job_orphan_refused"], {"no_job_file": 1, "mismatch": 1})
+
+    def test_a_remote_failure_of_the_scan_is_recorded_and_the_gate_passes(self):
+        folder = self.orphan()
+        self.live[OTHER_RUN] = False
+        with patch.object(bench_gates.remote, "list_names", side_effect=ValueError("Listing a folder on the bench host failed")):
+            self.dispatched()
+        self.assertTrue(folder.exists())
+        self.assertTrue(self.state.value["bench_job_orphan_scan_failed"])
+        self.assertTrue(self.job_dir().exists())
+
+    def test_more_folders_than_the_limit_are_refused_and_nothing_is_touched(self):
+        folder = self.orphan()
+        self.live[OTHER_RUN] = False
+        with patch.object(bench_gates.remote, "QUEUE_LIST_LIMIT", 1):
+            self.dispatched()
+        self.assertTrue(folder.exists())
+        self.assertEqual(self.state.value["bench_job_orphan_refused"], {"limit": 1})
+
+    def test_the_lock_holders_own_job_is_untouched(self):
+        self.live[RUN_ID] = False  # even if this run's liveness read as ended
+        self.dispatched()
+        self.assertTrue(self.job_dir().exists())
+        self.assertNotIn("bench_job_orphan_removed", self.state.value)
+
     def test_the_job_id_rule_is_the_job_folder_rule(self):
         self.assertEqual(bench_gates.remote.JOB_ID.pattern, bench_gates.bench.JOB_ID.pattern)
 
