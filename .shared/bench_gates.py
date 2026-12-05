@@ -778,6 +778,14 @@ class BenchGates:
         if record:
             self.update(**record)
 
+    def clean_orphans(self, alias: str, jobs: str, holder_job: str | None) -> None:
+        """This run holds the bench lock: remove the job folders of ended runs that no gate cleaned (a failed finish,
+        remote.scan_orphan_jobs) and record it (bench_job_orphan_removed, _failed, _refused, _scan_failed). A failure
+        is recorded, not raised."""
+        record = remote.orphan_job_record(remote.scan_orphan_jobs(alias, jobs, self.run_id, holder_job, self.live))
+        if record:
+            self.update(**record)
+
     def bench_queue_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """One check of this run's place in the bench queue (docs/bench.md, "The bench queue"). The first call checks
         the owner's approval and records the ticket's name and time; every call makes sure the ticket exists, drops
@@ -847,6 +855,7 @@ class BenchGates:
             attempt = remote.try_lock(alias, jobs, owner, self.live)
             self.clean_stale(alias, jobs, attempt)
             if attempt["taken"]:
+                self.clean_orphans(alias, jobs, None)
                 queue.update(state="ready", position=0, lock=True)
                 self.update(queue=queue)
                 queue.update(ticket_removed=self.queue_drop(alias, jobs, queue))
@@ -915,6 +924,7 @@ class BenchGates:
         taken = remote.take_lock(alias, jobs, owner, self.live, bench.setting(policy, "lock_wait_seconds"))
         self.update(lock={"taken_at": iso(now), "stale_removed": taken.get("stale_removed")})
         self.clean_stale(alias, jobs, taken)
+        self.clean_orphans(alias, jobs, job["job_id"])
         folder = self.job_dir(job["job_id"])
         if needs_job_folder(plan, policy):
             # Before the before steps, so what they put in the folder stays. The folder of this run's own job: left

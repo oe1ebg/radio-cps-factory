@@ -1,0 +1,45 @@
+#!/bin/sh
+# The checks of AGENTS.md "Before you commit", in one script. CI runs it; run it locally before every commit.
+# Needs python3, bun, git and archon on PATH. Exits non-zero on the first failing check.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+echo "== action pins"
+# Every action in .github/workflows is pinned to a full commit SHA (a tag can move).
+unpinned=$(grep -hnE '^[[:space:]]*(-[[:space:]]+)?uses:' .github/workflows/*.yml | grep -vE 'uses:[[:space:]]*[^@[:space:]]+@[0-9a-f]{40}([[:space:]]|$)' || true)
+[ -z "$unpinned" ] || { printf 'not pinned to a commit SHA:\n%s\n' "$unpinned"; exit 1; }
+
+echo "== unit tests"
+python3 -m unittest discover -s tests
+
+echo "== workflows"
+# A workflow is a folder <name> with <name>/<name>.yaml. archon validate reads it from a pack copy, so this
+# script does not depend on a --dev link.
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+git -C "$copy" init -q
+mkdir -p "$copy/.archon/workflows/rcf"
+cp -R archon-plugin.json .shared docs "$copy/.archon/workflows/rcf/"
+[ -d .pack ] && cp -R .pack "$copy/.archon/workflows/rcf/"
+workflows=""
+for f in */*.yaml; do
+  w=${f%%/*}
+  [ "$f" = "$w/$w.yaml" ] || continue
+  cp -R "$w" "$copy/.archon/workflows/rcf/"
+  workflows="$workflows $w"
+done
+[ -n "$workflows" ] || { echo "no workflows found"; exit 1; }
+for w in $workflows; do
+  archon --cwd "$copy" validate workflows "$w"
+done
+
+echo "== dry-run fixtures"
+out=$(archon --cwd "$copy" workflow test 2>&1) || { printf '%s\n' "$out"; exit 1; }
+printf '%s\n' "$out" | grep -E '✘|passed, [0-9]+ failed' || true
+summary=$(printf '%s\n' "$out" | grep -E '^[0-9]+ passed, [0-9]+ failed' | tail -n 1)
+case "$summary" in
+  *" passed, 0 failed") [ "${summary%% *}" -gt 0 ] || { echo "no fixture passed"; exit 1; } ;;
+  *) printf '%s\n' "$out"; echo "dry-run fixtures failed or not found"; exit 1 ;;
+esac
+echo "== all checks passed"

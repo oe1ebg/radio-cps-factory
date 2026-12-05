@@ -1095,6 +1095,8 @@ class bench_lock:
             for key, value in remote.stale_job_record(remote.clean_stale_jobs(
                     self.place.alias, self.place.jobs, took)).items():
                 self.record[key] = value
+        self.record.update(remote.orphan_job_record(remote.scan_orphan_jobs(
+            self.place.alias, self.place.jobs, self.run_id, None, run_is_live)))
         return ""
 
     def __exit__(self, *exc: Any) -> None:

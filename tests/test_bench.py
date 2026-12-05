@@ -446,6 +446,16 @@ class JobTests(unittest.TestCase):
         self.assertIn("Do not ask again", text)
         self.assertIn("last line is DONE", text)
         self.assertNotIn("capture-start", text)
+        self.assertIn("## Work folder", text)
+        self.assertIn("C:\\work\\abcdef01-2", text)
+        self.assertIn("Never build or run project code in the job folder on the share", text)
+
+    def test_the_plan_prompts_leave_the_work_folder_to_the_sheet(self):
+        root = Path(__file__).resolve().parent.parent
+        for prompt in ("rcf-bench/commands/plan.md", "rcf-analyze/commands/experiment.md"):
+            text = (root / prompt).read_text(encoding="utf-8")
+            self.assertIn("local work folder, not on the share", text, prompt)
+            self.assertNotIn(bench.WORK_ROOT, text, prompt)
 
 
 class StatusTests(unittest.TestCase):

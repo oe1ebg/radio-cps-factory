@@ -27,4 +27,5 @@ Read the repository's notes and evidence that the request touches, so the batch 
 - A plan without a VM step is bench-host work only: the run does not wait for the VM agent.
 - Ask the VM agent to write to a radio only when the request asks for it, and say so in `summary`.
 - Put no personal data, credentials, host names or paths outside the job folder into the plan.
+- Builds, tests and scripts run in the VM agent's local work folder, not on the share: the job sheet tells the agent to copy what it needs there. Name files relative to the job folder; never name the work folder or a share drive.
 - Return only `summary` and `steps`; a step has only the fields named above for its kind.
