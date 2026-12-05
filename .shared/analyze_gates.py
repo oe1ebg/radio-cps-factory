@@ -762,6 +762,11 @@ class AnalyzeGates:
         manifest = self.read("manifest.json")
         data_names |= {f["path"] for f in manifest["files"]} | {Path(f["path"]).name for f in manifest["files"]
                                                                  if len(Path(f["path"]).name) >= 6}
+        # The notes name each evidence file by its path in the data folder. A deep path with mixed-case names
+        # (decompiled sources) looks like base64, so the base64 check sees the line without the manifest's exact
+        # paths. Every other check sees the whole line, and base64 anywhere else on it is still found.
+        evidence = sorted({f["path"] for f in manifest["files"]}, key=len, reverse=True)
+        raw_codes = tuple(c for c in DATA_CODES if c != "base64")
         added_docs: dict[str, str] = {}
         docs_readers = 0
         for name, added, _ in changes:
@@ -772,7 +777,8 @@ class AnalyzeGates:
             if added is None:
                 continue
             for line in added.splitlines():
-                codes.update(leakguard.scan_text(line, [], DATA_CODES))
+                codes.update(leakguard.scan_text(line, [], raw_codes))
+                codes.update(leakguard.scan_text(leakguard.mask_literals(line, evidence), [], ("base64",)))
             if name in tests and any(d in added for d in data_names):
                 codes.add("data_name")
             if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy["notes_path"]):
