@@ -383,6 +383,8 @@ nodes:
           output_format:
             type: object
             properties:
+              agent:
+                type: string
               vm_started:
                 type: boolean
               agent_started:
@@ -393,7 +395,7 @@ nodes:
                 type: string
               seconds:
                 type: integer
-            required: [vm_started, agent_started, run_level, logon_type, seconds]
+            required: [agent, vm_started, agent_started, run_level, logon_type, seconds]
             additionalProperties: false
 
         - id: dispatch

@@ -1206,6 +1206,111 @@ class SessionTests(AnalyzeCase):
         self.assertTrue(Path(self.stub.path("after-1")).exists())
 
 
+_bench_tests = importlib.util.spec_from_file_location("bench_tests_for_analyze", HERE / "test_bench_gates.py")
+bench_tests = importlib.util.module_from_spec(_bench_tests)
+_bench_tests.loader.exec_module(bench_tests)
+
+
+class SessionVmStartTests(AnalyzeCase):
+    """A session whose policy has a command agent and a GUI agent and a stopped VM (a fake virsh and guest agent):
+    the embedded vm-start starts the VM and only the task of the agent the plan names, its real result passes the
+    node's output_format, and the session runs to the collected file. A host-only batch starts no VM."""
+    job_dir = SessionTests.job_dir
+    vm_agent_done = SessionTests.vm_agent_done
+
+    def setUp(self):
+        super().setUp()
+        self.stub = SshStub()
+        self.stub.__enter__()
+        self.addCleanup(self.stub.__exit__, None, None, None)
+        self.jobs = Path(self.stub.path("jobs"))
+        self.jobs.mkdir(exist_ok=True)
+        self.env.update({"FACTORY_BENCH_HOST": self.stub.alias, "FACTORY_BENCH_JOBS": str(self.jobs)})
+        self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True), "bench": bench_policy(
+            vm_env="FACTORY_BENCH_VM", agent_start_seconds=60,
+            agents=[{"id": "cli", "task": "Task CLI"}, {"id": "gui", "task": "Task GUI"}])}))
+        self.git("commit", "-qam", "two agents")
+        self.env["FACTORY_BENCH_VM"] = "bench-vm"
+        tools = self.root / "virsh-bin"
+        tools.mkdir()
+        (tools / "virsh").write_text(bench_tests.FAKE_VIRSH.format(python=sys.executable), encoding="utf-8")
+        (tools / "virsh").chmod(0o755)
+        self.scenario = self.root / "scenario.json"
+        self.scenario.write_text(json.dumps({"domain": "shut off", "task": dict(bench_tests.TASK_OK),
+                                             "starts_task": True}), encoding="utf-8")
+        patcher = patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                                          "VIRSH_SCENARIO": str(self.scenario)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.gates = self.make()
+
+    def plan_batch(self, steps):
+        self.started()
+        files = self.files()
+        self.gates.analyze_loop_start({"decision": ""})
+        self.gates.analyze_session_end({})
+        verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [hypothesis(files, grade="E")]}))
+        self.assertEqual((verified["open"], verified["plan"]), (1, True))
+        self.gates.analyze_plan_start({})
+        checked = self.gates.analyze_plan_check({"report": json.dumps({"summary": "Read the radio.", "steps": steps})})
+        self.assertEqual(checked["status"], "PASS", checked["problems"])
+        self.assertEqual(self.gates.analyze_plan_result({})["continue"], True)
+
+    def virsh_calls(self):
+        log = Path(str(self.scenario) + ".log")
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    def task_names(self):
+        names = []
+        for call in self.virsh_calls():
+            if call["args"][0] == "qemu-agent-command":
+                command = json.loads(call["args"][2])
+                if command["execute"] == "guest-exec":
+                    script = command["arguments"]["arg"][-1]
+                    names += [n for n in ("Task CLI", "Task GUI") if "'" + n + "'" in script]
+        return names
+
+    def test_vm_start_starts_only_the_gui_agent_and_its_result_fits_the_node(self):
+        self.plan_batch([{"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
+                          "agent": "gui"}])
+        answer = {"decision": "approve", "text": ""}
+        with patch.object(bench_gates.BenchGates, "run_record", return_value=record()):
+            start = self.gates.analyze_loop_start({"decision": json.dumps(answer)})
+            self.assertEqual((start["loop"], start["session"], start["vm_start"]), (2, True, True))
+            started = self.gates.analyze_vm_start({"decision": answer})
+            self.assertEqual(conforms("vm-start", started), [])
+            self.assertEqual((started["agent"], started["vm_started"], started["agent_started"]), ("gui", True, True))
+            self.assertEqual(set(self.task_names()), {"Task GUI"})
+            self.assertEqual(json.loads(self.scenario.read_text(encoding="utf-8"))["domain"], "running")
+            dispatched = self.gates.analyze_dispatch({"decision": answer})
+        self.assertEqual(conforms("dispatch", dispatched), [])
+        self.assertEqual((dispatched["approved"], dispatched["job_id"]), (True, RUN_ID[:8] + "-1"))
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        self.assertEqual(job["agent"], "gui")
+        self.vm_agent_done()
+        self.assertEqual(self.gates.analyze_vm_check({})["state"], "done")
+        collected = self.gates.analyze_collect({})
+        self.assertEqual((collected["status"], collected["outputs"]), ("DONE", 1))
+        self.gates.analyze_session_end({})
+        taken = self.data / ("bench-" + RUN_ID[:8] + "-1") / "read-1.img"
+        self.assertEqual(hashlib.sha256(taken.read_bytes()).hexdigest(),
+                         hashlib.sha256(b"image " + SECRET.encode()).hexdigest())
+
+    def test_a_host_only_batch_starts_no_vm(self):
+        self.plan_batch([{"kind": "command", "id": "mark", "params": {"name": "host-1"}, "phase": "before"}])
+        answer = {"decision": "approve", "text": ""}
+        with patch.object(bench_gates.BenchGates, "run_record", return_value=record()):
+            start = self.gates.analyze_loop_start({"decision": json.dumps(answer)})
+            self.assertEqual((start["session"], start["vm_start"]), (True, False))
+            dispatched = self.gates.analyze_dispatch({"decision": answer})
+        self.assertTrue(dispatched["approved"])
+        self.assertTrue(Path(self.stub.path("host-1")).exists())
+        kinds = [c["args"][0] for c in self.virsh_calls()]
+        self.assertNotIn("start", kinds)  # the VM stays as it was
+        self.assertNotIn("qemu-agent-command", kinds)  # no agent task read or started
+        self.assertEqual(json.loads(self.scenario.read_text(encoding="utf-8"))["domain"], "shut off")
+
+
 class EmbeddedBenchTests(unittest.TestCase):
     """The parameters that let rcf-analyze run rcf-bench's gates; their defaults keep rcf-bench as it is."""
     def test_parameters_are_checked(self):

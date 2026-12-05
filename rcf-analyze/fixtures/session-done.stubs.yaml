@@ -15,7 +15,7 @@ survey:
   scope: []
   scope_note: The survey could not tell which files apply.
 loop-start: {loop: 2, session: true, vm_start: true, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true}
-vm-start: {vm_started: false, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 20}
+vm-start: {agent: cli, vm_started: false, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 20}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: "Dispatched: the VM job is written"}
 vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
 collect: {status: DONE, outputs: 1, folder: OUT-FOLDER, reason: Every step passed}
