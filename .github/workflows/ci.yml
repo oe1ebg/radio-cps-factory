@@ -1,0 +1,91 @@
+# CI for the factory pack: the checks of AGENTS.md "Before you commit", through tools/ci.sh.
+# Runs on pull requests, pushes to main and the merge queue. The repository is public, so both
+# operating systems run on every event. Fork pull requests get a read-only token and no secrets;
+# never add pull_request_target here.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCHON_VERSION: "0.18.0"
+  BUN_VERSION: "1.4.5"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  checks:
+    name: checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            archon_asset: archon-darwin-arm64
+            archon_sha256: a2c75226174433490ac25897f488476c14bf07d1c4316f0c7a760479c4151388
+            bun_asset: bun-darwin-aarch64
+            bun_sha256: b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
+          - os: ubuntu-24.04
+            archon_asset: archon-linux-x64
+            archon_sha256: 42981268f7e1a1bcc5709a56b49fe7a537f0dfa6fd205a77c5c360fdf02479aa
+            bun_asset: bun-linux-x64
+            bun_sha256: 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install bun and archon (pinned, checksum checked)
+        env:
+          ARCHON_ASSET: ${{ matrix.archon_asset }}
+          ARCHON_SHA256: ${{ matrix.archon_sha256 }}
+          BUN_ASSET: ${{ matrix.bun_asset }}
+          BUN_SHA256: ${{ matrix.bun_sha256 }}
+        run: |
+          set -eu
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}.zip"
+          echo "${BUN_SHA256}  $RUNNER_TEMP/bun.zip" | shasum -a 256 -c -
+          unzip -q -o "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/${BUN_ASSET}/bun" "$bin/bun"
+          curl -fsSL -o "$bin/archon" "https://github.com/coleam00/Archon/releases/download/v${ARCHON_VERSION}/${ARCHON_ASSET}"
+          echo "${ARCHON_SHA256}  $bin/archon" | shasum -a 256 -c -
+          chmod +x "$bin/bun" "$bin/archon"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install bubblewrap (Linux sandbox tests)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; bwrap needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Sandbox works (sandbox-exec or bwrap), so its tests run instead of skipping
+        run: python3 -c "import sys; sys.path.insert(0, '.shared'); import rcf; rcf.isolation_prefix(False); print('sandbox ok')"
+
+      - name: Add the Archon claude provider (no credentials; validation and dry runs only)
+        run: archon provider add claude
+
+      - name: Versions
+        run: |
+          python3 --version
+          bun --version
+          archon --version || true
+          git --version
+
+      - name: Checks
+        run: tools/ci.sh
