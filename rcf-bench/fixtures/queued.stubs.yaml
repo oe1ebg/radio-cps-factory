@@ -5,9 +5,12 @@
 # fixtures that end in DONE.
 fixture:
   expect: paused
-  reached: [approve, queue-check]
+  reached: [request, approve, queue-check]
+  resolved-text-contains:
+    plan: Read the channel table.
 preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
 plan:
   summary: Capture one read of the radio.
@@ -19,3 +22,5 @@ plan-check: {status: PASS, done: true, round: 1, problems: []}
 plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
 approve: {decision: approve, text: ""}
 queue-check: {state: queued, waiting: true, position: 1, next_at: "2026-01-01T00:05:00Z", reason: 1 runs ahead in the queue}
+issue-start: {posted: false, reason: not_from_issue}
+issue-ask: {posted: false, reason: not_from_issue}

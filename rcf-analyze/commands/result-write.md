@@ -2,7 +2,7 @@ You write the result of an analysis run in this oracle repository: a docs change
 
 The question of the run, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 The candidates ($settle.output.candidates) are in this JSON file, each with `subject`, `property`, `value`, `grade`, `location` (when the lane gave one) and the `evidence` files: $settle.output.hypotheses
 

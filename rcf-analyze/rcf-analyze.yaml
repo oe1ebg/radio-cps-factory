@@ -21,12 +21,14 @@ display:
     - label: "Preflight"
       cards:
         - title: "Policy and data"
-          text: "Checks the policy, the data folder, the rea image and the identity, writes the read denials and hashes the data folder."
+          text: "Checks the policy, data folder, rea image and identity, writes the read denials, takes the question from the message or a labelled issue, hashes the data."
           icon: check
           kind: gate
           covers:
             - preflight
             - denials
+            - request
+            - issue-start
             - intake
         - title: "Survey"
           text: "An agent reads what the repository already knows about the question, read-only."
@@ -91,6 +93,7 @@ display:
           icon: person
           kind: owner
           covers:
+            - loops.issue-ask
             - loops.approve
     - label: "Result"
       cards:
@@ -121,7 +124,12 @@ display:
           covers:
             - finish
             - result
+            - issue-end
             - stopped
+inputs:
+  issue:
+    default: ""
+    description: "Optional number of an issue in the target repository that carries the label factory:analyze. Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
 nodes:
   - id: preflight
     display:
@@ -172,6 +180,32 @@ nodes:
       required: [written]
       additionalProperties: false
 
+  - id: request
+    display:
+      label: "Request"
+      text: "Takes the run's message as the question, or the title and body of an open issue with the label factory:analyze."
+    mutates_checkout: false
+    depends_on: [denials]
+    script: request
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        request:
+          type: string
+        issue:
+          type: integer
+        source:
+          type: string
+          enum: [message, issue]
+        label_actor:
+          type: string
+        labeled_at:
+          type: string
+      required: [request, issue, source]
+      additionalProperties: false
+
   - id: intake
     display:
       label: "Intake"
@@ -195,12 +229,35 @@ nodes:
       required: [files, bytes, manifest, data_dir]
       additionalProperties: false
 
+  - id: issue-start
+    display:
+      label: "Comment: started"
+      text: "Posts a fixed comment on the issue that started the run. A run without an issue posts nothing; a failed comment is recorded and never stops the run."
+    mutates_checkout: false
+    depends_on: [request]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: started
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: survey
     display:
       label: "Survey"
       text: "An agent reads what the repository already knows about the question, names the data files it applies to and lists hypotheses, read-only."
     mutates_checkout: false
-    depends_on: [intake]
+    depends_on: [intake, request]
     command: survey
     model: sonnet
     context: fresh
@@ -766,11 +823,35 @@ nodes:
             required: [status, continue, batch, reason]
             additionalProperties: false
 
+        - id: issue-ask
+          display:
+            label: "Comment: waiting"
+            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+          mutates_checkout: false
+          depends_on: [plan-result]
+          when: "$plan-result.output.status == 'PASS'"
+          script: issue-comment
+          runtime: bun
+          timeout: 120000
+          with:
+            event: waiting
+            issue: $request.output.issue
+            source: $request.output.source
+          output_format:
+            type: object
+            properties:
+              posted:
+                type: boolean
+              reason:
+                type: string
+            required: [posted, reason]
+            additionalProperties: false
+
         - id: approve
           display:
             label: "Approve the batch"
             text: "The owner approves the whole batch once, or rejects it and ends the loops."
-          depends_on: [plan-result]
+          depends_on: [plan-result, issue-ask]
           when: "$plan-result.output.status == 'PASS'"
           wait:
             attention: "An analysis run needs a bench session for what stays open. Approve to run this batch on the bench host and in the VM exactly as written below; the VM agent will not ask again, and the run analyses the outputs in its next loop. Reject to end the loops; the run goes to its result with what is confirmed. Your text is recorded, not executed.\n\n$plan-result.output.batch"
@@ -877,7 +958,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: ends open sessions, releases the bench lock, removes the run's volume, the MCP configuration and the denials."
-    depends_on: [preflight, denials, intake, survey, loops, settle, result-write, result-check]
+    depends_on: [preflight, denials, request, issue-start, intake, survey, loops, settle, result-write, result-check]
     trigger_rule: all_done
     script: finish
     runtime: bun
@@ -907,10 +988,40 @@ nodes:
       required: [ok, status, reason]
       additionalProperties: true
 
+  - id: issue-end
+    display:
+      label: "Comment: ended"
+      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [result]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: ended
+      issue:
+        from: $request.output.issue
+        if_skipped: 0
+      source:
+        from: $request.output.source
+        if_skipped: message
+      ok:
+        from: $result.output.ok
+        if_skipped: false
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: stopped
     display:
       label: "Stopped"
       text: "Ends a run without a result: stopped at preflight, refused at the result gate, or incomplete."
-    depends_on: [result]
+    depends_on: [result, issue-end]
     when: "$result.output.ok != true"
     cancel: "Analysis ended without a result: $result.output.reason"

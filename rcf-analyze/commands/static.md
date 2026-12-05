@@ -2,7 +2,7 @@ You are the static lane of loop $loop-start.output.loop of an analysis run. You 
 
 The question, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 What the repository already knows (the survey): $survey.output.summary
 

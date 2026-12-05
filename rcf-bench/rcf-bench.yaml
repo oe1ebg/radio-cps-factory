@@ -21,12 +21,14 @@ display:
     - label: "Preflight"
       cards:
         - title: "Bench and policy"
-          text: "Checks the bench policy, SSH to the bench host, the jobs folder and the VM, then writes the agents' read denials."
+          text: "Checks the bench policy, SSH, the jobs folder and the VM, writes the read denials, and takes the request from the message or a labelled issue."
           icon: check
           kind: gate
           covers:
             - preflight
             - denials
+            - request
+            - issue-start
     - label: "Plan"
       cards:
         - title: "Plan"
@@ -51,6 +53,7 @@ display:
           icon: person
           kind: owner
           covers:
+            - issue-ask
             - approve
     - label: "Bench"
       cards:
@@ -105,7 +108,12 @@ display:
           covers:
             - finish
             - result
+            - issue-end
             - stopped
+inputs:
+  issue:
+    default: ""
+    description: "Optional number of an issue in the target repository that carries the label factory:bench. Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
 nodes:
   - id: preflight
     display:
@@ -152,13 +160,62 @@ nodes:
       required: [written]
       additionalProperties: false
 
+  - id: request
+    display:
+      label: "Request"
+      text: "Takes the run's message as the request, or the title and body of an open issue with the label factory:bench."
+    mutates_checkout: false
+    depends_on: [denials]
+    script: request
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        request:
+          type: string
+        issue:
+          type: integer
+        source:
+          type: string
+          enum: [message, issue]
+        label_actor:
+          type: string
+        labeled_at:
+          type: string
+      required: [request, issue, source]
+      additionalProperties: false
+
+  - id: issue-start
+    display:
+      label: "Comment: started"
+      text: "Posts a fixed comment on the issue that started the run. A run without an issue posts nothing; a failed comment is recorded and never stops the run."
+    mutates_checkout: false
+    depends_on: [request]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: started
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   # ---------------------------------------------------------------- plan
   # One loop: plan, check. Gate problems go back to the plan agent; the gate stops after PLAN_ROUNDS (4) plans.
   - id: planning
     display:
       label: "Planning rounds"
       text: "Plans and checks the batch, at most four times."
-    depends_on: [denials]
+    depends_on: [request]
     loop_group:
       max_iterations: 4
       on_exhausted: complete
@@ -294,11 +351,35 @@ nodes:
       additionalProperties: false
 
   # ---------------------------------------------------------------- approval, the owner's only decision
+  - id: issue-ask
+    display:
+      label: "Comment: waiting"
+      text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [plan-result]
+    when: "$plan-result.output.status == 'PASS'"
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: waiting
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: approve
     display:
       label: "Approve the batch"
       text: "The owner approves the whole batch once, or rejects it."
-    depends_on: [plan-result]
+    depends_on: [plan-result, issue-ask]
     when: "$plan-result.output.status == 'PASS'"
     wait:
       attention: "A bench batch needs your approval. Approve to run it on the bench host and in the VM exactly as written below; the VM agent will not ask again. Reject to stop the run. Your text is recorded, not executed.\n\n$plan-result.output.batch"
@@ -543,7 +624,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: cancels an unfinished job, copies what exists, removes the job folder and any queue ticket and releases the bench lock."
-    depends_on: [plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
+    depends_on: [request, issue-start, plan-result, approve, queue, vm-start, dispatch, vm-wait, collect, analyse]
     trigger_rule: all_done
     script: finish
     runtime: bun
@@ -577,10 +658,40 @@ nodes:
       required: [ok, status, reason]
       additionalProperties: true
 
+  - id: issue-end
+    display:
+      label: "Comment: ended"
+      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [result]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: ended
+      issue:
+        from: $request.output.issue
+        if_skipped: 0
+      source:
+        from: $request.output.source
+        if_skipped: message
+      ok:
+        from: $result.output.ok
+        if_skipped: false
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
   - id: stopped
     display:
       label: "Stopped"
       text: "Ends a batch without a result: stopped at the plan, rejected, failed or expired."
-    depends_on: [result]
+    depends_on: [result, issue-end]
     when: "$result.output.ok != true"
     cancel: "Bench batch ended without a result: $result.output.reason"

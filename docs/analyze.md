@@ -1,6 +1,6 @@
 # Analysis: one question in an oracle repository
 
-`rcf-analyze` (entrypoint `analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on a local branch. Agents propose; the gates decide. Nothing of a run leaves the machine: no push, no PR.
+`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on a local branch. Agents propose; the gates decide. Nothing of a run leaves the machine: no push, no PR.
 
 This document is the contract between the pack, the oracle repository's policy and the machine. It names no repository, host, path, radio or oracle content.
 

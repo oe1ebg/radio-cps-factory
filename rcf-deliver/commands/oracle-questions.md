@@ -4,7 +4,7 @@ Oracles of this project: $init.output.oracles
 
 The request:
 
-$ARGUMENTS
+$request.output.request
 
 Read the project's own specification, protocol dictionary and code that the request touches. Then list the questions whose answers the implementation needs and the repository cannot give: offsets, lengths, encodings, enum values, ranges, conditions, checksums.
 

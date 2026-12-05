@@ -1,0 +1,30 @@
+# The run starts from issue 7: the request node's output (the issue text) reaches the specification agent. The run comments on the issue at its start and before the specification wait, then pauses at that wait.
+# Nothing after the specification gate has a stub.
+fixture:
+  expect: paused
+  inputs: {issue: "7"}
+  reached: [request, issue-start, issue-spec-ask]
+  resolved-text-contains:
+    spec-review: REVIEW-TEXT
+    specification: ISSUE-BODY-TEXT
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
+baseline: {status: PASS, failing: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-check: {status: STOP, approval_required: false, owner: true, review: REVIEW-TEXT}
+request: {request: "# Add a tone field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+issue-start: {posted: true, reason: ""}
+issue-spec-ask: {posted: true, reason: ""}

@@ -4,6 +4,7 @@ fixture:
   reached: [queue-check, dispatch, vm-check, collect, finish, result, stopped]
 preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan"}
 plan:
   summary: Capture one read of the radio.
@@ -20,3 +21,6 @@ vm-check: {state: expired, waiting: false, next_at: "2026-01-01T00:05:00Z", reas
 collect: {status: EXPIRED, outputs: 0, folder: OUT-FOLDER, reason: The VM job did not end before its deadline}
 finish: {}
 result: {ok: false, status: EXPIRED, reason: The VM job did not end before its deadline}
+issue-start: {posted: false, reason: not_from_issue}
+issue-ask: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

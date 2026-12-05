@@ -38,7 +38,7 @@ python3 -m unittest discover -s tests
 for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && archon validate workflows "$w"; done
 # Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml) of every workflow. Run them on a copy of the pack, not behind the --dev link.
 copy=$(mktemp -d) && git -C "$copy" init -q && mkdir -p "$copy/.archon/workflows/rcf" \
-  && cp -R archon-plugin.json .shared docs "$copy/.archon/workflows/rcf/" \
+  && cp -R archon-plugin.json .pack .shared docs "$copy/.archon/workflows/rcf/" \
   && for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && cp -R "$w" "$copy/.archon/workflows/rcf/"; done \
   && archon --cwd "$copy" workflow test; rm -rf "$copy"
 ```

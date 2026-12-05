@@ -132,9 +132,11 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 
 Radios and vendor software on another machine: see [Bench: remote radio host and VM agent](bench.md).
 
+**Issue intake.** `rcf-deliver`, `rcf-bench` and `rcf-analyze` take an optional input `issue`. A gate before the first agent reads that issue with `gh`, checks it and passes its title and body to the agents as the request; the agents never read the tracker. A run from an issue comments on it at its start, before each approval and at its end, from fixed templates through `issue_comment`; a failed comment never stops the run. A delivery PR body gets `Fixes #<n>` from the number the gate recorded. `.pack/pack.yaml` declares the recommended label bindings. See [Issue intake](intake.md).
+
 ## Analysis in an oracle repository
 
-`rcf-analyze` (entrypoint `analyze`) runs the reverse-engineering loop of an oracle repository for one question. A gate hashes the vendor material in the data folder into a manifest; agents never fetch anything. A read-only survey agent reads what the repository knows. In each loop a static lane (rea-container over MCP, attached to that one node, no network, the data folder read-only) and a compare lane propose typed hypotheses with the property names and grades of `rcf-oracle`; the `verify` gate checks them against the format and the manifest, downgrades a grade whose policy rule the evidence misses, and runs the repository's checks on the real files and its coverage check. For what stays open, an agent plans a bench batch in the rcf-bench plan format, the owner approves it once, and the next loop runs it with rcf-bench's gates (same lock, approval record and job protocol) and takes the verified outputs into the data folder. Without the bench, the run writes `open-questions.json` as the session plan. A gate commits the docs and one data-free test on the run's local branch with the automation identity, only when every check passes with the change; nothing is pushed. See [Analysis](analyze.md).
+`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question. A gate hashes the vendor material in the data folder into a manifest; agents never fetch anything. A read-only survey agent reads what the repository knows. In each loop a static lane (rea-container over MCP, attached to that one node, no network, the data folder read-only) and a compare lane propose typed hypotheses with the property names and grades of `rcf-oracle`; the `verify` gate checks them against the format and the manifest, downgrades a grade whose policy rule the evidence misses, and runs the repository's checks on the real files and its coverage check. For what stays open, an agent plans a bench batch in the rcf-bench plan format, the owner approves it once, and the next loop runs it with rcf-bench's gates (same lock, approval record and job protocol) and takes the verified outputs into the data folder. Without the bench, the run writes `open-questions.json` as the session plan. A gate commits the docs and one data-free test on the run's local branch with the automation identity, only when every check passes with the change; nothing is pushed. See [Analysis](analyze.md).
 
 ## Devices
 
@@ -155,11 +157,11 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ## Install
 
-The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `deliver` (`rcf-deliver/`) and `oracle` (`rcf-oracle/`); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 
 | Use | Install | Run |
 | --- | --- | --- |
-| Published release | `archon plugin add oe1ebg/radio-cps-factory@v1.0.0` (public repository only) | `archon workflow run oe1ebg/radio-cps-factory:deliver "…"` |
+| Published release | `archon plugin add oe1ebg/radio-cps-factory@v1.0.0` (public repository only) | `archon workflow run oe1ebg/radio-cps-factory:rcf-deliver "…"` |
 | Development, or a private repository | `python3 tools/rcf_release.py --dev`, or `python3 tools/rcf_release.py v1.0.0` for a signed tag | `archon workflow run rcf-deliver "…"` |
 
 Use one of the two on a machine, not both. A run freezes the pack it starts with, so an install or update affects only new runs. The pack does not include Archon's bundled workflows, so it works installed as well as linked.

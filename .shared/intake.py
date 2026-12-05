@@ -1,0 +1,206 @@
+"""Intake gate: the request of a run, from the run's message or from one issue of the target repository (docs/intake.md).
+
+Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
+state, its label, its size and that it holds text, and that neither body nor title changed since the label was added. It does not check who added the label: that is the trigger binding's
+job (label.actor.login). A refusal is a ValueError with a reason code and a fixed sentence, never text of the issue.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+LABELS = {"deliver": "factory:deliver", "bench": "factory:bench", "analyze": "factory:analyze"}
+BODY_LIMIT = 20000  # characters of the issue body; the title has its own, smaller limit
+TITLE_LIMIT = 300
+GH_SECONDS = 60
+FIELDS = "number,title,body,state,labels,url"
+POSITIVE = re.compile(r"[1-9][0-9]{0,9}")
+
+REASONS = {
+    "issue_invalid": "The issue input is not a positive whole number",
+    "issue_unreadable": "gh could not read the issue, or its answer is not valid",
+    "issue_not_open": "The issue is not open",
+    "label_missing": "The issue does not carry the workflow's label",
+    "issue_empty": "The issue has no title or no body",
+    "issue_too_long": "The issue title or body is over the limit",
+    "label_event_missing": "The issue's timeline has no event that added the workflow's label",
+    "issue_edited_after_label": "The issue body was edited at or after the label was added",
+    "issue_renamed_after_label": "The issue title was changed at or after the label was added",
+}
+# One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
+# and {repo} from the checkout's remote.
+HISTORY_QUERY = (
+    "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){"
+    "number lastEditedAt timelineItems(last:100,itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{__typename "
+    "... on LabeledEvent{createdAt label{name} actor{login}} ... on RenamedTitleEvent{createdAt}}}}}}")
+
+
+def refuse(code: str, detail: str = "") -> ValueError:
+    return ValueError("Intake refused (" + code + "): " + REASONS[code] + detail)
+
+
+def issue_number(value: Any) -> int | None:
+    """The issue input as a number: whole-number text, or a whole JSON number (the bridge parses JSON). None: no input."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not POSITIVE.fullmatch(str(value)):
+        raise refuse("issue_invalid")
+    return int(str(value))
+
+
+def read_issue(number: int, cwd: Path, execute: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    got = execute(["gh", "issue", "view", str(number), "--json", FIELDS], cwd, timeout=GH_SECONDS)
+    if got.get("exit_code") != 0:
+        raise refuse("issue_unreadable")
+    try:
+        issue = json.loads(got.get("stdout") or "")
+    except ValueError:
+        raise refuse("issue_unreadable") from None
+    labels = issue.get("labels") if isinstance(issue, dict) else None
+    if (not isinstance(issue, dict) or issue.get("number") != number or not isinstance(issue.get("state"), str)
+            or not isinstance(issue.get("title"), str) or not isinstance(issue.get("body"), str)
+            or not isinstance(labels, list) or any(not isinstance(x, dict) or not isinstance(x.get("name"), str) for x in labels)):
+        raise refuse("issue_unreadable")
+    return issue
+
+
+def moment(value: Any) -> datetime:
+    """A GitHub timestamp (UTC, `...Z`). Anything else is an unreadable answer."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        raise refuse("issue_unreadable")
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise refuse("issue_unreadable") from None
+
+
+def read_history(number: int, label: str, cwd: Path, execute: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """The label's approval: who added the workflow's label last, and when. Refuses when the body or the title changed
+    at or after that time: the label approves the text as it was when the owner labelled it. A tie is a refusal too."""
+    got = execute(["gh", "api", "graphql", "-f", "query=" + HISTORY_QUERY, "-F", "owner={owner}", "-F", "repo={repo}",
+                   "-F", "number=" + str(number)], cwd, timeout=GH_SECONDS)
+    if got.get("exit_code") != 0:
+        raise refuse("issue_unreadable")
+    try:
+        answer = json.loads(got.get("stdout") or "")
+        node = answer["data"]["repository"]["issue"]
+        events = node["timelineItems"]["nodes"]
+    except (ValueError, KeyError, TypeError):
+        raise refuse("issue_unreadable") from None
+    if not isinstance(node, dict) or node.get("number") != number or not isinstance(events, list) or "lastEditedAt" not in node:
+        raise refuse("issue_unreadable")
+    edited = None if node["lastEditedAt"] is None else moment(node["lastEditedAt"])
+    labeled: list[tuple[datetime, str]] = []
+    renamed: list[datetime] = []
+    for event in events:
+        kind = event.get("__typename") if isinstance(event, dict) else None
+        if kind == "LabeledEvent":
+            name = (event.get("label") or {}).get("name") if isinstance(event.get("label"), dict) else None
+            actor = event.get("actor")
+            login = actor.get("login") if isinstance(actor, dict) else None
+            if not isinstance(name, str):
+                raise refuse("issue_unreadable")
+            if name == label:
+                if not isinstance(login, str) or not login:
+                    raise refuse("issue_unreadable")
+                labeled.append((moment(event.get("createdAt")), login))
+        elif kind == "RenamedTitleEvent":
+            renamed.append(moment(event.get("createdAt")))
+        else:
+            raise refuse("issue_unreadable")
+    if not labeled:
+        raise refuse("label_event_missing")
+    when, actor_login = max(labeled)
+    if edited is not None and edited >= when:
+        raise refuse("issue_edited_after_label")
+    if renamed and max(renamed) >= when:
+        raise refuse("issue_renamed_after_label")
+    return {"label_actor": actor_login, "labeled_at": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """The intake node's output: {request, issue, source, label_actor, labeled_at}. data["issue"] is the workflow input, data["message"] the run's
+    message. Without an issue the message is the request, unchanged."""
+    number = issue_number(data.get("issue"))
+    message = data.get("message")
+    if number is None:
+        return {"request": message if isinstance(message, str) else "", "issue": 0, "source": "message",
+                "label_actor": "", "labeled_at": ""}
+    if execute is None:
+        import rcf  # the gate's forge call: the automation account's token when the machine sets one
+        execute = rcf.forge_execute
+    issue = read_issue(number, cwd, execute)
+    if issue["state"] != "OPEN":
+        raise refuse("issue_not_open")
+    if LABELS[workflow] not in {x["name"] for x in issue["labels"]}:
+        raise refuse("label_missing")
+    title, body = issue["title"].strip(), issue["body"].strip()
+    if not title or not body:
+        raise refuse("issue_empty")
+    if len(title) > TITLE_LIMIT or len(body) > BODY_LIMIT:
+        raise refuse("issue_too_long")
+    approval = read_history(number, LABELS[workflow], cwd, execute)
+    return {"request": "# " + title + "\n\n" + body, "issue": number, "source": "issue", **approval}
+
+
+# -- comments back on the issue (docs/intake.md)
+# The comment is a fixed template per event. It holds the workflow's name, the run ID, the event, one fixed status word
+# and, for a wait, the two commands that answer it. Nothing else goes into it: no agent text, no plan, no path.
+EVENTS = ("started", "waiting", "ended")
+END_WORDS = ("completed", "stopped")
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+COMMENT_FAILED = "issue_comment_failed"
+NOT_FROM_ISSUE = "not_from_issue"
+TEMPLATES = {
+    "started": "rcf-{workflow} run {run_id} started for this issue.",
+    "waiting": ("rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: `archon workflow approve {run_id}`\n"
+                "Reject: `archon workflow reject {run_id}`"),
+    "ended": "rcf-{workflow} run {run_id} ended: {status}.",
+}
+
+
+def comment_text(workflow: str, run_id: str, event: str, ok: Any = None) -> str:
+    """The comment for one event. ok (event ended only) is the gate's own verdict: true is `completed`, anything else `stopped`."""
+    if workflow not in LABELS or event not in EVENTS or not RUN_ID.fullmatch(run_id):
+        raise ValueError("Not a comment of this pack")
+    return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1])
+
+
+def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
+            execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
+    repository. data: event, issue and source (the request node's output), ok (event ended). Posts nothing for a run that
+    did not start from an issue. It never raises and never blocks the run: a failure is the reason code
+    issue_comment_failed in the output."""
+    if data.get("source") != "issue":
+        return {"posted": False, "reason": NOT_FROM_ISSUE}
+    try:
+        number = issue_number(data.get("issue"))
+        if number is None:
+            raise ValueError("No issue")
+        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"))
+        if execute is None:
+            import rcf
+            execute = rcf.forge_execute
+        got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
+        if got.get("exit_code") != 0:
+            raise ValueError("gh failed")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"posted": False, "reason": COMMENT_FAILED}
+    return {"posted": True, "reason": ""}
+
+
+def run_comment(data: dict[str, Any]) -> dict[str, Any]:
+    """The gate action issue_comment (the scripts of the workflows call it): the workflow comes from the script, the run ID from Archon."""
+    import rcf
+    workflow = str(data.get("workflow"))
+    try:
+        cwd = Path(rcf.git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    except ValueError:
+        return {"posted": False, "reason": COMMENT_FAILED if data.get("source") == "issue" else NOT_FROM_ISSUE}
+    return comment(data, workflow, os.environ.get("WORKFLOW_ID", ""), cwd)

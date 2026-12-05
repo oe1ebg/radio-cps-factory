@@ -19,18 +19,20 @@ Details: [docs/architecture.md](docs/architecture.md).
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints deliver, oracle, bench and analyze
+archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench and rcf-analyze (the workflow names)
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
+.shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
+.pack/pack.yaml         recommended trigger bindings: one label starts rcf-bench or rcf-analyze
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
-rcf-deliver/            entrypoint "deliver": one change, end to end
-rcf-oracle/             entrypoint "oracle": oracle desk (child run, one per oracle)
-rcf-bench/              entrypoint "bench": one approved batch of bench work in an oracle repository
-rcf-analyze/            entrypoint "analyze": one analysis question in an oracle repository
+rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
+rcf-oracle/             entrypoint "rcf-oracle": oracle desk (child run, one per oracle)
+rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work in an oracle repository
+rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
@@ -47,7 +49,7 @@ tests/                  gate, filter, contract and tool tests
 2. Install a release, or link a checkout for development:
 
    ```sh
-   archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:deliver
+   archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:rcf-deliver
    python3 tools/rcf_release.py --dev                   # runs as rcf-deliver, from this checkout
    ```
 
@@ -65,7 +67,7 @@ The project holds `.archon/radio-cps-factory.json`: checks, protected and safety
 ## Run
 
 ```sh
-archon --cwd /path/to/project workflow run oe1ebg/radio-cps-factory:deliver "Describe the change"   # installed
+archon --cwd /path/to/project workflow run oe1ebg/radio-cps-factory:rcf-deliver "Describe the change"   # installed
 archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"                         # linked
 archon workflow approve RUN_ID "decision"     # when the specification needs the owner
 archon workflow abandon RUN_ID                # a failed run you will not resume
@@ -104,7 +106,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" 
 In an oracle repository whose policy has a `bench` key, with the bench variables in `~/.archon/.env` ([docs/bench.md](docs/bench.md)):
 
 ```sh
-archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:bench "What to capture or find out"   # installed
+archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-bench "What to capture or find out"   # installed
 archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or find out"                         # linked
 archon workflow approve RUN_ID          # run the batch exactly as shown; reject stops the run
 ```
@@ -116,12 +118,16 @@ The run pauses once, for the owner's approval of the whole batch. With `agents` 
 In an oracle repository whose policy has an `analyze` key, with the data folder variable in `~/.archon/.env`, podman, and the rea-container image pulled by its digest ([docs/analyze.md](docs/analyze.md)):
 
 ```sh
-archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:analyze "The question"   # installed
+archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-analyze "The question"   # installed
 archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"                         # linked
 archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
 ```
 
 The run commits the docs and one data-free test on its local branch only when every check passes with them; it never pushes. What stays open is in the run's artifacts as `open-questions.json`. Without `bench: true` in the policy, that file is the plan for the next session at the radio.
+
+### Start a run from an issue label
+
+A label on an issue of the target repository can start `rcf-deliver` (`factory:deliver`), `rcf-bench` (`factory:bench`) or `rcf-analyze` (`factory:analyze`). The issue's title and body are the request. Every approval stays in Archon. The run comments on the issue when it starts, before each approval and when it ends, with fixed text only; a delivery PR carries `Fixes #<n>`. Setup: [docs/intake.md](docs/intake.md).
 
 ## Maintain
 

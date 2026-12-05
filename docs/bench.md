@@ -129,7 +129,7 @@ A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_e
 
 ## `rcf-bench` workflow
 
-`rcf-bench/rcf-bench.yaml`, entrypoint `bench`. Runs in an oracle repository, one batch per run, in a worktree. Input: the request (what to capture or find out), as the run's message. The gates are `.shared/bench_gates.py`; `rcf.py` hands every `bench_*` action to it.
+`rcf-bench/rcf-bench.yaml`, entrypoint `rcf-bench`. Runs in an oracle repository, one batch per run, in a worktree. Input: the request (what to capture or find out), as the run's message, or the optional input `issue` ([Issue intake](intake.md)). The `request` gate node, after the read denials, gives the agents the request as `$request.output.request`. The gates are `.shared/bench_gates.py`; `rcf.py` hands every `bench_*` action to it.
 
 1. `preflight`: Archon 0.18, the policy's `bench` key (only that key is checked), the machine variables it names, SSH reachable (`true`), jobs folder a writable folder, VM running when `vm_env` is set (`virsh domstate`, with `-c <uri>` when `libvirt_uri_env` is set; with `agents` the VM may be `running` or `shut off`, and any other state, such as `paused` or `crashed`, or a missing domain, is a problem), and that the `vm-wait` loop can hold `wait_seconds / poll_seconds` checks and the `queue` loop `queue_wait_seconds / poll_seconds` checks (each at most 10000 iterations, two spare). Records the bench policy in the run state.
 2. `denials` (always, also on every resume): the agents' read denials in the checkout's `.claude/settings.json`, as in `rcf-deliver`, plus `~/.ssh`.

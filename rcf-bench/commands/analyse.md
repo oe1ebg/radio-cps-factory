@@ -2,7 +2,7 @@ You analyse the outputs of one bench batch. You only read: the outputs, the batc
 
 The request the batch was for, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 The approved plan: $plan-result.output.plan_file
 

@@ -7,6 +7,7 @@ fixture:
     compare: DATA-DIR
 preflight: {ready: true, problems: [], bench: true, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
   summary: The repository documents the header block.
@@ -38,3 +39,5 @@ result-write:
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
 finish: {}
 result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

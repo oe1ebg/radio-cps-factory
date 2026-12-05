@@ -31,6 +31,7 @@ from typing import Any, Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import intake  # noqa: E402
 import leakguard  # noqa: E402
 import remote  # noqa: E402
 
@@ -274,8 +275,8 @@ def read_identity(path: str) -> dict[str, Any]:
 
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
             isolate: bool | None = None, device: str | None = None, hooks: bool = False,
-            secrets: Secrets | None = None) -> dict[str, Any]:
-    """Run argv (never a shell string). isolate=True denies device access except the one device given.
+            secrets: Secrets | None = None, stdin: str | None = None) -> dict[str, Any]:
+    """Run argv (never a shell string). stdin is text for the command's standard input; without it the command gets none. isolate=True denies device access except the one device given.
     secrets takes variables out of the command's environment and denies it reading its paths, also without isolate;
     the record keeps the plain argv. A git command runs no project hooks unless hooks=True: hooks are code from
     the checkout, and only the gate's commit runs them, isolated like the checks."""
@@ -307,10 +308,10 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     try:
         process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix), **(env or {}),
                                                                 "GIT_TERMINAL_PROMPT": "0"},
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
+            stdout, stderr = process.communicate(input=stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             stdout, stderr = stop_timed_out(process)
@@ -350,12 +351,15 @@ def forge_git_prefix(host: str | None = None) -> list[str]:
     return [a for pair in [*resets, "credential.helper=" + FORGE_GIT_HELPER] for a in ("-c", pair)]
 
 
-def forge_execute(argv: list[str], cwd: Path, timeout: int | None = None, host: str | None = None) -> dict[str, Any]:
+def forge_execute(argv: list[str], cwd: Path, timeout: int | None = None, host: str | None = None,
+                  stdin: str | None = None) -> dict[str, Any]:
     """Run one forge action: a gh command, or a git command that talks to the remote. With FACTORY_GH_TOKEN set it
     uses that token and nothing else: gh gets GH_TOKEN (GITHUB_TOKEN and the other credentials are removed), git gets
     the credential helper above and the token only in its environment. A failure stays a failure; no other
     credential is tried. Without the variable this is a plain execute()."""
-    extra = {} if timeout is None else {"timeout": timeout}
+    extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+    if stdin is not None:
+        extra["stdin"] = stdin
     token = forge_token()
     if not token:
         return execute(argv, cwd, **extra)
@@ -2309,6 +2313,15 @@ class Gates:
         in an artifact or the run state."""
         write_agent_settings(self.policy(), self.cwd)
         return {"written": True}
+
+    def request(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The request of the run for the agents: the run's message, or the title and body of the issue the intake gate
+        checked (.shared/intake.py). The agents read this output, never the issue tracker. A run from an issue records
+        the issue number in the run state, and publish puts `Fixes #<n>` in the PR body from there, never from agent text."""
+        got = intake.request(data, "deliver", self.cwd)
+        if got["source"] == "issue":
+            self.update(intake={"issue": got["issue"]})
+        return got
 
     def baseline(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the policy's checks and every oracle's checks on the untouched checkout, before any agent starts. A
@@ -4807,6 +4820,9 @@ class Gates:
         if base != target_branch:
             until += " and its base `" + base + "` is merged"
         lines += ["", "This PR stays a draft until " + until + "."]
+        issue = (self.state.get()[1].get("intake") or {}).get("issue")
+        if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
+            lines += ["", "Fixes #" + str(issue)]  # the issue the run started from: the intake gate recorded it
         seed = context.get("seed")
         if seed:
             # Commit and file count only: the seed project's name may be on a deny list of this project.
@@ -5115,7 +5131,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
-ACTIONS = ("preflight", "init", "denials", "baseline", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
+ACTIONS = ("preflight", "init", "denials", "baseline", "request", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
 
 
@@ -5148,6 +5164,8 @@ def main() -> int:
             result = oracle_filter(data)
         elif action == "oracle_locate":
             result = oracle_locate(data)
+        elif action == "issue_comment":
+            result = intake.run_comment(data)  # all three workflows; never fails the run (docs/intake.md)
         elif action.startswith("bench_"):
             import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
             result = bench_gates.run_action(action, data)

@@ -2,7 +2,7 @@ You survey one analysis question in this oracle repository. You only read the re
 
 The question, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 The data folder holds $intake.output.files files. Their relative paths and SHA-256 hashes are in the manifest: $intake.output.manifest
 

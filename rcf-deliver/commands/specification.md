@@ -2,7 +2,7 @@ You write the specification for one change. The gates check it and the owner may
 
 The request, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 Run context: $init.output
 

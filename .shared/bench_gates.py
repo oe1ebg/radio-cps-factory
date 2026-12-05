@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import intake  # noqa: E402
 import rcf  # noqa: E402
 import remote  # noqa: E402
 
@@ -52,7 +53,7 @@ PROBLEMS_MAX = 50
 # What the agents of a bench run must not read, beyond the delivery denials (rcf.agent_denials): the SSH keys and
 # configuration that reach the bench host.
 EXTRA_DENIALS = ("~/.ssh",)
-ACTIONS = ("bench_preflight", "bench_denials", "bench_plan_start", "bench_plan_check", "bench_plan_result",
+ACTIONS = ("bench_preflight", "bench_denials", "bench_request", "bench_plan_start", "bench_plan_check", "bench_plan_result",
            "bench_vm_start", "bench_queue_check", "bench_dispatch", "bench_vm_check", "bench_collect", "bench_finish", "bench_result")
 
 
@@ -334,6 +335,12 @@ class BenchGates:
         if not bench.JOB_ID.fullmatch(job_id):
             raise ValueError("Invalid job ID")
         return self.jobs() + "/" + job_id
+
+    # -- request
+    def bench_request(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The request of the run for the agents: the run's message, or the title and body of the issue the intake gate
+        checked (.shared/intake.py). The agents read this output, never the issue tracker."""
+        return intake.request(data, "bench", self.cwd)
 
     # -- preflight
     def bench_preflight(self, data: dict[str, Any]) -> dict[str, Any]:

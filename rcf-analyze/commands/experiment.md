@@ -2,7 +2,7 @@ You plan one bench batch for what an analysis run could not settle. You do not r
 
 The question of the run, word for word:
 
-$ARGUMENTS
+$request.output.request
 
 The open questions, as JSON (`subject`, `property`, what is `unknown`, and a suggested `observation`): $plan-start.output.questions
 
