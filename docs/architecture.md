@@ -132,7 +132,9 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 
 Radios and vendor software on another machine: see [Bench: remote radio host and VM agent](bench.md).
 
-**Issue intake.** `rcf-deliver`, `rcf-bench` and `rcf-analyze` take an optional input `issue`. A gate before the first agent reads that issue with `gh`, checks it and passes its title and body to the agents as the request; the agents never read the tracker. A run from an issue comments on it at its start, before each approval and at its end, from fixed templates through `issue_comment`; a failed comment never stops the run. A delivery PR body gets `Fixes #<n>` from the number the gate recorded. `.pack/pack.yaml` declares the recommended label bindings. See [Issue intake](intake.md).
+**Issue intake.** `rcf-deliver`, `rcf-bench` and `rcf-analyze` take an optional input `issue`. A gate before the first agent reads that issue with `gh`, checks it and passes its title and body to the agents as the request; the agents never read the tracker. A run from an issue comments on it at its start, before each approval and at its end, from fixed templates through `issue_comment`; a failed comment never stops the run. A delivery PR body gets `Fixes #<n>` from the number the gate recorded. `.pack/pack.yaml` declares the recommended label bindings.
+
+**Triage.** `rcf-triage` (entrypoint `rcf-triage`) routes one issue with the label `archon-triage`. The intake gate reads the issue, a read-only agent proposes a route (`deliver`, `bench`, `analyze` or `owner`) and a reason code, and the route gate keeps the route only when the repository's policy allows it. The gate's route is the run's outcome (`returns.outcome`). The pack's run-ended bindings start `rcf-deliver`, `rcf-bench` or `rcf-analyze` on the same issue; `owner` starts nothing. The issue gets one comment with the route and the fixed text of the reason code. Those workflows accept `archon-triage` in place of their own label. See [Issue intake](intake.md).
 
 ## Analysis in an oracle repository
 
@@ -157,7 +159,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ## Install
 
-The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 
 | Use | Install | Run |
 | --- | --- | --- |

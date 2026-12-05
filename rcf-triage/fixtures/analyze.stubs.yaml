@@ -1,0 +1,12 @@
+# An analysis question that the policy allows: outcome analyze starts rcf-analyze through analyze-after-triage. A
+# failed comment does not change the outcome.
+fixture:
+  expect: completed
+  authored: analyze
+  inputs: {issue: "7"}
+  reached: [request, routes, classify, route, issue-triaged]
+request: {request: "# Header block length\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+routes: {routes: "deliver, analyze", count: 2}
+classify: {route: analyze, reason: needs_analysis}
+route: {route: analyze, reason: needs_analysis, allowed: [deliver, analyze]}
+issue-triaged: {posted: false, reason: issue_comment_failed}

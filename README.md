@@ -19,20 +19,22 @@ Details: [docs/architecture.md](docs/architecture.md).
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench and rcf-analyze (the workflow names)
+archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze and rcf-triage (the workflow names)
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
 .shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
-.pack/pack.yaml         recommended trigger bindings: one label starts rcf-bench or rcf-analyze
+.shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate and the table of reason texts
+.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
 rcf-oracle/             entrypoint "rcf-oracle": oracle desk (child run, one per oracle)
 rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work in an oracle repository
 rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
+rcf-triage/             entrypoint "rcf-triage": routes an issue with the label archon-triage to one of the three workflows above, or to the owner
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
@@ -127,7 +129,7 @@ The run commits the docs and one data-free test on its local branch only when ev
 
 ### Start a run from an issue label
 
-A label on an issue of the target repository can start `rcf-deliver` (`factory:deliver`), `rcf-bench` (`factory:bench`) or `rcf-analyze` (`factory:analyze`). The issue's title and body are the request. Every approval stays in Archon. The run comments on the issue when it starts, before each approval and when it ends, with fixed text only; a delivery PR carries `Fixes #<n>`. Setup: [docs/intake.md](docs/intake.md).
+The label `archon-triage` on an issue of the target repository starts `rcf-triage`. It routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, which then starts on the same issue, or it asks the owner. The labels `factory:deliver`, `factory:bench` and `factory:analyze` start their workflow directly. The issue's title and body are the request. Every approval stays in Archon. The run comments on the issue when it starts, before each approval and when it ends, with fixed text only; a delivery PR carries `Fixes #<n>`. Setup: [docs/intake.md](docs/intake.md).
 
 ## Maintain
 

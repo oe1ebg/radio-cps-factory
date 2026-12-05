@@ -5169,6 +5169,9 @@ def main() -> int:
         elif action.startswith("bench_"):
             import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
             result = bench_gates.run_action(action, data)
+        elif action.startswith("triage_"):
+            import triage  # the rcf-triage workflow (docs/intake.md); loaded only for its actions
+            result = triage.run_action(action, data)
         elif action.startswith("analyze_"):
             import analyze_gates  # the rcf-analyze workflow (docs/analyze.md); loaded only for its actions
             result = analyze_gates.run_action(action, data)

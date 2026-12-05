@@ -1,0 +1,13 @@
+# Work on the bench that the policy allows: outcome bench starts rcf-bench through bench-after-triage.
+fixture:
+  expect: completed
+  authored: bench
+  inputs: {issue: "7"}
+  resolved-text-contains:
+    classify: "deliver, bench"
+  reached: [request, routes, classify, route, issue-triaged]
+request: {request: "# Capture the channel table\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+routes: {routes: "deliver, bench", count: 2}
+classify: {route: bench, reason: needs_capture}
+route: {route: bench, reason: needs_capture, allowed: [deliver, bench]}
+issue-triaged: {posted: true, reason: ""}

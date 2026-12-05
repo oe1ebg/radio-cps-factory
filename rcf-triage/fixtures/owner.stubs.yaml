@@ -1,0 +1,12 @@
+# The agent proposes bench, but the policy has no bench key: the gate decides owner with no_policy_for_route. The
+# outcome owner starts nothing; the comment names the next step.
+fixture:
+  expect: completed
+  authored: owner
+  inputs: {issue: "7"}
+  reached: [request, routes, classify, route, issue-triaged]
+request: {request: "# Capture the channel table\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+routes: {routes: deliver, count: 1}
+classify: {route: bench, reason: needs_capture}
+route: {route: owner, reason: no_policy_for_route, allowed: [deliver]}
+issue-triaged: {posted: true, reason: ""}

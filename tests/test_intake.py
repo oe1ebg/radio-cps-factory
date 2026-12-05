@@ -256,16 +256,19 @@ class RoutingTests(unittest.TestCase):
     def test_the_pack_declares_one_label_binding_per_workflow(self):
         text = (ROOT / ".pack" / "pack.yaml").read_text(encoding="utf-8")
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))["entrypoints"]
-        for name, label in (("rcf-deliver", "factory:deliver"), ("rcf-bench", "factory:bench"), ("rcf-analyze", "factory:analyze")):
+        labelled = (("rcf-deliver", "factory:deliver"), ("rcf-bench", "factory:bench"), ("rcf-analyze", "factory:analyze"),
+                    ("rcf-triage", "archon-triage"))
+        for name, label in labelled:
             self.assertIn("workflow: " + name + "\n", text)
             self.assertIn(name, manifest)  # pack bindings refuse a workflow that no entrypoint names
             self.assertIn('{ field: label.name, equals: "' + label + '" }', text)
-        self.assertEqual(text.count("kind: label.changed"), 3)
-        self.assertEqual(text.count("actions: [added]"), 3)
-        self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 3)
-        self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 3)
-        self.assertEqual(text.count("issue: { event: subject.number }"), 3)
-        self.assertEqual(text.count("overlap: queue"), 3)
+        # One label binding per workflow, and the three run-ended bindings of rcf-triage (tests/test_triage.py).
+        self.assertEqual(text.count("kind: label.changed"), 4)
+        self.assertEqual(text.count("actions: [added]"), 4)
+        self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 4)
+        self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 4)
+        self.assertEqual(text.count("issue: { event: subject.number }"), 4)
+        self.assertEqual(text.count("overlap: queue"), 7)
         self.assertNotIn("label.actor", text)  # the operator adds the logins with --labellers
 
     def test_the_request_node_is_on_a_card(self):

@@ -1,0 +1,6 @@
+# The intake gate refuses the issue (a node without a stub fails in a dry run; for example label_missing or
+# issue_edited_after_label in a real run). Nothing after it runs: no other node has a stub, and the run has no outcome.
+fixture:
+  expect: failed
+  fail-node: request
+  inputs: {issue: "7"}

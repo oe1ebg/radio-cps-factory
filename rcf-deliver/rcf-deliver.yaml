@@ -182,7 +182,7 @@ display:
 inputs:
   issue:
     default: ""
-    description: "Optional number of an issue in the target repository that carries the label factory:deliver. Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
+    description: "Optional number of an issue in the target repository that carries the label factory:deliver or archon-triage (rcf-triage starts the run with it). Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
   target_ref:
     default: ""
     description: "Optional full local branch ref to build on and integrate with. Empty: stack on the last PR of the open rcf-deliver PR stack (several independent stacks stop the run), or use the policy target."
