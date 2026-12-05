@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+import base64
 import json
 import os
 from pathlib import Path
@@ -1013,6 +1014,28 @@ class ResultTests(AnalyzeCase):
                 leaks = self.artifact("result-check.json")["leaks"]
                 self.assertTrue(leaks)
                 self.assertNotIn("someone", json.dumps(leaks))
+
+    def test_a_mixed_case_evidence_path_of_the_manifest_is_no_base64(self):
+        # A decompiled source of a named package: a deep path with CamelCase names, 40+ characters of [A-Za-z0-9/].
+        deep = "extracted/decompiled-1.2/sources/org/example/app/widgets/ChannelEditorFragment.java"
+        blob = base64.b64encode(bytes(range(40))).decode()
+        cases = {"in the manifest": (deep, "", "COMMITTED"),
+                 "not in the manifest": (deep.replace("Channel", "Channels"), "", "REFUSED"),
+                 "in the manifest, with base64 on the line": (deep, " Raw: " + blob, "REFUSED")}
+        for name, (named, extra, status) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                (self.data / deep).parent.mkdir(parents=True)
+                (self.data / deep).write_text("class ChannelEditorFragment {}\n", encoding="utf-8")
+                self.ready_to_write()
+                self.write_result(notes=notes_line() + "- See also " + named + "." + extra + "\n")
+                result = self.gates.analyze_result_check({})
+                self.assertEqual(result["status"], status, result["reason"])
+                leaks = self.artifact("result-check.json").get("leaks", [])
+                if status == "REFUSED":
+                    self.assertEqual(leaks, [{"file": "docs/notes.md", "reasons": ["base64"]}])
+                else:
+                    self.assertEqual(leaks, [])
 
     def test_a_failing_check_leaves_everything_open(self):
         self.ready_to_write()
