@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             archon_asset: archon-darwin-arm64
             archon_sha256: a2c75226174433490ac25897f488476c14bf07d1c4316f0c7a760479c4151388
             bun_asset: bun-darwin-aarch64
@@ -73,6 +73,9 @@ jobs:
           sudo apt-get install -y -q bubblewrap
           # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; bwrap needs them.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Sandbox works (sandbox-exec or bwrap), so its tests run instead of skipping
+        run: python3 -c "import sys; sys.path.insert(0, '.shared'); import rcf; rcf.isolation_prefix(False); print('sandbox ok')"
 
       - name: Add the Archon claude provider (no credentials; validation and dry runs only)
         run: archon provider add claude
