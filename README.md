@@ -108,7 +108,7 @@ archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or fin
 archon workflow approve RUN_ID          # run the batch exactly as shown; reject stops the run
 ```
 
-The run pauses once, for the owner's approval of the whole batch. With `agents` (or `agent_task`) in the policy, it then starts the VM and the VM agent the batch needs when they are not running ([VM agent start](docs/bench.md#vm-agent-start)). Then it waits for the VM agent without holding a process: a durable wait between status checks. The outputs, the command logs and the analysis stay in the run's artifacts (`archon workflow artifacts RUN_ID`); nothing is pushed.
+The run pauses once, for the owner's approval of the whole batch. With `agents` in the policy, it then starts the VM and the VM agent the batch needs when they are not running ([VM agent start](docs/bench.md#vm-agent-start)). Then it waits for the VM agent without holding a process: a durable wait between status checks. The outputs, the command logs and the analysis stay in the run's artifacts (`archon workflow artifacts RUN_ID`); nothing is pushed.
 
 ### Analyse a question
 

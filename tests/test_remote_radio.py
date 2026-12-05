@@ -281,6 +281,31 @@ class RemoteRadioTests(base.RadioTests):
         self.assertEqual(self.saved()["bench_lock_stale_removed"], ["ended-run"])
         self.assertFalse(self.lock().exists())
 
+    def test_the_job_of_the_stale_lock_is_cleaned_and_recorded(self):
+        self.ready()
+        folder = self.lock().parent / "ended-run-1"
+        folder.mkdir()
+        (folder / "JOB.json").write_text("{}", encoding="utf-8")
+        self.lock().mkdir()  # the owner file names the job ended-run-1
+        (self.lock() / remote.LOCK_OWNER).write_text(json.dumps({"run_id": "ended-run", "job_id": "ended-run-1"}) + "\n",
+                                                     encoding="utf-8")
+        with patch.object(rcf, "run_is_live", return_value=False):
+            _, radio, _ = self.session()
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertEqual(self.saved()["bench_job_stale_removed"], ["ended-run-1"])
+        self.assertFalse(folder.exists())
+
+    def test_the_job_of_an_ended_run_is_removed_at_the_radio_check_too(self):
+        self.ready()
+        folder = self.lock().parent / "ended-run-1"
+        folder.mkdir()
+        (folder / "JOB.json").write_text(json.dumps({"job_id": "ended-run-1", "run_id": "ended-run"}), encoding="utf-8")
+        with patch.object(rcf, "run_is_live", side_effect=lambda run: run != "ended-run"):
+            _, radio, _ = self.session()
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertEqual(self.saved()["bench_job_orphan_removed"], ["ended-run-1"])
+        self.assertFalse(folder.exists())
+
     def test_an_unreachable_bench_host_blocks(self):
         self.ready()
         self.stub.set_mode("fail")

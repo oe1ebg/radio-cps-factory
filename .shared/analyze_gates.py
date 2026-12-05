@@ -476,7 +476,7 @@ class AnalyzeGates:
             plan = gates.read("plan.json")
             decision = as_object(data.get("decision"))
             vm_start = (isinstance(decision, dict) and decision.get("decision") == "approve"
-                        and bool(bench_gates.numbered(plan, "vm")) and bool(gates.policy().get("agent_task")))
+                        and bool(bench_gates.numbered(plan, "vm")) and bool(bench_gates.bench.agents(gates.policy())))
         scope = self.survey_scope(data.get("survey"))
         start = {"loop": number, "session": session, "vm_start": vm_start,
                  "max_hypotheses": analyze.setting(policy, "max_hypotheses"),

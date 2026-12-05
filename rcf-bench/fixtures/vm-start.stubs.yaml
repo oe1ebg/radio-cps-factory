@@ -1,4 +1,4 @@
-# A batch with a VM step and a policy with one agent (agent_task): the queue takes the lock, vm-start brings up the VM and the agent,
+# A batch with a VM step and a policy with one agent (agents): the queue takes the lock, vm-start brings up the VM and the agent,
 # then the job runs to DONE.
 fixture:
   expect: completed
