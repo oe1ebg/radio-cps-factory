@@ -2,9 +2,9 @@
 rcf-analyze, or to the owner (docs/intake.md).
 
 rcf.py's main() hands every action that starts with "triage_" to run_action. The intake gate (.shared/intake.py) reads
-the issue. The classifier agent proposes a route and a reason code; the route gate decides. Its output is the run's
-outcome, and the pack's run_ended bindings start the next workflow from it. Nothing an agent writes reaches the issue:
-the comment holds the route and the fixed text of the reason code from the tables below.
+the issue. The classifier agent proposes a route, a reason code and the paths the change would touch; the route gate
+decides. Its output is the run's outcome, and the pack's run_ended bindings start the next workflow from it. Nothing an
+agent writes reaches the issue: the comment holds the route and the fixed text of the reason code from the tables below.
 """
 from __future__ import annotations
 
@@ -30,8 +30,14 @@ AGENT_REASONS = {
     "several_workflows": OWNER,
     "not_factory_work": OWNER,
 }
-POLICY_REASON = "no_policy_for_route"  # the gate's own code: the policy does not allow the proposed route
+# The gate's own codes, all with the route owner.
+POLICY_REASON = "no_policy_for_route"  # the policy does not allow the proposed route
+PROTECTED_REASON = "protected_path"  # a proposed path overlaps the policy's protected_paths
+PATHS_REASON = "paths_unreadable"  # the proposed paths or the policy's protected_paths cannot be read
+CLASSIFIER_REASON = "classifier_failed"  # the classify node failed; the classify-failed gate, never the route gate
+GATE_REASONS = (POLICY_REASON, PROTECTED_REASON, PATHS_REASON, CLASSIFIER_REASON)
 UNCLEAR = "unclear"  # also the gate's code for an answer that does not parse
+ANSWER_KEYS = {"route", "reason", "affected_paths"}
 # The one table of reason texts. The comment on the issue holds the text of the code, never the agent's words.
 REASON_TEXT = {
     "clear_change": "The issue describes a change to the software that the delivery workflow can build.",
@@ -41,11 +47,14 @@ REASON_TEXT = {
     "several_workflows": "The issue needs more than one workflow. Split it into one issue per workflow.",
     "not_factory_work": "The issue is not work for the factory.",
     POLICY_REASON: "The policy of this repository does not allow the workflow that the issue needs.",
+    PROTECTED_REASON: "The change would touch a protected path of this repository, which only the owner may change.",
+    PATHS_REASON: "Triage could not read which paths the change would touch, or the protected paths of the policy.",
+    CLASSIFIER_REASON: "The triage agent returned no valid answer.",
 }
-REASONS = tuple(REASON_TEXT)  # the route gate's reason enum
+REASONS = tuple(code for code in REASON_TEXT if code != CLASSIFIER_REASON)  # the route gate's reason enum
 OWNER_STEP = ("Next step: add factory:deliver, factory:bench or factory:analyze, or edit the issue, then remove and add "
               + intake.TRIAGE_LABEL + ".")
-ACTIONS = ("triage_request", "triage_routes", "triage_route")
+ACTIONS = ("triage_request", "triage_routes", "triage_route", "triage_classify_failed")
 
 
 def allowed_routes(policy: Any) -> list[str]:
@@ -82,9 +91,22 @@ def read_policy(cwd: Path) -> Any:
         return None
 
 
-def decide(classification: Any, allowed: list[str]) -> dict[str, Any]:
-    """The route gate. An allowed route stays; a route the policy does not allow becomes owner with
-    no_policy_for_route; an answer that does not parse becomes owner with unclear."""
+def protected_paths(policy: Any) -> list[str] | None:
+    """The policy's protected_paths (none when the key is absent), or None when they cannot be read."""
+    if not isinstance(policy, dict):
+        return None
+    value = policy.get("protected_paths", [])
+    if not isinstance(value, list) or any(not isinstance(p, str) or not p for p in value):
+        return None
+    return value
+
+
+def decide(classification: Any, allowed: list[str], protected: list[str] | None) -> dict[str, Any]:
+    """The route gate. An answer that does not parse becomes owner with unclear; a route the policy does not allow
+    becomes owner with no_policy_for_route. A route other than owner then needs readable paths that miss the protected
+    paths: a proposed path that is not a relative path or glob, or protected paths that cannot be read, become owner
+    with paths_unreadable, and an overlap becomes owner with protected_path. Otherwise the route stays."""
+    import rcf
     if isinstance(classification, str):
         try:
             classification = json.loads(classification)
@@ -92,11 +114,17 @@ def decide(classification: Any, allowed: list[str]) -> dict[str, Any]:
             classification = None
     route = classification.get("route") if isinstance(classification, dict) else None
     reason = classification.get("reason") if isinstance(classification, dict) else None
-    if (not isinstance(classification, dict) or set(classification) != {"route", "reason"}
+    if (not isinstance(classification, dict) or set(classification) != ANSWER_KEYS
             or not isinstance(route, str) or not isinstance(reason, str) or AGENT_REASONS.get(reason) != route):
         return {"route": OWNER, "reason": UNCLEAR, "allowed": list(allowed)}
     if route != OWNER and route not in allowed:
         return {"route": OWNER, "reason": POLICY_REASON, "allowed": list(allowed)}
+    paths = classification["affected_paths"]
+    if route != OWNER:
+        if protected is None or not isinstance(paths, list) or not all(rcf.plain_relative(p) for p in paths):
+            return {"route": OWNER, "reason": PATHS_REASON, "allowed": list(allowed)}
+        if rcf.overlapping(paths, protected):
+            return {"route": OWNER, "reason": PROTECTED_REASON, "allowed": list(allowed)}
     return {"route": route, "reason": reason, "allowed": list(allowed)}
 
 
@@ -104,7 +132,7 @@ def comment_text(run_id: str, route: Any, reason: Any) -> str:
     """The triaged comment: the route and the fixed text of the reason code, and for owner the next step. A route or
     a reason that the gate cannot return is refused."""
     if route not in ROUTES or reason not in REASON_TEXT or (reason in AGENT_REASONS and AGENT_REASONS[reason] != route) \
-            or (reason == POLICY_REASON and route != OWNER):
+            or (reason in GATE_REASONS and route != OWNER):
         raise ValueError("Not a triage result")
     head = "rcf-triage run " + run_id + " "
     if route == OWNER:
@@ -135,7 +163,14 @@ class TriageGates:
         return {"routes": ", ".join(allowed) if allowed else "none", "count": len(allowed)}
 
     def triage_route(self, data: dict[str, Any]) -> dict[str, Any]:
-        return decide(data.get("classification"), allowed_routes(read_policy(self.cwd)))
+        policy = read_policy(self.cwd)
+        return decide(data.get("classification"), allowed_routes(policy), protected_paths(policy))
+
+    def triage_classify_failed(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Whether the classify node failed, from Archon's node outcomes. Archon refuses to pass a failed node's output
+        on, so this gate reads only its state; its node runs after routes and classify settle."""
+        import rcf
+        return {"failed": any(n.get("node_id") == "classify" and n.get("state") == "failed" for n in rcf.node_outcomes())}
 
 
 def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:

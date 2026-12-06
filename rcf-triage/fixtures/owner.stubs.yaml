@@ -4,9 +4,10 @@ fixture:
   expect: completed
   authored: owner
   inputs: {issue: "7"}
-  reached: [request, routes, classify, route, issue-triaged]
+  reached: [request, routes, classify, route, classify-failed, issue-triaged]
 request: {request: "# Capture the channel table\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
 routes: {routes: deliver, count: 1}
-classify: {route: bench, reason: needs_capture}
+classify: {route: bench, reason: needs_capture, affected_paths: []}
 route: {route: owner, reason: no_policy_for_route, allowed: [deliver]}
+classify-failed: {failed: false}
 issue-triaged: {posted: true, reason: ""}
