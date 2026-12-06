@@ -469,7 +469,8 @@ class ResultRuleTests(unittest.TestCase):
              + "- [E] Tone code / encoding: BCD. Evidence: captures/read-1.bin, captures/read-2.bin.\n")
 
     def problems(self, docs, notes=None):
-        return analyze.fact_problems(self.CANDIDATES, docs, self.NOTES if notes is None else notes, "docs/notes.md")
+        blocks = {name: analyze.fact_blocks("", text) for name, text in docs.items()}
+        return analyze.fact_problems(self.CANDIDATES, blocks, self.NOTES if notes is None else notes, "docs/notes.md")
 
     def test_marked_docs_and_complete_notes_pass(self):
         docs = {"docs/layout.md": "## Header block\n\nThe header block is 16 bytes long [C].\n\n"
@@ -482,14 +483,75 @@ class ResultRuleTests(unittest.TestCase):
                      "Tone code: BCD [c]\n"):
             with self.subTest(line):
                 problems = self.problems({"docs/layout.md": line})
-                self.assertEqual(problems, ["docs/layout.md: 1 added lines name a finding without its grade marker"])
+                self.assertEqual(problems, ["docs/layout.md: 1 added paragraphs name a finding without its grade marker"])
         self.assertEqual(self.problems({"docs/layout.md": "The header blocks [C]\nThe subheader block x\n"}), [])
 
     def test_an_open_point_marked_as_not_known_passes(self):
         # The first live run's result named a subject only to say it was not known yet, and was refused.
-        self.assertEqual(self.problems({"docs/layout.md": "The header block's checksum is not known yet [?].\n"}), [])
-        self.assertEqual(self.problems({"docs/layout.md": "The header block's checksum is not known yet.\n"}),
-                         ["docs/layout.md: 1 added lines name a finding without its grade marker"])
+        self.assertEqual(self.problems({"docs/layout.md": "The header block's length is not known yet [?].\n"}), [])
+        self.assertEqual(self.problems({"docs/layout.md": "The header block's length is 16 or not known yet [?].\n"}),
+                         [])
+        self.assertEqual(self.problems({"docs/layout.md": "The header block's length may be 16; open.\n"}),
+                         ["docs/layout.md: 1 added paragraphs name a finding without its grade marker"])
+
+    def test_a_mention_without_the_value_states_no_finding(self):
+        # A live result was refused for a status line, a heading-like line and a lead-in sentence that named a
+        # subject without stating its value (#251).
+        for text in ("Status: covers the header block and the tone code.\n",
+                     "**Header block and its checksum**\n",
+                     "Two other blocks are not the header block.\n",
+                     "The header block is 160 bytes in an older build.\n"):
+            with self.subTest(text):
+                self.assertEqual(self.problems({"docs/layout.md": text}), [])
+        for text in ("The header block: 16.\n", "Tone code is bcd.\n", "The HEADER block\nis 16 bytes.\n"):
+            with self.subTest(text):
+                self.assertEqual(self.problems({"docs/layout.md": text}),
+                                 ["docs/layout.md: 1 added paragraphs name a finding without its grade marker"])
+
+    def test_a_wrapped_paragraph_carries_its_marker_on_any_line(self):
+        # A live result wrapped its notes introduction at 100 characters and was refused (#251).
+        wrapped = "The header block is 16 bytes long, as the\nreader shows [C].\n"
+        self.assertEqual(self.problems({"docs/layout.md": wrapped}), [])
+        self.assertEqual(self.problems({"docs/layout.md": "- The header block is 16\n  bytes long [C].\n"}), [])
+        refused = ["docs/layout.md: 1 added paragraphs name a finding without its grade marker"]
+        # A marker in another paragraph, list item or table row does not count.
+        for text in ("The header block is 16 bytes long.\n\nOther text [C].\n",
+                     "- The header block is 16 bytes long.\n- Other item [C].\n",
+                     "| Header block | 16 |\n| Other | 2 | [C] |\n",
+                     "The header block is 16 bytes long.\n# Other [C]\n"):
+            with self.subTest(text):
+                self.assertEqual(self.problems({"docs/layout.md": text}), refused)
+        # [?] covers only the line that names the subject.
+        self.assertEqual(self.problems({"docs/layout.md": "The header block is 16 bytes long.\nThe rest is not known [?].\n"}),
+                         refused)
+        self.assertEqual(self.problems({"docs/layout.md": "Open points:\nthe header block checksum is not known [?].\n"}),
+                         [])
+
+    def test_a_reference_to_a_section_or_link_is_not_a_fact(self):
+        # The flagged line named the subject only in a section reference (#251).
+        for text in ('Table in `FIELDS.md`, section "Header block: length", 16 rows. One\n',
+                     "See the section \u201cHeader block\u201d for the 16 fields.\n",
+                     "See [the header block](layout.md#header-block), 16 fields.\n",
+                     "See \u00a7 \"Header block\" for 16 details.\n"):
+            with self.subTest(text):
+                self.assertEqual(self.problems({"docs/layout.md": text}), [])
+        refused = ["docs/layout.md: 1 added paragraphs name a finding without its grade marker"]
+        for text in ('The "header block" is 16 bytes long.\n',
+                     'Section "Header block" says nothing; the header block is 16 bytes long.\n',
+                     "[x](y) The header block is 16 bytes long.\n"):
+            with self.subTest(text):
+                self.assertEqual(self.problems({"docs/layout.md": text}), refused)
+
+    def test_only_blocks_with_an_added_line_are_checked(self):
+        old = "# Layout\n\nThe header block is old text.\n\nAn old paragraph\nthat ends here.\n"
+        self.assertEqual(analyze.fact_blocks(old, old), [])
+        new = old.replace("that ends here.", "that says the header block is 16 bytes.")
+        self.assertEqual(analyze.fact_blocks(old, new), [["An old paragraph", "that says the header block is 16 bytes."]])
+        self.assertEqual(analyze.fact_blocks("", "| a |\n| b |\n> q\n```\ncode\n"),
+                         [["| a |"], ["| b |"], ["> q"], ["```"], ["code"]])
+        blocks = {"docs/layout.md": analyze.fact_blocks(old, new)}
+        self.assertEqual(analyze.fact_problems(self.CANDIDATES, blocks, self.NOTES, "docs/notes.md"),
+                         ["docs/layout.md: 1 added paragraphs name a finding without its grade marker"])
 
     def test_the_notes_need_marker_subject_location_and_every_evidence_file(self):
         cases = {"no location": self.NOTES.replace("Location: " + LOCATION + ". ", ""),
@@ -956,6 +1018,24 @@ class ResultTests(AnalyzeCase):
         settled = self.state.value["settled"]
         self.assertEqual(settled["notes_path"], "docs/notes.md")
         self.assertEqual(self.artifact("candidates.json")["candidates"][0]["location"], LOCATION)
+
+    def test_a_wrapped_paragraph_with_its_marker_is_committed(self):
+        # The gate reads the whole file: the marker on the paragraph's last line counts for the first (#251).
+        self.ready_to_write()
+        self.write_result(docs="# Header\n\nThe header block is 16 bytes long; the reader\nconfirms it [C].\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual(result["status"], "COMMITTED", result["reason"])
+
+    def test_an_added_line_in_an_existing_paragraph_reads_the_whole_paragraph(self):
+        # Only the paragraph's first line changes; its marker is on an unchanged line, so the added lines alone
+        # would be refused.
+        self.write("docs/header.md", "# Header\n\nThe header block\nis described below [C].\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "docs")
+        self.ready_to_write()
+        self.write_result(docs="# Header\n\nThe header block is 16 bytes long\nis described below [C].\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual(result["status"], "COMMITTED", result["reason"])
 
     def test_docs_without_markers_notes_without_the_location_and_a_test_of_the_docs_are_refused(self):
         cases = {"no marker": ({"docs": "The header block is 16 bytes long.\n"}, "without its grade marker"),

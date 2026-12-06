@@ -767,7 +767,7 @@ class AnalyzeGates:
         # paths. Every other check sees the whole line, and base64 anywhere else on it is still found.
         evidence = sorted({f["path"] for f in manifest["files"]}, key=len, reverse=True)
         raw_codes = tuple(c for c in DATA_CODES if c != "base64")
-        added_docs: dict[str, str] = {}
+        added_docs: dict[str, list[list[str]]] = {}
         docs_readers = 0
         for name, added, _ in changes:
             codes = leaks.setdefault(name, set())
@@ -784,7 +784,12 @@ class AnalyzeGates:
             if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy["notes_path"]):
                 docs_readers += 1
             elif name not in tests and rcf.matches(name, policy["docs_paths"]):
-                added_docs[name] = added
+                # The marker rule reads whole Markdown blocks, so it needs the file, not only its added lines.
+                earlier, _ = gates.earlier_content(name, None)
+                path = self.cwd / name
+                content = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+                added_docs[name] = analyze.fact_blocks(earlier.decode("utf-8", errors="replace"),
+                                                       content.decode("utf-8", errors="replace"))
         if docs_readers:
             problems.append(str(docs_readers) + " tests name a docs path or a Markdown file; a test checks code on "
                             "synthetic bytes, never the docs")

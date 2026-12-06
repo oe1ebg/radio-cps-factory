@@ -151,7 +151,7 @@ The open entries are deduplicated (one per subject and property, one per observa
 
 `result-write` documents every candidate in `docs_paths` with its grade marker, records each in the notes file, and writes one test in `test_paths` that exercises code on synthetic bytes, without the data folder.
 
-**Grade marker.** A committed fact carries its grade on the same line: `[C]` or `[E]`, with the brackets, upper case. For example `The channel block is 16 bytes long [C].` or a table row `| Channel block | length | 16 | [C] |`. A line that says something is not known yet carries `[?]`, for example `The checksum algorithm is not known yet [?].`
+**Grade marker.** A committed fact carries its grade in its paragraph, list item or table row: `[C]` or `[E]`, with the brackets, upper case. For example `The channel block is 16 bytes long [C].` or a table row `| Channel block | length | 16 | [C] |`. A line that says something is not known yet carries `[?]`, for example `The checksum algorithm is not known yet [?].`
 
 **Notes file.** `notes_path` holds one line per committed fact with its marker, its subject, its location exactly as the lane gave it, and every evidence file by its relative path in the data folder, for example:
 
@@ -164,7 +164,7 @@ The evidence files say which build the finding came from.
 `result-check`:
 
 1. Every changed file must match `docs_paths` or `test_paths`, and at least one must be a test.
-2. Grade markers: every added line in `docs_paths` (except a Markdown heading) that names a candidate's subject (whole words, any case, any white space) must carry the marker of that subject's candidates, or `[?]` when it says the point is not known yet. A docs line that records a fact without its marker is refused. A `[?]` line is accepted for any subject: the gate cannot tell whether it also states a value, so the prompt forbids that and the owner's review checks it.
+2. Grade markers: the gate reads each changed file in `docs_paths` as Markdown blocks: a paragraph (lines up to a blank line), a list item with its wrapped lines, a table row, a quote line or a fence line. A heading is not a block. A block records a finding when it names a candidate's subject and states that candidate's value (both whole words, any case, any white space). Every such block that holds an added line must carry the candidate's marker anywhere in the block, or `[?]` on the line that names the subject when it says the point is not known yet. A block that records a finding without its marker is refused. A block that names the subject without the value states no finding (a heading, a status line, a lead-in), and needs no marker. A subject named only in a reference does not count either: the text of a Markdown link with a target (`[text](target)`), or a quoted name after `section` or `§` (`section "Channel record: name field"`). A `[?]` line is accepted for any subject: the gate cannot tell whether it also states a value, so the prompt forbids that and the owner's review checks it.
 3. Notes: the notes file must exist and hold, for every candidate, one line with its marker, its subject, its location (when it has one) and each of its evidence files. Problems name candidate numbers, never values.
 4. The test's source: a test whose added lines name a docs folder (the fixed folders of `docs_paths`, as a string or followed by `/`), the notes path, or a string that ends in `.md` is refused. A test checks code, not the wording of the docs.
 5. The leak filter scans every added line: deny lists, paths and e-mail addresses (as `rcf-deliver`), and raw data (hex dumps, long hex runs, base64, byte lists). The base64 check skips the exact paths of the manifest's files, because the notes must name them and a deep path with mixed-case names looks like base64; base64 anywhere else on the line is still refused. A binary file is refused. A test that names the data folder, its variable or a file of the manifest is refused. Findings carry reason codes, never the text.
@@ -173,7 +173,7 @@ The evidence files say which build the finding came from.
 
 What the gate cannot check:
 
-- The marker rule finds a fact by its subject. A fact written without the subject's words (a pronoun, a synonym) is not found, and a heading is not checked.
+- The marker rule finds a fact by its subject and value. A fact written without the subject's words (a pronoun, a synonym) or with the value in other words (`sixteen` for `16`) is not found, and a heading is not checked. One marker covers its whole block, so a paragraph with two facts of the same grade needs it once.
 - The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; only the `.md` rule applies then.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
