@@ -470,11 +470,11 @@ class BenchGates:
         plan = as_object(data.get("report"))
         planning = self.get()[1].get("planning") or {}
         number = planning.get("round", 1)
-        self.save("plans/" + str(number) + ".json", plan if plan is not None else {})
+        saved = self.save("plans/" + str(number) + ".json", plan if plan is not None else {})
         empty = isinstance(plan, dict) and plan.get("steps") == []
         if empty:
-            problems = ["The planner returned no steps: a fact the batch needs is missing; the plan's summary says which "
-                        "(plans/" + str(number) + ".json in the run's artifacts)"]
+            problems = ["The planner returned no steps: a fact the batch needs is missing; the summary in " + str(saved)
+                        + " says which"]
         else:
             problems = bench.plan_problems(plan, policy)
             if not problems:

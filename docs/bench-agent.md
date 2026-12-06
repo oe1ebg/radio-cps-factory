@@ -208,7 +208,7 @@ When every step is done:
    List every file in `out/`, with its SHA-256 (64 lowercase hex digits) and its size in bytes. Every name in `expected` must be there. A step's `optional` outputs are not in `expected`: deliver one only when the step made that file, and never write an empty or placeholder file in its place. Write it as UTF-8 (Windows PowerShell's byte order mark is accepted).
 2. Write `RESULTS.md`: what you did, step by step, in plain text. Its last line is `DONE`, alone. Write `RESULTS.md` last, after `RESULT.json` and every output.
 
-When you cannot do the job (a step fails, the software does not respond, an output cannot be made, the deadline passed), write `FAILED` instead of `RESULTS.md`: one paragraph that says which step failed and why. Do not write `RESULTS.md` then.
+When you cannot do the job (a step fails, the software does not respond, an output in `expected` cannot be made, the deadline passed), write `FAILED` instead of `RESULTS.md`: one paragraph that says which step failed and why. Do not write `RESULTS.md` then.
 
 ## Rules
 

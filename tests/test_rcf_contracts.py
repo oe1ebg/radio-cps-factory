@@ -552,6 +552,15 @@ class BenchWorkflowTests(unittest.TestCase):
         rcf = NodeTimeoutTests.rcf()
         self.assertEqual(rcf.unprojected_agent_nodes((ROOT / "rcf-bench" / "rcf-bench.yaml").read_text(encoding="utf-8")), [])
 
+    def test_the_planner_schemas_bound_program_facts_like_the_gate(self):
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import bench
+        for workflow, node_id in (("rcf-bench", "plan"), ("rcf-analyze", "experiment")):
+            node = next(n for n in nodes(load(ROOT / workflow / (workflow + ".yaml"))["nodes"]) if n["id"] == node_id)
+            step = node["output_format"]["properties"]["steps"]["items"]["properties"]
+            for field in ("program", "version", "model"):
+                self.assertEqual(step[field]["maxLength"], bench.FACT_MAX, (workflow, field))
+
     def test_the_denials_run_first_and_again_on_every_resume(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual([i for i, n in top.items() if n.get("always_run")], ["denials"])

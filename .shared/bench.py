@@ -241,8 +241,7 @@ def valid_output_name(name: Any) -> bool:
 
 def valid_fact(value: Any) -> bool:
     """A program, version or model of a VM step: one line of 1..FACT_MAX characters."""
-    return (isinstance(value, str) and bool(value.strip()) and len(value) <= FACT_MAX
-            and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in value))
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= FACT_MAX and value.isprintable()
 
 
 def program_problems(step: dict[str, Any], label: str) -> list[str]:
@@ -455,12 +454,9 @@ def sheet_text(job: dict[str, Any]) -> str:
             lines.append("   Optional: " + ", ".join(step["optional"]) + ". Deliver each only when the step makes it. "
                          "Never put an empty or placeholder file in its place.")
         lines.append("")
-    optional = [name for step in job["steps"] for name in step.get("optional", [])]
     lines += ["## When you finish", "",
-              "- Every expected output is in out/: " + (", ".join(job["expected"]) or "none") + "."]
-    if optional:
-        lines.append("- Optional outputs, only when their step made them: " + ", ".join(optional) + ".")
-    lines += ["- RESULT.json lists every file in out/ with its sha256 and bytes.",
+              "- Every expected output is in out/: " + (", ".join(job["expected"]) or "none") + ".",
+              "- RESULT.json lists every file in out/ with its sha256 and bytes.",
               "- RESULTS.md says what you did; its last line is DONE.",
               "- If you cannot do the job, write FAILED (one paragraph, why) instead.", ""]
     return "\n".join(lines)

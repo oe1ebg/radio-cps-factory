@@ -408,7 +408,9 @@ class PlanTests(BenchCase):
         result = self.gates.bench_plan_result({})
         self.assertEqual((result["status"], result["batch"]), ("STOPPED", ""))
         self.assertIn("after 1 plans", result["reason"])
-        self.assertIn("plans/1.json", result["reason"])
+        saved = self.gates.artifacts / "plans" / "1.json"
+        self.assertIn(str(saved), result["reason"])
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["summary"], "The radio model is not named.")
 
     def test_the_batch_text_marks_optional_outputs(self):
         step = dict(vm_plan()["steps"][1], outputs=["read-1.img", "zones-1.csv"], optional=["zones-1.csv"])

@@ -417,11 +417,11 @@ class PlanTests(unittest.TestCase):
         for field in ("version", "model"):
             self.assertProblem({"steps": [{k: v for k, v in named.items() if k != field}]},
                                "Step 1: a step that drives a vendor program names its " + field)
-            self.assertProblem({"steps": [dict(named, program="none")]}, "program none names no version or model")
-        self.assertProblem({"steps": [{"kind": "vm", "text": "B.", "outputs": [], "program": "none", "model": "M"}]},
-                           "program none names no version or model")
+            other = "model" if field == "version" else "version"
+            self.assertProblem({"steps": [{k: v for k, v in dict(named, program="none").items() if k != other}]},
+                               "program none names no version or model")
         for field in ("program", "version", "model"):
-            for bad in ("", "  ", "Secret-Tool" + "x" * 90, "Secret\nTool", "Secret\x7fTool", 5, None):
+            for bad in ("", "  ", "Secret-Tool" + "x" * 90, "Secret\nTool", "Secret\x7fTool", "Secret\u2028Tool", 5, None):
                 problems = self.problems({"steps": [dict(named, **{field: bad})]})
                 self.assertTrue(any(field + " must be 1..100 characters" in p for p in problems), (field, bad, problems))
                 self.assertFalse(any("Secret" in p for p in problems), problems)
@@ -471,7 +471,6 @@ class JobTests(unittest.TestCase):
         finish = text.split("## When you finish")[1]
         expected = next(line for line in finish.splitlines() if "read-1.img" in line)
         self.assertNotIn("zones-1.csv", expected)
-        self.assertIn("zones-1.csv", finish.replace(expected, ""))
 
     def test_the_job_names_its_agent(self):
         self.assertNotIn("agent", self.job())
