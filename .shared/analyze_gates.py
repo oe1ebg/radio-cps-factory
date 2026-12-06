@@ -8,8 +8,8 @@ manifest, the hypotheses, the open questions, check logs, the bench records) is 
 policy's default publication "local" nothing of an analysis run leaves the machine. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight, and
-publish takes a released lock back). Node
-outputs and notices carry states and counts, never radio, vendor or tool-output content.
+publish takes a released lock back). Node outputs and notices carry states and counts, never radio, vendor or
+tool-output content.
 """
 from __future__ import annotations
 
