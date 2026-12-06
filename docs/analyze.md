@@ -50,6 +50,31 @@ The checks and the coverage check together may take at most 6900 s (the `verify`
 - The automation identity (`FACTORY_SIGNING_CONFIG`), as for `rcf-deliver`: the result commit is signed with it.
 - With `bench: true`: the bench variables of [bench.md](bench.md).
 
+## Data folder layout
+
+Every oracle repository uses this layout for its vendor material.
+
+- `<project>_data/` sits next to the checkout, never inside it. The policy gate refuses a data folder inside the checkout.
+- It holds vendor material only: CPS installers and program trees, firmware packages, manuals. Codeplugs, captures, radio reads and anything with personal data go to an encrypted probes folder or another private folder, never here.
+- Layout:
+
+  ```text
+  <project>_data/
+    cps/        one folder per version: cps-v<version>, and cps-v<version>-installer for the untouched download
+    firmware/   one folder per model and version
+    manuals/
+  ```
+
+- The folder is its own private git repository. Git tracks only these files:
+  - `.gitignore`: `*` plus exceptions for the files below.
+  - `README.md`: the layout and these rules.
+  - `INDEX.md`: one row per item, with path, what, version, file count, source, date added, and the repository docs or tools that use it.
+  - `MANIFEST.sha256`: made with `find cps firmware manuals -type f -print0 | sort -z | xargs -0 shasum -a 256`, checked with `shasum -a 256 -c MANIFEST.sha256`.
+- Vendor binaries are never committed or pushed (licences, size). Back them up outside git.
+- A file that holds an install key or a serial number stays out of the manifest: the hash of a short key can be guessed.
+- The `data_env` variable points at `cps/`, not at the root. The CPS trees are then at the top of the run's data folder, so grading globs such as `cps-*/**` match. Firmware and manuals stay out of runs until the owner decides otherwise.
+- A bench session adds its verified outputs as `cps/bench-<job id>/` ([Sessions](#sessions)). They can hold captures. Keep them out of git, `INDEX.md` and `MANIFEST.sha256`, and move them to the probes folder after review. A run that starts after the move does not see them.
+
 ## Run
 
 ```sh
