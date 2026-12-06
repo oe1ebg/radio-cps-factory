@@ -632,6 +632,32 @@ class ManifestTests(unittest.TestCase):
 
 # ---------------------------------------------------------------- gates
 
+class DataNameTests(unittest.TestCase):
+    MANIFEST = {"files": [{"path": p} for p in ("sample-a.bin", "sub/sample-b.bin", "clone/.git/config",
+                                                 "clone/.git/hooks/pre-commit.sample", "clone/src/parser.c",
+                                                 "notes")]}
+
+    def names(self, text):
+        return analyze.names_data_file(text, *analyze.data_file_names(self.MANIFEST))
+
+    def test_a_basename_with_an_extension_counts_as_a_whole_token(self):
+        for text in ("open('sample-a.bin')", "x/sample-b.bin", "See sample-a.bin.", 'load("data/sample-b.bin")'):
+            with self.subTest(text):
+                self.assertTrue(self.names(text))
+
+    def test_a_full_path_counts_anywhere(self):
+        for text in ("p = root + 'clone/.git/config'", "xclone/src/parser.cy", "sub/sample-b.bin"):
+            with self.subTest(text):
+                self.assertTrue(self.names(text))
+
+    def test_a_word_or_a_name_inside_an_identifier_is_no_data_name(self):
+        # A git clone in the data folder lists .git/config; the word "config" in a test is not a data name (#260).
+        for text in ('"""Reads the config of the parser."""', "def parse_config(): pass", "notes = []",
+                     "my_sample-a.bin_reader = 1", "pre-commit.sample", "sample-a.binary"):
+            with self.subTest(text):
+                self.assertFalse(self.names(text))
+
+
 class AnalyzeCase(unittest.TestCase):
     """A git checkout with the analyze policy and its checks, a data folder outside it, an automation identity, a
     podman stand-in and a state in memory."""
@@ -1094,6 +1120,23 @@ class ResultTests(AnalyzeCase):
                 leaks = self.artifact("result-check.json")["leaks"]
                 self.assertTrue(leaks)
                 self.assertNotIn("someone", json.dumps(leaks))
+
+    def test_a_word_that_is_a_data_basename_is_no_data_name(self):
+        # A clone in the data folder lists clone/.git/config. The word "config" in the test is fine; the path is not.
+        cases = {"the word": ("# Reads the config of the header.\n", "COMMITTED"),
+                 "the path": ("# See clone/.git/config.\n", "REFUSED")}
+        for name, (line, status) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                (self.data / "clone" / ".git").mkdir(parents=True)
+                (self.data / "clone" / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+                self.ready_to_write()
+                self.write_result(test=TEST_SOURCE + line)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual(result["status"], status, result["reason"])
+                leaks = self.artifact("result-check.json").get("leaks", [])
+                expected = [{"file": "tests/test_header.py", "reasons": ["data_name"]}] if status == "REFUSED" else []
+                self.assertEqual(leaks, expected)
 
     def test_a_mixed_case_evidence_path_of_the_manifest_is_no_base64(self):
         # A decompiled source of a named package: a deep path with CamelCase names, 40+ characters of [A-Za-z0-9/].

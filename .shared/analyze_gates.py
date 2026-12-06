@@ -758,10 +758,9 @@ class AnalyzeGates:
             problems.append("The change has no test in test_paths")
         changes = gates.round_changes(None)
         leaks = {f["file"]: set(f["reasons"]) for f in leakguard.scan_diff(changes, gates.terms(), literals=gates.literals())}
-        data_names = {str(self.data_dir()), policy["data_env"]}
         manifest = self.read("manifest.json")
-        data_names |= {f["path"] for f in manifest["files"]} | {Path(f["path"]).name for f in manifest["files"]
-                                                                 if len(Path(f["path"]).name) >= 6}
+        data_paths, data_files = analyze.data_file_names(manifest)
+        data_paths |= {str(self.data_dir()), policy["data_env"]}
         # The notes name each evidence file by its path in the data folder. A deep path with mixed-case names
         # (decompiled sources) looks like base64, so the base64 check sees the line without the manifest's exact
         # paths. Every other check sees the whole line, and base64 anywhere else on it is still found.
@@ -779,7 +778,7 @@ class AnalyzeGates:
             for line in added.splitlines():
                 codes.update(leakguard.scan_text(line, [], raw_codes))
                 codes.update(leakguard.scan_text(leakguard.mask_literals(line, evidence), [], ("base64",)))
-            if name in tests and any(d in added for d in data_names):
+            if name in tests and analyze.names_data_file(added, data_paths, data_files):
                 codes.add("data_name")
             if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy["notes_path"]):
                 docs_readers += 1
