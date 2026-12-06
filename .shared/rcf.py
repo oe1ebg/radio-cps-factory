@@ -36,6 +36,10 @@ import leakguard  # noqa: E402
 import remote  # noqa: E402
 
 POLICY_FILE = ".archon/radio-cps-factory.json"
+# The allow-list of the ended comment on the issue (intake.end_fields): the stage words result returns, and the stop
+# words of spec_result.
+END_STATUSES = ("NEW", "SPECIFIED", "APPROVED", "IMPLEMENTING", "PATHS", "REPAIR", "READY", "ESCALATED", "PUBLISHED",
+                "REJECTED", "STOPPED")
 STATE_PREFIX = "rcf/orders/"
 QA_DIR = ".factory-qa"
 # The run keeps QA's test sources as evidence, not build output: these directories, symlinks and large files stay out.
@@ -4906,7 +4910,7 @@ class Gates:
             # No gate judged this round, so the verdict of an earlier round would mislead.
             self.notice("escalated", "Escalated: round " + str(state["round"]) + " did not reach a verdict; nothing was "
                         "pushed", stage="escalation", status="node-failed")
-            return {"ready": False, "stage": state.get("stage"), "detail": (
+            return {"ready": False, "stage": str(state.get("stage") or ""), "detail": (
                 "Round " + str(state["round"]) + " did not reach a verdict: a node failed (" + str(state.get("stage"))
                 + "), for example the agent provider's usage limit. The error is in the transcript: archon workflow logs "
                 + self.order_id + ". Evidence: " + str(self.artifacts / "rounds"))}
@@ -4932,7 +4936,7 @@ class Gates:
         if not ready:
             self.notice("escalated", "Escalated: no ready candidate after round " + str(verdict.get("round", state.get("round", 0)))
                         + "; nothing was pushed", stage="escalation", status=str(state.get("stage") or "unknown").lower())
-        return {"ready": ready, "stage": state.get("stage"), "detail": detail}
+        return {"ready": ready, "stage": str(state.get("stage") or ""), "detail": detail}
 
     # -- end of run
     def remove_seed(self) -> list[str]:

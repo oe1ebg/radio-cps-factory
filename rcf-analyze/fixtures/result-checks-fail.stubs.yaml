@@ -25,6 +25,6 @@ result-write:
   files: [docs/header.md, tests/test_header.py]
 result-check: {status: UNCONFIRMED, commit: "", confirmed: 0, files: 2, failing: [decode], covered: 3, total: 10, reason: "With the change in place, these checks fail: decode"}
 finish: {}
-result: {ok: true, status: UNCONFIRMED, reason: "With the change in place, these checks fail: decode", report: REPORT-FILE}
+result: {ok: true, status: UNCONFIRMED, reason: "With the change in place, these checks fail: decode", report: REPORT-FILE, codes: decode, open: 0}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}

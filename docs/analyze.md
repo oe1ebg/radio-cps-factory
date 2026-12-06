@@ -202,7 +202,7 @@ What the gate cannot check:
 - The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; only the `.md` rule applies then.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
-Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit.
+Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit. A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3), and the leak filter's codes (rule 5). The ended comment on the issue posts them ([intake.md](intake.md)).
 
 ## Evidence and outputs
 

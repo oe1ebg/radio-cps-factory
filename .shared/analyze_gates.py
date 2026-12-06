@@ -53,6 +53,11 @@ REA_SERVER = "rea"
 PODMAN_SECONDS = 60
 SESSION_FOLDER = "bench-"  # outputs of a session go to <data folder>/bench-<job id>/
 DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # raw data in an added line
+# The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
+# codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
+END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
+PROBLEM_CODES = ("empty", "scope", "test", "facts")
+REFUSED_CODES = PROBLEM_CODES + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name") + DATA_CODES
 PROBLEMS_MAX = 50
 ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
            "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
@@ -740,22 +745,26 @@ class AnalyzeGates:
                     + " open questions", stage="settle", status="write" if candidates else "open")
         return result
 
-    def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], list[dict[str, Any]]]:
-        """The files the result agent changed, the problems of its change (scope, test, grade markers and notes) and
-        the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter) and raw data in any
-        added line, and in a test also any name of the data folder (the test must run without it). A test that names
+    def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
+        """The files the result agent changed, the problems of its change (scope, test, grade markers and notes), their
+        PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
+        and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
         a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
         policy = self.policy()
         names = rcf.changed(self.cwd)
         problems = []
+        problem_codes: set[str] = set()
         if not names:
             problems.append("The result agent changed nothing")
+            problem_codes.add("empty")
         outside = [n for n in names if not rcf.matches(n, policy["docs_paths"] + policy["test_paths"])]
         if outside:
             problems.append(str(len(outside)) + " changed files are outside docs_paths and test_paths")
+            problem_codes.add("scope")
         tests = [n for n in names if rcf.matches(n, policy["test_paths"])]
         if names and not tests:
             problems.append("The change has no test in test_paths")
+            problem_codes.add("test")
         changes = gates.round_changes(None)
         leaks = {f["file"]: set(f["reasons"]) for f in leakguard.scan_diff(changes, gates.terms(), literals=gates.literals())}
         manifest = self.read("manifest.json")
@@ -792,6 +801,7 @@ class AnalyzeGates:
         if docs_readers:
             problems.append(str(docs_readers) + " tests name a docs path or a Markdown file; a test checks code on "
                             "synthetic bytes, never the docs")
+            problem_codes.add("test")
         if names:
             notes_file = self.cwd / policy["notes_path"]
             try:
@@ -800,8 +810,11 @@ class AnalyzeGates:
             except (OSError, UnicodeError):
                 notes = None
             candidates = self.read("candidates.json", {"candidates": []})["candidates"]
-            problems += analyze.fact_problems(candidates, added_docs, notes, policy["notes_path"])
-        return names, problems, [{"file": n, "reasons": sorted(c)} for n, c in sorted(leaks.items()) if c]
+            facts = analyze.fact_problems(candidates, added_docs, notes, policy["notes_path"])
+            problems += facts
+            if facts:
+                problem_codes.add("facts")
+        return names, problems, problem_codes, [{"file": n, "reasons": sorted(c)} for n, c in sorted(leaks.items()) if c]
 
     def keep_copies(self, names: list[str], folder: str) -> None:
         """A copy of the agent's files in the run's artifacts before the gate takes them out of the checkout."""
@@ -826,9 +839,10 @@ class AnalyzeGates:
         settled = state.get("settled") or {}
         gates = self.gates(context)
         gates.clear_sandbox_leftovers()
-        names, problems, leaks = self.result_changes(gates)
-        status, commit, failing, coverage = "REFUSED", "", [], None
+        names, problems, problem_codes, leaks = self.result_changes(gates)
+        status, commit, failing, coverage, codes = "REFUSED", "", [], None, []
         if problems or leaks:
+            codes = sorted(c for c in problem_codes | {r for f in leaks for r in f["reasons"]} if c in REFUSED_CODES)
             reason = "; ".join(problems + ([str(len(leaks)) + " files withheld by the leak filter"] if leaks else []))
         else:
             checks = self.run_checks("result/checks")
@@ -856,8 +870,8 @@ class AnalyzeGates:
         result = {"status": status, "commit": commit, "confirmed": confirmed, "files": len(names), "failing": failing,
                   "covered": coverage["covered"] if coverage else -1, "total": coverage["total"] if coverage else -1,
                   "reason": reason[:600]}
-        self.save("result-check.json", {**result, "names": names, "problems": problems, "leaks": leaks})
-        self.update(result_check=result, stage=status)
+        self.save("result-check.json", {**result, "codes": codes, "names": names, "problems": problems, "leaks": leaks})
+        self.update(result_check=result, result_codes=codes, stage=status)
         self.notice("result-check", "Analysis result " + status.lower() + ": " + str(confirmed) + " confirmed, "
                     + str(len(names)) + " files", stage="result-check", status=status.lower())
         return result
@@ -949,6 +963,12 @@ class AnalyzeGates:
         else:
             status, reason = "INCOMPLETE", "The analysis did not reach its result"
         ok = status in ("COMMITTED", "OPEN", "UNCONFIRMED")
+        if status == "REFUSED":
+            codes = [c for c in state.get("result_codes") or [] if c in REFUSED_CODES]
+        elif status == "UNCONFIRMED":
+            codes = [c for c in checked.get("failing") or [] if isinstance(c, str)]
+        else:
+            codes = []
         before = context.get("coverage_before") or {}
         lines = ["# Analysis result", "", "Status: " + status, "", reason, "",
                  "- Candidates: " + str(settled.get("candidates", 0)) + ", confirmed: " + str(checked.get("confirmed", 0)),
@@ -960,7 +980,26 @@ class AnalyzeGates:
         if context:
             self.update(result={"ok": ok, "status": status})
             self.notice("result", "Analysis ended: " + status.lower(), stage="result", status=status.lower())
-        return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md")}
+        return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md"),
+                "codes": ",".join(codes), "open": int(settled.get("open", 0)) if status == "OPEN" else 0}
+
+
+def end_codes(status: str, cwd: Path | None) -> set[str]:
+    """The reason codes the ended comment may name for a status: the REFUSED_CODES, or for UNCONFIRMED the ids of the
+    checkout policy's analyze checks and coverage. A policy that cannot be read leaves only coverage. Only the analyze
+    key is validated, as preflight does: an analyze-only project has no deliver checks."""
+    if status == "REFUSED":
+        return set(REFUSED_CODES)
+    if status != "UNCONFIRMED":
+        return set()
+    try:
+        if cwd is None:
+            raise ValueError("No checkout")
+        loaded = json.loads((cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
+        analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+        return {c["id"] for c in loaded["analyze"]["checks"]} | {"coverage"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"coverage"}
 
 
 def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:

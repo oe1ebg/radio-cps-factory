@@ -161,8 +161,9 @@ def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..
 
 # -- comments back on the issue (docs/intake.md)
 # The comment is a fixed template per event. It holds the workflow's name, the run ID, the event, one fixed status word
-# and, for a wait, the two commands that answer it; for triage, the route and the fixed text of the reason code. Nothing
-# else goes into it: no agent text, no plan, no path.
+# and, for a wait, the two commands that answer it; for an end, also the gate's status word, its reason codes and the
+# number of open questions, each checked against the gate's own allow-list (end_fields); for triage, the route and the
+# fixed text of the reason code. Nothing else goes into it: no agent text, no plan, no path.
 EVENTS = ("started", "waiting", "ended")  # the events of the rcf-* workflows
 TRIAGE_EVENTS = ("triaged",)  # rcf-triage's only event: the route and the fixed reason text (.shared/triage.py)
 END_WORDS = ("completed", "stopped")
@@ -173,14 +174,49 @@ TEMPLATES = {
     "started": "rcf-{workflow} run {run_id} started for this issue.",
     "waiting": ("rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: `archon workflow approve {run_id}`\n"
                 "Reject: `archon workflow reject {run_id}`"),
-    "ended": "rcf-{workflow} run {run_id} ended: {status}.",
+    "ended": "rcf-{workflow} run {run_id} ended: {status}{fields}.",
 }
+OPEN_COUNT = re.compile(r"[0-9]{1,6}")
+OPEN_LIMIT = 100000
 
 
-def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: Any = None, reason: Any = None) -> str:
+def end_allowed(workflow: str, status: str, cwd: Path | None) -> tuple[tuple[str, ...], set[str]]:
+    """The gate's allow-lists for an ended comment: its status words, and the reason codes it may name for status."""
+    if workflow == "analyze":
+        import analyze_gates
+        return analyze_gates.END_STATUSES, analyze_gates.end_codes(status, cwd)
+    if workflow == "bench":
+        import bench_gates
+        return bench_gates.END_STATUSES, set()
+    import rcf
+    return rcf.END_STATUSES, set()
+
+
+def end_fields(workflow: str, status: Any, codes: Any, count: Any, cwd: Path | None) -> str:
+    """The tail of the ended comment: `, result <STATUS>`, then `, reason <code>, ...` and for an open analysis
+    `, open questions <n>`. A status outside the gate's list drops the whole tail; a code outside it is dropped."""
+    if not isinstance(status, str):
+        return ""
+    statuses, allowed = end_allowed(workflow, status, cwd)
+    if status not in statuses:
+        return ""
+    items = codes.split(",") if isinstance(codes, str) else codes if isinstance(codes, list) else []
+    kept = sorted({c.strip() for c in items if isinstance(c, str)} & allowed)
+    tail = ", result " + status + (", reason " + ", ".join(kept) if kept else "")
+    if workflow == "analyze" and status == "OPEN":
+        number = count if isinstance(count, int) and not isinstance(count, bool) \
+            else int(count) if isinstance(count, str) and OPEN_COUNT.fullmatch(count) else -1
+        if 0 <= number <= OPEN_LIMIT:
+            tail += ", open questions " + str(number)
+    return tail
+
+
+def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: Any = None, reason: Any = None, *,
+                 status: Any = None, codes: Any = None, count: Any = None, cwd: Path | None = None) -> str:
     """The comment for one event. ok (event ended only) is the gate's own verdict: true is `completed`, anything else
-    `stopped`. route and reason (event triaged only) are the route gate's output; triage.comment_text checks both
-    against its tables."""
+    `stopped`. status, codes and count (event ended only) are the result gate's status word, reason codes and number of
+    open questions; end_fields keeps only what the gate's allow-lists hold. route and reason (event triaged only) are
+    the route gate's output; triage.comment_text checks both against its tables."""
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("Not a comment of this pack")
     if workflow == "triage" and event in TRIAGE_EVENTS:
@@ -188,14 +224,16 @@ def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: 
         return triage.comment_text(run_id, route, reason)
     if workflow not in LABELS or event not in EVENTS:
         raise ValueError("Not a comment of this pack")
-    return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1])
+    fields = end_fields(workflow, status, codes, count, cwd) if event == "ended" else ""
+    return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1],
+                                   fields=fields)
 
 
 def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
             execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
-    repository. data: event, issue and source (the request node's output), ok (event ended), route and reason (event
-    triaged, the route gate's output). Posts nothing for a run that
+    repository. data: event, issue and source (the request node's output), ok, status, codes and open (event ended, the
+    result gate's output), route and reason (event triaged, the route gate's output). Posts nothing for a run that
     did not start from an issue. It never raises and never blocks the run: a failure is the reason code
     issue_comment_failed in the output."""
     if data.get("source") != "issue":
@@ -204,7 +242,8 @@ def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
         number = issue_number(data.get("issue"))
         if number is None:
             raise ValueError("No issue")
-        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"))
+        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"),
+                            status=data.get("status"), codes=data.get("codes"), count=data.get("open"), cwd=cwd)
         if execute is None:
             import rcf
             execute = rcf.forge_execute
