@@ -2279,7 +2279,7 @@ class Gates:
         if data.get("target_ref"):
             target_ref = data["target_ref"]
         else:
-            parent = self.stack_parent(policy)
+            parent = self.stack_parent(policy, bool(data.get("issue")))
             target_ref = parent.get("ref") if parent.get("status") in ("STACKED", "CONTINUES") else None
         reuse = str(data["reuse_spec"]).strip() if data.get("reuse_spec") else None
         if reuse and not data.get("target_ref"):
@@ -4833,7 +4833,9 @@ class Gates:
         return "\n".join(lines) + "\n"
 
     # -- stacking (ported from Factory v1)
-    def stack_parent(self, policy: dict[str, Any]) -> dict[str, Any]:
+    def stack_parent(self, policy: dict[str, Any], from_issue: bool = False) -> dict[str, Any]:
+        """The open radio-cps-factory PR this run builds on. A run on the branch of an open PR continues that PR. A run
+        from an issue is a separate request: it builds on the target branch and never stacks (issue #255)."""
         if policy.get("stack", True) is not True or policy.get("publication", "pull-request") != "pull-request":
             return {"status": "SKIPPED", "reason": "Stacking needs publication pull-request"}
         if git(self.cwd, "log", "--format=%H", "HEAD", "--not", "--remotes"):
@@ -4860,6 +4862,8 @@ class Gates:
             ref = "refs/remotes/" + remote + "/" + base
             self.fetch_branch(remote, base, ref, check=True)
             return found | {"ref": ref, "sha": git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")}
+        if from_issue:
+            return {"status": "SKIPPED", "reason": "A run from an issue builds on the target branch"}
         ours = {p["headRefName"]: p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")
                 and RUN_MARKER.search(str(p.get("body") or "")) and p.get("headRefName") and p["headRefName"] != current}
         bases = {p["baseRefName"] for p in ours.values()}

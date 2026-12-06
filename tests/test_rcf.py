@@ -4848,7 +4848,7 @@ class StackTests(Repo):
         self.git("push", "-q", "origin", name)
         return name, self.git("rev-parse", "HEAD")
 
-    def stack(self, prs, exit_code=0, branch=RUN, **overrides):
+    def stack(self, prs, exit_code=0, branch=RUN, from_issue=False, **overrides):
         if self.git("rev-parse", "--abbrev-ref", "HEAD") != branch:
             known = self.git("branch", "--list", branch)
             self.git("switch", "-q", branch) if known else self.git("switch", "-q", "-c", branch, "main")
@@ -4863,7 +4863,8 @@ class StackTests(Repo):
         before = self.git("rev-parse", "HEAD")
         try:
             with patch.object(rcf, "execute", fake):
-                result = self.gates.stack_parent(rcf.validate_policy(policy(**{"publication": "pull-request", "stack": True, **overrides})))
+                result = self.gates.stack_parent(rcf.validate_policy(policy(**{"publication": "pull-request", "stack": True, **overrides})),
+                                                 from_issue)
         finally:
             self.moved = self.git("rev-parse", "HEAD") != before
         self.assertEqual(self.moved, result["status"] == "STACKED")  # the checkout moves only when it stacks
@@ -4926,6 +4927,42 @@ class StackTests(Repo):
         other, _ = self.published(1700000000006)
         result, _ = self.stack([self.pr(5, own), self.pr(6, other, day=2)], branch=own)
         self.assertEqual(result, {"status": "CONTINUES", "number": 5, "url": "https://example.invalid/pull/5", "branch": "main"})
+        self.assertEqual(self.git("rev-parse", "HEAD"), own_sha)
+
+    def test_a_run_from_an_issue_never_stacks(self):
+        """Issue #255: a run from an issue stacked on an unrelated open PR and its baseline failed on that branch."""
+        parent, _ = self.published(1700000000001)
+        result, _ = self.stack([self.pr(7, parent)], from_issue=True)
+        self.assertEqual(result, {"status": "SKIPPED", "reason": "A run from an issue builds on the target branch"})
+        result, _ = self.stack([self.pr(7, parent)])
+        self.assertEqual(result["status"], "STACKED")  # a run from a message still stacks
+
+    def test_init_passes_the_issue_to_the_stacking_rule(self):
+        parent, sha = self.published(1700000000001)
+        pol = rcf.validate_policy(policy(publication="pull-request", stack=True))
+        prs = json.dumps([self.pr(7, parent)])
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                return {"argv": argv, "exit_code": 0, "stdout": prs, "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        for issue, status in (("48", "SKIPPED"), ("", "STACKED")):
+            with self.subTest(issue=issue):
+                self.git("switch", "-q", "-C", self.RUN, "main")
+                self.gates.state = MemoryState()
+                pre = {"ready": True, "policy": pol, "policy_digest": "d", "pack_digest": "p",
+                       "identity_public": self.gates.identity()}
+                with patch.object(rcf, "execute", fake):
+                    context = self.gates.init({"preflight": pre, "issue": issue})
+                self.assertEqual(context["stack_parent"]["status"], status)
+                self.assertEqual(self.git("rev-parse", "HEAD") == sha, status == "STACKED")
+
+    def test_a_run_from_an_issue_on_an_open_prs_branch_continues_that_pr(self):
+        own, own_sha = self.published(1700000000005)
+        other, _ = self.published(1700000000006)
+        result, _ = self.stack([self.pr(5, own), self.pr(6, other, day=2)], branch=own, from_issue=True)
+        self.assertEqual(result["status"], "CONTINUES")
         self.assertEqual(self.git("rev-parse", "HEAD"), own_sha)
 
     def test_a_run_on_a_stacked_prs_branch_builds_against_its_parent_branch(self):

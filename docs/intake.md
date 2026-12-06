@@ -183,4 +183,4 @@ The time waits of the bench queue and of the VM job (`queue-pause`, `vm-pause`) 
 ## Open points
 
 - `gh` reads the repository from the checkout's remote. A fork checkout may read the wrong repository.
-- A delivery whose PR base is not the target branch (a stacked PR) carries the `Fixes` line too, but GitHub closes an issue only when the PR merges into the default branch.
+- A delivery from an issue does not stack on the open PR stack; it builds on `target_branch`. Its PR base is another branch only when `target_ref` names one. Such a PR carries the `Fixes` line too, but GitHub closes an issue only when the PR merges into the default branch.
