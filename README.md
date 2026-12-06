@@ -26,7 +26,7 @@ archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
 .shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
-.shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate and the table of reason texts
+.shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
 .pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions

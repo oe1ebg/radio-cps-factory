@@ -5,9 +5,10 @@ fixture:
   inputs: {issue: "7"}
   resolved-text-contains:
     classify: "deliver, bench"
-  reached: [request, routes, classify, route, issue-triaged]
+  reached: [request, routes, classify, route, classify-failed, issue-triaged]
 request: {request: "# Capture the channel table\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
 routes: {routes: "deliver, bench", count: 2}
-classify: {route: bench, reason: needs_capture}
+classify: {route: bench, reason: needs_capture, affected_paths: []}
 route: {route: bench, reason: needs_capture, allowed: [deliver, bench]}
+classify-failed: {failed: false}
 issue-triaged: {posted: true, reason: ""}
