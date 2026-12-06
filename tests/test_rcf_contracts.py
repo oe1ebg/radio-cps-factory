@@ -397,6 +397,12 @@ class CommandInputTests(unittest.TestCase):
         self.assertEqual(by_id["implement-opus"]["with"]["part"], "safety")
         self.assertEqual(by_id["implement"]["with"]["part"], "all")
 
+    def test_init_gets_the_issue_so_an_issue_run_never_stacks(self):
+        # Issue #255: init did not get the issue and stacked an issue run on an unrelated open PR.
+        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
+        self.assertEqual(by_id["init"]["with"].get("issue"), "$INPUTS.issue")
+        self.assertEqual(by_id["init"]["with"].get("target_ref"), "$INPUTS.target_ref")
+
     def test_a_missing_or_unused_binding_is_found(self):
         text = "Part `$INPUTS.part`, report $INPUTS.first_report."
         self.assertEqual(input_problems(text, {"with": {"part": "all", "first_report": "none"}}), [])

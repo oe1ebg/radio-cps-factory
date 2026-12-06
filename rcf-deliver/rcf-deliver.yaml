@@ -217,7 +217,7 @@ nodes:
   - id: init
     display:
       label: "Init"
-      text: "Records the policy and oracle digests and stacks on the open PR stack."
+      text: "Records the policy and oracle digests and stacks on the open PR stack, except for a run from an issue."
     depends_on: [preflight]
     script: init
     runtime: bun
@@ -226,6 +226,7 @@ nodes:
       preflight: $preflight.output
       target_ref: $INPUTS.target_ref
       reuse_spec: $INPUTS.reuse_spec
+      issue: $INPUTS.issue
       seed: $INPUTS.seed
       seed_paths: $INPUTS.seed_paths
     output_format:
