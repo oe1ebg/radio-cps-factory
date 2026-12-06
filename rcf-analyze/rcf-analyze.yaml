@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles what stays open, and a gate commits the docs and one data-free test on a local branch. Nothing of the run leaves the machine."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles what stays open, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Analysis
   short: Analyze
-  blurb: "One analysis question in an oracle repository: static and compare lanes propose typed hypotheses, the gates check them, a bench session settles what stays open, and a gate commits docs and a data-free test locally. Nothing leaves the machine."
+  blurb: "One analysis question in an oracle repository: static and compare lanes propose typed hypotheses, the gates check them, a bench session settles what stays open, and a gate commits docs and a data-free test. It stays local, or a gate opens a draft PR when the policy says so."
   phases:
     - label: "Preflight"
       cards:
@@ -118,11 +118,12 @@ display:
     - label: "End"
       cards:
         - title: "Finish"
-          text: "Ends open sessions, releases the bench lock, removes the volume, the MCP configuration and the denials, and decides."
+          text: "Ends open sessions, releases the bench lock, removes the volume, the MCP configuration and the denials, publishes a committed result as a draft PR when the policy says so, releases the repository's lock, and decides."
           icon: stop
           kind: gate
           covers:
             - finish
+            - publish
             - result
             - issue-end
             - stopped
@@ -863,8 +864,7 @@ nodes:
   - id: settle
     display:
       label: "Settle"
-      text: "Writes the candidates and open-questions.json: at most max_open_questions, deduplicated and ranked, each with an observation that could settle it."
-    mutates_checkout: false
+      text: "Writes the candidates and the ranked open questions. With candidates it fast-forwards the run's branch to the fetched target first."
     depends_on: [loops]
     script: settle
     runtime: bun
@@ -966,12 +966,36 @@ nodes:
     runtime: bun
     timeout: 21600000  # NODE_TIMEOUT_SECONDS["finish"] in .shared/analyze_gates.py
 
+  # After finish, also after a failure: the gate reads the run state. Without a committed result, or with publication
+  # local, it pushes nothing.
+  - id: publish
+    display:
+      label: "Publish"
+      text: "pull-request policy, committed result: checks base, signatures and leaks, opens a draft PR. Otherwise pushes nothing. Then releases the repository lock."
+    depends_on: [finish]
+    trigger_rule: all_done
+    script: publish
+    runtime: bun
+    timeout: 1200000  # NODE_TIMEOUT_SECONDS["publish"] in .shared/analyze_gates.py
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [KEPT_LOCAL, SKIPPED, PR_OPEN, NOT_PUBLISHED]
+        pr_url:
+          type: string
+        reason:
+          type: string
+      required: [status, pr_url, reason]
+      additionalProperties: false
+
   - id: result
     display:
       label: "Result"
       text: "Writes the report into the run's artifacts and decides the result."
     mutates_checkout: false
-    depends_on: [finish]
+    depends_on: [finish, publish]
     trigger_rule: all_done
     script: result
     runtime: bun

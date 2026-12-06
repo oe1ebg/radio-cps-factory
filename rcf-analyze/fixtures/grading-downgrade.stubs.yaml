@@ -2,7 +2,7 @@
 # to E, which commit_grades does not commit: nothing is confirmed and no result agent runs. The lanes get the rule.
 fixture:
   expect: completed
-  reached: [loop-start, session-end, static, compare, verify, plan-result, settle, finish, result]
+  reached: [loop-start, session-end, static, compare, verify, plan-result, settle, finish, publish, result]
   resolved-text-contains:
     static: GRADING-TEXT
     compare: SCOPE-FILE
@@ -32,6 +32,7 @@ verify: {loop: 1, valid: 1, refused: 0, downgraded: 1, candidates: 0, open: 1, c
 plan-result: {status: NONE, continue: false, batch: "", reason: The policy does not use the bench; the open questions are the session plan}
 settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
 finish: {}
+publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}

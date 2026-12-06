@@ -1,6 +1,6 @@
 # Analysis: one question in an oracle repository
 
-`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on a local branch. Agents propose; the gates decide. Nothing of a run leaves the machine: no push, no PR.
+`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on the run's branch. Agents propose; the gates decide. With `publication: "local"` (the default) nothing of a run leaves the machine: no push, no PR. With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
 
 This document is the contract between the pack, the oracle repository's policy and the machine. It names no repository, host, path, radio or oracle content.
 
@@ -20,7 +20,8 @@ This document is the contract between the pack, the oracle repository's policy a
   "commit_grades": ["C", "E"],
   "max_open_questions": 3,
   "bench": true,
-  "max_loops": 2
+  "max_loops": 2,
+  "publication": "local"
 }
 ```
 
@@ -38,6 +39,7 @@ This document is the contract between the pack, the oracle repository's policy a
 | `max_open_questions` | 0–20, default 3: open questions per run (and per loop for the experiment plan). |
 | `bench` | Optional. `true`: plan bench sessions for open questions with the repository's `bench` key ([bench.md](bench.md)), which must then be valid. Missing or `false`: no session. |
 | `max_loops` | 1–5, default 2: analysis loops per run. |
+| `publication` | `"local"` (default): the result commit stays on the run's branch. `"pull-request"`: the `publish` gate pushes it and opens a draft PR to the policy's `target_branch` on `target_remote` (default `main` on `origin`), and one analysis runs at a time per repository ([Publication](#publication)). Any other value is a policy error. |
 
 The checks and the coverage check together may take at most 6900 s (the `verify` and `result-check` nodes allow 7200 s, minus the gate margin). They run under the gate's isolation: no device access unless the policy's `allow_device_access` is `true`, none of the factory's secrets. The policy's `deny_list_env` and `leak_allow_literals` apply to the result's leak filter.
 
@@ -49,6 +51,7 @@ The checks and the coverage check together may take at most 6900 s (the `verify`
 - `podman`, with the rea-container image pulled by its digest.
 - The automation identity (`FACTORY_SIGNING_CONFIG`), as for `rcf-deliver`: the result commit is signed with it.
 - With `bench: true`: the bench variables of [bench.md](bench.md).
+- With `publication: "pull-request"`: `gh` and push access to `target_remote`, as for `rcf-deliver` (`FACTORY_GH_TOKEN` when the machine sets it).
 
 ## Data folder layout
 
@@ -85,7 +88,7 @@ archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, 
 
 ## Nodes
 
-1. `preflight`: Archon 0.18, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before. With `bench: true` also rcf-bench's preflight checks of the bench host. Problems name variables and rules, never values. Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
+1. `preflight`: Archon 0.18, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before. With `bench: true` also rcf-bench's preflight checks of the bench host. With `publication: "pull-request"` also no open result PR and the repository's lock ([Publication](#publication)). Problems name variables and rules, never values. Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
 2. `denials` (always, also on every resume): the agents' read denials as in `rcf-bench` (the delivery denials and `~/.ssh`), and the static lane's MCP configuration (see below).
 3. `intake` (gate): hashes every file of the data folder into `manifest.json` (relative path, sha256, size). A symbolic link that leaves the folder, a broken link and a special file are refused. A link inside the folder is hashed as its target. Agents never fetch anything.
 4. `survey` (agent, read-only): what the repository already knows about the question, hypotheses for the lanes, and the scope: the data files the question applies to ([Scope](#scope)).
@@ -97,10 +100,10 @@ archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, 
    - `planning` (only with open questions, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans.
    - `plan-result`: the batch as plain text for the owner, or the end of the loops.
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
-6. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`).
+6. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
 7. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test.
 8. `result-check` (gate): paths, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
-9. `finish` (always), `result`, `stopped`.
+9. `finish` (always), `publish` (always; it releases the repository's lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
 The run state is the native state document `rcf/analyze/<run id>`; each loop's bench records are in `rcf/analyze/<run id>/bench/<loop>`.
 
@@ -194,7 +197,7 @@ The evidence files say which build the finding came from.
 4. The test's source: a test whose added lines name a docs folder (the fixed folders of `docs_paths`, as a string or followed by `/`), the notes path, or a string that ends in `.md` is refused. A test checks code, not the wording of the docs.
 5. The leak filter scans every added line: deny lists, paths and e-mail addresses (as `rcf-deliver`), and raw data (hex dumps, long hex runs, base64, byte lists). The base64 check skips the exact paths of the manifest's files, because the notes must name them and a deep path with mixed-case names looks like base64; base64 anywhere else on the line is still refused. A binary file is refused. A test that names the data folder, its variable or a file of the manifest is refused. A file counts by its path in the data folder, anywhere in the text, or by its basename when that has 6 or more characters and an extension, as a whole token or path segment. A word such as `config` is no file name, and the basenames of files in a version-control folder (`.git`, `.hg`, `.svn`) never count alone. Findings carry reason codes, never the text.
 6. Every check and the coverage check must pass with the change in place.
-7. Then one commit with the automation identity on the run's branch (`docs: record <n> graded findings of an analysis run`). No push.
+7. Then one commit with the automation identity on the run's branch (`docs: record <n> graded findings of an analysis run`). No push here; `publish` decides.
 
 What the gate cannot check:
 
@@ -204,9 +207,25 @@ What the gate cannot check:
 
 Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit. A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3), and the leak filter's codes (rule 5). The ended comment on the issue posts them ([intake.md](intake.md)).
 
+## Fresh base
+
+The run's branch is cut from the target when the run starts, and a run can take hours. Before the result agent writes (only when `settle` has candidates), the gate fetches `target_branch` from `target_remote` and fast-forwards the run's branch to it with `git merge --ff-only`. This is allowed only when the branch has no commit of its own and no tracked change. It is a fast-forward of an unpublished branch, never a rebase or a rewrite. When the branch moved, the coverage check runs again, and that count is the coverage before in the report and the PR. A failed fetch, a branch with its own commits, a tracked change or a failed fast-forward keeps the old base: the run state records `fresh_base` with `fresh: false` and the reason (`fresh-base.json`). Both modes do this; only `publish` depends on it.
+
+## Publication
+
+With `publication: "pull-request"`:
+
+- **One analysis at a time per repository.** Preflight lists the open PRs with `gh`. A PR whose head branch starts with `archon/task-rcf-analyze-` stops the run: "An analysis result PR is open (#<n>); merge or close it before the next run". When `gh` cannot list them, the run stops too. Then preflight takes the repository's lock, the native state document `rcf/analyze-lock`, with the run's ID by compare-and-set. A live run that holds it stops the run ("Another analysis run of this repository is active"); a holder that has ended is taken over. `publish` releases the lock only while this run holds it, after success and failure, and after the PR exists, so the next run's preflight sees the open result PR. `publish` refuses to push when another run holds the lock. A doubt keeps the lock; a run that ends before `publish` leaves it to the next run, which takes it over.
+- **`publish`** runs after `finish`. It pushes only a `COMMITTED` result, and only when the commit is HEAD, the checkout has no tracked change, the base was fresh, the target has not moved past the commit the fast-forward recorded (it fetches again), every commit after the target carries the automation signature, and the branch is a result branch (`archon/task-rcf-analyze-…`), neither the target branch nor a detached HEAD. A moved target ends as `NOT_PUBLISHED` ("the target moved; the result stays local"): start a new run.
+- **Title and body.** The title is the commit subject. The body has fixed fields, built by the gate: the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file. The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue. The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
+- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then `gh pr create --draft --base <target_branch> --head <branch>`. Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
+- **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
+
+With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; without a committed result it returns `SKIPPED`.
+
 ## Evidence and outputs
 
-The run's artifacts hold `preflight.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `survey.json` (the survey's subjects, for the ranking), `hypotheses.json`, `loops/<n>/` (hypotheses, problems and downgrades, checks, open questions, session records), `candidates.json`, `open-questions.json`, `result-check.json`, `result/`, `finish.json` and `report.md`. Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
+The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `survey.json` (the survey's subjects, for the ranking), `hypotheses.json`, `loops/<n>/` (hypotheses, problems and downgrades, checks, open questions, session records), `candidates.json`, `open-questions.json`, `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md`. Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
 
 ## Check the result commit's signature
 

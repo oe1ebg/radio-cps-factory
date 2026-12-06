@@ -1,8 +1,9 @@
 # Preflight finds no rea-container image on this machine: no agent runs; finish and result do, and the run is cancelled.
 fixture:
   expect: cancelled
-  reached: [preflight, finish, result, stopped]
+  reached: [preflight, finish, publish, result, stopped]
 preflight: {ready: false, problems: ["The rea-container image (analyze rea_image) is not on this machine. Pull it by its digest first; the run never pulls"], bench: false, max_loops: 0, max_hypotheses: 0, covered: 0, total: 0}
 finish: {}
+publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: false, status: PREFLIGHT, reason: "Preflight: the rea-container image is not on this machine", report: REPORT-FILE}
 issue-end: {posted: false, reason: not_from_issue}

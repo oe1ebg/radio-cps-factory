@@ -5,7 +5,7 @@ fixture:
   inputs: {issue: "7"}
   resolved-text-contains:
     survey: ISSUE-BODY-TEXT
-  reached: [preflight, request, issue-start, intake, loop-start, session-end, static, compare, verify, plan-result, settle, finish, result, issue-end]
+  reached: [preflight, request, issue-start, intake, loop-start, session-end, static, compare, verify, plan-result, settle, finish, publish, result, issue-end]
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
 request: {request: "# Header block length\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
@@ -32,6 +32,7 @@ verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 0, open: 1, c
 plan-result: {status: NONE, continue: false, batch: "", reason: The policy does not use the bench; the open questions are the session plan}
 settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
 finish: {}
+publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE, codes: "", open: 1}
 issue-start: {posted: true, reason: ""}
 issue-end: {posted: true, reason: ""}

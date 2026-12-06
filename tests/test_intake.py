@@ -290,11 +290,27 @@ def analyze_actions():
 ACTIONS = {"bench": bench_actions, "analyze": analyze_actions}
 
 
+class RecordedState:
+    def __init__(self):
+        self.value = {"context": {"run_id": "x"}}
+
+    def get(self):
+        return 0, dict(self.value)
+
+    def put(self, revision, value):
+        self.value = value
+
+
 class GateActionTests(IntakeCase):
     """The gate actions use the checkout of the run for gh and the workflow's own label."""
     def gates(self, cls, module):
         gates = cls.__new__(cls)
         gates.cwd = self.root
+        if cls.__name__ == "AnalyzeGates":  # it records the request in the run's artifacts and state
+            folder = tempfile.TemporaryDirectory(prefix="rcf-intake-artifacts-")
+            self.addCleanup(folder.cleanup)
+            gates.artifacts = Path(folder.name)
+            gates.state = RecordedState()
         return gates
 
     def test_both_gate_classes_route_to_the_intake_module(self):
@@ -310,6 +326,7 @@ class GateActionTests(IntakeCase):
         self.answer(issue(labels=("factory:analyze",)))
         self.graphql(history(label="factory:analyze"))
         self.assertEqual(analyze.analyze_request({"issue": 7})["issue"], 7)
+        self.assertEqual(analyze.state.value["request"], {"issue": 7, "source": "issue"})  # publish reads the number
 
 
 class DeliverRoutingTests(unittest.TestCase):

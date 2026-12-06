@@ -31,11 +31,14 @@ ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9](?:[a-z0-9._/-]{0,198}[a-z0-9])?"
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
-                "max_loops", "grading", "commit_grades", "notes_path", "max_open_questions"}
+                "max_loops", "grading", "commit_grades", "notes_path", "max_open_questions", "publication"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
 PATHS_MAX = 20
+# Where a committed result goes (analyze.publication): it stays on the run's local branch, or the publish gate pushes
+# the branch and opens a draft PR to the target branch.
+PUBLICATIONS = ("local", "pull-request")
 # The variables a data folder variable must never be: the factory's own secrets and the bench variables.
 RESERVED_ENVS = {"FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY",
                  "SSH_AUTH_SOCK", "HOME", "PATH"}
@@ -75,6 +78,11 @@ def setting(analyze: dict[str, Any], key: str) -> int:
 
 def bench_on(analyze: dict[str, Any]) -> bool:
     return analyze.get("bench") is True
+
+
+def publication(analyze: dict[str, Any]) -> str:
+    """local (default): the result commit stays on the run's branch. pull-request: publish pushes it as a draft PR."""
+    return analyze.get("publication", PUBLICATIONS[0])
 
 
 def commit_grades(analyze: dict[str, Any]) -> list[str]:
@@ -167,6 +175,12 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
     if "commit_grades" in analyze and (not isinstance(analyze["commit_grades"], list)
                                        or analyze["commit_grades"] not in COMMIT_GRADES):
         raise ValueError("Policy analyze commit_grades must be [\"C\"] or [\"C\", \"E\"]")
+    if "publication" in analyze and analyze["publication"] not in PUBLICATIONS:
+        raise ValueError("Policy analyze publication must be \"local\" or \"pull-request\"")
+    for key in ("target_remote", "target_branch"):
+        if key in policy and (not isinstance(policy[key], str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", policy[key])
+                              or ".." in policy[key] or policy[key].startswith("-")):
+            raise ValueError("Invalid " + key)
     if "bench" in analyze:
         if type(analyze["bench"]) is not bool:
             raise ValueError("Policy analyze bench must be true or false")
