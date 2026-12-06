@@ -256,6 +256,38 @@ def manifest_index(manifest: dict[str, Any]) -> dict[str, str]:
     return {f["path"]: f["sha256"] for f in manifest.get("files", [])}
 
 
+VCS_DIRS = frozenset({".git", ".hg", ".svn"})
+PATH_TOKEN = re.compile(r"[\w.\-/]+")
+
+
+def data_file_names(manifest: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """The names a test must not use. Paths: every manifest path in a folder, found anywhere in the text. Names: a
+    basename of 6 or more characters with an extension, found only as a whole path-like token or one of its
+    segments. A basename without an extension (a word such as "config") and a file in a version-control folder
+    (.git, .hg, .svn) give no name; their full paths still count."""
+    paths: set[str] = set()
+    names: set[str] = set()
+    for f in manifest.get("files", []):
+        parts = f["path"].split("/")
+        if len(parts) > 1:
+            paths.add(f["path"])
+        base = parts[-1]
+        if len(base) >= 6 and "." in base.strip(".") and not VCS_DIRS & set(parts[:-1]):
+            names.add(base)
+    return paths, names
+
+
+def names_data_file(text: str, paths: set[str], names: set[str]) -> bool:
+    """True when the text holds a manifest path, or a manifest basename as a whole token or path segment. A name
+    inside an identifier or a longer file name does not count."""
+    if any(p in text for p in paths):
+        return True
+    for token in PATH_TOKEN.findall(text):
+        if any(segment.rstrip(".") in names for segment in token.split("/")):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------- hypotheses
 
 def one_line(value: Any, longest: int, empty: bool = False) -> bool:
