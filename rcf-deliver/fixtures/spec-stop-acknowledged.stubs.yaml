@@ -2,7 +2,7 @@
 # run is cancelled before any round (spec-result STOPPED, then spec-stopped).
 fixture:
   expect: cancelled
-  reached: [spec-review, spec-result, spec-stopped]
+  reached: [spec-review, spec-result, spec-stopped, issue-spec-stopped]
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 denials: {written: true}

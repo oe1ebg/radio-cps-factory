@@ -157,10 +157,16 @@ waiting:  rcf-<w> run <id> waits for an owner decision.
 
           Approve: `archon workflow approve <id>`
           Reject: `archon workflow reject <id>`
-ended:    rcf-<w> run <id> ended: <status>.
+ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <code>...]][, open questions <n>]].
 ```
 
-`<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case. The comment never holds agent text, a plan, an artifact, a path, a reason or the text of the issue. The fields are the workflow name, the run ID, the event and the status word. The wait comment carries no attention text: the owner finds the batch or the specification in Archon.
+`<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case. The comment never holds agent text, a plan, an artifact, a path, a reason sentence or the text of the issue. The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions. The wait comment carries no attention text: the owner finds the batch or the specification in Archon.
+
+`<STATUS>` and the codes after it come from the `result` gate of the run. Each must be in the gate's own allow-list, which the comment gate checks again when it writes the comment; anything else is dropped. A status outside the list drops the whole `, result ...` part, and the comment reads `ended: <status>.`
+
+- `rcf-analyze`: `<STATUS>` is `PREFLIGHT`, `COMMITTED`, `OPEN`, `UNCONFIRMED`, `REFUSED` or `INCOMPLETE` (`analyze_gates.END_STATUSES`). For `REFUSED` the reasons are the codes of the result check's rules (`empty`, `scope`, `test`, `facts`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`). For `UNCONFIRMED` they are the failing check ids: ids of the checkout policy's `analyze.checks`, and `coverage`. A failed commit leaves `UNCONFIRMED` without a reason. For `OPEN`, `open questions <n>` gives the number of open questions.
+- `rcf-bench`: `<STATUS>` is the status of `result`: `DONE`, `STOPPED`, `REJECTED`, `INCOMPLETE`, `FAILED`, `EXPIRED` or `UNANALYSED` (`bench_gates.END_STATUSES`). No reason codes.
+- `rcf-deliver`: `issue-end` posts the result gate's verdict word (`READY` for a ready candidate, otherwise `ESCALATED`), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
 
 For deliver, `completed` means the candidate is ready. `publish` runs beside the comment, not after it, so a comment never blocks the PR. A later publish failure is not posted; the run fails in Archon.
 
