@@ -132,6 +132,7 @@ Run the setup above. `archon pack bindings` writes the label binding `triage-fro
 
 - Remove an SDLC intake binding on `archon-triage` from a repository before you bind `rcf-triage` there. Two bindings on one label would start both.
 - A label that is already on an issue when a binding first observes the repository starts nothing. Remove and add the label again to start the run.
+- Only an oracle repository binds `rcf-triage`. Other repositories, this pack's own repository included, bind the SDLC pack's intake on `archon-triage` (`.archon/packs/sdlc.yaml`): it builds a change into a pull request and never merges.
 
 ## The delivery PR closes the issue
 

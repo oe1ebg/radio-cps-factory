@@ -1,0 +1,10 @@
+# This repository's values for the SDLC pack bundled with Archon (0.18.0 or later).
+# The pack's settings are documented in its README; policy additions are in .archon/sdlc/policy/.
+settings:
+  # The merge gate trusts green GitHub checks (.github/workflows/ci.yml runs tools/ci.sh).
+  ci: forge
+  # The owner's archon-triage label is the gate: a clear item goes on to a pull request.
+  build_lane: auto
+  # Merging is the owner's step (AGENTS.md). No merge binding is registered; a merge run asks instead of merging.
+  merge_lane: manual
+  protected_paths: ".archon/**,.github/**,.shared/**"
