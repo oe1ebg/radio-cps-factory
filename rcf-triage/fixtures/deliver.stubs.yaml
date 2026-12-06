@@ -1,0 +1,14 @@
+# A change the policy allows: the gate keeps the route, the run ends with outcome deliver (the deliver-after-triage
+# binding then starts rcf-deliver on the issue), and the comment posts.
+fixture:
+  expect: completed
+  authored: deliver
+  inputs: {issue: "7"}
+  resolved-text-contains:
+    classify: ISSUE-BODY-TEXT
+  reached: [request, routes, classify, route, issue-triaged]
+request: {request: "# Add a field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+routes: {routes: "deliver, bench", count: 2}
+classify: {route: deliver, reason: clear_change}
+route: {route: deliver, reason: clear_change, allowed: [deliver, bench]}
+issue-triaged: {posted: true, reason: ""}

@@ -1,0 +1,316 @@
+"""rcf-triage (issue #250, docs/intake.md): the intake with archon-triage, the route gate against the policy, the reason
+table, the triaged comment, the rcf-* intake with archon-triage, and the wiring. gh is a fake script on PATH; titles and
+bodies are invented."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / ".shared"))
+import intake  # noqa: E402
+import triage  # noqa: E402
+import test_intake as base  # noqa: E402  (the module: discovery would run its classes again)
+import test_analyze as analyze_tests  # noqa: E402  (the module: its policy builders)
+import test_rcf_contracts as contracts  # noqa: E402  (the module: its YAML loader)
+
+TRIAGE = "archon-triage"
+ROUTE_ENUM = ["deliver", "bench", "analyze", "owner"]
+
+
+def delivery(**extra):
+    return {**analyze_tests.DELIVERY, **extra}
+
+
+def policy_shapes():
+    """Each policy shape and the routes it allows."""
+    bench = analyze_tests.bench_policy()
+    analysis = analyze_tests.analyze_policy()
+    return [
+        ("missing", None, []),
+        ("not an object", ["checks"], []),
+        ("empty object", {}, []),
+        ("delivery only", delivery(), ["deliver"]),
+        ("bench only", {"bench": bench}, ["bench"]),
+        ("analyze only", {"analyze": analysis}, ["analyze"]),
+        ("bench and analyze", {"bench": bench, "analyze": analysis}, ["bench", "analyze"]),
+        ("delivery and bench", delivery(bench=bench), ["deliver", "bench"]),
+        ("delivery and analyze", delivery(analyze=analysis), ["deliver", "analyze"]),
+        ("all three", delivery(bench=bench, analyze=analysis), ["deliver", "bench", "analyze"]),
+        ("delivery keys incomplete", {"schema_version": 1, "checks": [{"id": "unit", "argv": ["python3", "t.py"]}]}, []),
+        ("invalid bench", {"bench": {"commands": []}}, []),
+        ("invalid analyze", {"analyze": {"data_env": "x"}}, []),
+        ("delivery with an invalid bench", delivery(bench={"commands": []}), []),
+    ]
+
+
+class IntakeTests(base.IntakeCase):
+    """The intake gate with archon-triage: rcf-triage takes only that label; the rcf-* workflows take it in place of
+    their own, with the same history checks against the add event of the label that is present."""
+
+    def test_triage_takes_an_issue_with_archon_triage(self):
+        self.answer(base.issue(labels=(TRIAGE,)))
+        self.graphql(base.history(label=TRIAGE))
+        got = self.get({"issue": 7}, "triage")
+        self.assertEqual((got["source"], got["issue"], got["label_actor"]), ("issue", 7, "some-owner"))
+
+    def test_triage_refuses_a_factory_label_alone_and_edits_after_the_label(self):
+        self.answer(base.issue(labels=("factory:deliver",)))
+        self.refused("label_missing", {"issue": 7}, "triage")
+        self.answer(base.issue(labels=(TRIAGE,)))
+        self.graphql(base.history(label=TRIAGE, edited="2026-01-02T00:00:01Z"))
+        self.refused("issue_edited_after_label", {"issue": 7}, "triage")
+        self.graphql(base.history(label="factory:deliver"))  # an add event of another label approves nothing
+        self.refused("label_event_missing", {"issue": 7}, "triage")
+
+    def test_the_triage_gate_needs_an_issue(self):
+        gates = triage.TriageGates(self.root)
+        for data in ({"message": "Route this."}, {"issue": ""}, {}):
+            with self.assertRaisesRegex(ValueError, r"Intake refused \(issue_invalid\)"):
+                gates.triage_request(data)
+        self.assertEqual(self.calls(), [])
+        self.answer(base.issue(labels=(TRIAGE,)))
+        self.graphql(base.history(label=TRIAGE))
+        self.assertEqual(gates.triage_request({"issue": "7"})["issue"], 7)
+
+    def test_each_rcf_workflow_accepts_archon_triage(self):
+        for workflow in ("deliver", "bench", "analyze"):
+            self.answer(base.issue(labels=(TRIAGE,)))
+            self.graphql(base.history(label=TRIAGE))
+            self.assertEqual(self.get({"issue": 7}, workflow)["labeled_at"], "2026-01-02T00:00:00Z", workflow)
+            # The same history checks, against the archon-triage add event.
+            self.graphql(base.history(label=TRIAGE, edited="2026-01-02T00:00:00Z"))
+            self.refused("issue_edited_after_label", {"issue": 7}, workflow)
+            self.graphql(base.history(label=TRIAGE, extra=[{**base.RENAME, "createdAt": "2026-01-03T00:00:00Z"}]))
+            self.refused("issue_renamed_after_label", {"issue": 7}, workflow)
+            self.graphql(base.history(label="factory:" + workflow))  # the label present is archon-triage: its event counts
+            self.refused("label_event_missing", {"issue": 7}, workflow)
+
+    def test_with_both_labels_the_workflows_own_label_counts(self):
+        self.answer(base.issue(labels=(TRIAGE, "factory:bench")))
+        own = {"__typename": "LabeledEvent", "createdAt": "2026-01-05T00:00:00Z", "label": {"name": "factory:bench"},
+               "actor": {"login": "second"}}
+        self.graphql(base.history(label=TRIAGE, extra=[own], edited="2026-01-03T00:00:00Z"))
+        got = self.get({"issue": 7}, "bench")
+        self.assertEqual((got["label_actor"], got["labeled_at"]), ("second", "2026-01-05T00:00:00Z"))
+        # Only the archon-triage event exists: the own label is on the issue, so its missing event refuses.
+        self.graphql(base.history(label=TRIAGE))
+        self.refused("label_event_missing", {"issue": 7}, "bench")
+
+    def test_with_neither_label_the_rcf_workflows_refuse(self):
+        for workflow in ("deliver", "bench", "analyze"):
+            for labels in ((), ("bug",), ("archon-triage-ish",), ("Archon-Triage",)):
+                self.answer(base.issue(labels=labels))
+                self.refused("label_missing", {"issue": 7}, workflow)
+
+    def test_the_label_is_one_constant(self):
+        self.assertEqual(intake.TRIAGE_LABEL, TRIAGE)
+        self.assertEqual(intake.labels_of("triage"), (TRIAGE,))
+        for workflow, label in intake.LABELS.items():
+            self.assertEqual(intake.labels_of(workflow), (label, TRIAGE))
+        self.assertIn(intake.TRIAGE_LABEL, triage.OWNER_STEP)
+
+
+class PolicyRouteTests(unittest.TestCase):
+    """Which routes each policy shape allows, and the gate's decision for every route against every shape."""
+
+    def test_each_policy_shape_allows_its_routes(self):
+        for name, policy, allowed in policy_shapes():
+            self.assertEqual(triage.allowed_routes(policy), allowed, name)
+
+    def test_every_route_against_every_policy_shape(self):
+        for name, policy, allowed in policy_shapes():
+            for reason, route in triage.AGENT_REASONS.items():
+                got = triage.decide({"route": route, "reason": reason}, triage.allowed_routes(policy))
+                if route == "owner" or route in allowed:
+                    self.assertEqual(got, {"route": route, "reason": reason, "allowed": allowed}, (name, route))
+                else:
+                    self.assertEqual(got, {"route": "owner", "reason": "no_policy_for_route", "allowed": allowed}, (name, route))
+
+    def test_an_answer_that_does_not_parse_goes_to_the_owner_as_unclear(self):
+        allowed = ["deliver", "bench", "analyze"]
+        for value in (None, "", "not json", "[]", "null", 7, [], {}, {"route": "deliver"}, {"reason": "clear_change"},
+                      {"route": "deliver", "reason": "needs_capture"},  # a reason of another route
+                      {"route": "ship", "reason": "clear_change"}, {"route": "deliver", "reason": "no_policy_for_route"},
+                      {"route": "owner", "reason": "no_policy_for_route"},  # the gate's own code, never the agent's
+                      {"route": "Deliver", "reason": "clear_change"}, {"route": ["deliver"], "reason": "clear_change"},
+                      {"route": "deliver", "reason": "clear_change", "note": "extra text"},
+                      '{"route": "bench", "reason": "needs_analysis"}'):
+            self.assertEqual(triage.decide(value, allowed), {"route": "owner", "reason": "unclear", "allowed": allowed}, value)
+
+    def test_a_valid_answer_as_json_text_parses(self):
+        self.assertEqual(triage.decide('{"route": "bench", "reason": "needs_capture"}', ["bench"])["route"], "bench")
+
+    def test_the_gate_reads_the_policy_of_the_checkout(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            root = Path(temp)
+            gates = triage.TriageGates(root)
+            answer = {"classification": {"route": "bench", "reason": "needs_capture"}}
+            self.assertEqual(gates.triage_routes({}), {"routes": "none", "count": 0})  # no policy file
+            self.assertEqual(gates.triage_route(answer)["reason"], "no_policy_for_route")
+            (root / ".archon").mkdir()
+            (root / ".archon" / "radio-cps-factory.json").write_text("{not json", encoding="utf-8")
+            self.assertEqual(gates.triage_route(answer)["reason"], "no_policy_for_route")
+            (root / ".archon" / "radio-cps-factory.json").write_text(json.dumps(delivery(bench=analyze_tests.bench_policy())),
+                                                                       encoding="utf-8")
+            self.assertEqual(gates.triage_routes({}), {"routes": "deliver, bench", "count": 2})
+            self.assertEqual(gates.triage_route(answer), {"route": "bench", "reason": "needs_capture", "allowed": ["deliver", "bench"]})
+            answer = {"classification": {"route": "analyze", "reason": "needs_analysis"}}
+            self.assertEqual(gates.triage_route(answer)["route"], "owner")
+
+    def test_the_action_runs_through_rcf_main(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                   "INPUTS_DATA": json.dumps({"classification": {"route": "deliver", "reason": "clear_change"}})}
+            done = subprocess.run([sys.executable, "-I", str(ROOT / ".shared" / "rcf.py"), "triage_route"], cwd=root, env=env,
+                                  capture_output=True, text=True)
+            self.assertEqual((done.returncode, json.loads(done.stdout)),
+                             (0, {"route": "owner", "reason": "no_policy_for_route", "allowed": []}), done.stderr)
+
+
+class ReasonTableTests(unittest.TestCase):
+    """One table of reason texts, complete for the enums of the workflow."""
+
+    def by_id(self):
+        doc = contracts.load(ROOT / "rcf-triage" / "rcf-triage.yaml")
+        return {n["id"]: n for n in contracts.nodes(doc["nodes"])}
+
+    def test_the_table_covers_every_code_of_both_enums(self):
+        nodes = self.by_id()
+        agent = nodes["classify"]["output_format"]["properties"]
+        gate = nodes["route"]["output_format"]["properties"]
+        self.assertEqual(agent["reason"]["enum"], list(triage.AGENT_REASONS))
+        self.assertEqual(gate["reason"]["enum"], list(triage.REASON_TEXT))
+        self.assertEqual(list(triage.REASONS), list(triage.AGENT_REASONS) + [triage.POLICY_REASON])
+        self.assertEqual(agent["route"]["enum"], ROUTE_ENUM)
+        self.assertEqual(gate["route"]["enum"], ROUTE_ENUM)
+        self.assertEqual(list(triage.ROUTES), ROUTE_ENUM)
+        self.assertEqual(set(triage.AGENT_REASONS.values()), set(ROUTE_ENUM))  # every route has a reason
+        for code, text in triage.REASON_TEXT.items():
+            self.assertTrue(text.endswith(".") and len(text) < 200 and "\n" not in text, code)
+
+    def test_the_prompt_names_every_route_and_agent_reason(self):
+        prompt = (ROOT / "rcf-triage" / "commands" / "classify.md").read_text(encoding="utf-8")
+        for value in [*ROUTE_ENUM, *triage.AGENT_REASONS]:
+            self.assertIn("`" + value + "`", prompt)
+        self.assertNotIn(triage.POLICY_REASON, prompt)  # the gate's code only
+
+
+class CommentTests(base.IntakeCase):
+    """The triaged comment: the route and the fixed reason text, the next step for owner, never agent text."""
+    RUN = "abcd1234efgh"
+
+    def post(self, data, workflow="triage"):
+        return intake.comment(data, workflow, self.RUN, self.root)
+
+    def test_each_route_posts_its_fixed_text(self):
+        base_data = {"issue": 7, "source": "issue", "event": "triaged"}
+        for route, reason in (("deliver", "clear_change"), ("bench", "needs_capture"), ("analyze", "needs_analysis")):
+            self.assertEqual(self.post({**base_data, "route": route, "reason": reason}), {"posted": True, "reason": ""})
+            self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh routed this issue to rcf-" + route
+                             + ".\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nrcf-" + route + " starts next.")
+        for reason in ("unclear", "several_workflows", "not_factory_work", "no_policy_for_route"):
+            self.post({**base_data, "route": "owner", "reason": reason})
+            self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh needs an owner decision for this issue."
+                             "\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nNext step: add factory:deliver, factory:bench"
+                             " or factory:analyze, or edit the issue, then remove and add archon-triage.")
+
+    def test_the_comment_holds_no_agent_text(self):
+        mark = "AGENT-MARKER-TEXT /srv/work/secret.bin"
+        for route, reason in (("deliver", "clear_change"), ("owner", "unclear")):
+            self.post({"issue": 7, "source": "issue", "event": "triaged", "route": route, "reason": reason, "request": mark,
+                       "text": mark, "summary": mark, "classification": mark, "label_actor": mark, "ok": mark})
+            body = self.posted()[-1]["body"]
+            self.assertNotIn("AGENT-MARKER", body)
+            self.assertNotIn("/", body)
+            self.assertEqual(body, intake.comment_text("triage", self.RUN, "triaged", route=route, reason=reason))
+
+    def test_a_route_or_reason_the_gate_cannot_return_posts_nothing(self):
+        good = {"issue": 7, "source": "issue", "event": "triaged", "route": "owner", "reason": "unclear"}
+        for changes in ({"route": "AGENT-MARKER"}, {"reason": "AGENT-MARKER"}, {"route": None}, {"reason": None},
+                        {"route": "deliver", "reason": "needs_capture"}, {"route": "bench", "reason": "no_policy_for_route"},
+                        {"event": "started"}, {"event": "ended"}):
+            self.assertEqual(self.post({**good, **changes}), {"posted": False, "reason": "issue_comment_failed"}, changes)
+        for workflow in ("bench", "deliver", "oracle"):  # triaged belongs to rcf-triage only
+            self.assertEqual(self.post(good, workflow), {"posted": False, "reason": "issue_comment_failed"}, workflow)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_failed_comment_never_fails_the_run(self):
+        os.environ["GH_FAIL"] = "1"
+        self.assertEqual(self.post({"issue": 7, "source": "issue", "event": "triaged", "route": "bench", "reason": "needs_capture"}),
+                         {"posted": False, "reason": "issue_comment_failed"})
+
+
+class WiringTests(unittest.TestCase):
+    """The workflow's shape: the intake first, a read-only classifier, the gate's output as the outcome, the comment
+    from gate output only, and the pack's bindings."""
+
+    def doc(self):
+        return contracts.load(ROOT / "rcf-triage" / "rcf-triage.yaml")
+
+    def test_the_nodes_and_the_outcome(self):
+        doc = self.doc()
+        top = {n["id"]: n for n in doc["nodes"]}
+        self.assertEqual(list(top), ["request", "routes", "classify", "route", "issue-triaged"])
+        self.assertEqual(doc["returns"], {"node": "route", "outcome": "route", "summary": "reason"})
+        self.assertIs(doc["inputs"]["issue"]["required"], True)
+        self.assertIn(TRIAGE, doc["inputs"]["issue"]["description"])
+        self.assertIs(doc["mutates_checkout"], False)
+        self.assertEqual(top["routes"]["depends_on"], ["request"])
+        self.assertEqual(top["classify"]["depends_on"], ["routes"])
+        self.assertEqual(top["route"]["depends_on"], ["classify"])
+        self.assertEqual(top["route"]["with"], {"classification": "$classify.output"})
+        for ident in ("request", "routes", "route"):
+            self.assertNotIn("command", top[ident])
+        scripts = {p.stem for p in (ROOT / "rcf-triage" / "scripts").glob("*.ts")}
+        self.assertEqual(scripts, {"request", "routes", "route", "issue-comment"})
+        for stem in ("request", "routes", "route"):
+            self.assertIn('run("triage_' + stem + '")', (ROOT / "rcf-triage" / "scripts" / (stem + ".ts")).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(triage.ACTIONS), sorted("triage_" + s for s in ("request", "routes", "route")))
+
+    def test_the_classifier_is_read_only_with_project_settings_and_no_network(self):
+        doc = self.doc()
+        agents = [n for n in contracts.nodes(doc["nodes"]) if "command" in n or "prompt" in n]
+        self.assertEqual([n["id"] for n in agents], ["classify"])
+        node = agents[0]
+        self.assertEqual((node["allowed_tools"], node["settingSources"]), (["Read", "Grep", "Glob"], ["project"]))
+        self.assertEqual(doc["sandbox"]["network"]["allowedDomains"], [])
+        self.assertFalse(doc["sandbox"]["allowUnsandboxedCommands"])
+        for path in ("/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing", "~/.ssh"):
+            self.assertIn(path, doc["sandbox"]["filesystem"]["denyRead"])
+
+    def test_the_comment_reads_gate_output_only(self):
+        node = {n["id"]: n for n in self.doc()["nodes"]}["issue-triaged"]
+        self.assertEqual(node["with"], {"event": "triaged", "issue": "$request.output.issue", "source": "$request.output.source",
+                                        "route": "$route.output.route", "reason": "$route.output.reason"})
+        self.assertEqual(sorted(node["output_format"]["properties"]), ["posted", "reason"])
+        script = (ROOT / "rcf-triage" / "scripts" / "issue-comment.ts").read_text(encoding="utf-8")
+        self.assertIn('run("issue_comment", { workflow: "triage" })', script)
+
+    def test_the_manifest_names_the_entrypoint(self):
+        manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["entrypoints"]["rcf-triage"], "rcf-triage/rcf-triage.yaml")
+
+    def test_the_pack_binds_the_label_and_one_run_ended_binding_per_route(self):
+        text = (ROOT / ".pack" / "pack.yaml").read_text(encoding="utf-8")
+        self.assertIn('{ field: label.name, equals: "' + TRIAGE + '" }', text)
+        self.assertIn("  triage-from-label:\n    workflow: rcf-triage\n", text)
+        for route in ("deliver", "bench", "analyze"):
+            block = ("  " + route + "-after-triage:\n    workflow: rcf-" + route + "\n    resource: " + route
+                     + "\n    overlap: queue\n    run_ended:\n      workflow: rcf-triage\n      outcome: " + route
+                     + "\n    inputs:\n      issue: { input: issue }\n")
+            self.assertIn(block, text)
+        self.assertEqual(text.count("run_ended:"), 3)
+        self.assertEqual(text.count("issue: { input: issue }"), 3)
+        self.assertNotIn("outcome: owner", text)  # owner starts nothing
+
+
+if __name__ == "__main__":
+    unittest.main()

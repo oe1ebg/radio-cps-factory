@@ -4,7 +4,7 @@ This repository holds one Archon workflow pack (Archon 0.18): a delivery process
 
 ## Keep project, machine and oracle details out
 
-- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. One exception: `.archon/sdlc/policy/maintainers.json` lists the GitHub logins the SDLC intake trusts; no other file names a login. Those belong to the target project (its policy file and instructions) or to the local installation (`~/.archon/`).
+- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. Those belong to the target project (its policy file and instructions) or to the local installation (`~/.archon/`).
 - Radio manufacturers may be named. Oracle content may not: vendor tool names, captures, personal data from radio memories, or how something was found. Not in code, tests, fixtures, docs or commit messages. Test data for the leak filter uses invented names.
 - Do not assume a language, layout or test framework. Project checks come from the target's policy as argv arrays.
 - Run evidence (run IDs, artifacts, reports) stays on the machine that produced it.

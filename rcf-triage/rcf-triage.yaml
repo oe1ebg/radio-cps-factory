@@ -1,0 +1,177 @@
+name: rcf-triage
+description: "Routes one issue with the label archon-triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner, and a gate checks the route against the repository's policy. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. Read-only: the run writes nothing but one fixed comment on the issue."
+provider: claude
+mutates_checkout: false
+worktree:
+  enabled: false
+sandbox:
+  enabled: true
+  autoAllowBashIfSandboxed: true
+  allowUnsandboxedCommands: false
+  filesystem:
+    denyRead: ["/dev/cu.*", "/dev/tty.*", "~/.archon/factory/signing", "~/.ssh"]
+    denyWrite: ["/dev/cu.*", "/dev/tty.*"]
+  network:
+    # The classifier reads the request and repository files only; it needs no network.
+    allowedDomains: []
+display:
+  label: Triage
+  short: Triage
+  blurb: "Routes an issue with the label archon-triage to rcf-deliver, rcf-bench or rcf-analyze, or to the owner. A gate decides the route from the repository's policy."
+  phases:
+    - label: "Intake"
+      cards:
+        - title: "Issue and policy"
+          text: "Reads the issue with the label archon-triage and the routes the repository's policy allows."
+          icon: check
+          kind: gate
+          covers:
+            - request
+            - routes
+    - label: "Route"
+      cards:
+        - title: "Classify"
+          text: "An agent proposes a route and a reason code, read-only."
+          icon: question
+          kind: agent
+          covers:
+            - classify
+        - title: "Route gate"
+          text: "Keeps a route the policy allows; anything else goes to the owner. Its route is the run's outcome."
+          icon: check
+          kind: gate
+          covers:
+            - route
+        - title: "Comment"
+          text: "Posts the route and the fixed text of the reason on the issue; for the owner, the next step."
+          icon: person
+          kind: gate
+          covers:
+            - issue-triaged
+inputs:
+  issue:
+    required: true
+    description: "The number of an issue in the target repository that carries the label archon-triage. The intake gate reads it with gh, checks that it is open, still has the label and was not edited after the label was added, and uses its title and body as the request (docs/intake.md)."
+# The route gate's output is the result. Its route is the outcome: deliver, bench and analyze start the workflow of
+# that name through the pack's run-ended bindings (.pack/pack.yaml); owner starts nothing and stops the item.
+returns:
+  node: route
+  outcome: route
+  summary: reason
+nodes:
+  - id: request
+    display:
+      label: "Request"
+      text: "Takes the title and body of an open issue with the label archon-triage, unchanged since the label was added."
+    script: request
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        request:
+          type: string
+        issue:
+          type: integer
+        source:
+          type: string
+          enum: [message, issue]
+        label_actor:
+          type: string
+        labeled_at:
+          type: string
+      required: [request, issue, source]
+      additionalProperties: false
+
+  - id: routes
+    display:
+      label: "Policy routes"
+      text: "Reads the repository's policy and lists the routes it allows: deliver, bench, analyze."
+    depends_on: [request]
+    script: routes
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        routes:
+          type: string
+        count:
+          type: integer
+      required: [routes, count]
+      additionalProperties: false
+
+  - id: classify
+    display:
+      label: "Classify"
+      text: "An agent reads the request and proposes a route and a reason code from fixed lists, read-only."
+    depends_on: [routes]
+    command: classify
+    model: sonnet
+    context: fresh
+    settingSources: [project]
+    allowed_tools: [Read, Grep, Glob]
+    idle_timeout: 300000
+    maxBudgetUsd: 1
+    output_format:
+      type: object
+      properties:
+        route:
+          type: string
+          enum: [deliver, bench, analyze, owner]
+        reason:
+          type: string
+          enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work]
+      required: [route, reason]
+      additionalProperties: false
+
+  - id: route
+    display:
+      label: "Route gate"
+      text: "Keeps a route the policy allows. A route it does not allow, or an answer that does not parse, goes to the owner."
+    depends_on: [classify]
+    script: route
+    runtime: bun
+    timeout: 120000
+    with:
+      classification: $classify.output
+    output_format:
+      type: object
+      properties:
+        route:
+          type: string
+          enum: [deliver, bench, analyze, owner]
+        reason:
+          type: string
+          enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work, no_policy_for_route]
+        allowed:
+          type: array
+          items:
+            type: string
+            enum: [deliver, bench, analyze]
+      required: [route, reason, allowed]
+      additionalProperties: false
+
+  - id: issue-triaged
+    display:
+      label: "Comment: triaged"
+      text: "Posts the route and the fixed text of the reason code on the issue. A failed comment is recorded and never stops the run."
+    depends_on: [request, route]
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: triaged
+      issue: $request.output.issue
+      source: $request.output.source
+      route: $route.output.route
+      reason: $route.output.reason
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false

@@ -22,6 +22,10 @@ The labels that Archon and the pack write (`archon-*`, `factory:*`) and the GitH
 | Stack | pale grey | The language or tool of a dependency update. |
 | Community | pale green | Tags for outside contributors. |
 
+## The start labels
+
+`archon-triage` is the universal start label. In a repository with the `rcf-triage` binding, adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. Each `factory:*` label starts its one workflow directly. See [Issue intake](intake.md).
+
 ## The palette file
 
 `tools/labels.json` is a list of labels. Each has a `family`, a `name`, a `color` (six hex digits), a `description`, a `source` (Archon, Pack, GitHub, Dependabot or Repo) and `everywhere`.

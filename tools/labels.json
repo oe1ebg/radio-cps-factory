@@ -3,7 +3,7 @@
   "family": "Start",
   "name": "archon-triage",
   "color": "5319E7",
-  "description": "Intake: a request to triage this item; intake removes it when done",
+  "description": "Start rcf-triage: route this issue to a factory workflow or the owner",
   "source": "Archon",
   "everywhere": true
  },

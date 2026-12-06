@@ -129,7 +129,7 @@ display:
 inputs:
   issue:
     default: ""
-    description: "Optional number of an issue in the target repository that carries the label factory:analyze. Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
+    description: "Optional number of an issue in the target repository that carries the label factory:analyze or archon-triage (rcf-triage starts the run with it). Empty: the run's message is the request. Set: the intake gate reads the issue with gh, checks that it is open and still has the label, and uses its title and body as the request (docs/intake.md)."
 nodes:
   - id: preflight
     display:

@@ -1,7 +1,8 @@
 """Intake gate: the request of a run, from the run's message or from one issue of the target repository (docs/intake.md).
 
 Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
-state, its label, its size and that it holds text, and that neither body nor title changed since the label was added. It does not check who added the label: that is the trigger binding's
+state, its label, its size and that it holds text, and that neither body nor title changed since the label was added.
+The label is the workflow's own factory:* label, or archon-triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
 job (label.actor.login). A refusal is a ValueError with a reason code and a fixed sentence, never text of the issue.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 LABELS = {"deliver": "factory:deliver", "bench": "factory:bench", "analyze": "factory:analyze"}
+TRIAGE_LABEL = "archon-triage"  # rcf-triage's label; an rcf-* workflow accepts it in place of its own
 BODY_LIMIT = 20000  # characters of the issue body; the title has its own, smaller limit
 TITLE_LIMIT = 300
 GH_SECONDS = 60
@@ -25,10 +27,10 @@ REASONS = {
     "issue_invalid": "The issue input is not a positive whole number",
     "issue_unreadable": "gh could not read the issue, or its answer is not valid",
     "issue_not_open": "The issue is not open",
-    "label_missing": "The issue does not carry the workflow's label",
+    "label_missing": "The issue carries neither the workflow's label nor " + TRIAGE_LABEL,
     "issue_empty": "The issue has no title or no body",
     "issue_too_long": "The issue title or body is over the limit",
-    "label_event_missing": "The issue's timeline has no event that added the workflow's label",
+    "label_event_missing": "The issue's timeline has no event that added the label the gate checks",
     "issue_edited_after_label": "The issue body was edited at or after the label was added",
     "issue_renamed_after_label": "The issue title was changed at or after the label was added",
 }
@@ -123,6 +125,13 @@ def read_history(number: int, label: str, cwd: Path, execute: Callable[..., dict
     return {"label_actor": actor_login, "labeled_at": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
+def labels_of(workflow: str) -> tuple[str, ...]:
+    """The labels that start a workflow, its own first. rcf-triage has only archon-triage."""
+    if workflow == "triage":
+        return (TRIAGE_LABEL,)
+    return (LABELS[workflow], TRIAGE_LABEL)
+
+
 def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """The intake node's output: {request, issue, source, label_actor, labeled_at}. data["issue"] is the workflow input, data["message"] the run's
     message. Without an issue the message is the request, unchanged."""
@@ -137,21 +146,25 @@ def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..
     issue = read_issue(number, cwd, execute)
     if issue["state"] != "OPEN":
         raise refuse("issue_not_open")
-    if LABELS[workflow] not in {x["name"] for x in issue["labels"]}:
+    present = {x["name"] for x in issue["labels"]}
+    label = next((x for x in labels_of(workflow) if x in present), None)  # the workflow's own label when both are on
+    if label is None:
         raise refuse("label_missing")
     title, body = issue["title"].strip(), issue["body"].strip()
     if not title or not body:
         raise refuse("issue_empty")
     if len(title) > TITLE_LIMIT or len(body) > BODY_LIMIT:
         raise refuse("issue_too_long")
-    approval = read_history(number, LABELS[workflow], cwd, execute)
+    approval = read_history(number, label, cwd, execute)
     return {"request": "# " + title + "\n\n" + body, "issue": number, "source": "issue", **approval}
 
 
 # -- comments back on the issue (docs/intake.md)
 # The comment is a fixed template per event. It holds the workflow's name, the run ID, the event, one fixed status word
-# and, for a wait, the two commands that answer it. Nothing else goes into it: no agent text, no plan, no path.
-EVENTS = ("started", "waiting", "ended")
+# and, for a wait, the two commands that answer it; for triage, the route and the fixed text of the reason code. Nothing
+# else goes into it: no agent text, no plan, no path.
+EVENTS = ("started", "waiting", "ended")  # the events of the rcf-* workflows
+TRIAGE_EVENTS = ("triaged",)  # rcf-triage's only event: the route and the fixed reason text (.shared/triage.py)
 END_WORDS = ("completed", "stopped")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 COMMENT_FAILED = "issue_comment_failed"
@@ -164,9 +177,16 @@ TEMPLATES = {
 }
 
 
-def comment_text(workflow: str, run_id: str, event: str, ok: Any = None) -> str:
-    """The comment for one event. ok (event ended only) is the gate's own verdict: true is `completed`, anything else `stopped`."""
-    if workflow not in LABELS or event not in EVENTS or not RUN_ID.fullmatch(run_id):
+def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: Any = None, reason: Any = None) -> str:
+    """The comment for one event. ok (event ended only) is the gate's own verdict: true is `completed`, anything else
+    `stopped`. route and reason (event triaged only) are the route gate's output; triage.comment_text checks both
+    against its tables."""
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Not a comment of this pack")
+    if workflow == "triage" and event in TRIAGE_EVENTS:
+        import triage
+        return triage.comment_text(run_id, route, reason)
+    if workflow not in LABELS or event not in EVENTS:
         raise ValueError("Not a comment of this pack")
     return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1])
 
@@ -174,7 +194,8 @@ def comment_text(workflow: str, run_id: str, event: str, ok: Any = None) -> str:
 def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
             execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
-    repository. data: event, issue and source (the request node's output), ok (event ended). Posts nothing for a run that
+    repository. data: event, issue and source (the request node's output), ok (event ended), route and reason (event
+    triaged, the route gate's output). Posts nothing for a run that
     did not start from an issue. It never raises and never blocks the run: a failure is the reason code
     issue_comment_failed in the output."""
     if data.get("source") != "issue":
@@ -183,7 +204,7 @@ def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
         number = issue_number(data.get("issue"))
         if number is None:
             raise ValueError("No issue")
-        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"))
+        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"))
         if execute is None:
             import rcf
             execute = rcf.forge_execute

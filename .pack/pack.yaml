@@ -40,3 +40,45 @@ bindings:
     item: { field: subject.number, prefix: issue- }
     inputs:
       issue: { event: subject.number }
+  # archon-triage: one label for every workflow. rcf-triage routes the issue; its outcome starts the next workflow on
+  # the same item, with the same issue (docs/intake.md). The outcome owner starts nothing.
+  triage-from-label:
+    workflow: rcf-triage
+    resource: triage
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates:
+        - { field: subject.kind, equals: issue }
+        - { field: label.name, equals: "archon-triage" }
+    item: { field: subject.number, prefix: issue- }
+    inputs:
+      issue: { event: subject.number }
+  deliver-after-triage:
+    workflow: rcf-deliver
+    resource: deliver
+    overlap: queue
+    run_ended:
+      workflow: rcf-triage
+      outcome: deliver
+    inputs:
+      issue: { input: issue }
+  bench-after-triage:
+    workflow: rcf-bench
+    resource: bench
+    overlap: queue
+    run_ended:
+      workflow: rcf-triage
+      outcome: bench
+    inputs:
+      issue: { input: issue }
+  analyze-after-triage:
+    workflow: rcf-analyze
+    resource: analyze
+    overlap: queue
+    run_ended:
+      workflow: rcf-triage
+      outcome: analyze
+    inputs:
+      issue: { input: issue }
