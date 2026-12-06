@@ -8,7 +8,8 @@ Plan format (what the plan agent writes, and what plan_problems checks):
       "summary": "One paragraph for the owner: what the batch captures or finds out.",   (optional)
       "steps": [
         {"kind": "command", "id": "<bench command id>", "params": {"<name>": "<value>"}, "phase": "before"},
-        {"kind": "vm", "text": "<what the VM agent does>", "outputs": ["<file name>", ...], "agent": "<agent id>"},
+        {"kind": "vm", "text": "<what the VM agent does>", "outputs": ["<file name>", ...], "optional": ["<file name>"],
+         "agent": "<agent id>", "program": "<vendor program>", "version": "<its version>", "model": "<radio model>"},
         {"kind": "command", "id": "<bench command id>", "params": {}, "phase": "after"}
       ]
     }
@@ -19,7 +20,10 @@ Plan format (what the plan agent writes, and what plan_problems checks):
   phase "before" runs at dispatch, before the VM agent starts; phase "after" runs at collect, after the job is done.
   Every "before" step comes before the first VM step and every "after" step after the last VM step.
 - A VM step is plain text for the VM agent and the names of the files it delivers in out/. Names are flat:
-  [A-Za-z0-9._-]+, not "." or "..", unique across the plan. "agent" is an id from the policy's agents; it may be left out when the policy has one agent. All VM steps of a plan name the same agent. A plan without a VM step is bench-host work only: no job goes to the VM agent.
+  [A-Za-z0-9._-]+, not "." or "..", unique across the plan. "optional" names the outputs of the step that it makes
+  only in some cases; they are not expected, and a step with outputs has at least one that is not optional.
+  "program" is required: the vendor program the step drives, with its "version" and the radio "model", or "none" for a
+  step that drives no vendor program (a build, a script, a command), then without version and model. "agent" is an id from the policy's agents; it may be left out when the policy has one agent. All VM steps of a plan name the same agent. A plan without a VM step is bench-host work only: no job goes to the VM agent.
 """
 from __future__ import annotations
 
@@ -65,6 +69,9 @@ PATTERN_MAX = 200
 PARAMS_MAX = 10
 VALUE_MAX = 200
 STEP_TEXT_MAX = 4000
+VM_STEP_KEYS = ("kind", "text", "outputs", "optional", "agent", "program", "version", "model")
+PROGRAM_NONE = "none"  # a VM step that drives no vendor program
+FACT_MAX = 100  # program, version and model of a VM step
 SUMMARY_MAX = 2000
 RESULT_MAX_BYTES = 1024 * 1024
 STATES = ("waiting", "claimed", "done", "failed", "cancelled")
@@ -232,6 +239,50 @@ def valid_output_name(name: Any) -> bool:
     return isinstance(name, str) and bool(OUTPUT_NAME.fullmatch(name)) and name not in (".", "..")
 
 
+def valid_fact(value: Any) -> bool:
+    """A program, version or model of a VM step: one line of 1..FACT_MAX characters."""
+    return (isinstance(value, str) and bool(value.strip()) and len(value) <= FACT_MAX
+            and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in value))
+
+
+def program_problems(step: dict[str, Any], label: str) -> list[str]:
+    """The program facts of a VM step. Messages name the field, never the value."""
+    if "program" not in step:
+        return [label + ": program is required: the vendor program's name, or " + PROGRAM_NONE
+                + " when the step drives no vendor program"]
+    if not valid_fact(step["program"]):
+        return [label + ": program must be 1.." + str(FACT_MAX) + " characters without line breaks"]
+    if step["program"] == PROGRAM_NONE:
+        if "version" in step or "model" in step:
+            return [label + ": a step with program " + PROGRAM_NONE + " names no version or model"]
+        return []
+    problems = []
+    for field in ("version", "model"):
+        if field not in step:
+            problems.append(label + ": a step that drives a vendor program names its " + field)
+        elif not valid_fact(step[field]):
+            problems.append(label + ": " + field + " must be 1.." + str(FACT_MAX) + " characters without line breaks")
+    return problems
+
+
+def optional_problems(optional: Any, outputs: list[Any], label: str) -> list[str]:
+    if not isinstance(optional, list) or any(not isinstance(name, str) for name in optional):
+        return [label + ": optional must be a list of output names"]
+    problems = []
+    seen: set[str] = set()
+    for name in optional:
+        if name not in outputs:
+            problems.append(label + ": optional output " + (name if valid_output_name(name) else "names")
+                            + " is not one of the step's outputs")
+        elif name in seen:
+            problems.append(label + ": optional output " + name + " is named twice")
+        seen.add(name)
+    if outputs and all(name in optional for name in outputs):
+        problems.append(label + ": every output is optional; name at least one required output (for example a note "
+                        "of what the step found)")
+    return problems
+
+
 def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
     """Every problem of a batch plan against the bench policy (docs/bench.md, rcf-bench step 3). Empty: the plan
     passes. Messages name step numbers, command ids and param names, never param values."""
@@ -279,8 +330,8 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
             elif vm_at and phase == "after" and i < vm_at[-1]:
                 problems.append(label + ": an after step must come after the last VM step")
         elif kind == "vm":
-            if set(step) - {"kind", "text", "outputs", "agent"}:
-                problems.append(label + ": a VM step is {kind, text, outputs, agent}")
+            if set(step) - set(VM_STEP_KEYS):
+                problems.append(label + ": a VM step is {" + ", ".join(VM_STEP_KEYS) + "}")
             agent = step.get("agent")
             if "agent" in step and (not isinstance(agent, str) or agent not in ids):
                 problems.append(label + ": agent must be one of: " + (", ".join(ids) or "none (the policy names no agent)"))
@@ -291,6 +342,7 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
             text = step.get("text")
             if not isinstance(text, str) or not text.strip() or len(text) > STEP_TEXT_MAX or "\0" in text:
                 problems.append(label + ": text must be non-empty text of at most " + str(STEP_TEXT_MAX) + " characters")
+            problems += program_problems(step, label)
             outputs = step.get("outputs", [])
             if not isinstance(outputs, list):
                 problems.append(label + ": outputs must be a list of file names")
@@ -302,6 +354,8 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
                     problems.append(label + ": output " + name + " is named twice")
                 else:
                     names.add(name)
+            if "optional" in step:
+                problems += optional_problems(step["optional"], outputs, label)
         else:
             problems.append(label + ": kind must be command or vm")
     if len(used) > 1:
@@ -318,6 +372,17 @@ def plan_agent(plan: dict[str, Any], bench: dict[str, Any]) -> str | None:
     if named:
         return sorted(named)[0]
     return ids[0] if ids else None
+
+
+def job_step(n: int, step: dict[str, Any]) -> dict[str, Any]:
+    """A VM step of a checked plan as JOB.json holds it: version and model only with a program, optional only when it
+    names an output."""
+    entry: dict[str, Any] = {"n": n, "text": step["text"], "outputs": list(step.get("outputs", [])),
+                             "program": step["program"]}
+    entry.update({field: step[field] for field in ("version", "model") if field in step})
+    if step.get("optional"):
+        entry["optional"] = list(step["optional"])
+    return entry
 
 
 def iso(moment: datetime) -> str:
@@ -342,11 +407,11 @@ def job_document(run_id: str, n: int, plan: dict[str, Any], approved_by: str, no
     if type(wait_seconds) is not int or wait_seconds < 1:
         raise ValueError("wait_seconds must be a whole number of seconds, at least 1")
     vm_steps = [s for s in plan["steps"] if s["kind"] == "vm"]
-    steps = [{"n": i + 1, "text": s["text"], "outputs": list(s.get("outputs", []))} for i, s in enumerate(vm_steps)]
+    steps = [job_step(i + 1, s) for i, s in enumerate(vm_steps)]
     stamp = iso(now)
     job = {"schema_version": 1, "job_id": run_id[:8].lower() + "-" + str(n), "run_id": run_id, "created_at": stamp,
            "approved": True, "approved_by": approved_by.strip(), "approved_at": stamp, "steps": steps,
-           "expected": [name for s in steps for name in s["outputs"]],
+           "expected": [name for s in steps for name in s["outputs"] if name not in s.get("optional", [])],
            "deadline_at": iso(now + timedelta(seconds=wait_seconds))}
     if agent is not None:
         job["agent"] = agent
@@ -377,12 +442,25 @@ def sheet_text(job: dict[str, Any]) -> str:
     lines += ["## Steps", ""]
     for step in job["steps"]:
         lines.append(str(step["n"]) + ". " + step["text"].strip())
+        if step["program"] == PROGRAM_NONE:
+            lines.append("   Program: none. This step drives no vendor program. If it needs one, it is unclear: write "
+                         "FAILED.")
+        else:
+            lines.append("   Program: " + step["program"] + ", version " + step["version"] + ", radio model "
+                         + step["model"] + ". Use this program and version. If the installed version is another one, "
+                         "do not go on: write FAILED and name both versions.")
         if step["outputs"]:
             lines.append("   Outputs in out/: " + ", ".join(step["outputs"]))
+        if step.get("optional"):
+            lines.append("   Optional: " + ", ".join(step["optional"]) + ". Deliver each only when the step makes it. "
+                         "Never put an empty or placeholder file in its place.")
         lines.append("")
+    optional = [name for step in job["steps"] for name in step.get("optional", [])]
     lines += ["## When you finish", "",
-              "- Every expected output is in out/: " + (", ".join(job["expected"]) or "none") + ".",
-              "- RESULT.json lists every file in out/ with its sha256 and bytes.",
+              "- Every expected output is in out/: " + (", ".join(job["expected"]) or "none") + "."]
+    if optional:
+        lines.append("- Optional outputs, only when their step made them: " + ", ".join(optional) + ".")
+    lines += ["- RESULT.json lists every file in out/ with its sha256 and bytes.",
               "- RESULTS.md says what you did; its last line is DONE.",
               "- If you cannot do the job, write FAILED (one paragraph, why) instead.", ""]
     return "\n".join(lines)
@@ -451,7 +529,8 @@ def file_sha256(path: Path) -> str:
 
 def verify_outputs(local_dir: Path, job: dict[str, Any]) -> list[str]:
     """Every problem of a copied job folder (RESULT.json and out/) against its job. Empty: the outputs are complete
-    and every name, hash and size matches."""
+    and every name, hash and size matches. Only the names in expected must be in out/: a step's optional output may be
+    absent."""
     result_path = Path(local_dir) / "RESULT.json"
     if not result_path.is_file() or result_path.is_symlink():
         return ["RESULT.json is missing"]

@@ -39,7 +39,7 @@ One job is one folder `<FACTORY_BENCH_JOBS>/<job-id>/`. `job-id` is `<run id fir
 
 Files the **gate** writes (the VM agent never changes them):
 
-- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`. `agent` is the id of the VM agent the job is for (see `agents` under Policy); it is left out only when the policy names no agent. `steps` are the batch's VM steps, each `{n, text, outputs: [names]}`. `expected` lists the output names the job must deliver.
+- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`. `agent` is the id of the VM agent the job is for (see `agents` under Policy); it is left out only when the policy names no agent. `steps` are the batch's VM steps, each `{n, text, outputs: [names], program, version, model, optional: [names]}`: `version` and `model` only with a vendor program, `optional` only when the step has optional outputs. `expected` lists the output names the job must deliver: every output that is not optional. An optional output may be absent from `out/`.
 - `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for and the rule to build and run in a local work folder, not on the share ([Work folder](bench-agent.md#work-folder)).
 - `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
 - Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under Policy). The VM agent reads them as the steps say. `collect` does not copy them.
@@ -52,7 +52,7 @@ Files the **VM agent** writes:
 - `RESULTS.md`: what was done, in plain text; its last line is `DONE`.
 - or `FAILED`: one paragraph, why the job could not be done.
 
-The gate treats a job as done only when `RESULTS.md` ends with `DONE`, `RESULT.json` parses, lists every file in `out/`, and every hash and size matches after the files are copied. Anything else is a failed job with a reason.
+The gate treats a job as done only when `RESULTS.md` ends with `DONE`, `RESULT.json` parses, lists every file in `out/`, every hash and size matches after the files are copied, and every name in `expected` is in `out/`. Anything else is a failed job with a reason.
 
 The VM agent runs a job only when `JOB.json` names it (`agent` is its id; a job without `agent` only when it is the only agent), has `approved: true`, `CANCELLED` is absent, and `deadline_at` is in the future. It does not ask the owner again: the approval is in Archon (owner decision). It never writes outside the job folder and never deletes gate files.
 
@@ -133,7 +133,7 @@ A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_e
 
 1. `preflight`: Archon 0.18, the policy's `bench` key (only that key is checked), the machine variables it names, SSH reachable (`true`), jobs folder a writable folder, VM running when `vm_env` is set (`virsh domstate`, with `-c <uri>` when `libvirt_uri_env` is set; with `agents` the VM may be `running` or `shut off`, and any other state, such as `paused` or `crashed`, or a missing domain, is a problem), and that the `vm-wait` loop can hold `wait_seconds / poll_seconds` checks and the `queue` loop `queue_wait_seconds / poll_seconds` checks (each at most 10000 iterations, two spare). Records the bench policy in the run state.
 2. `denials` (always, also on every resume): the agents' read denials in the checkout's `.claude/settings.json`, as in `rcf-deliver`, plus `~/.ssh`.
-3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait and the before steps fit `dispatch`, and the after steps and the copy fit `collect` and `finish`. Problems go back to `plan`; after the fourth plan the gate stops.
+3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait and the before steps fit `dispatch`, and the after steps and the copy fit `collect` and `finish`. Problems go back to `plan`; after the fourth plan the gate stops. A plan with no steps stops at once: the planner returns one when a fact the batch needs (a program, its version, the radio model) is missing, and names the fact in its summary.
 4. `plan-result`: the whole batch in plain text, with every bench command's argv and the plan's digest. A plan that did not pass ends the run.
 5. `approve` (wait, approval form): the owner's only approval.
 6. `queue` (loop, only for an approved batch, directly after `approve`): `queue-check` checks the owner's answer against Archon's record on the first call, writes this run's ticket, drops tickets of ended runs, and takes the bench lock (purpose `batch`) when its ticket is the oldest and the lock is free (see [The bench queue](#the-bench-queue)). While the batch waits, `queue-pause` is a durable wait to the next check, `poll_seconds` later. At `queue_wait_seconds` the check fails and `vm-start` and `dispatch` do not run; `finish` and `result` do.
@@ -212,7 +212,8 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
   "summary": "One paragraph for the owner: what the batch captures or finds out.",
   "steps": [
     {"kind": "command", "id": "capture-start", "params": {"name": "read-1"}, "phase": "before"},
-    {"kind": "vm", "agent": "gui", "text": "Read the radio in the vendor software and save the image.", "outputs": ["read-1.img"]},
+    {"kind": "vm", "agent": "gui", "text": "Read the radio in the vendor software and save the image. Export the zone list when the radio has zones.",
+     "program": "Example CPS", "version": "1.0", "model": "Example-1", "outputs": ["read-1.img", "zones-1.csv"], "optional": ["zones-1.csv"]},
     {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"}
   ]
 }
@@ -221,11 +222,13 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
 - `summary` is optional, at most 2000 characters.
 - A `command` step names a bench command by `id` and gives a value for every one of its `params`, and no other. Each value matches its pattern in full, has at most 200 characters and no NUL or line break. `phase` is `before` (runs at `dispatch`) or `after` (runs at `collect`). Every `before` step comes before the first VM step; every `after` step comes after the last VM step.
 - A `vm` step has `agent`: the id of the VM agent that does it, from the policy's `agents`. It may be left out when the policy has one agent; with several it is required. A policy without `agents` accepts no `agent`. All `vm` steps of one plan name the same agent: a batch is one job for one agent, so work for two agents goes in two batches. It has `text` (at most 4000 characters) for the VM agent and `outputs`: the file names it delivers in `out/`. Names are 1 to 100 characters of `[A-Za-z0-9._-]`, not `.` or `..`, and unique across the plan. `outputs` may be empty.
+- A `vm` step has `program`: the vendor program it drives, with `version` (the program's version) and `model` (the radio model), each 1 to 100 characters on one line. A step that drives no vendor program (a build, a script, a command) has `program: "none"` and no `version` or `model`. A step without `program` is refused, so the facts cannot be left out by omission. The planner never guesses one: when the request and the repository do not give it, it returns `steps: []`, and the gate stops.
+- `optional` (in a `vm` step) names outputs of that step that it makes only in some cases. Each is one of the step's `outputs`, at most once. A step whose every output is optional is refused: it needs at least one required output, for example a note of what it found. Optional outputs are not in `JOB.json` `expected`, so `collect` accepts the job without them.
 - A plan has at most `max_steps` steps. A plan without a VM step is bench-host work only: no job goes to the VM agent, and the run does not wait.
 - In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param, except the reserved `{job}`, which the gate fills (a plan cannot give it). Other braces are literal text. The executable (`argv[0]`) is fixed.
 - Problems name the step number, the command id and the param name, never the value.
 
-`JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The owner's batch text names the agent in front of each VM step.
+`JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The owner's batch text names the agent in front of each VM step, its program line, and marks optional outputs.
 
 Bench settings: `max_steps` 1–100 (default 20), `wait_seconds` 60–604800 (default 86400), `poll_seconds` 10–3600 (default 300, at most `wait_seconds`), `lock_wait_seconds` 0–14400 (default 600; the wait of a radio check in `rcf-deliver` and of `dispatch` when the queue check did not take the lock), `queue_wait_seconds` 60–604800 (default 86400: how long a batch waits in the bench queue), `agent_start_seconds` 60–3600 (default 600: the time for the VM to boot and the agent to start). The `task` of an agent in `agents` is the name of a VM agent's scheduled task: 1 to 100 characters of `[A-Za-z0-9 ._-]`, not starting or ending with a space; `agents` needs `vm_env`. A command's `timeout_seconds` is 1–7200 (default 300). `vm_env` and `libvirt_uri_env` are optional; `host_env` and `jobs_env` are required.
 

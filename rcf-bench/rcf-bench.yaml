@@ -289,6 +289,19 @@ nodes:
                       type: array
                       items:
                         type: string
+                    optional:
+                      type: array
+                      items:
+                        type: string
+                    program:
+                      type: string
+                      maxLength: 100
+                    version:
+                      type: string
+                      maxLength: 100
+                    model:
+                      type: string
+                      maxLength: 100
                   required: [kind]
                   additionalProperties: false
             required: [summary, steps]
@@ -297,7 +310,7 @@ nodes:
         - id: plan-check
           display:
             label: "Plan gate"
-            text: "Checks every command id, param, step order, output name, VM agent and the step count against the bench policy."
+            text: "Checks commands, params, step order, outputs, VM agent, program facts and step count against the bench policy; a plan without steps stops."
           mutates_checkout: false
           depends_on: [plan]
           script: plan-check
