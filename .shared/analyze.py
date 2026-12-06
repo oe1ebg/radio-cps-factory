@@ -513,29 +513,82 @@ def scope_of(survey: Any, files: dict[str, str]) -> dict[str, Any]:
 # ---------------------------------------------------------------- the result's docs and test
 
 def subject_pattern(subject: str) -> re.Pattern[str]:
-    """A subject in a line: whole words, any case, any run of white space."""
+    """A subject (or a value) in a text: whole words, any case, any run of white space."""
     words = [re.escape(w) for w in subject.split()]
     return re.compile(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", re.I)
 
 
-def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, str], notes: str | None,
+# A line that starts a new block: a list item (its wrapped lines follow it), and the one-line blocks below.
+BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s)")
+# A line that is a block of its own: a table row, a quote line, a code fence.
+ONE_LINE_BLOCK = re.compile(r"^\s*(?:\||>|```|~~~)")
+# A reference names a subject without stating a fact about it: the text of a Markdown link with a target, and a
+# quoted name after the word "section" or a section sign.
+REFERENCE = re.compile(r"\[[^\]\n]*\]\([^)\n]*\)|(?:\bsection|§)\s*(?:\"[^\"]*\"|“[^”]*”)", re.I)
+
+
+def fact_blocks(old: str, new: str) -> list[list[str]]:
+    """The Markdown blocks of the new content that hold an added line: paragraphs (lines up to a blank line), list
+    items, table rows, quotes and fence lines. A heading is not a block. Added lines are counted as the leak
+    filter counts them (leakguard.added_text): a line the old content has once and the new content twice is added
+    once."""
+    had: dict[str, int] = {}
+    for line in old.splitlines():
+        had[line] = had.get(line, 0) + 1
+    blocks: list[tuple[list[str], bool]] = []
+    current: list[str] = []
+    added = False
+    for line in new.splitlines():
+        is_added = not had.get(line)
+        if not is_added:
+            had[line] -= 1
+        heading = line.lstrip().startswith("#")
+        if current and (not line.strip() or heading or BLOCK_START.match(line) or ONE_LINE_BLOCK.match(line)
+                        or ONE_LINE_BLOCK.match(current[0])):
+            blocks.append((current, added))
+            current, added = [], False
+        if line.strip() and not heading:
+            current.append(line)
+            added = added or is_added
+    if current:
+        blocks.append((current, added))
+    return [lines for lines, has_added in blocks if has_added]
+
+
+def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, list[list[str]]], notes: str | None,
                   notes_path: str) -> list[str]:
-    """What the result's docs miss. Every added docs line (not a heading) that names a candidate's subject carries a
-    grade marker of that subject's candidates ([C] or [E]), or [?] when the line says it is not known yet; and the notes file holds, for every candidate, one line
-    with its marker, its subject, its location (when it has one) and each of its evidence files. Problems name
-    candidate numbers, files of the repository and rules, never values."""
+    """What the result's docs miss. Every added docs block (fact_blocks) that records a finding carries the
+    candidate's grade marker ([C] or [E]) anywhere in the block, or [?] on the line that names the subject when
+    that line says it is not known yet. A block records a finding when it names the candidate's subject outside a
+    reference and states its value (both whole words, any case, any white space); a block that names the subject
+    without the value (a heading, a status line, a lead-in) states no finding. The notes file holds, for every
+    candidate, one line with its marker, its subject, its location (when it has one) and each of its evidence
+    files. Problems name candidate numbers, files of the repository and rules, never values."""
     problems = []
     patterns = [(subject_pattern(c["subject"]), "[" + c["grade"] + "]") for c in candidates]
+    values = [subject_pattern(str(c.get("value", ""))) if str(c.get("value", "")).strip() else None
+              for c in candidates]
     unmarked: dict[str, int] = {}
-    for name, text in sorted(added_docs.items()):
-        for line in text.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            wanted = {marker for pattern, marker in patterns if pattern.search(line)}
-            if wanted and OPEN_MARKER not in line and not any(marker in line for marker in wanted):
-                unmarked[name] = unmarked.get(name, 0) + 1
+    for name, blocks in sorted(added_docs.items()):
+        for block in blocks:
+            text = "\n".join(block)
+            plain = REFERENCE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+            starts = [0]
+            for line in block:
+                starts.append(starts[-1] + len(line) + 1)
+            for (pattern, marker), value in zip(patterns, values):
+                if marker in text or value is not None and not value.search(plain):
+                    continue
+                for match in pattern.finditer(plain):
+                    line = block[max(i for i, s in enumerate(starts[:-1]) if s <= match.start())]
+                    if OPEN_MARKER not in line:
+                        unmarked[name] = unmarked.get(name, 0) + 1
+                        break
+                else:
+                    continue
+                break
     for name, count in unmarked.items():
-        problems.append(name + ": " + str(count) + " added lines name a finding without its grade marker")
+        problems.append(name + ": " + str(count) + " added paragraphs name a finding without its grade marker")
     lines = (notes or "").splitlines()
     if notes is None:
         problems.append("The notes file (notes_path " + notes_path + ") does not exist")
