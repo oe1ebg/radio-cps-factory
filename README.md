@@ -58,7 +58,7 @@ tests/                  gate, filter, contract and tool tests
    `archon plugin add` reads public repositories only. Use one of the two, not both.
 
 3. An automation signing identity, separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
-4. In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable and each oracle source variable your project policies name. Restart `archon serve` after a change; approved runs continue in the server.
+4. In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable and each oracle source variable your project policies name. Restart `archon serve` and the wake watcher (`archon workflow wake --watch`) after a change: a running server reads that file only when it starts, and approved runs continue in the server.
 
    Optional: `FACTORY_GH_TOKEN=<token of the automation account>`. Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. With it, every push, fetch and `gh` call of the gate uses this token and no other credential. The pack is tested with a classic token with the `repo` scope; the account needs write access to the project. The remote must be an HTTPS URL; preflight reports an SSH remote as a problem. Preflight reads the account's login once and records it in `preflight.json` as `forge_login`; it reports a token that gh refuses.
 
