@@ -86,6 +86,9 @@ class MemoryState:
         self.value = deepcopy(value)
 
 
+DROP = object()  # a policy() override that removes the key
+
+
 def policy(**overrides):
     base = {"schema_version": 1, "publication": "push", "stack": False,
             "checks": [{"id": "unit", "argv": [PY, "-m", "unittest", "discover", "-s", "tests"], "timeout_seconds": 120}],
@@ -96,7 +99,7 @@ def policy(**overrides):
             "qa_allowed_executables": [PY], "deny_list_env": ["RCF_TEST_DENY"],
             "allow_device_access": not ISOLATED, "min_free_gb": 0, "max_rounds": 3}
     base.update(overrides)
-    return {k: v for k, v in base.items() if v is not None}  # None drops a key
+    return {k: v for k, v in base.items() if v is not DROP}
 
 
 class Repo(unittest.TestCase):
@@ -4607,7 +4610,7 @@ class LiveOracleCheckTests(Repo):
         os.environ.pop("RCF_LIVE_RUNNER", None)
         if runner is not None:
             os.environ["RCF_LIVE_RUNNER"] = runner
-        self.start(oracle_checks=None, oracle_fixtures=None, oracles=[
+        self.start(oracle_checks=DROP, oracle_fixtures=DROP, oracles=[
             {"id": "fam", "source_env": "RCF_LIVE_ORACLE", "runner_env": "RCF_LIVE_RUNNER", "fixtures": [],
              "checks": [self.RUNNER_CHECK]}])
         return self.gates.run_oracle_check({**self.RUNNER_CHECK, "oracle": "fam"})
@@ -4908,12 +4911,12 @@ class PreflightTests(Repo):
                 os.environ.pop("RCF_TEST_RUNNER", None)
                 if runner:
                     os.environ["RCF_TEST_RUNNER"] = runner
-                found = self.problems(oracle_checks=None, oracle_fixtures=None, oracles=oracles)
+                found = self.problems(oracle_checks=DROP, oracle_fixtures=DROP, oracles=oracles)
                 self.assertEqual(len(found), 1, found)
                 self.assertTrue(found[0].startswith("Oracle fam runner variable RCF_TEST_RUNNER "), found)
                 self.assertNotIn("secret-decoder", found[0])
         with patch.dict(os.environ, {"RCF_TEST_RUNNER": PY + " tool.py"}):
-            self.assertTrue(self.preflight(oracle_checks=None, oracle_fixtures=None, oracles=oracles)["ready"])
+            self.assertTrue(self.preflight(oracle_checks=DROP, oracle_fixtures=DROP, oracles=oracles)["ready"])
 
     def with_gh(self, exit_code, **overrides):
         calls, real = [], rcf.execute
