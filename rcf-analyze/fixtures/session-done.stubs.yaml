@@ -2,7 +2,7 @@
 # done and collected, the outputs go into the data folder, the lanes confirm the candidate, and the result is committed.
 fixture:
   expect: completed
-  reached: [loop-start, vm-start, dispatch, vm-check, collect, session-end, static, compare, verify, plan-result, settle, result-write, result-check, finish, result]
+  reached: [loop-start, vm-start, dispatch, vm-check, collect, session-end, static, compare, verify, plan-result, settle, result-write, result-check, finish, publish, result]
   resolved-text-contains:
     compare: DATA-DIR
 preflight: {ready: true, problems: [], bench: true, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
@@ -38,6 +38,7 @@ result-write:
   files: [docs/header.md, tests/test_header.py]
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
 finish: {}
+publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch}
 result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}

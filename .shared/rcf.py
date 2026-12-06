@@ -482,6 +482,12 @@ def glob_regex(glob: str) -> re.Pattern[str]:
     return re.compile("".join(parts), re.S)
 
 
+def plain_relative(path: Any) -> bool:
+    """A relative path or glob in the one form the matchers compare: / separators, no empty, . or .. segment."""
+    return (isinstance(path, str) and not path.startswith("/") and "\\" not in path and "\0" not in path
+            and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
 def matches(name: str, patterns: list[str]) -> bool:
     """A path against globs, segment-aware (see glob_tokens)."""
     return any(glob_regex(p).fullmatch(name) for p in patterns)
@@ -1156,7 +1162,7 @@ def parse_seed(seed: Any, paths: Any) -> tuple[str, str, list[str]]:
     if len(patterns) > SEED_MAX_PATTERNS:
         raise ValueError("Input seed_paths has more than " + str(SEED_MAX_PATTERNS) + " entries")
     for p in patterns:
-        if p.startswith("/") or "\\" in p or "\0" in p or any(part in ("", ".", "..") for part in p.split("/")):
+        if not plain_relative(p):
             raise ValueError("Seed path must be relative to the seed project, without . or .. segments: " + p)
     return match.group(1), match.group(2), patterns
 

@@ -1,0 +1,12 @@
+# The classifier fails (a node without a stub fails in a dry run; for example an answer that fails its output schema in
+# a real run). The route gate and its comment do not run and have no stub. classify-failed reads the failure, and the
+# owner comment with classifier_failed is posted; its own failure does not change how the run ends.
+fixture:
+  expect: failed
+  fail-node: classify
+  inputs: {issue: "7"}
+  reached: [request, routes, classify-failed, issue-unclassified]
+request: {request: "# Add a field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+routes: {routes: "deliver, bench", count: 2}
+classify-failed: {failed: true}
+issue-unclassified: {posted: false, reason: issue_comment_failed}

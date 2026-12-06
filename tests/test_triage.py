@@ -1,5 +1,6 @@
-"""rcf-triage (issue #250, docs/intake.md): the intake with archon-triage, the route gate against the policy, the reason
-table, the triaged comment, the rcf-* intake with archon-triage, and the wiring. gh is a fake script on PATH; titles and
+"""rcf-triage (issues #250 and #268, docs/intake.md): the intake with archon-triage, the route gate against the policy
+and its protected paths, the classifier-failure check, the reason table, the triaged comment, the rcf-* intake with
+archon-triage, and the wiring. gh is a fake script on PATH; titles and
 bodies are invented."""
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -21,6 +23,11 @@ import test_rcf_contracts as contracts  # noqa: E402  (the module: its YAML load
 
 TRIAGE = "archon-triage"
 ROUTE_ENUM = ["deliver", "bench", "analyze", "owner"]
+ALL = ["deliver", "bench", "analyze"]
+
+
+def answer(route, reason, paths=()):
+    return {"route": route, "reason": reason, "affected_paths": list(paths)}
 
 
 def delivery(**extra):
@@ -126,31 +133,70 @@ class PolicyRouteTests(unittest.TestCase):
     def test_every_route_against_every_policy_shape(self):
         for name, policy, allowed in policy_shapes():
             for reason, route in triage.AGENT_REASONS.items():
-                got = triage.decide({"route": route, "reason": reason}, triage.allowed_routes(policy))
+                got = triage.decide(answer(route, reason), triage.allowed_routes(policy), triage.protected_paths(policy) or [])
                 if route == "owner" or route in allowed:
                     self.assertEqual(got, {"route": route, "reason": reason, "allowed": allowed}, (name, route))
                 else:
                     self.assertEqual(got, {"route": "owner", "reason": "no_policy_for_route", "allowed": allowed}, (name, route))
 
     def test_an_answer_that_does_not_parse_goes_to_the_owner_as_unclear(self):
-        allowed = ["deliver", "bench", "analyze"]
+        allowed = ALL
         for value in (None, "", "not json", "[]", "null", 7, [], {}, {"route": "deliver"}, {"reason": "clear_change"},
-                      {"route": "deliver", "reason": "needs_capture"},  # a reason of another route
-                      {"route": "ship", "reason": "clear_change"}, {"route": "deliver", "reason": "no_policy_for_route"},
-                      {"route": "owner", "reason": "no_policy_for_route"},  # the gate's own code, never the agent's
-                      {"route": "Deliver", "reason": "clear_change"}, {"route": ["deliver"], "reason": "clear_change"},
-                      {"route": "deliver", "reason": "clear_change", "note": "extra text"},
-                      '{"route": "bench", "reason": "needs_analysis"}'):
-            self.assertEqual(triage.decide(value, allowed), {"route": "owner", "reason": "unclear", "allowed": allowed}, value)
+                      {"route": "deliver", "reason": "clear_change"},  # no affected_paths
+                      answer("deliver", "needs_capture"),  # a reason of another route
+                      answer("ship", "clear_change"), answer("deliver", "no_policy_for_route"),
+                      *(answer("owner", code) for code in triage.GATE_REASONS),  # the gate's own codes, never the agent's
+                      answer("Deliver", "clear_change"), {**answer("deliver", "clear_change"), "route": ["deliver"]},
+                      {**answer("deliver", "clear_change"), "note": "extra text"},
+                      '{"route": "bench", "reason": "needs_analysis", "affected_paths": []}'):
+            self.assertEqual(triage.decide(value, allowed, []), {"route": "owner", "reason": "unclear", "allowed": allowed}, value)
 
     def test_a_valid_answer_as_json_text_parses(self):
-        self.assertEqual(triage.decide('{"route": "bench", "reason": "needs_capture"}', ["bench"])["route"], "bench")
+        got = triage.decide('{"route": "bench", "reason": "needs_capture", "affected_paths": []}', ["bench"], [])
+        self.assertEqual(got["route"], "bench")
+
+    def test_a_path_that_overlaps_a_protected_path_goes_to_the_owner(self):
+        protected = ["docs/rulings.md", "spec/**"]
+        for paths in (["docs/rulings.md"], ["src/a.py", "spec/codec/fields.md"], ["spec/**"], ["docs/*.md"], ["**"]):
+            for route, reason in (("deliver", "clear_change"), ("bench", "needs_capture"), ("analyze", "needs_analysis")):
+                self.assertEqual(triage.decide(answer(route, reason, paths), ALL, protected),
+                                 {"route": "owner", "reason": "protected_path", "allowed": ALL}, (paths, route))
+
+    def test_paths_that_miss_the_protected_paths_keep_the_route(self):
+        protected = ["docs/rulings.md", "spec/**"]
+        for paths in ([], ["src/a.py"], ["docs/other.md", "tests/**"], ["specs/a.md"]):
+            self.assertEqual(triage.decide(answer("deliver", "clear_change", paths), ALL, protected),
+                             {"route": "deliver", "reason": "clear_change", "allowed": ALL}, paths)
+        self.assertEqual(triage.decide(answer("bench", "needs_capture", ["spec/a.md"]), ALL, []),
+                         {"route": "bench", "reason": "needs_capture", "allowed": ALL})  # no protected paths
+
+    def test_paths_that_cannot_be_read_go_to_the_owner(self):
+        protected = ["spec/**"]
+        for paths in (None, "src/a.py", 7, {"src/a.py": True}, [7], [None], [""], ["/spec/a.md"], ["./spec/a.md"],
+                      ["src/../spec/a.md"], ["spec//a.md"], ["spec/"], ["spec\\a.md"], ["src/a.py", "./b.py"]):
+            got = triage.decide({**answer("deliver", "clear_change"), "affected_paths": paths}, ALL, protected)
+            self.assertEqual(got, {"route": "owner", "reason": "paths_unreadable", "allowed": ALL}, paths)
+        # The policy's protected paths cannot be read.
+        for policy in ({"protected_paths": "spec/**"}, {"protected_paths": [7]}, {"protected_paths": [""]}, None, []):
+            got = triage.decide(answer("bench", "needs_capture", ["src/a.py"]), ALL, triage.protected_paths(policy))
+            self.assertEqual(got, {"route": "owner", "reason": "paths_unreadable", "allowed": ALL}, policy)
+        self.assertEqual(triage.protected_paths({}), [])
+        self.assertEqual(triage.protected_paths({"protected_paths": ["spec/**"]}), ["spec/**"])
+
+    def test_an_owner_answer_stays_whatever_its_paths(self):
+        for paths in ([], ["spec/a.md"], ["/abs"], None):
+            got = triage.decide({**answer("owner", "several_workflows"), "affected_paths": paths}, ALL, None)
+            self.assertEqual(got, {"route": "owner", "reason": "several_workflows", "allowed": ALL}, paths)
+
+    def test_a_route_the_policy_does_not_allow_keeps_its_reason_before_the_paths(self):
+        got = triage.decide(answer("analyze", "needs_analysis", ["spec/a.md"]), ["deliver"], ["spec/**"])
+        self.assertEqual(got, {"route": "owner", "reason": "no_policy_for_route", "allowed": ["deliver"]})
 
     def test_the_gate_reads_the_policy_of_the_checkout(self):
         with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
             root = Path(temp)
             gates = triage.TriageGates(root)
-            answer = {"classification": {"route": "bench", "reason": "needs_capture"}}
+            answer = {"classification": {"route": "bench", "reason": "needs_capture", "affected_paths": ["captures/a.bin"]}}
             self.assertEqual(gates.triage_routes({}), {"routes": "none", "count": 0})  # no policy file
             self.assertEqual(gates.triage_route(answer)["reason"], "no_policy_for_route")
             (root / ".archon").mkdir()
@@ -160,7 +206,10 @@ class PolicyRouteTests(unittest.TestCase):
                                                                        encoding="utf-8")
             self.assertEqual(gates.triage_routes({}), {"routes": "deliver, bench", "count": 2})
             self.assertEqual(gates.triage_route(answer), {"route": "bench", "reason": "needs_capture", "allowed": ["deliver", "bench"]})
-            answer = {"classification": {"route": "analyze", "reason": "needs_analysis"}}
+            (root / ".archon" / "radio-cps-factory.json").write_text(json.dumps(delivery(
+                bench=analyze_tests.bench_policy(), protected_paths=["captures/**"])), encoding="utf-8")
+            self.assertEqual(gates.triage_route(answer), {"route": "owner", "reason": "protected_path", "allowed": ["deliver", "bench"]})
+            answer = {"classification": {"route": "analyze", "reason": "needs_analysis", "affected_paths": []}}
             self.assertEqual(gates.triage_route(answer)["route"], "owner")
 
     def test_the_action_runs_through_rcf_main(self):
@@ -168,11 +217,33 @@ class PolicyRouteTests(unittest.TestCase):
             root = Path(temp)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
-                   "INPUTS_DATA": json.dumps({"classification": {"route": "deliver", "reason": "clear_change"}})}
+                   "INPUTS_DATA": json.dumps({"classification": answer("deliver", "clear_change")})}
             done = subprocess.run([sys.executable, "-I", str(ROOT / ".shared" / "rcf.py"), "triage_route"], cwd=root, env=env,
                                   capture_output=True, text=True)
             self.assertEqual((done.returncode, json.loads(done.stdout)),
                              (0, {"route": "owner", "reason": "no_policy_for_route", "allowed": []}), done.stderr)
+
+
+class ClassifierFailedTests(unittest.TestCase):
+    """The classify-failed gate reads the classifier's state from Archon's node outcomes."""
+
+    def failed(self, nodes):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            path = Path(temp) / "outcomes.json"
+            if nodes is not None:
+                path.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path)}):
+                return triage.TriageGates(Path(temp)).triage_classify_failed({})
+
+    def test_a_failed_classifier_reads_as_failed(self):
+        nodes = [{"node_id": "request", "state": "completed"}, {"node_id": "routes", "state": "completed"},
+                 {"node_id": "classify", "state": "failed", "error": "schema_unmet"}]
+        self.assertEqual(self.failed(nodes), {"failed": True})
+
+    def test_a_classifier_that_completed_does_not(self):
+        for nodes in ([{"node_id": "classify", "state": "completed"}, {"node_id": "routes", "state": "completed"}],
+                      [{"node_id": "routes", "state": "failed"}], [], None):
+            self.assertEqual(self.failed(nodes), {"failed": False}, nodes)
 
 
 class ReasonTableTests(unittest.TestCase):
@@ -187,8 +258,13 @@ class ReasonTableTests(unittest.TestCase):
         agent = nodes["classify"]["output_format"]["properties"]
         gate = nodes["route"]["output_format"]["properties"]
         self.assertEqual(agent["reason"]["enum"], list(triage.AGENT_REASONS))
-        self.assertEqual(gate["reason"]["enum"], list(triage.REASON_TEXT))
-        self.assertEqual(list(triage.REASONS), list(triage.AGENT_REASONS) + [triage.POLICY_REASON])
+        self.assertEqual(agent["affected_paths"], {"type": "array", "maxItems": 50, "items": {"type": "string"}})
+        self.assertEqual(set(nodes["classify"]["output_format"]["required"]), triage.ANSWER_KEYS)
+        self.assertEqual(gate["reason"]["enum"], list(triage.REASONS))
+        self.assertEqual(list(triage.REASONS), list(triage.AGENT_REASONS) + ["no_policy_for_route", "protected_path",
+                                                                             "paths_unreadable"])
+        self.assertEqual(list(triage.REASON_TEXT), list(triage.REASONS) + ["classifier_failed"])
+        self.assertEqual(nodes["issue-unclassified"]["with"]["reason"], triage.CLASSIFIER_REASON)
         self.assertEqual(agent["route"]["enum"], ROUTE_ENUM)
         self.assertEqual(gate["route"]["enum"], ROUTE_ENUM)
         self.assertEqual(list(triage.ROUTES), ROUTE_ENUM)
@@ -198,9 +274,10 @@ class ReasonTableTests(unittest.TestCase):
 
     def test_the_prompt_names_every_route_and_agent_reason(self):
         prompt = (ROOT / "rcf-triage" / "commands" / "classify.md").read_text(encoding="utf-8")
-        for value in [*ROUTE_ENUM, *triage.AGENT_REASONS]:
+        for value in [*ROUTE_ENUM, *triage.AGENT_REASONS, *triage.ANSWER_KEYS]:
             self.assertIn("`" + value + "`", prompt)
-        self.assertNotIn(triage.POLICY_REASON, prompt)  # the gate's code only
+        for code in triage.GATE_REASONS:
+            self.assertNotIn(code, prompt)  # the gate's codes only
 
 
 class CommentTests(base.IntakeCase):
@@ -216,7 +293,8 @@ class CommentTests(base.IntakeCase):
             self.assertEqual(self.post({**base_data, "route": route, "reason": reason}), {"posted": True, "reason": ""})
             self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh routed this issue to rcf-" + route
                              + ".\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nrcf-" + route + " starts next.")
-        for reason in ("unclear", "several_workflows", "not_factory_work", "no_policy_for_route"):
+        for reason in ("unclear", "several_workflows", "not_factory_work", "no_policy_for_route", "protected_path",
+                       "paths_unreadable", "classifier_failed"):
             self.post({**base_data, "route": "owner", "reason": reason})
             self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh needs an owner decision for this issue."
                              "\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nNext step: add factory:deliver, factory:bench"
@@ -236,6 +314,8 @@ class CommentTests(base.IntakeCase):
         good = {"issue": 7, "source": "issue", "event": "triaged", "route": "owner", "reason": "unclear"}
         for changes in ({"route": "AGENT-MARKER"}, {"reason": "AGENT-MARKER"}, {"route": None}, {"reason": None},
                         {"route": "deliver", "reason": "needs_capture"}, {"route": "bench", "reason": "no_policy_for_route"},
+                        {"route": "deliver", "reason": "protected_path"}, {"route": "analyze", "reason": "paths_unreadable"},
+                        {"route": "deliver", "reason": "classifier_failed"},
                         {"event": "started"}, {"event": "ended"}):
             self.assertEqual(self.post({**good, **changes}), {"posted": False, "reason": "issue_comment_failed"}, changes)
         for workflow in ("bench", "deliver", "oracle"):  # triaged belongs to rcf-triage only
@@ -244,8 +324,9 @@ class CommentTests(base.IntakeCase):
 
     def test_a_failed_comment_never_fails_the_run(self):
         os.environ["GH_FAIL"] = "1"
-        self.assertEqual(self.post({"issue": 7, "source": "issue", "event": "triaged", "route": "bench", "reason": "needs_capture"}),
-                         {"posted": False, "reason": "issue_comment_failed"})
+        for route, reason in (("bench", "needs_capture"), ("owner", "classifier_failed")):
+            self.assertEqual(self.post({"issue": 7, "source": "issue", "event": "triaged", "route": route, "reason": reason}),
+                             {"posted": False, "reason": "issue_comment_failed"}, reason)
 
 
 class WiringTests(unittest.TestCase):
@@ -258,7 +339,8 @@ class WiringTests(unittest.TestCase):
     def test_the_nodes_and_the_outcome(self):
         doc = self.doc()
         top = {n["id"]: n for n in doc["nodes"]}
-        self.assertEqual(list(top), ["request", "routes", "classify", "route", "issue-triaged"])
+        self.assertEqual(list(top), ["request", "routes", "classify", "route", "issue-triaged", "classify-failed",
+                                     "issue-unclassified"])
         self.assertEqual(doc["returns"], {"node": "route", "outcome": "route", "summary": "reason"})
         self.assertIs(doc["inputs"]["issue"]["required"], True)
         self.assertIn(TRIAGE, doc["inputs"]["issue"]["description"])
@@ -267,13 +349,26 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(top["classify"]["depends_on"], ["routes"])
         self.assertEqual(top["route"]["depends_on"], ["classify"])
         self.assertEqual(top["route"]["with"], {"classification": "$classify.output"})
-        for ident in ("request", "routes", "route"):
+        for ident in ("request", "routes", "route", "classify-failed"):
             self.assertNotIn("command", top[ident])
         scripts = {p.stem for p in (ROOT / "rcf-triage" / "scripts").glob("*.ts")}
-        self.assertEqual(scripts, {"request", "routes", "route", "issue-comment"})
-        for stem in ("request", "routes", "route"):
-            self.assertIn('run("triage_' + stem + '")', (ROOT / "rcf-triage" / "scripts" / (stem + ".ts")).read_text(encoding="utf-8"))
-        self.assertEqual(sorted(triage.ACTIONS), sorted("triage_" + s for s in ("request", "routes", "route")))
+        self.assertEqual(scripts, {"request", "routes", "route", "classify-failed", "issue-comment"})
+        for stem in ("request", "routes", "route", "classify-failed"):
+            action = "triage_" + stem.replace("-", "_")
+            self.assertIn('run("' + action + '")', (ROOT / "rcf-triage" / "scripts" / (stem + ".ts")).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(triage.ACTIONS), sorted("triage_" + s for s in ("request", "routes", "route", "classify_failed")))
+
+    def test_a_failed_classifier_reaches_the_owner_comment(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        # one_success: after a failed classify (routes completed), never after a refused intake (both skipped).
+        self.assertEqual((top["classify-failed"]["depends_on"], top["classify-failed"]["trigger_rule"]),
+                         (["routes", "classify"], "one_success"))
+        self.assertNotIn("with", top["classify-failed"])  # a failed node's output is never read
+        node = top["issue-unclassified"]
+        self.assertEqual((node["depends_on"], node["when"]), (["request", "classify-failed"], "$classify-failed.output.failed == true"))
+        self.assertEqual(node["with"], {"event": "triaged", "issue": "$request.output.issue", "source": "$request.output.source",
+                                        "route": "owner", "reason": "classifier_failed"})
+        self.assertEqual(node["script"], "issue-comment")
 
     def test_the_classifier_is_read_only_with_project_settings_and_no_network(self):
         doc = self.doc()

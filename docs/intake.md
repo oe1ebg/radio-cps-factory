@@ -64,7 +64,7 @@ The label may be removed after the start and before the gate runs; the run then 
 
 `archon-triage` is the one label that starts work in every repository with a factory policy. The owner adds it; `rcf-triage` routes the issue. The `factory:*` labels stay as direct entry points.
 
-The run has five nodes:
+The run has seven nodes:
 
 1. `request`: the intake gate above, with the label `archon-triage` and the same refusals. A triage run needs an issue; without one it fails with `issue_invalid`.
 2. `routes`: reads the policy (`.archon/radio-cps-factory.json` in the run's checkout) and lists the routes it allows. Each route uses the policy loader of its own workflow, so a route is allowed only when that workflow's preflight would accept the policy:
@@ -76,14 +76,17 @@ The run has five nodes:
    | `analyze` | a valid `analyze` key |
 
    A missing or invalid policy allows no route.
-3. `classify`: an agent with read-only tools (Read, Grep, Glob), project settings only and no network. It gets the request and the allowed routes, and returns `route` and `reason` from fixed enums. Nothing else.
+3. `classify`: an agent with read-only tools (Read, Grep, Glob), project settings only and no network. It gets the request and the allowed routes, and returns `route` and `reason` from fixed enums, and `affected_paths`: the paths the issue names and the paths the change would touch, at most 50, each relative to the repository root. Nothing else.
 4. `route`: the route gate (`.shared/triage.py`). It decides; the agent only proposes.
-   - An allowed route stays.
-   - A route the policy does not allow becomes `owner` with `no_policy_for_route`.
    - An answer that does not parse becomes `owner` with `unclear`: not an object, other fields, or a reason code that does not belong to the route.
+   - A route the policy does not allow becomes `owner` with `no_policy_for_route`.
+   - For `deliver`, `bench` and `analyze`, the gate then reads the paths. A proposed path that is not a plain relative path or glob (`/` separators, no leading `/`, no empty, `.` or `..` part), or a policy whose `protected_paths` is not a list of strings, becomes `owner` with `paths_unreadable`. A path that overlaps a pattern of the policy's `protected_paths` becomes `owner` with `protected_path`; the gate uses the same glob matcher as `rcf-deliver`'s specification check. Fail closed: what the gate cannot read goes to the owner.
+   - Otherwise the route stays.
 
    Its `route` is the run's outcome (`returns: { node: route, outcome: route, summary: reason }`).
 5. `issue-triaged`: one comment on the issue (see below).
+6. `classify-failed`: a gate that reads from Archon's node outcomes whether `classify` failed. Archon passes no output of a failed node on, so `route` and `issue-triaged` do not run then. It runs when `routes` completed (`trigger_rule: one_success`), so not after a refused intake.
+7. `issue-unclassified`: only when `classify` failed. The owner comment with `classifier_failed` (see below).
 
 ### Reason codes
 
@@ -98,8 +101,11 @@ The run has five nodes:
 | `several_workflows` | `owner` | The issue needs more than one workflow. Split it into one issue per workflow. |
 | `not_factory_work` | `owner` | The issue is not work for the factory. |
 | `no_policy_for_route` | `owner` | The policy of this repository does not allow the workflow that the issue needs. |
+| `protected_path` | `owner` | The change would touch a protected path of this repository, which only the owner may change. |
+| `paths_unreadable` | `owner` | Triage could not read which paths the change would touch, or the protected paths of the policy. |
+| `classifier_failed` | `owner` | The triage agent returned no valid answer. |
 
-The agent may return the first six. Only the gate returns `no_policy_for_route`.
+The agent may return the first six. Only the route gate returns `no_policy_for_route`, `protected_path` and `paths_unreadable`; only the comment after a failed classifier carries `classifier_failed`.
 
 ### Routing after triage
 
@@ -107,7 +113,7 @@ The agent may return the first six. Only the gate returns `no_policy_for_route`.
 
 `owner` starts nothing. Archon lists the item as `stopped` in `archon workflow attention`, with the reason code as the summary. `archon validate workflows rcf-triage` warns about this on purpose. The owner then adds a `factory:*` label, or edits the issue and removes and adds `archon-triage` again: the new add event is the new approval.
 
-A classifier that returns no schema-valid answer fails its node, and Archon fails the run: the run has no outcome, starts nothing and posts no comment. The gate's `unclear` rule covers an answer that reaches it but does not parse.
+A classifier that returns no schema-valid answer fails its node, and Archon fails the run: the run has no outcome and starts nothing. `issue-unclassified` posts the owner comment with `classifier_failed`; a failed comment does not change how the run ends. The gate's `unclear` rule covers an answer that reaches it but does not parse.
 
 ### Comment
 
@@ -124,7 +130,7 @@ owner:                    rcf-triage run <id> needs an owner decision for this i
                           Next step: add factory:deliver, factory:bench or factory:analyze, or edit the issue, then remove and add archon-triage.
 ```
 
-The comment gate (`issue_comment`, event `triaged`) takes the route and the reason from the route gate's output and refuses any value the gate cannot return. A failed comment never fails the run.
+The comment gate (`issue_comment`, event `triaged`) takes the route and the reason from the route gate's output, or `owner` and `classifier_failed` after a failed classifier, and refuses any other value. A gate's own code goes only with `owner`. A failed comment never fails the run.
 
 ### Setup
 

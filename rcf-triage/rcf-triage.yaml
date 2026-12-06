@@ -1,5 +1,5 @@
 name: rcf-triage
-description: "Routes one issue with the label archon-triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner, and a gate checks the route against the repository's policy. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. Read-only: the run writes nothing but one fixed comment on the issue."
+description: "Routes one issue with the label archon-triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner and the paths the change would touch, and a gate checks the route against the repository's policy and its protected paths. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. When the agent fails, the run ends failed with the owner comment. Read-only: the run writes nothing but one fixed comment on the issue."
 provider: claude
 mutates_checkout: false
 worktree:
@@ -31,23 +31,30 @@ display:
     - label: "Route"
       cards:
         - title: "Classify"
-          text: "An agent proposes a route and a reason code, read-only."
+          text: "An agent proposes a route, a reason code and the paths the change would touch, read-only."
           icon: question
           kind: agent
           covers:
             - classify
         - title: "Route gate"
-          text: "Keeps a route the policy allows; anything else goes to the owner. Its route is the run's outcome."
+          text: "Keeps a route the policy allows that touches no protected path; anything else goes to the owner. Its route is the run's outcome."
           icon: check
           kind: gate
           covers:
             - route
+        - title: "Classifier failure"
+          text: "Tells whether the agent failed; then the run ends failed and the owner gets the comment."
+          icon: check
+          kind: gate
+          covers:
+            - classify-failed
         - title: "Comment"
           text: "Posts the route and the fixed text of the reason on the issue; for the owner, the next step."
           icon: person
           kind: gate
           covers:
             - issue-triaged
+            - issue-unclassified
 inputs:
   issue:
     required: true
@@ -104,7 +111,7 @@ nodes:
   - id: classify
     display:
       label: "Classify"
-      text: "An agent reads the request and proposes a route and a reason code from fixed lists, read-only."
+      text: "An agent reads the request and proposes a route and a reason code from fixed lists, and the paths the change would touch, read-only."
     depends_on: [routes]
     command: classify
     model: sonnet
@@ -122,13 +129,18 @@ nodes:
         reason:
           type: string
           enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work]
-      required: [route, reason]
+        affected_paths:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+      required: [route, reason, affected_paths]
       additionalProperties: false
 
   - id: route
     display:
       label: "Route gate"
-      text: "Keeps a route the policy allows. A route it does not allow, or an answer that does not parse, goes to the owner."
+      text: "Keeps a route the policy allows. A route it does not allow, a protected path, paths it cannot read or an answer that does not parse go to the owner."
     depends_on: [classify]
     script: route
     runtime: bun
@@ -143,7 +155,7 @@ nodes:
           enum: [deliver, bench, analyze, owner]
         reason:
           type: string
-          enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work, no_policy_for_route]
+          enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work, no_policy_for_route, protected_path, paths_unreadable]
         allowed:
           type: array
           items:
@@ -166,6 +178,50 @@ nodes:
       source: $request.output.source
       route: $route.output.route
       reason: $route.output.reason
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
+  # Archon passes no output of a failed node on, and the route gate then does not run. This gate reads only the
+  # classifier's state; one_success keeps it from running after a refused intake (routes and classify skipped).
+  - id: classify-failed
+    display:
+      label: "Classifier failed?"
+      text: "Reads from Archon's node outcomes whether the classifier failed, for example with an answer that fails its schema."
+    depends_on: [routes, classify]
+    trigger_rule: one_success
+    script: classify-failed
+    runtime: bun
+    timeout: 120000
+    output_format:
+      type: object
+      properties:
+        failed:
+          type: boolean
+      required: [failed]
+      additionalProperties: false
+
+  - id: issue-unclassified
+    display:
+      label: "Comment: classifier failed"
+      text: "Posts the owner comment with the fixed text of classifier_failed. A failed comment is recorded and never stops the run; the run ends failed either way."
+    depends_on: [request, classify-failed]
+    when: "$classify-failed.output.failed == true"
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: triaged
+      issue: $request.output.issue
+      source: $request.output.source
+      route: owner
+      reason: classifier_failed
     output_format:
       type: object
       properties:

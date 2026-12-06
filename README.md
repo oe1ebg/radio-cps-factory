@@ -26,7 +26,7 @@ archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench
 .shared/remote.py       SSH to the bench host: commands, files, fetch, bench lock and queue
 .shared/bench_gates.py  every gate of rcf-bench
 .shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
-.shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate and the table of reason texts
+.shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
 .pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
@@ -60,7 +60,7 @@ tests/                  gate, filter, contract and tool tests
 3. An automation signing identity, separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
 4. In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable and each oracle source variable your project policies name. Restart `archon serve` and the wake watcher (`archon workflow wake --watch`) after a change: a running server reads that file only when it starts, and approved runs continue in the server.
 
-   Optional: `FACTORY_GH_TOKEN=<token of the automation account>`. Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. With it, every push, fetch and `gh` call of the gate uses this token and no other credential. The pack is tested with a classic token with the `repo` scope; the account needs write access to the project. The remote must be an HTTPS URL; preflight reports an SSH remote as a problem. Preflight reads the account's login once and records it in `preflight.json` as `forge_login`; it reports a token that gh refuses.
+   Optional: `FACTORY_GH_TOKEN=<token of the automation account>`. Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. With it, every push, fetch and `gh` call of the gate uses this token and no other credential. The pack is tested with a classic token with the scopes `repo` and `workflow`; the account needs write access to the project. A run branch based on an older target can carry changes under `.github/workflows/`, and GitHub refuses that push from a token without the `workflow` scope. The remote must be an HTTPS URL; preflight reports an SSH remote as a problem. Preflight reads the account's login once and records it in `preflight.json` as `forge_login`; it reports a token that gh refuses.
 
 ## Configure a project
 
@@ -125,7 +125,7 @@ archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"       
 archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
 ```
 
-The run commits the docs and one data-free test on its local branch only when every check passes with them; it never pushes. What stays open is in the run's artifacts as `open-questions.json`. Without `bench: true` in the policy, that file is the plan for the next session at the radio.
+The run commits the docs and one data-free test on its branch only when every check passes with them. With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository. What stays open is in the run's artifacts as `open-questions.json`. Without `bench: true` in the policy, that file is the plan for the next session at the radio.
 
 ### Start a run from an issue label
 
