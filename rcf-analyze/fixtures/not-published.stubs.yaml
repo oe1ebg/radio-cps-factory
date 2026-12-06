@@ -1,0 +1,42 @@
+# publication pull-request: the result is committed, but the target moved after the fast-forward. publish pushes
+# nothing, the result is not ok and the run is cancelled with the reason; the commit stays on the local branch.
+fixture:
+  expect: cancelled
+  reached: [settle, result-write, result-check, finish, publish, result, issue-end, stopped]
+  resolved-text-contains:
+    static: MANIFEST-FILE
+    result-write: CANDIDATES-FILE
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  summary: The repository documents the header block.
+  hypotheses: []
+  scope: []
+  scope_note: The survey could not tell which files apply.
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true}
+session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+static:
+  hypotheses:
+    - subject: Header block
+      property: length
+      value: "16"
+      grade: C
+      location: HeaderReader.Read, offset 0
+      evidence:
+        - {file: sample-a.bin, sha256: aaaa}
+compare:
+  hypotheses: []
+verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+result-write:
+  summary: Documented the header length; the test builds a header in memory.
+  files: [docs/header.md, tests/test_header.py]
+result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
+finish: {}
+publish: {status: NOT_PUBLISHED, pr_url: "", reason: the target moved; the result stays local}
+result: {ok: false, status: NOT_PUBLISHED, reason: "The result is committed on the local branch, but not published: the target moved; the result stays local", report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

@@ -1,0 +1,467 @@
+"""rcf-analyze publication (docs/analyze.md, Publication): the policy key, the fresh base before the result, one
+analysis at a time per repository, and the publish gate. The remote is a bare repository in a temporary folder; gh is
+a stand-in. Names and values are invented."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / ".shared"))
+import test_analyze as base  # noqa: E402  (the module: discovery would run its classes again)
+import analyze  # noqa: E402
+import analyze_gates  # noqa: E402
+import rcf  # noqa: E402
+
+BRANCH = analyze_gates.RUN_BRANCH_PREFIX + "abcdef01"
+PR_URL = "https://example.invalid/owner/repo/pull/12"
+OTHER_RUN = "0f0f0f0f-0000-4000-8000-000000000000"
+
+
+class PublicationPolicyTests(unittest.TestCase):
+    def check(self, policy):
+        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+
+    def test_local_and_pull_request_pass_and_local_is_the_default(self):
+        for value in ("local", "pull-request"):
+            self.check(base.whole_policy(publication=value))
+        self.check({**base.whole_policy(), "target_remote": "upstream", "target_branch": "release/2"})
+        self.assertEqual(analyze.publication(base.analyze_policy()), "local")
+
+    def test_any_other_value_is_a_policy_error(self):
+        cases = {"push": base.whole_policy(publication="push"), "none": base.whole_policy(publication="none"),
+                 "empty": base.whole_policy(publication=""), "list": base.whole_policy(publication=["local"]),
+                 "bool": base.whole_policy(publication=True),
+                 "branch option": {**base.whole_policy(), "target_branch": "-x"},
+                 "branch up": {**base.whole_policy(), "target_branch": "a/../b"},
+                 "remote type": {**base.whole_policy(), "target_remote": 1}}
+        for name, policy in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.check(policy)
+        with self.assertRaises(ValueError):
+            rcf.validate_policy({**base.DELIVERY, "analyze": base.analyze_policy(publication="push")})
+
+
+class PublishCase(base.AnalyzeCase):
+    """The checkout of AnalyzeCase with a bare remote that holds main, the run's branch cut from it, the repository's
+    lock in memory and a gh stand-in."""
+    PUBLICATION = "pull-request"
+
+    def setUp(self):
+        super().setUp()
+        token = patch.dict(os.environ)
+        token.start()
+        self.addCleanup(token.stop)
+        os.environ.pop(rcf.FORGE_TOKEN_ENV, None)
+        self.origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        self.git("remote", "add", "origin", str(self.origin))
+        self.write_policy(publication=self.PUBLICATION)
+        self.git("commit", "-qam", "policy")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "-c", BRANCH)
+        self.lock = base.MemoryState()
+        self.alive = {OTHER_RUN: True}
+        self.listed, self.listed_exit, self.create_exit = "[]", 0, 0
+        self.gh_calls: list[list[str]] = []
+        self.gates = self.make()
+
+    def make(self):
+        gates = super().make()
+        gates._lock_state = self.lock if hasattr(self, "lock") else None
+        gates.live = lambda run: self.alive.get(run, False)
+        return gates
+
+    @contextmanager
+    def forge(self):
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                self.gh_calls.append(list(argv))
+                if argv[1:3] == ["pr", "list"]:
+                    return {"argv": argv, "exit_code": self.listed_exit, "stdout": self.listed, "stderr": "",
+                            "timed_out": False}
+                if argv[1:3] == ["pr", "create"]:
+                    return {"argv": argv, "exit_code": self.create_exit, "stdout": PR_URL + "\n" if not self.create_exit
+                            else "", "stderr": "", "timed_out": False}
+                raise AssertionError("unexpected gh call " + " ".join(argv[:3]))
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", fake):
+            yield
+
+    def advance_target(self, name="docs/other.md"):
+        """Another change lands on the remote's main."""
+        self.git("switch", "-q", "-c", "elsewhere", "main")
+        self.write(name, "# Other\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs: other")
+        self.git("push", "-q", "origin", "elsewhere:main")
+        self.git("switch", "-q", BRANCH)
+        self.git("branch", "-q", "-D", "elsewhere")
+        return self.remote_main()
+
+    def remote_main(self):
+        return subprocess.run(["git", "rev-parse", "main"], cwd=self.origin, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def remote_has_branch(self):
+        return bool(subprocess.run(["git", "branch", "--list", BRANCH], cwd=self.origin, check=True,
+                                   capture_output=True, text=True).stdout.strip())
+
+    def head(self):
+        return self.git("rev-parse", "HEAD").strip()
+
+    def started(self):
+        with self.forge():
+            return super().started()
+
+    def settled(self, before_settle=None):
+        self.started()
+        self.one_loop()
+        if before_settle:
+            before_settle()
+        with self.forge():
+            return self.gates.analyze_settle({})
+
+    def committed(self, before_settle=None):
+        self.settled(before_settle)
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
+        self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
+        self.write("tests/test_header.py", base.TEST_SOURCE)
+        checked = self.gates.analyze_result_check({})
+        self.assertEqual(checked["status"], "COMMITTED", checked["reason"])
+        self.gates.analyze_finish({})
+        return checked
+
+    def publish(self):
+        with self.forge():
+            published = self.gates.analyze_publish({})
+        self.assertEqual(base.conforms("publish", published), [])
+        return published
+
+
+class FreshBaseTests(PublishCase):
+    def test_settle_fast_forwards_a_branch_without_own_commits_and_counts_the_coverage_again(self):
+        target = []
+        self.settled(lambda: target.append(self.advance_target()))
+        fresh = self.state.value["fresh_base"]
+        self.assertEqual((fresh["fresh"], fresh["moved"], fresh["target_sha"]), (True, True, target[0]))
+        self.assertEqual(self.head(), target[0])
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD").strip(), BRANCH)
+        self.assertEqual(fresh["coverage_before"], {"covered": 2, "total": 2})  # preflight counted 1/2
+        self.assertEqual(self.state.value["context"]["coverage_before"], {"covered": 1, "total": 2})
+        self.assertEqual(self.artifact("fresh-base.json")["target_sha"], target[0])
+
+    def test_an_unmoved_target_is_fresh_and_keeps_the_coverage_of_preflight(self):
+        self.settled()
+        fresh = self.state.value["fresh_base"]
+        self.assertEqual((fresh["fresh"], fresh["moved"], fresh["coverage_before"]), (True, False, None))
+        self.assertEqual(self.gates.coverage_before(self.state.value), {"covered": 1, "total": 2})
+
+    def test_a_branch_with_a_commit_of_its_own_keeps_its_base(self):
+        def own_commit():
+            self.advance_target()
+            self.write("docs/own.md", "# Own\n")
+            self.git("add", "-A")
+            self.git("commit", "-qm", "docs: own")
+        self.settled(own_commit)
+        head = self.head()
+        fresh = self.state.value["fresh_base"]
+        self.assertEqual((fresh["fresh"], fresh["moved"]), (False, False))
+        self.assertIn("commits of its own", fresh["reason"])
+        self.assertEqual(self.head(), head)
+
+    def test_a_tracked_change_keeps_the_base(self):
+        self.settled(lambda: (self.advance_target(), self.write("docs/index.md", "# Changed\n")))
+        fresh = self.state.value["fresh_base"]
+        self.assertFalse(fresh["fresh"])
+        self.assertIn("tracked changes", fresh["reason"])
+
+    def test_a_failed_fetch_keeps_the_base_and_records_not_fresh(self):
+        head = []
+        self.settled(lambda: (self.git("remote", "remove", "origin"), head.append(self.head())))
+        fresh = self.state.value["fresh_base"]
+        self.assertEqual((fresh["fresh"], fresh["target_sha"]), (False, ""))
+        self.assertIn("Fetching main from origin failed", fresh["reason"])
+        self.assertEqual(self.head(), head[0])
+
+    def test_without_candidates_settle_leaves_the_branch_alone(self):
+        self.started()
+        self.one_loop(static={"hypotheses": []})
+        self.advance_target()
+        head = self.head()
+        with self.forge():
+            self.assertFalse(self.gates.analyze_settle({})["write"])
+        self.assertNotIn("fresh_base", self.state.value)
+        self.assertEqual(self.head(), head)
+
+
+class OneAnalysisTests(PublishCase):
+    def test_an_open_result_pr_stops_preflight(self):
+        self.listed = json.dumps([{"number": 3, "headRefName": "feature/x"},
+                                  {"number": 12, "headRefName": analyze_gates.RUN_BRANCH_PREFIX + "0123"}])
+        with self.forge():
+            result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertIn(analyze_gates.OPEN_PR.format(12), result["problems"])
+        self.assertEqual(self.lock.value, {})  # not taken
+        self.assertEqual(self.gh_calls[0][:4], ["gh", "pr", "list", "--state"])
+
+    def test_other_open_prs_do_not_stop_it(self):
+        self.listed = json.dumps([{"number": 3, "headRefName": "feature/x"}])
+        result = self.started()
+        self.assertTrue(result["ready"])
+
+    def test_gh_that_fails_stops_preflight(self):
+        for listed, code in (("", 1), ("not json", 0), ('{"number": 1}', 0)):
+            with self.subTest(listed):
+                self.listed, self.listed_exit = listed, code
+                with self.forge():
+                    result = self.gates.analyze_preflight({})
+                self.assertFalse(result["ready"])
+                self.assertIn(analyze_gates.PR_LIST_FAILED, result["problems"])
+
+    def test_local_mode_asks_gh_nothing_and_takes_no_lock(self):
+        self.write_policy(publication="local")
+        self.git("commit", "-qam", "local")
+        self.started()
+        self.assertEqual((self.gh_calls, self.lock.value), ([], {}))
+        self.assertNotIn("lock", self.state.value)
+
+    def test_preflight_takes_the_lock_and_publish_releases_it_after_finish(self):
+        # finish keeps the lock: between finish and the PR, a new run must not pass preflight.
+        self.started()
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
+        self.gates.analyze_finish({})
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
+        self.assertNotIn("lock", self.artifact("finish.json"))
+        self.gates.analyze_publish({})
+        self.assertEqual(self.lock.value, {})
+        self.assertEqual(self.artifact("publication.json")["lock"], "released")
+
+    def test_a_live_holder_stops_preflight(self):
+        self.lock.value = {"run_id": OTHER_RUN, "taken_at": "2026-01-01T00:00:00Z"}
+        with self.forge():
+            result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertIn(analyze_gates.LOCK_HELD, result["problems"])
+        self.assertEqual(self.lock.value["run_id"], OTHER_RUN)
+
+    def test_a_holder_that_ended_is_taken_over(self):
+        self.lock.value = {"run_id": OTHER_RUN, "taken_at": "2026-01-01T00:00:00Z"}
+        self.alive[OTHER_RUN] = False
+        self.started()
+        self.assertEqual((self.lock.value["run_id"], self.lock.value["took_over"]), (base.RUN_ID, OTHER_RUN))
+
+    def test_a_lost_compare_and_set_stops_preflight(self):
+        def conflict(revision, value):
+            raise ValueError("CAS conflict")
+        self.lock.put = conflict
+        with self.forge():
+            result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertTrue(any(p.startswith(analyze_gates.LOCK_HELD) for p in result["problems"]))
+
+    def test_publish_releases_only_its_own_lock(self):
+        self.started()
+        self.lock.value = {"run_id": OTHER_RUN, "taken_at": "2026-01-01T00:00:00Z"}
+        self.gates.analyze_finish({})
+        self.gates.analyze_publish({})
+        self.assertEqual(self.lock.value["run_id"], OTHER_RUN)
+        self.assertEqual(self.artifact("publication.json")["lock"], "not held")
+
+    def test_a_doubt_keeps_the_lock(self):
+        self.started()
+
+        def broken():
+            raise ValueError("State read failed")
+        self.lock.get = broken
+        self.gates.analyze_finish({})
+        self.gates.analyze_publish({})
+        self.assertTrue(self.artifact("publication.json")["lock"].startswith("kept"))
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
+
+
+class PublishTests(PublishCase):
+    def test_a_committed_result_is_pushed_and_opened_as_a_draft_pr(self):
+        self.committed()
+        commit = self.head()
+        published = self.publish()
+        self.assertEqual((published["status"], published["pr_url"]), ("PR_OPEN", PR_URL), published["reason"])
+        self.assertTrue(self.remote_has_branch())
+        pushed = subprocess.run(["git", "rev-parse", BRANCH], cwd=self.origin, check=True, capture_output=True,
+                                text=True).stdout.strip()
+        self.assertEqual(pushed, commit)
+        create = next(c for c in self.gh_calls if c[1:3] == ["pr", "create"])
+        self.assertIn("--draft", create)
+        self.assertEqual((create[create.index("--base") + 1], create[create.index("--head") + 1]), ("main", BRANCH))
+        self.assertFalse([c for c in self.gh_calls if c[1:3] in (["pr", "merge"], ["pr", "ready"])])
+        self.assertEqual(self.state.value["publication"], {"status": "PR_OPEN", "branch": BRANCH, "pr_url": PR_URL})
+        self.assertEqual(self.artifact("publication.json")["status"], "PR_OPEN")
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
+        self.assertIn(PR_URL, (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_a_result_without_the_lock_is_not_published(self):
+        self.committed()
+        self.lock.value = {"run_id": OTHER_RUN, "taken_at": "2026-01-01T00:00:00Z"}
+        published = self.publish()
+        self.assertEqual(published["status"], "NOT_PUBLISHED")
+        self.assertIn("lock", published["reason"])
+        self.assertFalse(self.remote_has_branch())
+        self.assertEqual(self.lock.value["run_id"], OTHER_RUN)
+
+    def test_the_body_holds_fixed_fields_only(self):
+        self.started()
+        self.gates.analyze_request({"message": "How long is the header block?"})
+        self.one_loop()
+        with self.forge():
+            self.gates.analyze_settle({})
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
+        self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
+        self.write("tests/test_header.py", base.TEST_SOURCE)
+        self.gates.analyze_result_check({})
+        self.gates.analyze_finish({})
+        self.assertEqual(self.publish()["status"], "PR_OPEN")
+        body = (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8")
+        for words in ("> How long is the header block?", "| Status | COMMITTED |", "| Confirmed findings | 1 |",
+                      "| Coverage before | 1/2 |", "| Coverage after | 2/2 |", "| Open questions | 0 |",
+                      "`tests/test_header.py`"):
+            self.assertIn(words, body)
+        self.assertNotIn(base.LOCATION, body)  # no finding text, no notes
+        self.assertNotIn("#", body.splitlines()[-1])  # no issue: no closing line
+
+    def test_fixes_only_for_a_complete_result_from_an_issue(self):
+        self.committed()
+        cases = (({"issue": 7, "source": "issue"}, 0, "Fixes #7"), ({"issue": 7, "source": "issue"}, 1, "Refs #7"),
+                 ({"issue": 0, "source": "message"}, 0, None))
+        for request, open_count, last in cases:
+            with self.subTest(last):
+                state = json.loads(json.dumps(self.state.value))
+                state["request"] = request
+                state["settled"]["open"] = open_count
+                _, body = self.gates.pr_text(state)
+                tail = body.rstrip("\n").splitlines()[-1]
+                if last:
+                    self.assertEqual(tail, last)
+                else:
+                    self.assertNotIn("#", tail)
+        state = json.loads(json.dumps(self.state.value))
+        state.update(request={"issue": 7, "source": "issue"})
+        state["result_check"]["status"] = "UNCONFIRMED"
+        self.assertTrue(self.gates.pr_text(state)[1].rstrip("\n").endswith("Refs #7"))
+
+    def refused(self, reason):
+        published = self.publish()
+        self.assertEqual(published["status"], "NOT_PUBLISHED")
+        self.assertIn(reason, published["reason"])
+        self.assertFalse(self.remote_has_branch())
+        self.assertFalse([c for c in self.gh_calls if c[1:3] == ["pr", "create"]])
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (False, "NOT_PUBLISHED"))
+        self.assertIn(reason, final["reason"])
+        return published
+
+    def test_a_base_that_is_not_fresh_is_not_published(self):
+        self.committed(lambda: self.git("remote", "set-url", "origin", str(self.root / "missing.git")))
+        self.git("remote", "set-url", "origin", str(self.origin))
+        self.refused("not built on a fresh base")
+
+    def test_a_target_that_moved_keeps_the_result_local(self):
+        self.committed()
+        self.advance_target("docs/later.md")
+        self.refused(analyze_gates.TARGET_MOVED)
+
+    def test_an_unsigned_commit_is_not_published(self):
+        self.committed()
+        self.write("docs/extra.md", "# Extra\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs: extra")
+        revision, value = self.state.get()
+        value["result_check"]["commit"] = self.head()
+        self.state.put(revision, value)
+        self.refused("lack the automation signature")
+
+    def test_the_leak_filter_withholds_the_pr_with_reason_codes_only(self):
+        self.started()
+        self.gates.analyze_request({"message": "Why does /home/someone/data hold it?"})
+        self.one_loop()
+        with self.forge():
+            self.gates.analyze_settle({})
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
+        self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
+        self.write("tests/test_header.py", base.TEST_SOURCE)
+        self.gates.analyze_result_check({})
+        self.gates.analyze_finish({})
+        published = self.refused("leak filter")
+        self.assertNotIn("someone", published["reason"])
+        record = self.artifact("publication.json")
+        self.assertEqual(record["leaks"][0]["field"], "body")
+        self.assertNotIn("someone", json.dumps(record))
+
+    def test_a_tracked_change_is_not_published(self):
+        self.committed()
+        self.write("docs/index.md", "# Changed\n")
+        self.refused("tracked changes")
+
+    def test_a_commit_that_is_not_head_is_not_published(self):
+        self.committed()
+        revision, value = self.state.get()
+        value["result_check"]["commit"] = "0" * 40
+        self.state.put(revision, value)
+        self.refused("not HEAD")
+
+    def test_the_target_branch_is_never_the_head(self):
+        self.committed()
+        self.git("switch", "-q", "-C", "main")
+        self.refused("not on the run's result branch")
+
+    def test_a_failed_pr_create_is_not_published_and_names_the_pushed_branch(self):
+        self.committed()
+        self.create_exit = 1
+        published = self.publish()
+        self.assertEqual(published["status"], "NOT_PUBLISHED")
+        self.assertIn("pushed", published["reason"])
+
+    def test_without_a_committed_result_nothing_is_pushed(self):
+        self.started()
+        self.one_loop(static={"hypotheses": []})
+        with self.forge():
+            self.gates.analyze_settle({})
+        self.gates.analyze_finish({})
+        published = self.publish()
+        self.assertEqual((published["status"], self.gh_calls[1:]), ("SKIPPED", []))
+        self.assertEqual(self.gates.analyze_result({})["status"], "OPEN")
+
+
+class LocalPublishTests(PublishCase):
+    PUBLICATION = "local"
+
+    def test_local_mode_keeps_the_result_and_pushes_nothing(self):
+        self.committed()
+        published = self.publish()
+        self.assertEqual((published["status"], published["pr_url"]), ("KEPT_LOCAL", ""))
+        self.assertEqual(self.gh_calls, [])
+        self.assertFalse(self.remote_has_branch())
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
+        self.assertIn("nothing was pushed", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_a_run_that_did_not_start_is_skipped(self):
+        (self.root / "tools" / "image-present").unlink()
+        with self.forge():
+            self.assertFalse(self.gates.analyze_preflight({})["ready"])
+        self.assertEqual(self.publish()["status"], "SKIPPED")
+        self.assertFalse((self.root / "artifacts" / "publication.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
