@@ -4,9 +4,11 @@ rcf.py's main() hands every action that starts with "analyze_" to AnalyzeGates. 
 hypotheses and the manifest are in analyze.py. A bench session runs the gates of rcf-bench (bench_gates.BenchGates),
 one instance per analysis loop: its own state document, its own artifacts folder, the approve node inside the loop
 and a job number per loop. The run state is the native Archon state document rcf/analyze/<run id>; evidence (the
-manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. Nothing of
-an analysis run leaves the machine: no push, no PR. Node outputs and notices carry states and counts, never radio,
-vendor or tool-output content.
+manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
+policy's default publication "local" nothing of an analysis run leaves the machine. With "pull-request" the publish gate
+pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
+analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight). Node
+outputs and notices carry states and counts, never radio, vendor or tool-output content.
 """
 from __future__ import annotations
 
@@ -42,7 +44,7 @@ NODE_TIMEOUT_SECONDS = {"preflight": 7200, "verify": 7200, "result-check": 7200,
                         "dispatch": bench_gates.NODE_TIMEOUT_SECONDS["dispatch"],
                         "collect": bench_gates.NODE_TIMEOUT_SECONDS["collect"],
                         "session-end": bench_gates.NODE_TIMEOUT_SECONDS["finish"],
-                        "finish": bench_gates.NODE_TIMEOUT_SECONDS["finish"]}
+                        "finish": bench_gates.NODE_TIMEOUT_SECONDS["finish"], "publish": 1200}
 # The rea-container MCP server of the static lane: a config file in the checkout that git does not see. The static
 # node names it (mcp:), so only that agent gets the server.
 MCP_DIR = ".rcf-analyze"
@@ -54,10 +56,21 @@ PODMAN_SECONDS = 60
 SESSION_FOLDER = "bench-"  # outputs of a session go to <data folder>/bench-<job id>/
 DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # raw data in an added line
 PROBLEMS_MAX = 50
+# Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
+# archon/task-<workflow>-<id>), the repository's lock is one native state document, and the PR body has fixed fields.
+RUN_BRANCH_PREFIX = "archon/task-rcf-analyze-"
+LOCK_KEY = "rcf/analyze-lock"
+FETCH_SECONDS = 300
+PR_LIST_LIMIT = "200"
+OPEN_PR = "An analysis result PR is open (#{}); merge or close it before the next run"
+PR_LIST_FAILED = ("The open PRs could not be listed with gh; with publication pull-request an open result PR stops the "
+                  "run (one analysis at a time per repository)")
+LOCK_HELD = "Another analysis run of this repository is active"
+TARGET_MOVED = "the target moved; the result stays local"
 ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
            "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
            "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
-           "analyze_result_check", "analyze_finish", "analyze_result")
+           "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
 
 
 class ContextState:
@@ -82,7 +95,7 @@ class AnalyzeGates:
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
                  environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None,
                  sleep: Callable[[float], None] | None = None, bench_state: Callable[[int], Any] | None = None,
-                 podman: str | None = None):
+                 podman: str | None = None, lock_state: Any = None):
         self.cwd = Path(rcf.git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
         if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
@@ -102,6 +115,7 @@ class AnalyzeGates:
         self.sleep = sleep or time.sleep
         self.bench_state = bench_state or self.native_bench_state
         self.podman = podman
+        self._lock_state = lock_state
 
     # -- storage
     def save(self, name: str, value: Any) -> Path:
@@ -167,15 +181,24 @@ class AnalyzeGates:
         """The parts of the project policy the rcf.Gates helpers read: device access, the deny lists, the bench
         variables (they are secrets of every command) and the leak filter's literals."""
         context = context if context is not None else self.context()
-        return {k: context[k] for k in ("allow_device_access", "deny_list_env", "leak_allow_literals", "bench")
+        return {k: context[k] for k in ("allow_device_access", "deny_list_env", "leak_allow", "leak_allow_literals",
+                                        "bench", "target_remote", "target_branch")
                 if context.get(k) is not None}
 
-    def gates(self, context: dict[str, Any] | None = None) -> rcf.Gates:
+    def gates(self, context: dict[str, Any] | None = None, base_sha: str | None = None) -> rcf.Gates:
+        """rcf.Gates' helpers on this run's context. base_sha: the commit the run's own commits start after (the
+        signature check of publish)."""
         context = context if context is not None else self.context()
+        extra = {"base_sha": base_sha} if base_sha else {}
         return rcf.Gates(cwd=self.cwd, artifacts=self.artifacts, order_id=self.run_id,
                          state=ContextState({"policy": self.rcf_policy(context),
-                                             "identity_public": context.get("identity_public")}),
+                                             "identity_public": context.get("identity_public"), **extra}),
                          baselines=object())
+
+    @staticmethod
+    def target_of(context: dict[str, Any]) -> tuple[str, str]:
+        """The target remote and branch of the policy (as rcf-deliver: origin and main by default)."""
+        return str(context.get("target_remote") or "origin"), str(context.get("target_branch") or "main")
 
     def data_dir(self, policy: dict[str, Any] | None = None) -> Path:
         """The data folder: named by the policy's data_env, an absolute folder outside the checkout. Problems name the
@@ -294,6 +317,9 @@ class AnalyzeGates:
                        "allow_device_access": whole.get("allow_device_access", False),
                        "deny_list_env": whole.get("deny_list_env") or [],
                        "leak_allow_literals": whole.get("leak_allow_literals") or [],
+                       "leak_allow": [x for x in whole.get("leak_allow") or [] if isinstance(x, str)],
+                       "target_remote": whole.get("target_remote", "origin"),
+                       "target_branch": whole.get("target_branch", "main"),
                        "policy_digest": rcf.sha({"analyze": policy, "bench": whole.get("bench")})}
             try:
                 self.data_dir(policy)
@@ -315,11 +341,16 @@ class AnalyzeGates:
         if rcf.changed(self.cwd):
             problems.append("The checkout has changes; the result commit needs a clean checkout")
         problems += rcf.agent_settings_problems(self.cwd) + self.mcp_problems() + self.unprojected_agents()
+        publishes = bool(policy) and analyze.publication(policy) == "pull-request"
+        if publishes and not problems:
+            problems += self.open_result_pr_problems()
         if not problems:
             coverage = self.coverage("preflight", context)
             if coverage is None:
                 problems.append("The coverage check failed or did not print {covered, total}; its log is in the "
                                 "run's artifacts (preflight/coverage.log)")
+        if publishes and not problems:
+            problems += self.take_lock()
         ready = not problems
         self.save("preflight.json", {"schema_version": 1, "ready": ready, "problems": problems, "coverage": coverage,
                                      "archon": version["stdout"].strip()[:80] if version else None, "checked_at": rcf.now()})
@@ -332,6 +363,8 @@ class AnalyzeGates:
         if not state.get("context"):
             context.update(coverage_before=coverage, created_at=rcf.now())
             state.update(context=context, stage="INTAKE", loop=0)
+            if publishes:
+                state["lock"] = {"key": LOCK_KEY}  # publish releases it while this run holds it, after the PR exists
             self.state.put(revision, state)
         elif state["context"].get("policy_digest") != context["policy_digest"]:
             raise ValueError("The analyze policy changed since this run started; start a new run")
@@ -339,6 +372,74 @@ class AnalyzeGates:
         return {"ready": True, "problems": [], "bench": analyze.bench_on(policy), "max_loops": analyze.setting(policy, "max_loops"),
                 "max_hypotheses": analyze.setting(policy, "max_hypotheses"), "covered": coverage["covered"],
                 "total": coverage["total"]}
+
+    # -- one analysis at a time per repository (publication pull-request)
+    def open_result_pr_problems(self) -> list[str]:
+        """An open PR whose head is a result branch of rcf-analyze stops the run: its result would conflict with the
+        next one. When gh cannot list the open PRs, the run stops too (fail closed)."""
+        listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--limit", PR_LIST_LIMIT, "--json",
+                                    "number,headRefName"], self.cwd, timeout=120)
+        try:
+            prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
+        except ValueError:
+            prs = None
+        if not isinstance(prs, list):
+            return [PR_LIST_FAILED]
+        numbers = sorted(p.get("number") for p in prs if isinstance(p, dict) and isinstance(p.get("number"), int)
+                         and str(p.get("headRefName") or "").startswith(RUN_BRANCH_PREFIX))
+        return [OPEN_PR.format(numbers[0])] if numbers else []
+
+    def lock_state(self) -> Any:
+        """The repository's analysis lock: one native state document {run_id, taken_at}, empty when free."""
+        if self._lock_state is None:
+            store = rcf.NativeState(self.cwd, "analyze-lock")
+            store.key = LOCK_KEY
+            self._lock_state = store
+        return self._lock_state
+
+    def is_live(self, run_id: str) -> bool:
+        check = self.live or bench_gates.is_live
+        try:
+            return bool(check(run_id))
+        except Exception:  # noqa: BLE001 - fail closed: an unknown answer keeps the lock
+            return True
+
+    def take_lock(self) -> list[str]:
+        """Take the repository's lock with this run's ID by compare-and-set. A holder that is live keeps it; a holder
+        that has ended is taken over. A resume finds its own ID. Any doubt is a problem: the run does not start."""
+        try:
+            store = self.lock_state()
+            revision, value = store.get()
+            holder = value.get("run_id") if isinstance(value, dict) else None
+            if holder == self.run_id:
+                return []
+            if holder and self.is_live(str(holder)):
+                return [LOCK_HELD]
+            store.put(revision, {"run_id": self.run_id, "taken_at": rcf.now(), **({"took_over": holder} if holder else {})})
+        except (OSError, ValueError, TypeError) as exc:
+            return [LOCK_HELD + " or its lock could not be taken: " + str(exc)[:200]]
+        return []
+
+    def holds_lock(self) -> bool:
+        """Whether this run holds the repository's lock. A doubt is no."""
+        try:
+            value = self.lock_state().get()[1]
+        except (OSError, ValueError, TypeError):
+            return False
+        return isinstance(value, dict) and value.get("run_id") == self.run_id
+
+    def release_lock(self) -> str:
+        """Release the repository's lock only while this run holds it. A doubt keeps the lock (a later run takes over
+        a lock whose holder has ended)."""
+        try:
+            store = self.lock_state()
+            revision, value = store.get()
+            if not isinstance(value, dict) or value.get("run_id") != self.run_id:
+                return "not held"
+            store.put(revision, {})
+            return "released"
+        except (OSError, ValueError, TypeError) as exc:
+            return "kept: " + str(exc)[:200]
 
     def podman_problems(self, policy: dict[str, Any]) -> list[str]:
         podman = self.podman or shutil.which("podman")
@@ -435,7 +536,13 @@ class AnalyzeGates:
     def analyze_request(self, data: dict[str, Any]) -> dict[str, Any]:
         """The question of the run for the agents: the run's message, or the title and body of the issue the intake gate
         checked (.shared/intake.py). The agents read this output, never the issue tracker."""
-        return intake.request(data, "analyze", self.cwd)
+        found = intake.request(data, "analyze", self.cwd)
+        # The question goes into a result PR's body (publish); the text stays in the artifacts, the state keeps the number.
+        self.save("request.json", {"schema_version": 1, "request": found["request"], "issue": found["issue"],
+                                   "source": found["source"]})
+        if self.get()[1].get("context"):
+            self.update(request={"issue": found["issue"], "source": found["source"]})
+        return found
 
     # -- intake
     def analyze_intake(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -729,6 +836,10 @@ class AnalyzeGates:
         questions = analyze.open_questions(merged, analyze.setting(policy, "max_open_questions"), self.named_subjects())
         self.save("open-questions.json", {"schema_version": 1, "questions": questions})
         self.save("candidates.json", {"schema_version": 1, "candidates": candidates})
+        if candidates and not state.get("fresh_base"):
+            fresh = self.fresh_base()
+            self.save("fresh-base.json", fresh)
+            self.update(fresh_base=fresh)
         reason = str(state.get("ended") or "The loops ended")
         result = {"write": bool(candidates), "candidates": len(candidates), "open": len(questions),
                   "hypotheses": str(self.artifacts / "candidates.json"),
@@ -739,6 +850,47 @@ class AnalyzeGates:
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
         return result
+
+    def tracked_changes(self) -> list[str]:
+        return [line for line in rcf.git(self.cwd, "status", "--porcelain=v1", "--untracked-files=no").splitlines() if line]
+
+    def fresh_base(self) -> dict[str, Any]:
+        """Before the result agent writes: fetch the target branch and fast-forward the run's branch to it, so the
+        result builds on the target as it is now. Only a fast-forward of a branch that has no commit of its own and no
+        tracked change; never a rebase, never a rewrite. When the branch moved, the coverage check runs again and is
+        the run's coverage before. A failed fetch or fast-forward keeps the old base: fresh is false, with the reason.
+        publish refuses a base that is not fresh."""
+        context = self.context()
+        remote, branch = self.target_of(context)
+        head = rcf.git(self.cwd, "rev-parse", "HEAD")
+        record: dict[str, Any] = {"schema_version": 1, "fresh": False, "moved": False, "target_sha": "", "head_before": head,
+                                  "coverage_before": None, "reason": "", "checked_at": rcf.now()}
+        ref = "refs/remotes/" + remote + "/" + branch
+        fetched = self.gates(context).fetch_branch(remote, branch, ref, FETCH_SECONDS)
+        if fetched["exit_code"] != 0:
+            record["reason"] = "Fetching " + branch + " from " + remote + " failed; the run keeps its base"
+            return record
+        target = rcf.git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
+        record["target_sha"] = target
+        if self.tracked_changes():
+            record["reason"] = "The checkout has tracked changes; the run keeps its base"
+        elif rcf.execute(["git", "merge-base", "--is-ancestor", head, target], self.cwd)["exit_code"] != 0:
+            record["reason"] = "The run's branch has commits of its own; the run keeps its base"
+        elif head != target and rcf.execute(["git", "merge", "--ff-only", "-q", target], self.cwd)["exit_code"] != 0:
+            record["reason"] = "The fast-forward to " + branch + " failed; the run keeps its base"
+        else:
+            record.update(fresh=rcf.git(self.cwd, "rev-parse", "HEAD") == target, moved=head != target,
+                          reason="The run builds on " + branch + " as fetched")
+        if record["moved"]:
+            record["coverage_before"] = self.coverage("settle", context)
+        return record
+
+    def coverage_before(self, state: dict[str, Any]) -> dict[str, Any]:
+        """The coverage before the result: preflight's, or the count on the fresh base when settle moved the branch."""
+        fresh = state.get("fresh_base") or {}
+        if fresh.get("moved"):
+            return fresh.get("coverage_before") or {}
+        return (state.get("context") or {}).get("coverage_before") or {}
 
     def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], list[dict[str, Any]]]:
         """The files the result agent changed, the problems of its change (scope, test, grade markers and notes) and
@@ -928,6 +1080,129 @@ class AnalyzeGates:
                              + ". Fix the cause, then resume: archon workflow resume " + self.run_id
                              + ". Or end it: archon workflow abandon " + self.run_id)
 
+    # -- publication
+    def pr_text(self, state: dict[str, Any]) -> tuple[str, str]:
+        """The result PR's title and body: fixed fields, built by the gate. The question is the request the request
+        gate recorded. The last line closes the issue only for a complete result: committed, nothing open."""
+        checked, settled = state.get("result_check") or {}, state.get("settled") or {}
+        request = self.read("request.json", {"request": "", "issue": 0})
+        issue = (state.get("request") or {}).get("issue") or 0
+        before = self.coverage_before(state)
+        tests = [n for n in self.read("result-check.json", {"names": []}).get("names") or []
+                 if rcf.matches(n, self.policy()["test_paths"])]
+        question = str(request.get("request") or "").strip()
+        lines = ["Result of an rcf-analyze run.", "", "**Question:**", ""]
+        lines += ["> " + line if line else ">" for line in question.splitlines()] or ["> (none)"]
+        lines += ["", "| Field | Value |", "|---|---|",
+                  "| Status | " + str(checked.get("status", "")) + " |",
+                  "| Confirmed findings | " + str(checked.get("confirmed", 0)) + " |",
+                  "| Coverage before | " + str(before.get("covered", "-")) + "/" + str(before.get("total", "-")) + " |",
+                  "| Coverage after | " + (str(checked["covered"]) + "/" + str(checked["total"])
+                                          if checked.get("total", -1) >= 0 else "-") + " |",
+                  "| Open questions | " + str(settled.get("open", 0)) + " |",
+                  "| Test file | " + (", ".join("`" + n + "`" for n in tests) or "-") + " |", "",
+                  "This PR stays a draft; the owner reviews and merges it."]
+        if isinstance(issue, int) and issue > 0:
+            complete = checked.get("status") == "COMMITTED" and settled.get("open", 0) == 0
+            lines += ["", ("Fixes #" if complete else "Refs #") + str(issue)]
+        title = "docs: record " + str(settled.get("candidates", 0)) + " graded findings of an analysis run"
+        return title, "\n".join(lines) + "\n"
+
+    def analyze_publish(self, data: dict[str, Any]) -> dict[str, Any]:
+        """After finish. publication local, or no committed result: nothing leaves the machine (KEPT_LOCAL, SKIPPED).
+        publication pull-request and a committed result: push the run's branch without force and open a draft PR to
+        the target branch, only when the commit is HEAD, the checkout has no tracked change, the base was fresh and
+        the target has not moved since, every commit after the target carries the automation signature, the branch is
+        a result branch, and the title, body and commit messages pass the outbound leak filter. Any refusal pushes
+        nothing (NOT_PUBLISHED, with the reason). Never a merge, never ready."""
+        try:
+            state = self.get()[1]
+        except ValueError:
+            state = {}
+        context = state.get("context") or {}
+        checked = state.get("result_check") or {}
+        mode = analyze.publication(context.get("analyze") or {})
+        result: dict[str, Any] = {"status": "SKIPPED", "mode": mode, "branch": "", "commit": checked.get("commit", ""),
+                                  "target_sha": "", "pr_url": "", "reason": "", "leaks": []}
+        if not context or checked.get("status") != "COMMITTED":
+            result["reason"] = "No committed result"
+        elif mode != "pull-request":
+            result.update(status="KEPT_LOCAL", reason="The policy keeps the result on the run's local branch")
+        else:
+            result.update(self.publish_result(state, context, checked))
+        if state.get("lock"):
+            # Held until the PR exists, so the next run's preflight sees the open result PR. A run that never reaches
+            # publish leaves the lock to a later run, which takes it over once this run has ended.
+            result["lock"] = self.release_lock()
+        if context:
+            self.save("publication.json", result)
+            self.update(publication={k: result[k] for k in ("status", "branch", "pr_url")})
+            if result["status"] in ("PR_OPEN", "NOT_PUBLISHED"):
+                self.notice("publish", ("Analysis result: draft PR " + result["pr_url"] if result["status"] == "PR_OPEN"
+                                        else "Analysis result not published"), stage="publish",
+                            status=result["status"].lower())
+        return {"status": result["status"], "pr_url": result["pr_url"], "reason": result["reason"][:600]}
+
+    def publish_result(self, state: dict[str, Any], context: dict[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
+        def refuse(reason: str, **extra: Any) -> dict[str, Any]:
+            return {"status": "NOT_PUBLISHED", "reason": reason + "; nothing was pushed", **extra}
+        remote, target_branch = self.target_of(context)
+        fresh = state.get("fresh_base") or {}
+        failed = [str(n.get("node_id")) for n in rcf.failed_nodes()]
+        if failed or (state.get("finished") or {}).get("errors"):
+            return refuse("A node of the run failed (" + ", ".join(failed[:5]) + ")" if failed else "Finish failed")
+        head = rcf.git(self.cwd, "rev-parse", "HEAD")
+        branch = rcf.git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        if checked.get("commit") != head:
+            return refuse("The result commit is not HEAD", branch=branch)
+        if self.tracked_changes():
+            return refuse("The checkout has tracked changes", branch=branch)
+        if branch in ("HEAD", target_branch) or not branch.startswith(RUN_BRANCH_PREFIX):
+            return refuse("The checkout is not on the run's result branch", branch=branch)
+        if not fresh.get("fresh") or not fresh.get("target_sha"):
+            return refuse("The result was not built on a fresh base (" + str(fresh.get("reason") or "not recorded")
+                          + ")", branch=branch)
+        if not self.holds_lock():
+            return refuse("Another run holds the repository's analysis lock", branch=branch)
+        recorded = fresh["target_sha"]
+        gates = self.gates(context, base_sha=recorded)
+        ref = "refs/remotes/" + remote + "/" + target_branch
+        if gates.fetch_branch(remote, target_branch, ref, FETCH_SECONDS)["exit_code"] != 0:
+            return refuse("Fetching " + target_branch + " from " + remote + " failed", branch=branch)
+        target = rcf.git(self.cwd, "rev-parse", "--verify", ref + "^{commit}")
+        if target != recorded:
+            return {"status": "NOT_PUBLISHED", "reason": TARGET_MOVED, "branch": branch, "target_sha": target}
+        if rcf.execute(["git", "merge-base", "--is-ancestor", recorded, head], self.cwd)["exit_code"] != 0 \
+                or not rcf.git(self.cwd, "rev-list", recorded + "..HEAD"):
+            return refuse("The result commit does not follow the target", branch=branch, target_sha=target)
+        unsigned = gates.unverified(target)
+        if unsigned:
+            return refuse(str(len(unsigned)) + " commits after the target lack the automation signature", branch=branch,
+                          target_sha=target)
+        title, body = self.pr_text(state)
+        commits = rcf.git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
+        leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, gates.terms(), gates.allow(),
+                                        gates.literals())
+        if leaks:
+            return refuse("The outbound leak filter withheld the PR (" + ", ".join(
+                x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + ")", branch=branch, target_sha=target,
+                leaks=leaks)
+        host, problem = rcf.forge_remote_problem(self.cwd, remote)
+        if problem:
+            return refuse(problem, branch=branch, target_sha=target)
+        body_file = self.save("pr-body.md", body)
+        push = rcf.forge_execute(["git", "push", remote, "HEAD:refs/heads/" + branch], self.cwd, timeout=300, host=host)
+        if push["exit_code"] != 0:
+            return refuse("The push was refused", branch=branch, target_sha=target)
+        pr = rcf.forge_execute(["gh", "pr", "create", "--draft", "--base", target_branch, "--head", branch, "--title", title,
+                                "--body-file", str(body_file)], self.cwd, timeout=120)
+        url = pr["stdout"].strip().splitlines()[-1] if pr["exit_code"] == 0 and pr["stdout"].strip() else ""
+        if not url:
+            return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target,
+                    "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the branch"}
+        return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url,
+                "reason": "A draft PR to " + target_branch + " is open"}
+
     def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed), and for
         a change that the checks did not confirm. Writes report.md into the run's artifacts."""
@@ -948,14 +1223,23 @@ class AnalyzeGates:
             status, reason = "OPEN", "Nothing confirmed: " + settled.get("reason", "")
         else:
             status, reason = "INCOMPLETE", "The analysis did not reach its result"
+        publication = state.get("publication") or {}
+        if (status == "COMMITTED" and analyze.publication(context.get("analyze") or {}) == "pull-request"
+                and publication.get("status") != "PR_OPEN"):
+            published = self.read("publication.json", {}) or {}
+            status = "NOT_PUBLISHED"
+            reason = "The result is committed on the local branch, but not published: " + str(
+                published.get("reason") or "publish did not run")[:500]
         ok = status in ("COMMITTED", "OPEN", "UNCONFIRMED")
-        before = context.get("coverage_before") or {}
+        before = self.coverage_before(state)
         lines = ["# Analysis result", "", "Status: " + status, "", reason, "",
                  "- Candidates: " + str(settled.get("candidates", 0)) + ", confirmed: " + str(checked.get("confirmed", 0)),
                  "- Open questions: " + str(settled.get("open", 0)) + " (open-questions.json)",
                  "- Coverage before: " + str(before.get("covered", "-")) + "/" + str(before.get("total", "-"))
                  + ", after: " + (str(checked["covered"]) + "/" + str(checked["total"]) if checked.get("total", -1) >= 0 else "-"),
-                 "- Commit: " + (checked.get("commit") or "none") + " (local branch; nothing was pushed)", ""]
+                 "- Commit: " + (checked.get("commit") or "none")
+                 + (" (draft PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
+                    else " (local branch; nothing was pushed)"), ""]
         self.save("report.md", "\n".join(lines))
         if context:
             self.update(result={"ok": ok, "status": status})
