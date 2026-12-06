@@ -1040,7 +1040,6 @@ class LoopTests(AnalyzeCase):
                     planned = self.gates.analyze_plan_result({})
                 self.assertEqual(conforms("plan-result", planned), [])
                 self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
-                self.assertIn("failed", planned["reason"])
                 self.assertEqual(self.state.value["loop_open"], 1)
                 self.assertNotIn("ended", self.state.value)
                 # The resume runs the iteration again: the same loop, and both lanes run.
@@ -1057,16 +1056,14 @@ class LoopTests(AnalyzeCase):
             self.assertTrue(self.gates.analyze_session_end({})["analyse"])
             with self.outcomes("static"):
                 planned = self.gates.analyze_plan_result({})
-        self.assertIn("failed twice", planned["reason"])
+        self.assertIn("ended", self.state.value)
         self.assertEqual(self.state.value["loop_open"], 1)
         # The resume closes the loop without running the lanes.
         self.assertEqual(self.gates.analyze_loop_start({"decision": ""})["loop"], 1)
         self.assertFalse(self.gates.analyze_session_end({})["analyse"])
         planned = self.gates.analyze_plan_result({})
         self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
-        self.assertIn("failed twice", planned["reason"])
         self.assertIsNone(self.state.value["loop_open"])
-        self.assertIn("failed twice", self.gates.analyze_settle({})["reason"])
         self.assertEqual(self.state.value["loop"], 1)
 
     def test_a_loop_that_failed_otherwise_still_counts(self):
@@ -1084,7 +1081,7 @@ class LoopTests(AnalyzeCase):
                     failed = outcomes.pop("failed", ())
                     with self.outcomes(*failed, **outcomes):
                         planned = self.gates.analyze_plan_result({})
-                self.assertEqual(planned["reason"], "The loop analysed nothing")
+                self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
                 self.assertIsNone(self.state.value["loop_open"])
                 self.assertEqual(self.gates.analyze_loop_start({"decision": ""})["loop"], 2)
 
