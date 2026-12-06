@@ -1296,7 +1296,7 @@ nodes:
       properties:
         ready:
           type: boolean
-        stage:
+        status:
           type: string
         detail:
           type: string
@@ -1324,7 +1324,7 @@ nodes:
         from: $result.output.ready
         if_skipped: false
       status:
-        from: $result.output.stage
+        from: $result.output.status
         if_skipped: ""
     output_format:
       type: object

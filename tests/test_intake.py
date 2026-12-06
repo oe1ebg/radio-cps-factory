@@ -590,7 +590,7 @@ class CommentWiringTests(unittest.TestCase):
 
     def test_the_end_comment_follows_the_result_and_comes_before_every_stop(self):
         ok = {"rcf-deliver": "$result.output.ready", "rcf-bench": "$result.output.ok", "rcf-analyze": "$result.output.ok"}
-        status = {"rcf-deliver": "$result.output.stage", "rcf-bench": "$result.output.status", "rcf-analyze": "$result.output.status"}
+        status = {"rcf-deliver": "$result.output.status", "rcf-bench": "$result.output.status", "rcf-analyze": "$result.output.status"}
         for name in self.NAMES:
             nodes = self.by_id(name)
             end = nodes["issue-end"]

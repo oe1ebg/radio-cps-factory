@@ -1103,13 +1103,14 @@ class ResultTests(AnalyzeCase):
 
     def test_the_leak_filter_withholds_raw_data_and_data_names(self):
         dump = " ".join("%02x" % i for i in range(40))
-        for name, files in (("hex dump", {"docs/header.md": "Bytes: " + dump + "\n", "tests/test_h.py": "x = 1\n"}),
-                            ("path", {"docs/header.md": "See /home/someone/data\n", "tests/test_h.py": "x = 1\n"}),
-                            ("data file in the test", {"docs/header.md": "ok\n",
-                                                       "tests/test_h.py": "open('sample-a.bin')\n"}),
-                            ("data variable in the test", {"docs/header.md": "ok\n",
-                                                           "tests/test_h.py": "import os\nos.environ['" + DATA_ENV + "']\n"}),
-                            ("binary", {"docs/header.md": "ok\n", "tests/test_h.bin": "\0\1"})):
+        # Each file's docs have no notes, so the fact rule refuses them too.
+        for name, files, code in (("hex dump", {"docs/header.md": "Bytes: " + dump + "\n", "tests/test_h.py": "x = 1\n"}, "hex_dump"),
+                                  ("path", {"docs/header.md": "See /home/someone/data\n", "tests/test_h.py": "x = 1\n"}, "path"),
+                                  ("data file in the test", {"docs/header.md": "ok\n",
+                                                             "tests/test_h.py": "open('sample-a.bin')\n"}, "data_name"),
+                                  ("data variable in the test", {"docs/header.md": "ok\n", "tests/test_h.py":
+                                                                 "import os\nos.environ['" + DATA_ENV + "']\n"}, "data_name"),
+                                  ("binary", {"docs/header.md": "ok\n", "tests/test_h.bin": "\0\1"}, "binary")):
             with self.subTest(name):
                 self.setUp()
                 self.ready_to_write()
@@ -1119,9 +1120,10 @@ class ResultTests(AnalyzeCase):
                 self.assertEqual(result["status"], "REFUSED", name)
                 self.assertIn("leak filter", result["reason"])
                 self.assertEqual(rcf.changed(self.repo), [])
-                leaks = self.artifact("result-check.json")["leaks"]
-                self.assertTrue(leaks)
-                self.assertNotIn("someone", json.dumps(leaks))
+                saved = self.artifact("result-check.json")
+                self.assertEqual(saved["codes"], sorted(["facts", code]))
+                self.assertTrue(saved["leaks"])
+                self.assertNotIn("someone", json.dumps(saved["leaks"]))
 
     def test_a_word_that_is_a_data_basename_is_no_data_name(self):
         # A clone in the data folder lists clone/.git/config. The word "config" in the test is fine; the path is not.

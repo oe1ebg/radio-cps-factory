@@ -166,7 +166,7 @@ ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <
 
 - `rcf-analyze`: `<STATUS>` is `PREFLIGHT`, `COMMITTED`, `OPEN`, `UNCONFIRMED`, `REFUSED` or `INCOMPLETE` (`analyze_gates.END_STATUSES`). For `REFUSED` the reasons are the codes of the result check's rules (`empty`, `scope`, `test`, `facts`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`). For `UNCONFIRMED` they are the failing check ids: ids of the checkout policy's `analyze.checks`, and `coverage`. A failed commit leaves `UNCONFIRMED` without a reason. For `OPEN`, `open questions <n>` gives the number of open questions.
 - `rcf-bench`: `<STATUS>` is the status of `result`: `DONE`, `STOPPED`, `REJECTED`, `INCOMPLETE`, `FAILED`, `EXPIRED` or `UNANALYSED` (`bench_gates.END_STATUSES`). No reason codes.
-- `rcf-deliver`: `issue-end` posts the run's stage word (`READY`, `ESCALATED`, `PATHS`, ...), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
+- `rcf-deliver`: `issue-end` posts the result gate's verdict word (`READY` for a ready candidate, otherwise `ESCALATED`), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
 
 For deliver, `completed` means the candidate is ready. `publish` runs beside the comment, not after it, so a comment never blocks the PR. A later publish failure is not posted; the run fails in Archon.
 
