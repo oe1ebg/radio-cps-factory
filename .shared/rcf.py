@@ -19,9 +19,11 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -819,14 +821,16 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Policy oracles must be a list")
     seen: set[str] = {c["id"] for c in policy["checks"]}
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) - {"id", "source_env", "fixtures", "checks", "deny_list_env"}:
-            raise ValueError("Each oracle is {id, source_env, fixtures, checks, deny_list_env}")
+        if not isinstance(entry, dict) or set(entry) - {"id", "source_env", "runner_env", "fixtures", "checks", "deny_list_env"}:
+            raise ValueError("Each oracle is {id, source_env, runner_env, fixtures, checks, deny_list_env}")
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", str(entry.get("id", ""))):
             raise ValueError("Oracle ids are lowercase words: " + str(entry.get("id")))
         for key in ("fixtures", "deny_list_env"):
             if not isinstance(entry.get(key, []), list) or any(not isinstance(x, str) or not x for x in entry.get(key, [])):
                 raise ValueError("Oracle " + entry["id"] + ": " + key + " must be a list of strings")
         validate_commands(entry.get("checks", []), "oracle " + entry["id"] + " checks")
+        if "runner_env" in entry and not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(entry["runner_env"])):
+            raise ValueError("Oracle " + entry["id"] + " runner_env must name an environment variable (A-Z, 0-9, _)")
     ids = [e["id"] for e in entries]
     if len(ids) != len(set(ids)):
         raise ValueError("Oracle ids must be unique")
@@ -874,13 +878,20 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
             seen.add(check["id"])
         if not isinstance(radio.get("lock_wait_seconds", 1800), int) or not 0 <= radio.get("lock_wait_seconds", 1800) <= 14400:
             raise ValueError("lock_wait_seconds must be 0..14400")
-    def uses_oracle(items: Any) -> bool:
-        return any("{oracle}" in a for item in items or [] for a in item.get("argv", []))
-    if uses_oracle(policy["checks"]) or uses_oracle(policy.get("qa_setup")) or any(uses_oracle(r["checks"]) for r in radios(policy)):
-        raise ValueError("{oracle} may appear only in an oracle's own checks")
+    def uses(items: Any, placeholder: str) -> bool:
+        return any(placeholder in a for item in items or [] for a in item.get("argv", []))
+    others = [*policy["checks"], *policy.get("qa_setup", []), *policy.get("generate", []),
+              *(c for r in radios(policy) for c in r["checks"])]
+    for placeholder in ("{oracle}", ORACLE_RUNNER):
+        if uses(others, placeholder):
+            raise ValueError(placeholder + " may appear only in an oracle's own checks")
     for entry in oracles(policy):
-        if entry["source_env"] is None and uses_oracle(entry["checks"]):
+        if entry["source_env"] is None and uses(entry["checks"], "{oracle}"):
             raise ValueError("Oracle " + entry["id"] + " uses {oracle} but has no source_env")
+        if any(ORACLE_RUNNER in a and a != ORACLE_RUNNER for c in entry["checks"] for a in c["argv"]):
+            raise ValueError("Oracle " + entry["id"] + ": " + ORACLE_RUNNER + " must be a whole argument of a check")
+        if entry["runner_env"] is None and uses(entry["checks"], ORACLE_RUNNER):
+            raise ValueError("Oracle " + entry["id"] + " uses " + ORACLE_RUNNER + " but has no runner_env")
     if radios(policy) and not any(e["checks"] for e in oracles(policy)):
         raise ValueError("Radio checks need oracle checks: a candidate is validated against the oracle before it reaches the radio")
     if desk_ids(policy) and not deny_envs(policy):
@@ -1300,16 +1311,16 @@ class radio_lock:
 
 
 def oracles(policy: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every oracle of a policy as {id, source_env, fixtures, checks, deny_list_env}. The single-oracle form
-    (oracle + oracle_checks + oracle_fixtures) is one oracle with id "default". source_env is None when the
-    project has fixtures and checks but no oracle desk."""
+    """Every oracle of a policy as {id, source_env, runner_env, fixtures, checks, deny_list_env}. The single-oracle
+    form (oracle + oracle_checks + oracle_fixtures) is one oracle with id "default" and no runner_env. source_env is
+    None when the project has fixtures and checks but no oracle desk."""
     if "oracles" in policy:
-        return [{"id": e["id"], "source_env": e.get("source_env"), "fixtures": e.get("fixtures", []),
+        return [{"id": e["id"], "source_env": e.get("source_env"), "runner_env": e.get("runner_env"), "fixtures": e.get("fixtures", []),
                  "checks": e.get("checks", []), "deny_list_env": e.get("deny_list_env", [])} for e in policy["oracles"]]
     single = policy.get("oracle") or {}
     if not (single.get("enabled") or policy.get("oracle_checks") or policy.get("oracle_fixtures")):
         return []
-    return [{"id": "default", "source_env": single.get("source_env", "") if single.get("enabled") else None,
+    return [{"id": "default", "source_env": single.get("source_env", "") if single.get("enabled") else None, "runner_env": None,
              "fixtures": policy.get("oracle_fixtures", []), "checks": policy.get("oracle_checks", []), "deny_list_env": []}]
 
 
@@ -1356,10 +1367,10 @@ def deny_files(policy: dict[str, Any]) -> list[str]:
 
 def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
     """What commands the implementer wrote or influences must not reach: the factory's signing identity and
-    credentials, every deny-list and oracle source variable, the radio port variables (except keep_env, the port of the
+    credentials, every deny-list, oracle source and oracle runner variable, the radio port variables (except keep_env, the port of the
     radio that check works with), the bench variables, the folders and files those name, and Archon's environment
     files. Network access stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
-    env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e["source_env"] for e in oracles(policy) if e["source_env"]}
+    env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e[key] for e in oracles(policy) for key in ("source_env", "runner_env") if e[key]}
     env |= {r["port_env"] for r in radios(policy)}
     # The bench variables (docs/bench.md): the gates use them; commands never need the bench host's name or paths.
     env |= {r[key] for r in radios(policy) for key in ("host_env", "checkouts_env") if isinstance(r.get(key), str)}
@@ -2130,6 +2141,11 @@ class Gates:
                     except ValueError as exc:
                         sources_ok = False
                         problems.append("Oracle " + entry["id"] + " variable " + entry["source_env"] + ": " + str(exc))
+                if entry["runner_env"] is not None and any(ORACLE_RUNNER in c["argv"] for c in entry["checks"]):
+                    try:
+                        oracle_runner(entry["runner_env"])
+                    except ValueError as exc:
+                        problems.append("Oracle " + entry["id"] + " " + str(exc))
             if policy.get("publication", "pull-request") == "pull-request":
                 if forge_execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
@@ -3657,21 +3673,44 @@ class Gates:
         return restored
 
     def run_oracle_check(self, check: dict[str, Any]) -> dict[str, Any]:
-        """An oracle check; {oracle} becomes the path of that oracle's pinned clone. The record keeps the
-        placeholder, and the path is masked in the output, so logs and briefs never show where the oracle is."""
-        template, path = check["argv"], None
-        if any("{oracle}" in a for a in template):
-            entry = next(e for e in oracles(self.policy()) if e["id"] == check["oracle"])
+        """An oracle check. {oracle_runner} becomes the command in the oracle's runner_env variable, and {oracle} the
+        path of a temporary copy of the oracle's pinned checkout, removed after the check. The record keeps the
+        placeholders, and the output masks the command and the paths, so logs and briefs never show what or where
+        the oracle is."""
+        template = check["argv"]
+        entry = next(e for e in oracles(self.policy()) if e["id"] == check["oracle"])
+
+        def refused(reason: str) -> dict[str, Any]:
+            return {"id": check["id"], "oracle": check["oracle"], "argv": template, "isolated": True, "started_at": now(),
+                    "exit_code": None, "timed_out": False, "stdout": "", "stderr": reason}
+        runner: list[str] = []
+        if ORACLE_RUNNER in template:
             try:
-                path, _ = oracle_checkout(parse_oracle_source(os.environ.get(str(entry["source_env"]), "")))
+                runner = oracle_runner(str(entry["runner_env"]))
+            except ValueError as exc:
+                return refused("The oracle " + check["oracle"] + " " + str(exc))
+        argv = [part for a in template for part in (runner if a == ORACLE_RUNNER else [a])]
+        copy, source = None, None
+        if any("{oracle}" in a for a in argv):
+            try:
+                source, commit = oracle_checkout(parse_oracle_source(os.environ.get(str(entry["source_env"]), "")))
+                copy = oracle_copy(source, commit)
             except ValueError:
-                return {"id": check["id"], "oracle": check["oracle"], "argv": template, "isolated": True, "started_at": now(),
-                        "exit_code": None, "timed_out": False, "stdout": "",
-                        "stderr": "The oracle " + check["oracle"] + " is not available on this machine"}
-        result = self.run({**check, "argv": [a.replace("{oracle}", str(path)) for a in template] if path else template})
-        if path:
-            for key in ("stdout", "stderr"):
-                result[key] = result[key].replace(str(path), "{oracle}")
+                return refused("The oracle " + check["oracle"] + " is not available on this machine")
+        try:
+            result = self.run({**check, "argv": [a.replace("{oracle}", str(copy)) for a in argv] if copy else argv})
+        finally:
+            if copy:
+                shutil.rmtree(copy, ignore_errors=True)
+        # The command as it ran, then the paths; last, the command's own parts that hold {oracle}, which the second
+        # pass sees again once the paths are masked. A part shorter than 3 characters (an option such as -m) names
+        # nothing and stays, so the output stays readable.
+        hidden = [r for r in [*runner, " ".join(runner)] if len(r) >= 3]
+        paths = {name for p in (copy, source) if p for name in (str(p), os.path.realpath(p))}
+        ran = {(r.replace("{oracle}", str(copy)) if copy else r): ORACLE_RUNNER for r in hidden}
+        for key in ("stdout", "stderr"):
+            result[key] = mask_all(mask_all(result[key], {**ran, **dict.fromkeys(paths, "{oracle}")}),
+                                   dict.fromkeys(hidden, ORACLE_RUNNER))
         return {**result, "argv": template, "oracle": check["oracle"]}
 
     def restore(self, name: str) -> None:
@@ -5065,6 +5104,58 @@ def parse_oracle_source(value: str) -> dict[str, str]:
     if not match or ".." in value:
         raise ValueError("neither a directory nor owner/repo[@ref] nor a git URL[@ref]")
     return {"kind": "repo", "repo": match.group("repo"), "ref": match.group("ref") or ""}
+
+
+# The argument of an oracle check that the gate replaces with the command in the oracle's runner_env variable.
+ORACLE_RUNNER = "{oracle_runner}"
+
+
+def oracle_runner(name: str) -> list[str]:
+    """The command in an oracle's runner_env variable: an argv as a JSON array of strings, or one command line split
+    without a shell. An error names the variable, never its value."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ValueError("runner variable " + name + " is not set")
+    try:
+        argv = json.loads(value) if value.startswith("[") else shlex.split(value)
+    except ValueError:
+        argv = None
+    if (not isinstance(argv, list) or not argv or any(not isinstance(a, str) or not a for a in argv)
+            or Path(argv[0]).name.lower() in SHELLS):
+        raise ValueError("runner variable " + name + " must hold a command without a shell: an argv as a JSON array "
+                         "of strings, or one command line")
+    return argv
+
+
+def mask_all(text: str, masks: dict[str, str]) -> str:
+    """Replace each key of masks in text with its value in one pass, the longest key first."""
+    keys = sorted((k for k in masks if k), key=len, reverse=True)
+    return re.sub("|".join(map(re.escape, keys)), lambda m: masks[m.group(0)], text) if keys else text
+
+
+def oracle_copy(source: Path, commit: str) -> Path:
+    """A temporary copy of an oracle checkout for one check, beside the pinned clones: outside every project and
+    denied to the agents. It holds the tracked files at the pinned commit without .git, or, for a local folder outside
+    git, the folder without .git. The check may write in it; the oracle source and the clone stay as they are."""
+    folder = oracles_root() / "copies"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = Path(tempfile.mkdtemp(dir=folder))
+    try:
+        if not commit:
+            shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+            return target
+        # Not through execute: the gate's own read of the oracle, not a command it runs for the project. From the
+        # source folder, git archive holds only that folder's files, as {oracle} named before.
+        archive = subprocess.Popen(["git", "archive", "--format=tar", commit], cwd=source,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with archive, tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
+            tar.extractall(target, **({"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}))
+        if archive.returncode != 0:
+            raise ValueError("Copying the oracle failed")
+        return target
+    except (OSError, tarfile.TarError, ValueError) as exc:
+        shutil.rmtree(target, ignore_errors=True)
+        raise ValueError("Copying the oracle failed") from exc
 
 
 def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:

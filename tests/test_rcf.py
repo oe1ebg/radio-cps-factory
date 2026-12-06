@@ -3,6 +3,8 @@ from copy import deepcopy
 import importlib.util
 import hashlib
 import json
+import re
+import shlex
 import shutil
 import os
 from pathlib import Path
@@ -94,7 +96,7 @@ def policy(**overrides):
             "qa_allowed_executables": [PY], "deny_list_env": ["RCF_TEST_DENY"],
             "allow_device_access": not ISOLATED, "min_free_gb": 0, "max_rounds": 3}
     base.update(overrides)
-    return base
+    return {k: v for k, v in base.items() if v is not None}  # None drops a key
 
 
 class Repo(unittest.TestCase):
@@ -3848,6 +3850,29 @@ class MultiOracleTests(Repo):
         with self.assertRaises(ValueError):
             rcf.validate_policy(unprotected)
 
+    def test_oracle_runner_rules(self):
+        def runner_policy(change=lambda p: None):
+            pol = self.two()
+            pol["oracles"][0]["runner_env"] = "RCF_ALPHA_RUNNER"
+            pol["oracles"][0]["checks"][0]["argv"] = ["{oracle_runner}", "conformance/check.py"]
+            change(pol)
+            return pol
+        rcf.validate_policy(runner_policy())
+        self.assertIn("RCF_ALPHA_RUNNER", rcf.secrets_for(runner_policy()).env)  # never in a command's environment
+        refused = {
+            "no runner_env": (lambda p: p["oracles"][0].pop("runner_env"), "alpha uses {oracle_runner} but has no runner_env"),
+            "another oracle's check": (lambda p: p["oracles"][1]["checks"][0].update(argv=["{oracle_runner}"]),
+                                       "beta uses {oracle_runner} but has no runner_env"),
+            "a project check": (lambda p: p["checks"][0].update(argv=["{oracle_runner}"]), "only in an oracle's own checks"),
+            "qa_setup": (lambda p: p.update(qa_setup=[{"id": "s", "argv": ["{oracle_runner}"]}]), "only in an oracle's own checks"),
+            "part of an argument": (lambda p: p["oracles"][0]["checks"][0].update(argv=[PY, "--tool={oracle_runner}"]),
+                                    "alpha: {oracle_runner} must be a whole argument"),
+            "not a variable name": (lambda p: p["oracles"][0].update(runner_env="alpha runner"), "alpha runner_env must name"),
+        }
+        for case, (change, message) in refused.items():
+            with self.subTest(case), self.assertRaisesRegex(ValueError, re.escape(message)):
+                rcf.validate_policy(runner_policy(change))
+
     def test_questions_are_split_per_oracle_and_need_an_oracle(self):
         self.assertEqual(self.start_two()["oracles"], ["alpha", "beta"])
         with self.assertRaises(ValueError):
@@ -4510,10 +4535,16 @@ class LiveOracleCheckTests(Repo):
                      ("config", "commit.gpgsign", "false")):
             subprocess.run(["git", *args], cwd=src, check=True)
         (src / "width.txt").write_text("8\n")
+        (src / "decode.py").write_text(
+            "import os, sys\nhere = os.path.dirname(__file__)\n"
+            "print('width', open(os.path.join(here, 'width.txt')).read().strip(), 'args', sys.argv[1:], 'at', __file__)\n"
+            "print('runner variable', 'seen' if 'RCF_LIVE_RUNNER' in os.environ else 'hidden')\n"
+            "sys.stderr.write('from ' + os.path.abspath(here) + '\\n')\n")
         subprocess.run(["git", "add", "-A"], cwd=src, check=True)
         subprocess.run(["git", "commit", "-qm", "facts"], cwd=src, check=True)
         bare = self.root / "oracle.git"
         subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True)
+        self.oracle_src = src
         return "file://" + str(bare)
 
     def setUp(self):
@@ -4566,6 +4597,78 @@ class LiveOracleCheckTests(Repo):
         with patch.dict(os.environ, {"RCF_LIVE_ORACLE": "file://" + str(self.root / "missing.git")}):
             point, _ = self.round(8)
         self.assertIn("oracle-live", point["failing"])
+
+    RUNNER_CHECK = {"id": "oracle-decode", "argv": ["{oracle_runner}", "--channels", "16"]}
+
+    def start_runner(self, runner):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("RCF_LIVE_RUNNER", None)
+        if runner is not None:
+            os.environ["RCF_LIVE_RUNNER"] = runner
+        self.start(oracle_checks=None, oracle_fixtures=None, oracles=[
+            {"id": "fam", "source_env": "RCF_LIVE_ORACLE", "runner_env": "RCF_LIVE_RUNNER", "fixtures": [],
+             "checks": [self.RUNNER_CHECK]}])
+        return self.gates.run_oracle_check({**self.RUNNER_CHECK, "oracle": "fam"})
+
+    def test_oracle_runner_runs_the_command_from_its_variable_and_hides_it(self):
+        for form, runner in (("argv", json.dumps([PY, "{oracle}/decode.py"])), ("command line", shlex.quote(PY) + " {oracle}/decode.py")):
+            with self.subTest(form):
+                result = self.start_runner(runner)
+                output = result["stdout"] + result["stderr"]
+                self.assertEqual(result["exit_code"], 0, output)
+                self.assertIn("width 8 args ['--channels', '16'] at {oracle_runner}", result["stdout"])
+                self.assertIn("runner variable hidden", result["stdout"])
+                self.assertIn("from {oracle}", result["stderr"])
+                self.assertEqual(result["argv"], self.RUNNER_CHECK["argv"])  # the record keeps the placeholder
+                for value in ("decode.py", PY, str(self.root)):
+                    self.assertNotIn(value, output)
+        env = self.gates.run({"id": "env", "argv": [PY, "-c", "import os; print(sorted(os.environ))"]})
+        self.assertNotIn("RCF_LIVE_RUNNER", env["stdout"])  # a command the implementer influences never sees it
+
+    def test_oracle_runner_errors_name_the_variable_never_the_value(self):
+        for runner in (None, " ", '["secret-decoder"', "[]", '["secret-decoder", 1]', 'secret-decoder "open',
+                       "bash secret-decoder"):
+            with self.subTest(runner):
+                result = self.start_runner(runner)
+                self.assertIsNone(result["exit_code"])
+                self.assertIn("RCF_LIVE_RUNNER", result["stderr"])
+                self.assertNotIn("secret-decoder", result["stderr"] + result["stdout"])
+
+    def copies(self):
+        folder = self.root / "home" / "radio-cps-factory" / "oracles" / "copies"
+        return sorted(folder.iterdir()) if folder.exists() else []
+
+    def test_a_check_writes_only_into_its_own_copy_of_the_oracle(self):
+        writer = [PY, "-c", "import os, sys\nprint('git', os.path.exists(os.path.join(sys.argv[1], '.git')))\n"
+                  "open(os.path.join(sys.argv[1], 'build.out'), 'w').write('x')\nos.remove(os.path.join(sys.argv[1], 'width.txt'))",
+                  "{oracle}"]
+        self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
+        for source in (os.environ["RCF_LIVE_ORACLE"], str(self.oracle_src)):
+            with self.subTest(source.split(":")[0]), patch.dict(os.environ, {"RCF_LIVE_ORACLE": source}):
+                result = self.gates.run_oracle_check({"id": "oracle-write", "oracle": "default", "argv": writer})
+                self.assertEqual(result["exit_code"], 0, result["stderr"])
+                self.assertIn("git False", result["stdout"])
+                self.assertEqual(self.copies(), [])
+        clones = [p for p in (self.root / "home" / "radio-cps-factory" / "oracles").iterdir() if (p / ".git").is_dir()]
+        self.assertEqual(len(clones), 1)
+        for tree in (clones[0], self.oracle_src):
+            self.assertTrue((tree / "width.txt").is_file())
+            self.assertFalse((tree / "build.out").exists())
+            status = subprocess.run(["git", "status", "--porcelain", "--ignored"], cwd=tree, capture_output=True, text=True)
+            self.assertEqual(status.stdout, "")
+
+    def test_the_copy_is_removed_after_success_failure_and_timeout(self):
+        self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
+        for case, code in (("success", "pass"), ("failure", "raise SystemExit(3)"), ("timeout", "import time; time.sleep(30)")):
+            with self.subTest(case):
+                argv = [PY, "-c", "import sys; open(sys.argv[1] + '/width.txt').read()\n" + code, "{oracle}"]
+                result = self.gates.run_oracle_check({"id": "oracle-" + case, "oracle": "default", "argv": argv,
+                                                      "timeout_seconds": 2})
+                self.assertEqual((result["exit_code"], result["timed_out"]),
+                                 {"success": (0, False), "failure": (3, False), "timeout": (None, True)}[case], result["stderr"])
+                self.assertEqual(self.copies(), [])
 
 
 class PreflightTests(Repo):
@@ -4796,6 +4899,21 @@ class PreflightTests(Repo):
         for source in (str(self.root / "oracle"), "someone/some-oracle@v1"):  # a repository reference is not fetched here
             with patch.dict(os.environ, {"RCF_TEST_ORACLE": source}):
                 self.assertTrue(self.preflight(oracle=oracle)["ready"])
+
+    def test_oracle_runner(self):
+        oracles = [{"id": "fam", "runner_env": "RCF_TEST_RUNNER", "fixtures": [],
+                    "checks": [{"id": "decode", "argv": ["{oracle_runner}"]}]}]
+        for runner in (None, '["secret-decoder"'):
+            with self.subTest(runner), patch.dict(os.environ):
+                os.environ.pop("RCF_TEST_RUNNER", None)
+                if runner:
+                    os.environ["RCF_TEST_RUNNER"] = runner
+                found = self.problems(oracle_checks=None, oracle_fixtures=None, oracles=oracles)
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith("Oracle fam runner variable RCF_TEST_RUNNER "), found)
+                self.assertNotIn("secret-decoder", found[0])
+        with patch.dict(os.environ, {"RCF_TEST_RUNNER": PY + " tool.py"}):
+            self.assertTrue(self.preflight(oracle_checks=None, oracle_fixtures=None, oracles=oracles)["ready"])
 
     def with_gh(self, exit_code, **overrides):
         calls, real = [], rcf.execute
