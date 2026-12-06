@@ -23,13 +23,12 @@ import shlex
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
@@ -300,6 +299,9 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
                     process.wait(timeout=wait)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+        prior = previous.get(number)
+        if callable(prior) and prior is not signal.default_int_handler:
+            prior(number, frame)  # the gate's own cleanup around this command (cleanup_on_signal)
         signal.signal(number, signal.SIG_DFL)
         os.kill(os.getpid(), number)
 
@@ -3679,29 +3681,22 @@ class Gates:
         the oracle is."""
         template = check["argv"]
         entry = next(e for e in oracles(self.policy()) if e["id"] == check["oracle"])
-
-        def refused(reason: str) -> dict[str, Any]:
-            return {"id": check["id"], "oracle": check["oracle"], "argv": template, "isolated": True, "started_at": now(),
-                    "exit_code": None, "timed_out": False, "stdout": "", "stderr": reason}
         runner: list[str] = []
         if ORACLE_RUNNER in template:
             try:
                 runner = oracle_runner(str(entry["runner_env"]))
             except ValueError as exc:
-                return refused("The oracle " + check["oracle"] + " " + str(exc))
+                return oracle_refusal(check, "The oracle " + check["oracle"] + " " + str(exc))
         argv = [part for a in template for part in (runner if a == ORACLE_RUNNER else [a])]
         copy, source = None, None
         if any("{oracle}" in a for a in argv):
             try:
                 source, commit = oracle_checkout(parse_oracle_source(os.environ.get(str(entry["source_env"]), "")))
-                copy = oracle_copy(source, commit)
             except ValueError:
-                return refused("The oracle " + check["oracle"] + " is not available on this machine")
-        try:
-            result = self.run({**check, "argv": [a.replace("{oracle}", str(copy)) for a in argv] if copy else argv})
-        finally:
-            if copy:
-                shutil.rmtree(copy, ignore_errors=True)
+                return oracle_refusal(check, "The oracle " + check["oracle"] + " is not available on this machine")
+            result, copy = self.run_in_oracle_copy({**check, "argv": argv}, source, commit)
+        else:
+            result = self.run({**check, "argv": argv})
         # The command as it ran, then the paths; last, the command's own parts that hold {oracle}, which the second
         # pass sees again once the paths are masked. A part shorter than 3 characters (an option such as -m) names
         # nothing and stays, so the output stays readable.
@@ -3712,6 +3707,30 @@ class Gates:
             result[key] = mask_all(mask_all(result[key], {**ran, **dict.fromkeys(paths, "{oracle}")}),
                                    dict.fromkeys(hidden, ORACLE_RUNNER))
         return {**result, "argv": template, "oracle": check["oracle"]}
+
+    def run_in_oracle_copy(self, check: dict[str, Any], source: Path, commit: str) -> tuple[dict[str, Any], Path | None]:
+        """Run the check with {oracle} as a temporary copy of the oracle, removed afterwards, also when the check
+        fails or times out, or Archon signals the gate. A copy that stays fails the check, without naming its path."""
+        holder: list[Path] = []  # the copy's folder, once made
+        copies = oracles_root() / "copies"
+
+        def removed() -> bool:
+            return all(remove_tree(h) for h in holder)
+        left = "The temporary copy of the oracle " + check["oracle"] + " could not be removed"
+        with cleanup_on_signal(removed):
+            try:
+                copies.mkdir(parents=True, exist_ok=True)
+                holder.append(Path(tempfile.mkdtemp(dir=copies)))
+                copy = holder[0] / "oracle"
+                oracle_copy(source, commit, copy)
+            except (OSError, ValueError):
+                failed = "Copying the oracle " + check["oracle"] + " for the check failed"
+                return oracle_refusal(check, failed if removed() else failed + ". " + left), None
+            try:
+                result = self.run({**check, "argv": [a.replace("{oracle}", str(copy)) for a in check["argv"]]})
+            finally:
+                gone = removed()
+        return (result if gone else {**result, "exit_code": None, "stderr": result["stderr"] + "\n" + left}), copy
 
     def restore(self, name: str) -> None:
         """Put a withheld file back to HEAD, or remove it when HEAD does not have it. The name is literal: a name
@@ -5133,29 +5152,60 @@ def mask_all(text: str, masks: dict[str, str]) -> str:
     return re.sub("|".join(map(re.escape, keys)), lambda m: masks[m.group(0)], text) if keys else text
 
 
-def oracle_copy(source: Path, commit: str) -> Path:
-    """A temporary copy of an oracle checkout for one check, beside the pinned clones: outside every project and
-    denied to the agents. It holds the tracked files at the pinned commit without .git, or, for a local folder outside
-    git, the folder without .git. The check may write in it; the oracle source and the clone stay as they are."""
-    folder = oracles_root() / "copies"
-    folder.mkdir(parents=True, exist_ok=True)
-    target = Path(tempfile.mkdtemp(dir=folder))
+@contextlib.contextmanager
+def cleanup_on_signal(cleanup: Callable[[], Any]) -> Iterator[None]:
+    """Archon's signal (cancel, abandon, node timeout) ends the gate without its finally blocks. Inside this block
+    the gate runs cleanup first and then dies of the signal; execute() hands the signal on to it."""
+    def end(number: int, frame: Any) -> None:
+        cleanup()
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+    signals = (signal.SIGTERM, signal.SIGINT) if threading.current_thread() is threading.main_thread() else ()
+    previous = {number: signal.signal(number, end) for number in signals}
     try:
-        if not commit:
-            shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
-            return target
-        # Not through execute: the gate's own read of the oracle, not a command it runs for the project. From the
-        # source folder, git archive holds only that folder's files, as {oracle} named before.
-        archive = subprocess.Popen(["git", "archive", "--format=tar", commit], cwd=source,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        with archive, tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
-            tar.extractall(target, **({"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}))
-        if archive.returncode != 0:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def remove_tree(path: Path) -> bool:
+    """Remove a folder, also its folders that are read-only. True when it is gone."""
+    for folder, names, _ in os.walk(path):
+        for name in names:
+            with contextlib.suppress(OSError):
+                if not os.path.islink(os.path.join(folder, name)):
+                    os.chmod(os.path.join(folder, name), 0o700)  # before os.walk lists it
+    shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
+
+
+def oracle_copy(source: Path, commit: str, target: Path) -> None:
+    """Write a copy of an oracle checkout to target, a new folder outside every project and denied to the agents:
+    the files that source tracks at the pinned commit, as committed, without .git. A local folder with no tracked
+    files there (outside git, or ignored in an enclosing repository) is copied as it is, without .git. The check may
+    write in the copy; the oracle source and the clone stay as they are."""
+    tree = ""
+    if commit:
+        prefix = git(source, "rev-parse", "--show-prefix")
+        tree = commit + ":" + prefix if prefix else commit
+        if execute(["git", "cat-file", "-e", tree], source)["exit_code"] != 0:
+            tree = ""
+    if not tree:
+        shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        return
+    # A private index beside the copy: the source's own index and work tree are never written.
+    target.mkdir()
+    env = {"GIT_DIR": git(source, "rev-parse", "--absolute-git-dir"), "GIT_INDEX_FILE": str(target.parent / "index")}
+    for argv in (["git", "read-tree", tree], ["git", "--work-tree=.", "checkout-index", "--all"]):
+        if execute(argv, target, env=env)["exit_code"] != 0:
             raise ValueError("Copying the oracle failed")
-        return target
-    except (OSError, tarfile.TarError, ValueError) as exc:
-        shutil.rmtree(target, ignore_errors=True)
-        raise ValueError("Copying the oracle failed") from exc
+
+
+def oracle_refusal(check: dict[str, Any], reason: str) -> dict[str, Any]:
+    """The record of an oracle check that could not run."""
+    return {"id": check["id"], "oracle": check["oracle"], "argv": check["argv"], "isolated": True, "started_at": now(),
+            "exit_code": None, "timed_out": False, "stdout": "", "stderr": reason}
 
 
 def oracle_checkout(source: dict[str, str], cache: Path | None = None) -> tuple[Path, str]:
