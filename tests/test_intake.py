@@ -427,6 +427,72 @@ class CommentTests(IntakeCase):
             self.post({**base, "ok": ok})
             self.assertEqual(self.posted()[-1]["body"], "rcf-bench run abcd1234efgh ended: " + word + ".")
 
+    def ended(self, workflow, ok, **fields):
+        self.post({"issue": 7, "source": "issue", "event": "ended", "ok": ok, **fields}, workflow)
+        return self.posted()[-1]["body"]
+
+    def test_a_refused_analyze_run_posts_result_and_reason_codes(self):
+        self.assertEqual(self.ended("analyze", False, status="REFUSED", codes="base64"),
+                         "rcf-analyze run abcd1234efgh ended: stopped, result REFUSED, reason base64.")
+        self.assertEqual(self.ended("analyze", False, status="REFUSED", codes=["hex_run", "base64", "hex_run"]),
+                         "rcf-analyze run abcd1234efgh ended: stopped, result REFUSED, reason base64, hex_run.")
+
+    def test_an_open_run_posts_result_open_and_its_count(self):
+        self.assertEqual(self.ended("analyze", True, status="OPEN", codes="", open=2),
+                         "rcf-analyze run abcd1234efgh ended: completed, result OPEN, open questions 2.")
+        self.assertEqual(self.ended("analyze", True, status="OPEN", open="3"),
+                         "rcf-analyze run abcd1234efgh ended: completed, result OPEN, open questions 3.")
+        for count in (True, -1, "x", "1e3", 10 ** 9, 2.5, None):
+            self.assertEqual(self.ended("analyze", True, status="OPEN", open=count),
+                             "rcf-analyze run abcd1234efgh ended: completed, result OPEN.", count)
+        self.assertNotIn("open questions", self.ended("analyze", False, status="REFUSED", open=2))
+
+    def test_an_unknown_status_or_code_is_dropped(self):
+        mark = "base64,MARK-CODE,/srv/x,secret word, base64"
+        bodies = [self.ended("analyze", False, status="REFUSED", codes=mark),
+                  self.ended("analyze", False, status="MARK-STATUS", codes=mark, open=2),
+                  self.ended("analyze", True, status="OPEN", codes="base64,scope"),
+                  self.ended("analyze", False, status=["REFUSED"], codes="base64"),
+                  self.ended("analyze", False, status="REFUSED", codes={"base64": 1}),
+                  self.ended("bench", True, status="DONE", codes="base64"),
+                  self.ended("deliver", False, status="ESCALATED", codes="scope")]
+        self.assertEqual(bodies, [
+            "rcf-analyze run abcd1234efgh ended: stopped, result REFUSED, reason base64.",
+            "rcf-analyze run abcd1234efgh ended: stopped.",
+            "rcf-analyze run abcd1234efgh ended: completed, result OPEN.",
+            "rcf-analyze run abcd1234efgh ended: stopped.",
+            "rcf-analyze run abcd1234efgh ended: stopped, result REFUSED.",
+            "rcf-bench run abcd1234efgh ended: completed, result DONE.",
+            "rcf-deliver run abcd1234efgh ended: stopped, result ESCALATED."])
+        for body in bodies:
+            self.assertNotIn("MARK", body)
+            self.assertNotIn("/", body)
+
+    def test_unconfirmed_posts_only_check_ids_of_the_policy(self):
+        repo = self.root / "repo"
+        (repo / ".archon").mkdir(parents=True)
+        policy = {"analyze": {  # an analyze-only policy: the deliver keys are absent
+            "data_env": "RCF_TEST_DATA", "rea_image": "ghcr.io/example-owner/rea@sha256:" + "a" * 64, "max_hypotheses": 5,
+            "docs_paths": ["docs/**"], "test_paths": ["tests/**"], "notes_path": "docs/notes.md",
+            "checks": [{"id": "decode", "argv": [sys.executable, "check.py"], "timeout_seconds": 60}],
+            "coverage": {"argv": [sys.executable, "coverage.py"], "timeout_seconds": 60}}}
+        (repo / ".archon" / "radio-cps-factory.json").write_text(json.dumps(policy), encoding="utf-8")
+        data = {"issue": 7, "source": "issue", "event": "ended", "ok": True, "status": "UNCONFIRMED", "codes": "decode,coverage,other"}
+        intake.comment(data, "analyze", self.RUN, repo)
+        self.assertEqual(self.posted()[-1]["body"], "rcf-analyze run abcd1234efgh ended: completed, result UNCONFIRMED, reason coverage, decode.")
+        (repo / ".archon" / "radio-cps-factory.json").write_text("{", encoding="utf-8")
+        intake.comment(data, "analyze", self.RUN, repo)
+        self.assertEqual(self.posted()[-1]["body"], "rcf-analyze run abcd1234efgh ended: completed, result UNCONFIRMED, reason coverage.")
+
+    def test_bench_and_deliver_post_their_status_words(self):
+        self.assertEqual(self.ended("bench", False, status="EXPIRED"), "rcf-bench run abcd1234efgh ended: stopped, result EXPIRED.")
+        for word in ("READY", "ESCALATED", "STOPPED", "REJECTED"):
+            self.assertEqual(self.ended("deliver", word == "READY", status=word),
+                             "rcf-deliver run abcd1234efgh ended: " + ("completed" if word == "READY" else "stopped")
+                             + ", result " + word + ".")
+        self.assertEqual(self.ended("deliver", False, status="PASSWORD"), "rcf-deliver run abcd1234efgh ended: stopped.")
+        self.assertEqual(self.ended("bench", False, status="REFUSED"), "rcf-bench run abcd1234efgh ended: stopped.")
+
     def test_every_workflow_names_itself_and_only_a_known_workflow_posts(self):
         for name in ("deliver", "bench", "analyze"):
             self.post({"issue": 7, "source": "issue", "event": "started"}, name)
@@ -519,7 +585,7 @@ class CommentWiringTests(unittest.TestCase):
                     self.assertIn("$request.output." + key, value if isinstance(value, str) else value["from"], ident)
                 self.assertTrue(node["display"]["label"] and node["display"]["text"], ident)
                 self.assertNotIn("command", node)  # no agent
-                self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok"}, set(), ident)  # nothing else reaches the gate
+                self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok", "status", "codes", "open"}, set(), ident)  # nothing else reaches the gate
 
     def test_the_start_comment_follows_the_request_gate(self):
         for name in self.NAMES:
@@ -541,15 +607,19 @@ class CommentWiringTests(unittest.TestCase):
 
     def test_the_end_comment_follows_the_result_and_comes_before_every_stop(self):
         ok = {"rcf-deliver": "$result.output.ready", "rcf-bench": "$result.output.ok", "rcf-analyze": "$result.output.ok"}
+        status = {"rcf-deliver": "$result.output.status", "rcf-bench": "$result.output.status", "rcf-analyze": "$result.output.status"}
         for name in self.NAMES:
             nodes = self.by_id(name)
             end = nodes["issue-end"]
             self.assertEqual((end["depends_on"], end["with"]["event"]), (["result"], "ended"))
             self.assertEqual(end["with"]["ok"]["from"], ok[name])
+            self.assertEqual(end["with"]["status"]["from"], status[name])
             # A skipped producer (a run that stopped before the request) reads as no issue, not as a failed node.
             self.assertEqual(end["with"]["source"]["if_skipped"], "message")
             self.assertEqual(end["with"]["issue"]["if_skipped"], 0)
             # A comment never gates publishing: publish waits for the result only.
+            if name == "rcf-analyze":
+                self.assertEqual((end["with"]["codes"]["from"], end["with"]["open"]["from"]), ("$result.output.codes", "$result.output.open"))
             if "publish" in nodes:
                 self.assertNotIn("issue-end", nodes["publish"]["depends_on"])
             later = [i for i, n in nodes.items() if "cancel" in n]
@@ -564,6 +634,7 @@ class CommentWiringTests(unittest.TestCase):
         node = nodes["issue-spec-stopped"]
         self.assertEqual((node["depends_on"], node["when"], node["with"]["event"]), (["spec-result"], nodes["spec-stopped"]["when"], "ended"))
         self.assertNotIn("ok", node["with"])  # no verdict: the status word is `stopped`
+        self.assertEqual(node["with"]["status"], "$spec-result.output.status")
 
     def test_the_comment_nodes_are_on_cards(self):
         for name in self.NAMES:

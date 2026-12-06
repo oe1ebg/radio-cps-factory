@@ -50,6 +50,8 @@ POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
 TASK_WORD = re.compile(r"[A-Za-z]{1,30}")  # an enum name of the task, as PowerShell prints it
 LIBVIRT_URI = re.compile(r"[a-z+]+:///[A-Za-z0-9/_.-]*")  # the value of the bench libvirt_uri_env variable
 PROBLEMS_MAX = 50
+# The status words of bench_result: the allow-list of the ended comment on the issue (intake.end_fields).
+END_STATUSES = ("DONE", "STOPPED", "REJECTED", "INCOMPLETE", "FAILED", "EXPIRED", "UNANALYSED")
 # What the agents of a bench run must not read, beyond the delivery denials (rcf.agent_denials): the SSH keys and
 # configuration that reach the bench host.
 EXTRA_DENIALS = ("~/.ssh",)

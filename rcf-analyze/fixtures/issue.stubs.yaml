@@ -33,6 +33,6 @@ plan-result: {status: NONE, continue: false, batch: "", reason: The policy does 
 settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
-result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE}
+result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE, codes: "", open: 1}
 issue-start: {posted: true, reason: ""}
 issue-end: {posted: true, reason: ""}

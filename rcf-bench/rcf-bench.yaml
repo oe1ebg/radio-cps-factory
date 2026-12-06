@@ -661,7 +661,7 @@ nodes:
   - id: issue-end
     display:
       label: "Comment: ended"
-      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+      text: "Posts a fixed comment on the issue that the run ended, with a status word and the gate's result status. A failed comment never stops the run."
     mutates_checkout: false
     depends_on: [result]
     script: issue-comment
@@ -678,6 +678,9 @@ nodes:
       ok:
         from: $result.output.ok
         if_skipped: false
+      status:
+        from: $result.output.status
+        if_skipped: ""
     output_format:
       type: object
       properties:

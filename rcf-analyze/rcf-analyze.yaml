@@ -1011,13 +1011,17 @@ nodes:
           type: string
         report:
           type: string
+        codes:
+          type: string
+        open:
+          type: integer
       required: [ok, status, reason]
       additionalProperties: true
 
   - id: issue-end
     display:
       label: "Comment: ended"
-      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+      text: "Posts a fixed comment on the issue that the run ended, with a status word and the gate's result status and reason codes. A failed comment never stops the run."
     mutates_checkout: false
     depends_on: [result]
     script: issue-comment
@@ -1034,6 +1038,15 @@ nodes:
       ok:
         from: $result.output.ok
         if_skipped: false
+      status:
+        from: $result.output.status
+        if_skipped: ""
+      codes:
+        from: $result.output.codes
+        if_skipped: ""
+      open:
+        from: $result.output.open
+        if_skipped: 0
     output_format:
       type: object
       properties:
