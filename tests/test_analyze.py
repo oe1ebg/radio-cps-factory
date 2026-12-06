@@ -783,6 +783,16 @@ class PreflightTests(AnalyzeCase):
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (False, "PREFLIGHT"))
 
+    def test_an_unset_data_variable_names_the_server_restart(self):
+        self.assertEqual(self.gates.analyze_preflight({})["problems"], [])
+        self.setUp()
+        self.env.pop(DATA_ENV)
+        problems = " ".join(self.gates.analyze_preflight({})["problems"])
+        self.assertIn(DATA_ENV, problems)
+        self.assertIn("~/.archon/.env", problems)
+        self.assertIn("archon serve", problems)
+        self.assertIn("wake", problems)
+
     def test_problems_are_named_without_values(self):
         cases = {"unset data": lambda: self.env.pop(DATA_ENV),
                  "data inside the checkout": lambda: self.env.update({DATA_ENV: str(self.repo / "docs")}),

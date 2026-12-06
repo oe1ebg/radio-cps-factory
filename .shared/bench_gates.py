@@ -314,7 +314,7 @@ class BenchGates:
         name = policy[key]
         value = self.environ.get(name, "").strip()
         if not value:
-            raise ValueError("The machine variable " + name + " (bench " + key + ") is not set")
+            raise ValueError(rcf.unset_machine_variable(name, "bench " + key))
         return value
 
     def host(self, policy: dict[str, Any] | None = None) -> str:
@@ -624,8 +624,8 @@ class BenchGates:
         sha = bench.file_sha256(bench.vm_tools_file(self.cwd, relative))
         value = self.environ.get(bench.VM_TOOLS_DIR_ENV, "").strip()
         if not value:
-            raise ValueError("The machine variable " + bench.VM_TOOLS_DIR_ENV + " (the VM folder of the tools fingerprints) "
-                             "is not set; the policy has vm_tools")
+            raise ValueError(rcf.unset_machine_variable(bench.VM_TOOLS_DIR_ENV,
+                                                        "the VM folder of the tools fingerprints, for the policy's vm_tools"))
         return relative, sha, bench.vm_tools_dir(value)
 
     def vm_tools_check(self, policy: dict[str, Any], vm: str, tools: tuple[str, str, str], deadline: datetime,

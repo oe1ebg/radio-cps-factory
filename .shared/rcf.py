@@ -969,6 +969,13 @@ class BenchRadio(NamedTuple):
     port: str
 
 
+def unset_machine_variable(name: str, role: str) -> str:
+    """The problem for a machine variable that is not set. It names the variable, never a value."""
+    return ("The machine variable " + name + " (" + role + ") is not set; set it in ~/.archon/.env, then restart "
+            "`archon serve` and the wake watcher (`archon workflow wake --watch`): a running server reads that file "
+            "only when it starts")
+
+
 def bench_radio(policy: dict[str, Any], radio: dict[str, Any]) -> BenchRadio:
     """The bench values of a radio with host_env, from the machine's variables. Problems name variables, never values."""
     bench_policy = policy.get("bench") if isinstance(policy.get("bench"), dict) else {}

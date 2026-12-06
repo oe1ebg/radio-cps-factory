@@ -207,7 +207,7 @@ class AnalyzeGates:
         name = policy["data_env"]
         value = str(self.environ.get(name, "")).strip()
         if not value:
-            raise ValueError("The machine variable " + name + " (analyze data_env) is not set")
+            raise ValueError(rcf.unset_machine_variable(name, "analyze data_env"))
         path = Path(value).expanduser()
         if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
             raise ValueError(name + " must hold an absolute path without : or ,")

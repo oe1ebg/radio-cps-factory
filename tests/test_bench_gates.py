@@ -275,7 +275,7 @@ class PreflightTests(BenchCase):
 
     def test_unset_machine_variables_are_named(self):
         del self.env["FACTORY_BENCH_HOST"]
-        self.refused("FACTORY_BENCH_HOST")
+        self.refused("FACTORY_BENCH_HOST", "~/.archon/.env", "archon serve", "wake")
 
     def test_a_failed_ssh_connection_is_refused(self):
         self.stub.set_mode("fail")
@@ -1677,7 +1677,7 @@ class VmToolsTests(VmCase):
 
     def test_a_missing_machine_setting_fails_closed_before_the_vm_is_used(self):
         del self.env["FACTORY_BENCH_VM_TOOLS_DIR"]
-        self.refused("FACTORY_BENCH_VM_TOOLS_DIR", "is not set")
+        self.refused("FACTORY_BENCH_VM_TOOLS_DIR", "is not set", "archon serve")
         self.assertEqual(self.kinds(), [])
 
     def test_a_setting_that_is_no_plain_windows_folder_is_refused(self):
