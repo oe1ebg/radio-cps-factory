@@ -754,7 +754,7 @@ class AnalyzeGates:
         found: list[dict[str, Any]] = []
         problems: list[str] = []
         downgrades: list[dict[str, Any]] = []
-        for lane in ("static", "compare"):
+        for lane in LANES:
             valid, refused, lowered = analyze.lane_results(as_object(data.get(lane)), files, limit,
                                                            need_location=lane == "static",
                                                            grading=policy.get("grading"), matches=rcf.matches)
@@ -801,21 +801,13 @@ class AnalyzeGates:
         return self.bench(self.loop_state()[0]).bench_plan_check(data)
 
     def failed_lanes(self) -> list[str]:
-        """The lanes that failed in this iteration of the loops group, from Archon's node outcomes of this invocation:
-        the iteration is that of plan-result's own entry. Outcomes that are missing or of another shape name no
-        failed lane, so a doubt lets the loop count."""
-        def iteration(node: dict[str, Any]) -> Any:
-            path = node.get("loop_group_path")
-            if isinstance(path, list) and len(path) == 1 and isinstance(path[0], dict) \
-                    and path[0].get("groupId") == LOOP_GROUP:
-                return path[0].get("iteration")
-            return None
+        """The lanes that failed in this iteration of the loops group, from Archon's node outcomes. A failed lane fails
+        the group at the end of its iteration, and a resume runs that iteration again and so replaces the lane's entry,
+        so a failed lane entry is always this iteration's. Outcomes that are missing name no failed lane, so a doubt
+        lets the loop count."""
         nodes = rcf.node_outcomes()
-        own = [iteration(n) for n in nodes if n.get("node_id") == LOOP_GROUP + ".plan-result"]
-        if len(own) != 1 or not isinstance(own[0], int):
-            return []
         return [lane for lane in LANES if any(n.get("node_id") == LOOP_GROUP + "." + lane and n.get("state") == "failed"
-                                              and iteration(n) == own[0] for n in nodes)]
+                                              for n in nodes)]
 
     def analyze_plan_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The last gate of each loop, also when the loop analysed nothing: PASS with the batch for the owner when a

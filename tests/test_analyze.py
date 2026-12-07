@@ -728,13 +728,17 @@ class AnalyzeCase(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout
 
-    def outcomes(self, *failed, iteration=1, own_iteration=None, other=()):
-        """Archon's node outcomes as plan-result sees them inside the loops group: its own running entry, a failed
-        entry per lane in failed and per node in other."""
+    def outcomes(self, *failed, iteration=1, other=()):
+        """Archon's node outcomes as plan-result sees them inside the loops group, in the shape Archon writes them: the
+        listing is taken before plan-result starts, so it has no entry of its own; earlier iterations keep their
+        entries. A failed entry per lane in failed and per node in other, in this iteration."""
         def node(node_id, state, number):
             return {"node_id": "loops." + node_id, "state": state,
                     "loop_group_path": [{"groupId": "loops", "iteration": number}]}
-        nodes = [{"node_id": "loops", "state": "running"}, node("plan-result", "running", own_iteration or iteration)]
+        nodes = [{"node_id": "loops", "state": "running"}]
+        for number in range(1, iteration):
+            nodes += [node(n, "completed", number) for n in ("session-end", "static", "compare", "verify", "plan-result")]
+        nodes.append(node("session-end", "completed", iteration))
         nodes += [node(n, "failed", iteration) for n in (*failed, *other)]
         path = self.root / "outcomes.json"
         path.write_text(json.dumps({"run_id": RUN_ID, "nodes": nodes}), encoding="utf-8")
@@ -1067,8 +1071,7 @@ class LoopTests(AnalyzeCase):
         self.assertEqual(self.state.value["loop"], 1)
 
     def test_a_loop_that_failed_otherwise_still_counts(self):
-        cases = {"no outcomes": None, "a lane of another iteration": {"failed": ("static",), "own_iteration": 2},
-                 "another node": {"other": ("verify",)}}
+        cases = {"no outcomes": None, "another node": {"other": ("verify",)}}
         for name, outcomes in cases.items():
             with self.subTest(name):
                 self.setUp()
