@@ -1409,6 +1409,8 @@ class NotesDirResultTests(AnalyzeCase):
             "an earlier file edited": (lambda own: self.write(earlier, "- [C] Changed.\n"), ["notes"]),
             "an earlier file deleted": (lambda own: (self.repo / earlier).unlink(), ["notes"]),
             "an earlier file moved out": (lambda own: (self.repo / earlier).rename(self.repo / "docs/moved.md"), ["notes"]),
+            "an earlier file moved out, staged": (lambda own: self.git("mv", earlier, "docs/moved.md"), ["notes"]),
+            "the new file ignored by git": (lambda own: self.write(".git/info/exclude", own + "\n"), ["notes"]),
             "a second notes file": (lambda own: self.write("docs/notes/second.md", "More.\n"), ["notes"]),
             "a nested file": (lambda own: self.write("docs/notes/sub/x.md", "More.\n"), ["notes"]),
             "no candidate line": (lambda own: self.write(own, "Nothing.\n"), ["facts"]),
