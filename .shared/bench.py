@@ -326,14 +326,13 @@ def input_problems(inputs: Any, label: str) -> list[str]:
 
 
 def inputs_of(plan: dict[str, Any]) -> list[str]:
-    """The different input paths of a plan whose steps passed input_problems, in the order they are first named."""
-    return list(dict.fromkeys(path for step in plan["steps"] if step.get("kind") == "vm" for path in step.get("inputs", [])))
+    """The different acceptable input paths of a plan's VM steps, in the order they are first named."""
+    return list(dict.fromkeys(path for step in plan["steps"] if isinstance(step, dict) and step.get("kind") == "vm"
+                              and isinstance(step.get("inputs"), list) for path in step["inputs"] if input_path_ok(path)))
 
 
-def input_set_problems(steps: list[Any]) -> list[str]:
+def input_set_problems(paths: list[str]) -> list[str]:
     """The inputs of all VM steps together: how many files, and one name in in/ for each."""
-    paths = dict.fromkeys(path for step in steps if isinstance(step, dict) and step.get("kind") == "vm"
-                          and isinstance(step.get("inputs"), list) for path in step["inputs"] if input_path_ok(path))
     problems = []
     if len(paths) > INPUTS_MAX:
         problems.append("The plan names " + str(len(paths)) + " input files; at most " + str(INPUTS_MAX))
@@ -342,6 +341,10 @@ def input_set_problems(steps: list[Any]) -> list[str]:
         other = names.setdefault(input_name(path).lower(), path)  # the share and Windows ignore case
         if other != path:
             problems.append("Inputs " + other + " and " + path + " would have the same name in in/")
+    for name, path in names.items():
+        other = names.get("." + name + ".partial")  # the transfer's temporary name (remote.write_file)
+        if other:
+            problems.append("The copy of input " + path + " to in/ would remove input " + other)
     return problems
 
 
@@ -422,7 +425,7 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
                 problems += optional_problems(step["optional"], outputs, label)
         else:
             problems.append(label + ": kind must be command or vm")
-    problems += input_set_problems(steps)
+    problems += input_set_problems(inputs_of(plan))
     if len(used) > 1:
         problems.append("The VM steps name several agents (" + ", ".join(sorted(used)) + "); one batch is one job for "
                         "one agent. Use one agent for every VM step")
@@ -515,7 +518,9 @@ def sheet_text(job: dict[str, Any]) -> str:
         lines += ["## Inputs", "",
                   "Before the first step, copy each file below from in/ in the job folder to " + local + ". Check the "
                   "SHA-256 and the size of each copy. From then on use only these copies, also where a step says "
-                  "in/<name>. A missing file or a mismatch: write FAILED and name the input. Never write in in/.", ""]
+                  "in/<name>; when a program changes one, work on a further copy in your work folder. A missing file or "
+                  "a mismatch: write FAILED and name the input. Never write in in/. Remove " + local + " at the end, also "
+                  "after a failure.", ""]
         lines += ["- " + item["name"] + ": sha256 " + item["sha256"] + ", " + str(item["bytes"]) + " bytes"
                   for item in job["inputs"]] + [""]
     lines += ["## Steps", ""]

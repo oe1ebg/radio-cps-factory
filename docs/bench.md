@@ -180,7 +180,7 @@ A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_e
 
 The run state is the native state document `rcf/bench/<run id>`. The run's artifacts hold the plans (`plans/<n>.json`, `plan.json`), `batch.txt`, `approval.json`, `job.json`, the command logs (`commands/<step>-<id>.log`), the copy of the job folder (`job/`), `vm-start.json`, `collect.json`, `vm-status.json`, `finish.json`, and the analysis. A resumed `dispatch` after a failed attempt starts again from a clean record and keeps the earlier copy as `job-attempt-<n>/`.
 
-Nothing of a bench run leaves the machine: no push, no PR. The one exception is the [input files](#inputs) the owner approved: they go to the bench host and the VM for the job's life. Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
+Nothing of a bench run leaves the machine: no push, no PR. The one exception is the [input files](#inputs) the owner approved: they go to the bench host and the VM ([Inputs](#inputs) says who removes them). Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
 
 ## VM agent start
 
@@ -268,7 +268,7 @@ Bench settings: `max_steps` 1–100 (default 20), `wait_seconds` 60–604800 (de
 
 ## Inputs
 
-A VM step may need a file it cannot make itself, for example a factory-default settings file for a vendor program that cannot create a new one. `"inputs": ["<path>", ...]` names such files. Each file goes unfiltered from the Archon host to the bench host and the VM. It stays in the job folder, and in the agent's local copy, only for the job's life.
+A VM step may need a file it cannot make itself, for example a factory-default settings file for a vendor program that cannot create a new one. `"inputs": ["<path>", ...]` names such files. Each file goes unfiltered from the Archon host to the bench host and the VM. `finish` removes it with the job folder on the bench host. The VM agent removes its local copies ([Work folder](bench-agent.md#work-folder)); no gate can check that.
 
 **Roots.** A path is relative to one of two roots, and the gate looks it up in both:
 
@@ -281,12 +281,12 @@ A path that names a file in both roots is refused, and so is one in neither.
 
 - A relative path of at most 300 printable characters with `/` between its parts: no `\`, no leading `/`, no empty, `.` or `..` part.
 - Not a symbolic link, and for the data folder not reached through one. A folder is not an input.
-- The name in `in/` is the last part of the path: 1 to 100 characters of `[A-Za-z0-9._-]`, not ending in `.`, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). Two different paths whose names differ only in case are refused. The same path in several steps is one file; twice in one step is refused. The gate never renames a file.
+- The name in `in/` is the last part of the path: 1 to 100 characters of `[A-Za-z0-9._-]`, not ending in `.`, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). Two different paths whose names differ only in case are refused, and so are names `x` and `.x.partial` together: the transfer's temporary file for `x` would remove the other. The same path in several steps is one file; twice in one step is refused. The gate never renames a file.
 - At most 5 different files per plan, 10 MiB each, 20 MiB together. `dispatch` may use 300 seconds for each of the two transfers of a file (write and read back); the plan's time budget counts them.
 
-**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` (`inputs.json` in the run's artifacts). The owner's batch text lists path, root, size and SHA-256, so the approval covers that content. `dispatch` reads each file again before it takes the lock or runs a before step; a changed file fails it. After the before steps it makes `{job}/in` (a before step that made `in` itself fails `dispatch`), writes each file with the same transfer as the job files, reads it back and compares the hash. A mismatch fails `dispatch` before `JOB.json` exists, so the job is never ready. `JOB.json`, which is signed, holds each name, hash and size, and the VM agent [checks them](bench-agent.md#check-the-inputs) before use.
+**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` in the run's state. The owner's batch text lists path, root, size and SHA-256, so the approval covers that content. `dispatch` reads each file again before it takes the lock or runs a before step; a changed file fails it. After the before steps it makes `{job}/in` (a before step that made `in` itself fails `dispatch`), writes each file with the same transfer as the job files, reads it back and compares the hash. A mismatch fails `dispatch` before `JOB.json` exists, so the job is never ready. `JOB.json`, which is signed, holds each name, hash and size, and the VM agent [checks them](bench-agent.md#check-the-inputs) before use.
 
-**Where the names appear.** Source paths stay on the Archon host (plans, problems, `inputs.json`, `batch.txt`, the approval text). `JOB.json` and `SHEET.md` hold the names in `in/`. Notices carry the number of inputs only.
+**Where the names appear.** Source paths stay on the Archon host (plans, problems, the run's state, `batch.txt`, the approval text). `JOB.json` and `SHEET.md` hold the names in `in/`. Notices carry the number of inputs only.
 
 ## Job state
 

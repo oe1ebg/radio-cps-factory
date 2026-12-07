@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles what stays open, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles what stays open, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
 provider: claude
 worktree:
   enabled: true
@@ -720,9 +720,7 @@ nodes:
                       type: integer
                     questions:
                       type: string
-                    manifest:
-                      type: string
-                  required: [plan, round, brief, commands, max_steps, questions, manifest]
+                  required: [plan, round, brief, commands, max_steps, questions]
                   additionalProperties: false
 
               - id: experiment

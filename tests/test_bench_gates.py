@@ -982,11 +982,10 @@ class InputPlanTests(InputCase):
         expected = [{"path": "defaults/factory.dat", "root": "repository", "name": "factory.dat", "sha256": digest,
                      "bytes": len(FACTORY)}]
         self.assertEqual(self.state.value["planning"]["inputs"], expected)
-        self.assertEqual(json.loads(self.artifact("inputs.json"))["inputs"], expected)
         batch = self.gates.bench_plan_result({})["batch"]
         self.assertIn(digest, batch)
         self.assertIn("defaults/factory.dat", batch)
-        self.assertNotIn(SECRET, batch + self.artifact("inputs.json"))
+        self.assertNotIn(SECRET, batch)
 
     def test_what_the_repository_does_not_hold_as_a_file_is_refused(self):
         (self.repo / "untracked.dat").write_bytes(b"x")
@@ -1003,6 +1002,13 @@ class InputPlanTests(InputCase):
         self.state.value.pop("planning")
         with patch.object(bench, "INPUTS_MAX_BYTES", len(FACTORY) - 1):
             self.assertRefused("defaults/factory.dat", "together")
+
+    def test_an_unreadable_data_file_is_a_problem_that_names_no_machine_path(self):
+        folder = self.data(sample=b"data bytes")
+        (folder / "sample.bin").chmod(0)
+        checked = self.checked("sample.bin")
+        self.assertEqual(checked["status"], "REWORK")
+        self.assertNotIn(str(self.root), " ".join(checked["problems"]))
 
     def test_a_data_file_of_the_manifest_passes(self):
         self.data(sample=b"data bytes")
@@ -1060,6 +1066,16 @@ class InputDispatchTests(InputCase):
         self.assertFalse((self.root / "artifacts" / "job" / "in").exists())
         self.gates.bench_finish({})
         self.assertFalse(self.job_dir().exists())
+
+    def test_a_commit_after_the_run_started_does_not_change_a_repository_input(self):
+        self.gates.bench_preflight({})
+        self.git("rm", "-q", "defaults/factory.dat")
+        self.commit()
+        self.gates.bench_plan_start({})
+        self.assertEqual(self.gates.bench_plan_check({"report": input_plan("defaults/factory.dat")})["status"], "PASS")
+        self.gates.bench_plan_result({})
+        self.approved_dispatch()
+        self.assertEqual((self.job_dir() / "in" / "factory.dat").read_bytes(), FACTORY)
 
     def test_an_input_changed_after_the_approval_stops_dispatch_before_the_bench(self):
         folder = self.data(sample=b"approved")

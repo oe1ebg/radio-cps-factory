@@ -5,7 +5,8 @@ hypotheses and the manifest are in analyze.py. A bench session runs the gates of
 one instance per analysis loop: its own state document, its own artifacts folder, the approve node inside the loop
 and a job number per loop. The run state is the native Archon state document rcf/analyze/<run id>; evidence (the
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
-policy's default publication "local" nothing of an analysis run leaves the machine. With "pull-request" the publish gate
+policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
+session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight, and
 publish takes a released lock back). Node outputs and notices carry states and counts, never radio, vendor or
@@ -799,8 +800,7 @@ class AnalyzeGates:
         commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy["commands"]]
         return {**started, "commands": json.dumps(commands, ensure_ascii=False),
                 "max_steps": bench.setting(policy, "max_steps"),
-                "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json"),
-                "manifest": str(self.artifacts / "manifest.json")}
+                "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json")}
 
     def analyze_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.bench(self.loop_state()[0]).bench_plan_check(data)

@@ -3,7 +3,8 @@
 
 Agents propose. A stage passes only on evidence this module produced itself, bound to the approved
 specification digest and the exact commit. Every check and test runs without access to serial or USB
-devices unless the project policy allows it. Nothing confidential from an oracle may leave the machine.
+devices unless the project policy allows it. Nothing confidential from an oracle may leave the machine; the one
+exception is the input files the owner approves with a bench batch (docs/bench.md, "Inputs").
 """
 from __future__ import annotations
 

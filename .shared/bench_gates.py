@@ -4,8 +4,9 @@ rcf.py's main() hands every action that starts with "bench_" to BenchGates. The 
 the outputs are in bench.py; every remote step goes through remote.py. The run state is the native Archon state
 document rcf/bench/<run id>; evidence (the plan, command logs, the job's files and outputs, the analysis) is in the
 run's artifacts. Nothing of a bench run leaves the machine, except that the input files the owner approved with the
-batch go to the bench host and the VM for the job's life. Node outputs and notices carry states, counts, step
-numbers and command ids, never the output of a bench command or a file of the job.
+batch go to the bench host and the VM: finish removes the job folder on the bench host, the VM agent removes its own
+copies, which no gate can check. Node outputs and notices carry states, counts, step numbers and command ids, never
+the output of a bench command or a file of the job.
 """
 from __future__ import annotations
 
@@ -157,8 +158,8 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
             if step.get("inputs"):
                 lines.append("   Inputs: " + ", ".join(bench.input_name(p) + " (from " + p + ")" for p in step["inputs"]))
     if inputs:
-        lines += ["", "Input files. Approval sends exactly this content to the bench host and the VM; it is removed with "
-                  "the job folder:"]
+        lines += ["", "Input files. Approval sends exactly this content to the bench host and the VM. The run removes the "
+                  "job folder on the bench host; the VM agent removes its own copies, which the run cannot check:"]
         for item in inputs:
             root = "data folder" if item["root"] == "data" else "repository at " + commit[:12]
             lines.append("- " + item["path"] + ": " + root + ", " + str(item["bytes"]) + " bytes, sha256 " + item["sha256"])
@@ -424,23 +425,26 @@ class BenchGates:
         return None
 
     def input_bytes(self, root: str, path: str) -> bytes:
-        """The content of an input from its root, at most INPUT_MAX_BYTES + 1 bytes. A repository input is the blob of
-        the run's commit. A data input is a regular file with no symbolic link on its way from the data folder."""
+        """The content of an input from its root. A repository input is the blob of the run's commit. A data input is a
+        regular file with no symbolic link on its way from the data folder, read to at most INPUT_MAX_BYTES + 1 bytes."""
         if root == "repository":
             got = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "cat-file", "blob",
                                   self.context()["commit"] + ":" + path], cwd=self.cwd, capture_output=True, timeout=60)
             if got.returncode != 0:
                 raise ValueError("Input " + path + " cannot be read from the repository")
-            return got.stdout[:bench.INPUT_MAX_BYTES + 1]
+            return got.stdout
         file = self.data()[0]
-        for part in path.split("/"):
-            file = file / part
-            if file.is_symlink():
-                raise ValueError("Input " + path + " names a symbolic link")
-        if not file.is_file():
-            raise ValueError("Input " + path + " is not a file in the data folder")
-        with file.open("rb") as handle:
-            return handle.read(bench.INPUT_MAX_BYTES + 1)
+        try:
+            for part in path.split("/"):
+                file = file / part
+                if file.is_symlink():
+                    raise ValueError("Input " + path + " names a symbolic link")
+            if not file.is_file():
+                raise ValueError("Input " + path + " is not a file in the data folder")
+            with file.open("rb") as handle:
+                return handle.read(bench.INPUT_MAX_BYTES + 1)
+        except OSError:  # its message names the data folder, which stays out of problems and run records
+            raise ValueError("Input " + path + " cannot be read from the data folder") from None
 
     def resolve_input(self, path: str, manifest: dict[str, Any]) -> dict[str, Any]:
         """The record {path, root, name, sha256, bytes} of one input; ValueError when neither or both roots hold it, or
@@ -462,12 +466,9 @@ class BenchGates:
             root, size = "data", listed["bytes"]
             if listed.get("link"):
                 raise ValueError("Input " + path + " names a symbolic link")
-        too_large = ValueError("Input " + path + " is larger than " + str(bench.INPUT_MAX_BYTES) + " bytes")
         if size > bench.INPUT_MAX_BYTES:
-            raise too_large
+            raise ValueError("Input " + path + " is larger than " + str(bench.INPUT_MAX_BYTES) + " bytes")
         content = self.input_bytes(root, path)
-        if len(content) > bench.INPUT_MAX_BYTES:
-            raise too_large
         digest = hashlib.sha256(content).hexdigest()
         if root == "data" and digest != listed["sha256"]:
             raise ValueError("Input " + path + " changed since the data folder's manifest")
@@ -613,7 +614,7 @@ class BenchGates:
 
     def bench_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """Check the plan against the bench policy (bench.plan_problems), the node timeouts and the input files. PASS
-        records each input's content by hash (inputs.json), which the owner approves and dispatch copies. REWORK with
+        records each input's content by hash, which the owner approves and dispatch copies. REWORK with
         the problems, or STOPPED after PLAN_ROUNDS plans. A plan with an empty steps list stops at once: the planner returns
         one when a fact the batch needs is missing, and a rework could only guess it."""
         policy = self.policy()
@@ -636,8 +637,6 @@ class BenchGates:
         if not problems:
             status = "PASS"
             self.save("plan.json", plan)
-            if inputs:
-                self.save("inputs.json", {"commit": self.context()["commit"], "inputs": inputs})
         else:
             status = "STOPPED" if empty or number >= PLAN_ROUNDS else "REWORK"
         self.update(planning={**planning, "round": number, "checked": number, "status": status, "problems": problems,

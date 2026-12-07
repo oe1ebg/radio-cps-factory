@@ -463,7 +463,8 @@ class InputPlanTests(unittest.TestCase):
     def test_what_is_no_relative_path_or_no_usable_name_is_refused(self):
         for inputs in ("a.dat", [3], ["/etc/a.dat"], ["../a.dat"], ["x/../a.dat"], ["x//a.dat"], ["./a.dat"],
                        ["x\\a.dat"], ["a\nb"], ["x/" * 200 + "a"], ["a.dat", "a.dat"], ["a b.dat"], ["a."], ["aux.txt"],
-                       ["x/COM1"], ["a.dat", "b.dat", "c.dat", "d.dat", "e.dat", "f.dat"], ["x/A.dat", "y/a.dat"]):
+                       ["x/COM1"], ["a.dat", "b.dat", "c.dat", "d.dat", "e.dat", "f.dat"], ["x/A.dat", "y/a.dat"],
+                       ["x/.cfg.partial", "y/CFG"]):
             with self.subTest(inputs=inputs):
                 self.assertTrue(self.problems(inputs))
 

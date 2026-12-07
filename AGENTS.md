@@ -19,7 +19,7 @@ This repository holds one Archon workflow pack (Archon 0.18): a delivery process
 
 - Gates decide; agents propose. Never let a stage pass on an agent's claim alone. Bind evidence to the approved specification and the exact commit, and fail closed.
 - Never add a step that merges a PR, rebases, force-pushes, rewrites history or uses a human signing key. Commits and merge commits use the automation identity. Publishing happens only after the gates pass, never with force, never to the target branch.
-- Nothing from an oracle leaves the machine unfiltered. The leak filter withholds; it never redacts. Its findings carry reason codes, never the matched text.
+- Nothing from an oracle leaves the machine unfiltered. One exception: the input files of VM steps that the owner approved with a bench batch go to the bench host and the VM ([docs/bench.md](docs/bench.md#inputs)). The leak filter withholds; it never redacts. Its findings carry reason codes, never the matched text.
 - Commands the gates run never get device access unless the project policy allows it.
 - Do not create worktrees in a gate. Anything a run creates, the run removes, including after a failure.
 - Keep authoritative state in native `archon state` documents and reports in run artifacts. Do not add a second database or scheduler.

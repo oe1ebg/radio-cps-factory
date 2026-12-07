@@ -1,6 +1,6 @@
 # Analysis: one question in an oracle repository
 
-`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on the run's branch. Agents propose; the gates decide. With `publication: "local"` (the default) nothing of a run leaves the machine: no push, no PR. With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
+`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on the run's branch. Agents propose; the gates decide. With `publication: "local"` (the default) nothing of a run leaves the machine: no push, no PR. The one exception is the [input files](bench.md#inputs) of a bench session that the owner approved: they go to the bench host and the VM. With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
 
 This document is the contract between the pack, the oracle repository's policy and the machine. It names no repository, host, path, radio or oracle content.
 
@@ -179,7 +179,7 @@ A session is one rcf-bench batch, run by rcf-bench's gates (`.shared/bench_gates
 
 Only the outputs of VM steps reach the data folder; bench-host commands leave only their logs.
 
-**Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM for the job's life: at most 5 files and 20 MiB together, each approved by the owner with its hash, removed with the job folder, never copied back. A data input must be in the run's manifest and still match it. Data file paths appear in the run's local records and the approval text, and file names also in the job's `JOB.json` and `SHEET.md`; never in notices, issue comments, the PR body or commits.
+**Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM: at most 5 files and 20 MiB together, each approved by the owner with its hash, never copied back. `finish` removes the job folder on the bench host; the VM agent removes its own copies, which no gate can check. A data input must be in the run's manifest and still match it. Naming a data file as an input adds its path to the run's local records and the approval text, and its name to the job's `JOB.json` and `SHEET.md`; it adds nothing to notices, issue comments, the PR body or commits.
 
 ## No bench
 
