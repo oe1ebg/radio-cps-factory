@@ -63,6 +63,7 @@ flowchart TD
   verdict -->|"repair or sync"| start
   verdict -->|"more paths or a question"| path["path-review: the owner decides"]
   path --> start
+  path -->|"reject"| finish
   verdict -->|"ready"| radio["radio-plan (gate), radio-session (operator), radio (gate): only for radio checks"]
   verdict -->|"stop"| finish
   radio --> finish["finish"]

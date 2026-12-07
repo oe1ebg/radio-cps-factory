@@ -1,7 +1,7 @@
 # Analysis: one question in an oracle repository
 
-`rcf-analyze` answers one reverse-engineering question in an oracle repository. Agents propose; the gates decide.
-This page is the contract between the pack, the oracle repository's policy and the machine.
+`rcf-analyze` answers one reverse-engineering question in an oracle repository.
+This page describes its nodes, its gates, its result and its publication.
 
 **Contents**
 
@@ -104,6 +104,7 @@ flowchart TD
     static --> verify["verify gate: grading, checks, coverage"]
     compare --> verify
     verify --> planning["planning: experiment (agent), plan-check (gate)"]
+    verify -->|"nothing to plan"| planresult
     planning --> planresult["plan-result: batch in plain text"]
     planresult --> approve["approve: the owner"]
   end

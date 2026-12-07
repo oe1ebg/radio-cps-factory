@@ -1,7 +1,7 @@
 # Bench: remote radio host and VM agent
 
 The radios and the vendor software are on a bench host with a Windows VM, not on the Archon host.
-This page is the contract between the pack, the bench host and the VM agent.
+This page describes the machine settings, the job protocol, the lock, `rcf-bench` and remote radio checks.
 
 **Contents**
 

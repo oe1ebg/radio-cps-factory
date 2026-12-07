@@ -104,7 +104,7 @@ The repository that `rcf-deliver` changes.
 3. [ ] **Set each variable the policy names** in `~/.archon/.env`, then restart ([Machine setup](#machine-setup)).
 4. [ ] **Say how CI works.** The project's CI must run on draft PRs. For a repository without CI, set `ci_checks: false` ([Publish](architecture.md#10-publish)).
 5. [ ] **Keep the oracle's tool names out of tracked files,** when needed: an oracle's `runner_env` names the variable that holds the oracle's own command. The gate runs it for that oracle's checks, in a temporary copy of the oracle ([`oracle_checks` and `oracles`](policy.md#project-policy-archonradio-cps-factoryjson)).
-6. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)).
+6. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)). Only an oracle repository binds `rcf-triage` ([triage setup](intake.md#setup)).
 7. [ ] **Check it.** Start one run ([Start a run](deliver.md#start-a-run)). Preflight names every problem before an agent starts.
 
 ## Oracle repository setup

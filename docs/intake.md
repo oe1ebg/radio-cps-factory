@@ -109,7 +109,7 @@ flowchart TD
   route -->|"deliver"| b1["run-ended binding deliver-after-triage"]
   route -->|"bench"| b2["run-ended binding bench-after-triage"]
   route -->|"analyze"| b3["run-ended binding analyze-after-triage"]
-  route -->|"owner"| owner["owner: starts nothing. Reasons include protected_path, no_policy_for_route, unclear"]
+  route -->|"owner"| owner["owner: starts nothing. Reasons include protected_path, paths_unreadable, no_policy_for_route, unclear"]
   b1 --> deliver["rcf-deliver"]
   b2 --> bench["rcf-bench"]
   b3 --> analyze["rcf-analyze"]

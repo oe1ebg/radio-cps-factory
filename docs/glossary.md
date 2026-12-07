@@ -1,7 +1,7 @@
 # Glossary
 
 The words this pack uses, one meaning each, with a link to the section that defines it.
-Analysis publication is the analyze key `publication`; see [Publication](analyze.md#publication).
+Read it when a word on another page is not clear.
 
 **Contents**
 
@@ -57,7 +57,7 @@ The repository of the radio programming software that `rcf-deliver` changes. See
 
 ## Publication
 
-What leaves the machine at the end of a run: a push and a draft pull request, or nothing. See [architecture](architecture.md#10-publish).
+What leaves the machine at the end of a run: a push and a draft pull request, or nothing. In analysis, the analyze key `publication` chooses ([Publication](analyze.md#publication)). See [architecture](architecture.md#10-publish).
 
 ## Round
 

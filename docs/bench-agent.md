@@ -12,9 +12,9 @@ The text below the line is what each agent follows; the part above the line is f
 - Below the line: [Check the job](#check-the-job) and the agent's instructions
 - [See also](#see-also)
 
-- They follow the jobs folder protocol in [bench.md](bench.md).
-- Each agent's setup tells it the jobs folder and its own id; this text calls them "the jobs folder you were told" and "your id".
-- The part above the line is the one-time setup of the VM.
+They follow the jobs folder protocol in [bench.md](bench.md).
+Each agent's setup tells it the jobs folder and its own id; this text calls them "the jobs folder you were told" and "your id".
+The part above the line is the one-time setup of the VM.
 
 ## Set up the VM (once)
 

@@ -6,26 +6,25 @@ Further workflows work in the oracle repository: they run bench batches at the r
 Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
 Gates, written in code, decide; agents only propose.
 
+**Contents:** [Overview](#overview) · [Start here](#start-here) · [I want to…](#i-want-to) · [Docs index](#docs-index) · [Install](#install) · [Run](#run) · [Maintain](#maintain) · [License](#license)
+
 ## Overview
 
-The diagram shows the workflows, where they run, what each produces and where the owner acts.
+The diagram shows the workflows, where each runs, what it produces and where the owner acts.
+A run that triage starts works in the repository of the issue. Only an oracle repository binds `rcf-triage` ([triage setup](docs/intake.md#setup)).
 
 ```mermaid
 flowchart TD
   owner["Owner"]
-  issue["Issue with the label archon-triage"]
-  triage["rcf-triage: routes the issue"]
-  subgraph product["Product repository"]
-    deliver["rcf-deliver: one change"]
-    oracle["rcf-oracle: oracle desk, child run"]
-    pr["signed branch and draft pull request"]
-  end
-  subgraph oraclerepo["Oracle repository"]
-    bench["rcf-bench: one approved batch"]
-    analyze["rcf-analyze: one question"]
-    artifacts["outputs in the run's artifacts"]
-    result["result commit: local or draft pull request"]
-  end
+  issue["issue with the label archon-triage"]
+  triage["rcf-triage, in an oracle repository: routes the issue"]
+  deliver["rcf-deliver, in a product repository or the issue's repository: one change"]
+  oracle["rcf-oracle, child run: oracle desk"]
+  bench["rcf-bench, in an oracle repository: one approved batch"]
+  analyze["rcf-analyze, in an oracle repository: one question"]
+  pr["signed branch and draft pull request"]
+  artifacts["outputs in the run's artifacts"]
+  result["result commit: local or draft pull request"]
   owner -->|"adds the label"| issue
   issue --> triage
   triage -->|"deliver"| deliver
