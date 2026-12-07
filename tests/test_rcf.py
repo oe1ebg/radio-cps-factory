@@ -1,6 +1,8 @@
 """radio-cps-factory gates, run against a real temporary repository with a real automation signing key."""
 from copy import deepcopy
+import contextlib
 import importlib.util
+import io
 import hashlib
 import json
 import re
@@ -423,6 +425,15 @@ class GateSignalTests(unittest.TestCase):
                 self.assertEqual(gate.wait(timeout=20), -number)
                 self.assertTrue(self.gone(pid), "the command is still running")
                 self.assertFalse(folder.exists())
+
+    def test_sigint_ends_the_gate_without_an_exception_it_could_catch(self):
+        """Python's own SIGINT handler raises KeyboardInterrupt; the gate dies of the signal instead, like on SIGTERM."""
+        script = self.GATE.replace("rcf.execute(", "try:\n    rcf.execute(") + "except BaseException:\n    pass\n"
+        with patch.object(self, "GATE", script):
+            gate, pid = self.gate_with_child(self.CHILD)
+        os.kill(gate.pid, signal.SIGINT)
+        self.assertEqual(gate.wait(timeout=20), -signal.SIGINT)
+        self.assertTrue(self.gone(pid), "the command is still running")
 
     def test_timeout_still_ends_the_command(self):
         with tempfile.TemporaryDirectory(prefix="rcf-signal-") as temp:
@@ -4711,6 +4722,51 @@ class LiveOracleCheckTests(Repo):
         self.assertIn("could not be removed", result["stderr"])
         self.assertNotIn(str(self.root), result["stderr"])
 
+    def drop_object(self, spec):
+        """Delete one loose object of the oracle source, as a damaged repository would lack it."""
+        name = subprocess.run(["git", "rev-parse", spec], cwd=self.oracle_src, capture_output=True, text=True,
+                              check=True).stdout.strip()
+        (self.oracle_src / ".git" / "objects" / name[:2] / name[2:]).unlink()
+
+    def test_a_copy_that_fails_is_removed_and_fails_the_check(self):
+        (self.oracle_src / "tables").mkdir()
+        (self.oracle_src / "tables" / "width.txt").write_text("8\n")
+        subprocess.run(["git", "add", "tables"], cwd=self.oracle_src, check=True)
+        subprocess.run(["git", "commit", "-qm", "tables"], cwd=self.oracle_src, check=True)
+        self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
+        check = {"id": "oracle-damaged", "oracle": "default", "argv": [PY, "-c", "pass", "{oracle}"]}
+        for case, spec, source in (("missing file", "HEAD:width.txt", self.oracle_src),
+                                   ("missing folder", "HEAD:tables", self.oracle_src / "tables")):
+            with self.subTest(case), patch.dict(os.environ, {"RCF_LIVE_ORACLE": str(source)}):
+                self.drop_object(spec)
+                result = self.gates.run_oracle_check(check)
+                self.assertIsNone(result["exit_code"])
+                self.assertIn("Copying the oracle default", result["stderr"])
+                self.assertNotIn(str(self.root), result["stderr"])
+                self.assertEqual(self.copies(), [])
+
+    def test_a_copy_that_stays_is_reported_when_the_check_does_not_return(self):
+        self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
+        self.addCleanup(lambda: [shutil.rmtree(p) for p in self.copies()])
+        stderr = io.StringIO()
+        with patch.object(rcf, "remove_tree", return_value=False), patch.object(self.gates, "run", side_effect=ValueError("x")), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(ValueError):
+            self.gates.run_oracle_check({"id": "oracle-raises", "oracle": "default", "argv": [PY, "-c", "pass", "{oracle}"]})
+        self.assertIn("could not be removed", stderr.getvalue())
+        self.assertNotIn(str(self.root), stderr.getvalue())
+
+    def test_removing_a_copy_does_not_follow_its_links(self):
+        outside = self.root / "outside"
+        (outside / "inner").mkdir(parents=True)
+        os.chmod(outside, 0o500)
+        self.addCleanup(os.chmod, outside, 0o700)
+        copy = self.root / "copy"
+        copy.mkdir()
+        (copy / "link").symlink_to(outside, target_is_directory=True)
+        self.assertTrue(rcf.remove_tree(copy))
+        self.assertTrue((outside / "inner").is_dir())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+
     def test_the_copy_is_removed_when_archon_signals_the_gate(self):
         """A signal ends the gate without its finally blocks; the gate removes the copy before it dies."""
         self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
@@ -4733,6 +4789,8 @@ class LiveOracleCheckTests(Repo):
         (self.oracle_src / "draft.txt").write_text("untracked\n")
         subprocess.run(["git", "add", "kept.txt", ".gitattributes"], cwd=self.oracle_src, check=True)
         subprocess.run(["git", "commit", "-qm", "kept"], cwd=self.oracle_src, check=True)
+        (self.oracle_src / "staged.txt").write_text("staged\n")
+        subprocess.run(["git", "add", "staged.txt"], cwd=self.oracle_src, check=True)
         ignored = self.oracle_src / "local-oracle"
         ignored.mkdir()
         (ignored / "width.txt").write_text("8\n")
@@ -4746,7 +4804,7 @@ class LiveOracleCheckTests(Repo):
                 self.assertEqual(result["exit_code"], 0, result["stderr"])
                 self.assertEqual(result["stdout"].strip(), str(listed))
         status = subprocess.run(["git", "status", "--porcelain"], cwd=self.oracle_src, capture_output=True, text=True)
-        self.assertEqual(status.stdout, "?? draft.txt\n")
+        self.assertEqual(status.stdout, "A  staged.txt\n?? draft.txt\n")  # the source's own index is unchanged
 
 
 class PreflightTests(Repo):
