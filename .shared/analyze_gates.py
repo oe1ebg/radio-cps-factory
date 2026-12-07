@@ -940,11 +940,11 @@ class AnalyzeGates:
         return (state.get("context") or {}).get("coverage_before") or {}
 
     def result_changes(self, gates: rcf.Gates, own: str) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
-        """The files the result agent changed (own is the notes file settle named), the problems of its change (scope, test, grade markers, notes and
+        """The files the result agent changed, the problems of its change (scope, test, grade markers, notes and
         notes_dir), their PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses
         (rcf-deliver's diff filter) and raw data in any added line, and in a test also any name of the data folder (the
-        test must run without it). A test that names
-        a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
+        test must run without it). A test that names a docs path or a Markdown file is refused: it must check code on
+        synthetic bytes, not the docs' wording. own is the notes file settle named."""
         policy = self.policy()
         names = rcf.changed(self.cwd)
         problems = []
