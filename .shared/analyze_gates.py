@@ -413,7 +413,8 @@ class AnalyzeGates:
 
     def take_lock(self) -> list[str]:
         """Take the repository's lock with this run's ID by compare-and-set. A holder that is live keeps it; a holder
-        that has ended is taken over. A resume finds its own ID. Any doubt is a problem: the run does not start."""
+        that has ended is taken over. A resume finds its own ID. Any doubt is a problem: preflight does not start the
+        run, and publish pushes nothing."""
         try:
             store = self.lock_state()
             revision, value = store.get()
@@ -1263,8 +1264,9 @@ class AnalyzeGates:
                 "reason": "A draft PR to " + target_branch + " is open"}
 
     def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed), and for
-        a change that the checks did not confirm. Writes report.md into the run's artifacts."""
+        """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed, after at
+        least one verified loop), and for a change that the checks did not confirm. A run whose loops ended before
+        any loop was verified (its lanes failed twice) is INCOMPLETE. Writes report.md into the run's artifacts."""
         try:
             state = self.get()[1]
         except ValueError:
@@ -1278,8 +1280,10 @@ class AnalyzeGates:
             status, reason = "PREFLIGHT", "Preflight: " + "; ".join(problems)[:600]
         elif checked:
             status, reason = checked["status"], checked["reason"]
-        elif settled:
+        elif settled and any(loop.get("verified") for loop in (state.get("loops") or {}).values()):
             status, reason = "OPEN", "Nothing confirmed: " + settled.get("reason", "")
+        elif settled:
+            status, reason = "INCOMPLETE", "Nothing was analysed: " + settled.get("reason", "")
         else:
             status, reason = "INCOMPLETE", "The analysis did not reach its result"
         publication = state.get("publication") or {}

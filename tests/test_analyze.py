@@ -1069,6 +1069,10 @@ class LoopTests(AnalyzeCase):
         self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
         self.assertIsNone(self.state.value["loop_open"])
         self.assertEqual(self.state.value["loop"], 1)
+        # Nothing was analysed, so the run does not end as a successful OPEN.
+        self.gates.analyze_settle({})
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"], final["open"]), (False, "INCOMPLETE", 0))
 
     def test_a_loop_that_failed_otherwise_still_counts(self):
         cases = {"no outcomes": None, "another node": {"other": ("verify",)}}

@@ -164,7 +164,7 @@ When the `static` or `compare` node of a loop fails (for example on a usage limi
 
 - `loop-start` returns the loop's stored start. When its session ended already, without the session: the bench host is not touched again, and `session-end` returns its stored record, so the outputs the session took into the data folder are used as they are.
 - Both lanes run again, also when only one of them failed: half a loop is not verified.
-- A second failure of the same loop ends the loops. The next resume closes the loop without running the lanes, and the run goes to its result with what earlier loops confirmed.
+- A second failure of the same loop ends the loops. The next resume closes the loop without running the lanes, and the run goes to its result with what earlier loops confirmed. When no loop was verified (loop 1 failed twice), the result is `INCOMPLETE`, not `OPEN`: nothing was analysed.
 
 A loop that analysed and found nothing, a rejected or failed session, and a failure of any other node still count. Outcomes that are missing or of another shape count the loop too.
 
@@ -215,7 +215,7 @@ What the gate cannot check:
 - The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; only the `.md` rule applies then.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
-Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit. A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3), and the leak filter's codes (rule 5). The ended comment on the issue posts them ([intake.md](intake.md)).
+Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit (`INCOMPLETE` when no loop was verified, see [Interrupted loop](#interrupted-loop)). A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3), and the leak filter's codes (rule 5). The ended comment on the issue posts them ([intake.md](intake.md)).
 
 ## Fresh base
 
