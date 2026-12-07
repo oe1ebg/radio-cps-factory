@@ -29,7 +29,7 @@ compare:
   hypotheses: []
 verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
 plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
-settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, generated_paths: '[]', new_id: ""}
 result-write:
   summary: "Documented the header length with its grade marker [E] and the notes line; the test decodes a header built in memory."
   files: [docs/header.md, docs/notes.md, tests/test_header.py]

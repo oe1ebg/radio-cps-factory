@@ -60,7 +60,7 @@ DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # 
 # The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
 # codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
 END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
-PROBLEM_CODES = ("empty", "scope", "test", "facts")
+PROBLEM_CODES = ("empty", "scope", "test", "facts", "generated", "new_id")
 REFUSED_CODES = PROBLEM_CODES + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name") + DATA_CODES
 PROBLEMS_MAX = 50
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
@@ -890,11 +890,17 @@ class AnalyzeGates:
                   "hypotheses": str(self.artifacts / "candidates.json"),
                   "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
                   "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
-                  "notes_path": policy["notes_path"]}
+                  "notes_path": policy["notes_path"],
+                  "generated_paths": json.dumps(policy.get("generated_paths") or []),
+                  "new_id": policy.get("new_id", "").replace("{issue}", self.question_key())}
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
         return result
+
+    def question_key(self) -> str:
+        saved = self.read("request.json", {})
+        return analyze.question_key(saved.get("issue"), saved.get("request", ""))
 
     def tracked_changes(self) -> list[str]:
         return [line for line in rcf.git(self.cwd, "status", "--porcelain=v1", "--untracked-files=no").splitlines() if line]
@@ -937,8 +943,32 @@ class AnalyzeGates:
             return fresh.get("coverage_before") or {}
         return (state.get("context") or {}).get("coverage_before") or {}
 
+    def refused_ids(self, gates: rcf.Gates, names: list[str]) -> int:
+        """How many item IDs the change introduces that are not of this run's new_id. An ID is looked for at the start
+        of the names and headings of the changed docs files; it is new when no docs file at HEAD has it there."""
+        policy = self.policy()
+        template = policy.get("new_id")
+        if not template:
+            return 0
+        pattern = analyze.item_id_pattern(template)
+        new: set[str] = set()
+        for name in names:
+            if (not rcf.matches(name, policy["docs_paths"])
+                    or rcf.matches(name, policy["test_paths"] + (policy.get("generated_paths") or []))):
+                continue
+            path = self.cwd / name
+            content = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+            new |= analyze.item_ids(pattern, name, content.decode("utf-8", errors="replace"))
+        for name in rcf.git(self.cwd, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0"):
+            if new and name and rcf.matches(name, policy["docs_paths"]):
+                content = gates.earlier_content(name, None)[0]
+                new -= analyze.item_ids(pattern, name, content.decode("utf-8", errors="replace"))
+        key = self.question_key()
+        return sum(not analyze.valid_new_id(template, key, item_id) for item_id in new)
+
     def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
-        """The files the result agent changed, the problems of its change (scope, test, grade markers and notes), their
+        """The files the result agent changed, the problems of its change (scope, generated files, item IDs, test,
+        grade markers and notes), their
         PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
         and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
         a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
@@ -953,6 +983,15 @@ class AnalyzeGates:
         if outside:
             problems.append(str(len(outside)) + " changed files are outside docs_paths and test_paths")
             problem_codes.add("scope")
+        generated = [n for n in names if rcf.matches(n, policy.get("generated_paths") or [])]
+        if generated:
+            problems.append(str(len(generated)) + " changed files are generated files (generated_paths); a tool writes "
+                            "them, never a result")
+            problem_codes.add("generated")
+        refused = self.refused_ids(gates, names)
+        if refused:
+            problems.append(str(refused) + " new item IDs do not match new_id")
+            problem_codes.add("new_id")
         tests = [n for n in names if rcf.matches(n, policy["test_paths"])]
         if names and not tests:
             problems.append("The change has no test in test_paths")
@@ -1018,8 +1057,8 @@ class AnalyzeGates:
                 copy.write_bytes(path.read_bytes())
 
     def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The gate of the result: only paths in docs_paths and test_paths, at least one test and no test that reads
-        the docs, a grade marker on every docs line that records a finding, every finding with its location and
+        """The gate of the result: only paths in docs_paths and test_paths, no generated file, no new item ID outside
+        new_id, at least one test and no test that reads the docs, a grade marker on every docs line that records a finding, every finding with its location and
         evidence files in the notes file, nothing the leak filter finds, and every check and the coverage check pass
         with the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in

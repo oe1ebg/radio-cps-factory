@@ -33,7 +33,7 @@ experiment:
 plan-check: {status: PASS, done: true, round: 1, problems: []}
 plan-result: {status: PASS, continue: true, batch: BATCH-TEXT, reason: "A batch waits for the owner's approval"}
 approve: {decision: approve, text: ""}
-settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The loop limit (max_loops 2) is reached, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The loop limit (max_loops 2) is reached, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, generated_paths: '[]', new_id: ""}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the loop limit is reached", report: REPORT-FILE}

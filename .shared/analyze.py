@@ -31,7 +31,8 @@ ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9](?:[a-z0-9._/-]{0,198}[a-z0-9])?"
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
-                "max_loops", "grading", "commit_grades", "notes_path", "max_open_questions", "publication"}
+                "max_loops", "grading", "commit_grades", "notes_path", "max_open_questions", "publication",
+                "generated_paths", "new_id"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
@@ -69,6 +70,12 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 MANIFEST_MAX_FILES = 50000
+
+# analyze.new_id: <letters><separator>{issue}<separator>{suffix}. The fixed letters are what makes an item ID
+# detectable in a heading or a file name.
+NEW_ID = re.compile(r"([A-Za-z]{1,8})([-_.]?)\{issue\}([-_.]?)\{suffix\}")
+SUFFIX = "[a-z]{1,2}"
+HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*)$", re.M)
 
 
 def setting(analyze: dict[str, Any], key: str) -> int:
@@ -173,6 +180,13 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         if hit:
             raise ValueError("Policy analyze " + key + " must not cover " + ", ".join(hit))
     validate_notes_path(analyze.get("notes_path"), analyze["docs_paths"], matches)
+    if "generated_paths" in analyze and analyze["generated_paths"] != []:
+        validate_globs(analyze["generated_paths"], "generated_paths")
+        if matches(analyze["notes_path"], analyze["generated_paths"]):
+            raise ValueError("Policy analyze generated_paths must not cover notes_path")
+    if "new_id" in analyze and (not isinstance(analyze["new_id"], str) or not NEW_ID.fullmatch(analyze["new_id"])):
+        raise ValueError("Policy analyze new_id must be <letters><optional - _ .>{issue}<optional - _ .>{suffix}, "
+                         "for example U-{issue}{suffix}")
     if "grading" in analyze:
         validate_grading(analyze["grading"])
     if "commit_grades" in analyze and (not isinstance(analyze["commit_grades"], list)
@@ -674,6 +688,35 @@ def reads_docs(source: str, docs_paths: list[str], notes_path: str) -> bool:
         if re.search(r"(?<![\w.-])" + re.escape(head) + r"/", source) or re.search(r"[\"']" + first + r"[\"'/]", source):
             return True
     return notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
+
+
+# ---------------------------------------------------------------- new item IDs
+
+def question_key(issue: Any, request: str) -> str:
+    """The issue or question key: the issue number, or for a run without an issue "q" and 8 hex digits of the request
+    text. It names the question, not the run."""
+    if type(issue) is int and issue > 0:
+        return str(issue)
+    return "q" + hashlib.sha256(request.strip().encode("utf-8")).hexdigest()[:8]
+
+
+def item_id_pattern(template: str) -> re.Pattern[str]:
+    """What looks like an item ID of the template's scheme: its letters, then a number or a question key, then
+    optionally letters, directly or after the template's separator."""
+    prefix, _, separator = NEW_ID.fullmatch(template).groups()
+    return re.compile(re.escape(prefix) + r"[-_.]?(?:[0-9]+|q[0-9a-f]{8})(?:[a-z]+|" + re.escape(separator) + SUFFIX
+                      + r")?(?![A-Za-z0-9])")
+
+
+def item_ids(pattern: re.Pattern[str], name: str, content: str) -> set[str]:
+    """The item IDs that start the file's name or one of its ATX headings."""
+    texts = [name.rsplit("/", 1)[-1], *HEADING.findall(content)]
+    return {found.group() for found in (pattern.match(text.lstrip("`*[(")) for text in texts) if found}
+
+
+def valid_new_id(template: str, key: str, item_id: str) -> bool:
+    stem = template.replace("{issue}", key).replace("{suffix}", "")
+    return bool(re.fullmatch(re.escape(stem) + SUFFIX, item_id))
 
 
 # ---------------------------------------------------------------- coverage

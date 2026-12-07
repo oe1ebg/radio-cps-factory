@@ -27,7 +27,7 @@ compare:
   hypotheses: []
 verify: {loop: 1, valid: 0, refused: 1, downgraded: 0, candidates: 0, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
 plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
-settle: {write: false, candidates: 0, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+settle: {write: false, candidates: 0, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, generated_paths: '[]', new_id: ""}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: nothing is open", report: REPORT-FILE}

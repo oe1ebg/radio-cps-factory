@@ -16,7 +16,7 @@ loop-start: {loop: 2, session: true, vm_start: false, max_hypotheses: 50, reason
 dispatch: {approved: false, vm: false, job_id: "", steps_run: 0, reason: The owner rejected the batch}
 session-end: {loop: 2, session: REJECTED, analyse: false, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 plan-result: {status: NONE, continue: false, batch: "", reason: The owner rejected the session of loop 1}
-settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The owner rejected the session of loop 1, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The owner rejected the session of loop 1, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, generated_paths: '[]', new_id: ""}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the owner rejected the session of loop 1", report: REPORT-FILE}
