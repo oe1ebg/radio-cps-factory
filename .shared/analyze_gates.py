@@ -460,7 +460,8 @@ class AnalyzeGates:
         return []
 
     def bench_problems(self, policy: dict[str, Any]) -> list[str]:
-        """rcf-bench's preflight checks of the bench policy: the wait loop's bound and the bench host."""
+        """rcf-bench's preflight checks of the bench policy: the wait loop's bound, the bench host and a set job signing
+        key."""
         problems = []
         rounds = -(-bench.setting(policy, "wait_seconds") // bench.setting(policy, "poll_seconds")) + 2
         if rounds > VM_WAIT_ITERATIONS:
@@ -469,7 +470,7 @@ class AnalyzeGates:
         probe = bench_gates.BenchGates(cwd=self.cwd, artifacts=self.artifacts / "bench-preflight", run_id=self.run_id,
                                        state=ContextState({}), archon=self.archon, clock=self.clock,
                                        environ=self.environ, live=self.live)
-        return problems + probe.remote_problems(policy)
+        return problems + probe.remote_problems(policy) + probe.job_key_problems(False)
 
     def mcp_problems(self) -> list[str]:
         folder = self.cwd / MCP_DIR
@@ -841,7 +842,7 @@ class AnalyzeGates:
                 result = {"status": "PASS", "continue": True, "batch": planned_result["batch"],
                           "reason": "A batch waits for the owner's approval"}
             else:
-                ended = ended or "No experiment plan passed the plan gate"
+                ended = ended or "The experiment plan stopped: " + planned_result["reason"]
                 result = {"status": "STOPPED", "continue": False, "batch": "", "reason": planned_result["reason"]}
         revision, state = self.get()
         state["loops"][str(number)].update(plan_result=result, planned=planned)

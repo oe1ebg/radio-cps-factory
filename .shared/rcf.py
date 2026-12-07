@@ -145,7 +145,7 @@ def bwrap_works(bwrap: str) -> str:
 
 
 # Variables a command the implementer wrote or influences must not see, besides those the policy names.
-SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", bench.JOB_KEY_ENV, "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY")
 
 
@@ -1372,6 +1372,15 @@ def signing_paths() -> list[str]:
     return paths
 
 
+def job_key_paths() -> list[str]:
+    """The bench job signing key (docs/bench.md, "Job signing key") when it is set and exists. The file alone: its
+    folder may be ~/.ssh, which project checks may need."""
+    value = os.environ.get(bench.JOB_KEY_ENV, "").strip()
+    if not value or not Path(value).expanduser().exists():
+        return []
+    return [str(Path(value).expanduser())]
+
+
 def deny_files(policy: dict[str, Any]) -> list[str]:
     """The files that deny-list variables name. A variable that holds patterns, not a path, adds nothing."""
     found = []
@@ -1384,8 +1393,8 @@ def deny_files(policy: dict[str, Any]) -> list[str]:
 
 def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
     """What commands the implementer wrote or influences must not reach: the factory's signing identity and
-    credentials, every deny-list, oracle source and oracle runner variable, the radio port variables (except keep_env, the port of the
-    radio that check works with), the bench variables, the folders and files those name, and Archon's environment
+    credentials, the bench job signing key, every deny-list, oracle source and oracle runner variable, the radio port
+    variables (except keep_env, the port of the radio that check works with), the bench variables, the folders and files those name, and Archon's environment
     files. Network access stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
     env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e[key] for e in oracles(policy) for key in ("source_env", "runner_env") if e[key]}
     env |= {r["port_env"] for r in radios(policy)}
@@ -1396,7 +1405,7 @@ def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
                 if isinstance(policy["bench"].get(key), str)}
     env.discard(keep_env)
     paths: list[str] = []
-    for path in [*signing_paths(), *deny_files(policy), *archon_env_files()]:
+    for path in [*signing_paths(), *job_key_paths(), *deny_files(policy), *archon_env_files()]:
         for name in (os.path.abspath(path), os.path.realpath(path)):
             if os.path.exists(name) and name not in paths:
                 paths.append(name)
@@ -1448,8 +1457,8 @@ def oracles_root() -> Path:
 
 def agent_denials(policy: dict[str, Any], cwd: Path) -> list[str]:
     """What no agent of a delivery run may read: the pinned oracle clones, each oracle source that is a local
-    directory (as given and resolved), the signing folder and identity file, each deny-list file and Archon's
-    environment files. An oracle variable that cannot be parsed fails closed."""
+    directory (as given and resolved), the signing folder and identity file, the bench job signing key, each deny-list
+    file and Archon's environment files. An oracle variable that cannot be parsed fails closed."""
     paths = [str(oracles_root())]
     for entry in oracles(policy):
         if entry["source_env"] is not None:
@@ -1457,7 +1466,7 @@ def agent_denials(policy: dict[str, Any], cwd: Path) -> list[str]:
             source = parse_oracle_source(value)
             if source["kind"] == "path":
                 paths += [str(Path(value.strip()).expanduser()), source["path"]]
-    return list(dict.fromkeys([*paths, *signing_paths(), *deny_files(policy), *archon_env_files(cwd)]))
+    return list(dict.fromkeys([*paths, *signing_paths(), *job_key_paths(), *deny_files(policy), *archon_env_files(cwd)]))
 
 
 def agent_settings(policy: dict[str, Any], cwd: Path) -> dict[str, Any]:

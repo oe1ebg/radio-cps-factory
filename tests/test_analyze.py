@@ -702,7 +702,9 @@ class AnalyzeCase(unittest.TestCase):
         self.podman.write_text(FAKE_PODMAN.format(python=PY), encoding="utf-8")
         self.podman.chmod(0o755)
         (tools / "image-present").write_text("", encoding="utf-8")
-        self.env = {DATA_ENV: str(self.data)}
+        job_key = keys / "job-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(job_key)], check=True)
+        self.env = {DATA_ENV: str(self.data), bench_gates.bench.JOB_KEY_ENV: str(job_key)}
         patched = patch.dict(os.environ, {"ARCHON_HOME": str(self.root / "archon-home"),
                                           "FACTORY_SIGNING_CONFIG": str(identity), DATA_ENV: str(self.data)})
         patched.start()
@@ -850,6 +852,14 @@ class PreflightTests(AnalyzeCase):
             result = self.gates.analyze_preflight({})
             self.assertFalse(result["ready"])
             self.assertIn("FACTORY_BENCH_JOBS", " ".join(result["problems"]))
+            self.setUp()
+            self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True), "bench": bench_policy()}))
+            self.git("commit", "-qam", "bench")
+            self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": str(jobs)})
+            Path(self.env[bench_gates.bench.JOB_KEY_ENV]).chmod(0o644)
+            result = self.gates.analyze_preflight({})
+            self.assertFalse(result["ready"])
+            self.assertIn(bench_gates.bench.JOB_KEY_ENV, " ".join(result["problems"]))
 
 
 class DenialAndIntakeTests(AnalyzeCase):
@@ -1316,7 +1326,7 @@ class SessionTests(AnalyzeCase):
         self.git("commit", "-qam", "bench")
         self.gates = self.make()
 
-    def planned(self):
+    def planned(self, status="PASS"):
         self.started()
         files = self.files()
         _, _, verified, _ = None, None, None, None
@@ -1335,8 +1345,10 @@ class SessionTests(AnalyzeCase):
         checked = self.gates.analyze_plan_check({"report": json.dumps(plan)})
         self.assertEqual(checked["status"], "PASS", checked["problems"])
         result = self.gates.analyze_plan_result({})
-        self.assertEqual((result["status"], result["continue"]), ("PASS", True))
-        self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+        self.assertEqual((result["status"], result["continue"]), (status, status == "PASS"))
+        if status == "PASS":
+            self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+        return result
 
     def next_loop(self, decision="approve"):
         answer = {"decision": decision, "text": ""}
@@ -1358,6 +1370,12 @@ class SessionTests(AnalyzeCase):
             "files": [{"name": "read-1.img", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}]}),
             encoding="utf-8")
         (folder / "RESULTS.md").write_text("Read.\nDONE\n", encoding="utf-8")
+
+    def test_a_vm_plan_without_the_job_key_ends_the_loops_with_the_keys_reason(self):
+        del self.env[bench_gates.bench.JOB_KEY_ENV]
+        planned = self.planned("STOPPED")
+        self.assertIn(bench_gates.bench.JOB_KEY_ENV, planned["reason"])
+        self.assertIn(bench_gates.bench.JOB_KEY_ENV, self.gates.analyze_settle({})["reason"])
 
     def test_an_approved_session_runs_with_the_bench_gates_and_feeds_the_next_loop(self):
         self.planned()

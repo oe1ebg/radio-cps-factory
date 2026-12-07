@@ -462,6 +462,19 @@ def sheet_text(job: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# Job signing (docs/bench.md, "Job signing key"). The gate signs the bytes of JOB.json followed directly by the bytes of
+# SHEET.md with one SSH key; the signature is JOB.sig. The VM agent verifies the same bytes with Windows ssh-keygen
+# before it acts (docs/bench-agent.md, "Check the job"). The private key's path is a machine setting: fixed name, never
+# named by the policy.
+JOB_KEY_ENV = "FACTORY_BENCH_JOB_KEY"
+JOB_NAMESPACE = "rcf-bench-job"
+JOB_SIGNATURE = "JOB.sig"
+
+
+def job_bytes(job: dict[str, Any]) -> bytes:
+    return (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def job_status(files: dict[str, bytes | None]) -> dict[str, str]:
     """The state of a job from the contents of CLAIMED, RESULTS.md, FAILED and CANCELLED (None or missing: the file
     is absent). The reason names files and rules, never their content."""

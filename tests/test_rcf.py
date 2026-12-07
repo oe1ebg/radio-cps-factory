@@ -4110,6 +4110,20 @@ class SecretDenialTests(Repo):
         self.assertIn(str(self.keys / "automation"), paths)
         self.assertNotIn(str(self.keys), paths)
 
+    def test_the_bench_job_key_is_hidden_but_not_its_folder(self):
+        self.start_secret_policy()
+        folder = self.root / "job-keys"
+        folder.mkdir()
+        key = folder / "job-key"
+        key.write_text("invented key\n", encoding="utf-8")
+        with patch.dict(os.environ, {rcf.bench.JOB_KEY_ENV: str(key)}):
+            secrets = rcf.secrets_for(self.gates.policy())
+            denied = rcf.agent_denials(self.gates.policy(), self.repo)
+        self.assertIn(rcf.bench.JOB_KEY_ENV, secrets.env)
+        for paths in (secrets.paths, denied):
+            self.assertIn(str(key), paths)
+            self.assertNotIn(str(folder), paths)
+
     def test_an_unreadable_identity_fails_closed(self):
         self.start_secret_policy()
         (self.keys / "identity.json").write_text("not json")
