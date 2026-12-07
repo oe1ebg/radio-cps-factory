@@ -496,34 +496,6 @@ def verify_argv(ssh_keygen: str, signers: str, signature: str) -> list[str]:
     return [ssh_keygen, "-Y", "verify", "-f", signers, "-I", JOB_SIGNER, "-n", JOB_NAMESPACE, "-s", signature]
 
 
-def signed_job_problems(folder_name: str, job_data: bytes, sheet_data: bytes, now: datetime) -> list[str]:
-    """What the VM agent checks in the signed files besides the signature: the job belongs in this folder, is approved
-    and is not past its deadline. A signed job replayed under another folder or after its deadline fails here. The
-    problems name files and rules, never content."""
-    try:
-        job = json.loads(job_data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        job = None
-    if not isinstance(job, dict):
-        return ["JOB.json is not a JSON object"]
-    problems = []
-    job_id = job.get("job_id")
-    if job_id != folder_name:
-        problems.append("job_id in JOB.json is not the name of the job folder: the job was moved")
-    if not isinstance(job_id, str) or sheet_data.split(b"\n", 1)[0] != ("# Job " + job_id).encode("utf-8"):
-        problems.append("The first line of SHEET.md is not '# Job <job_id>'")
-    if job.get("approved") is not True:
-        problems.append("approved in JOB.json is not true")
-    try:
-        deadline = datetime.strptime(job.get("deadline_at"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        problems.append("deadline_at in JOB.json is not a time like 2026-01-31T12:00:00Z")
-    else:
-        if deadline <= now:
-            problems.append("deadline_at in JOB.json has passed")
-    return problems
-
-
 def job_status(files: dict[str, bytes | None]) -> dict[str, str]:
     """The state of a job from the contents of CLAIMED, RESULTS.md, FAILED and CANCELLED (None or missing: the file
     is absent). The reason names files and rules, never their content."""

@@ -517,44 +517,6 @@ class JobTests(unittest.TestCase):
             self.assertNotIn(bench.WORK_ROOT, text, prompt)
 
 
-class SignedJobTests(unittest.TestCase):
-    """What the VM agent checks in a job besides its signature (docs/bench-agent.md, "Check the job")."""
-    job = JobTests.job
-
-    def files(self, **changes):
-        job = {**self.job(), **changes}
-        return bench.job_bytes(job), bench.sheet_bytes(job)
-
-    def problems(self, folder="abcdef01-2", now=NOW, **changes):
-        return bench.signed_job_problems(folder, *self.files(**changes), now)
-
-    def test_the_gates_job_passes(self):
-        self.assertEqual(self.problems(), [])
-        job_data, sheet_data = self.files()
-        self.assertEqual(json.loads(job_data), self.job())
-
-    def test_each_rule_fails_on_its_own(self):
-        for problems, word in ((self.problems(folder="abcdef01-3"), "job_id"),
-                               (self.problems(now=NOW + timedelta(seconds=3600)), "deadline_at"),
-                               (self.problems(deadline_at="tomorrow"), "deadline_at"),
-                               (self.problems(approved=False), "approved"),
-                               (self.problems(approved="true"), "approved")):
-            with self.subTest(word=word):
-                self.assertEqual(len(problems), 1, problems)
-                self.assertIn(word, problems[0])
-
-    def test_the_sheet_must_belong_to_the_job(self):
-        job_data, _ = self.files()
-        _, other_sheet = self.files(job_id="abcdef01-3")
-        self.assertEqual(bench.signed_job_problems("abcdef01-2", job_data, other_sheet, NOW),
-                         ["The first line of SHEET.md is not '# Job <job_id>'"])
-
-    def test_a_job_file_that_is_no_object_fails(self):
-        for data in (b"[]", b"\xff", b""):
-            self.assertEqual(bench.signed_job_problems("abcdef01-2", data, b"# Job abcdef01-2\n", NOW),
-                             ["JOB.json is not a JSON object"])
-
-
 class StatusTests(unittest.TestCase):
     def state(self, **files):
         return bench.job_status({k.replace("_md", ".md"): v for k, v in files.items()})
