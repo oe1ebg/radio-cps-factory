@@ -56,6 +56,7 @@ GRADES = ("C", "E", "?")
 HYPOTHESIS_KEYS = {"subject", "property", "value", "grade", "evidence"}
 OPTIONAL_KEYS = {"location", "observation"}
 OBSERVATION_KINDS = ("static", "capture", "bench_change", "review")
+BENCH_KINDS = ("capture", "bench_change")  # the observations a bench session can make
 NOTE_KEYS = {"subject", "text"}
 OBSERVATION_MAX, NOTES_MAX, NOTE_MAX, SUBJECTS_MAX = 300, 50, 200, 100
 SUBJECT_MAX, VALUE_MAX, EVIDENCE_MAX, EVIDENCE_PATH_MAX, LOCATION_MAX = 80, 200, 10, 1000, 200
@@ -385,8 +386,9 @@ def lane_results(output: Any, files: dict[str, str], limit: int, need_location: 
                  ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """lane_hypotheses, then the grading rules on each valid hypothesis: the valid ones (downgraded where a rule is
     not met), the problems, one record per downgrade {hypothesis, from, to, rules}, and one per observation that scan
-    (the leak filter: reason codes for a text) found something in {hypothesis, item, codes}. Such an observation is
-    left out; its hypothesis stays. The records hold numbers, rule names and codes, never values."""
+    (the leak filter: reason codes for a text) found something in {hypothesis, item, codes}. Such an observation keeps
+    its kind (a closed list) and loses its text; its hypothesis stays. The records hold numbers, rule names and codes,
+    never values."""
     if not isinstance(output, dict) or not isinstance(output.get("hypotheses"), list):
         return [], ["the output is not {hypotheses: [...]}"], [], []
     valid, problems, downgrades, dropped = [], [], [], []
@@ -405,6 +407,7 @@ def lane_results(output: Any, files: dict[str, str], limit: int, need_location: 
                 codes = scan(proposed["text"]) if scan else []
                 if codes:
                     dropped.append({"hypothesis": n, "item": "observation", "codes": codes})
+                    kept["observation"] = {"kind": proposed["kind"]}
                 else:
                     kept["observation"] = {"kind": proposed["kind"], "text": proposed["text"].strip()}
             if grading:
@@ -492,7 +495,7 @@ def grading_text(analyze: dict[str, Any]) -> str:
 
 
 def subject_key(subject: str) -> str:
-    """A subject or a value as it compares: any case, any run of white space."""
+    """A subject as it compares: any case, any run of white space."""
     return " ".join(subject.split()).casefold()
 
 
@@ -505,9 +508,9 @@ RANK = {"C": 2, "E": 1, "?": 0}
 
 def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C",)) -> list[dict[str, Any]]:
     """One entry per (subject, property), in the order first seen. The strongest grade wins; on equal grades the later
-    one wins. The entry keeps the winner's observation, or the other one's when the winner has none. Two values of the
-    same committable grade (grades: C, or C and E) that differ in more than case and white space are a conflict: the
-    entry is open, and conflict_with names the lanes and loops that reported that grade. An item is a lane's hypothesis
+    one wins. The entry keeps the winner's observation, or the other one's when the winner has none or only a withheld
+    one and the other has a text. Two values of the same committable grade (grades: C, or C and E) that differ in more
+    than white space are a conflict (case counts: a protocol's R and r are different bytes): the entry is open, and conflict_with names the lanes and loops that reported that grade. An item is a lane's hypothesis
     (with lane and loop) or an entry of an earlier merge, whose sources and conflict stay. Every entry gets its status:
     candidate (its grade is in grades, no conflict) or open."""
     merged: dict[tuple[str, str], dict[str, Any]] = {}
@@ -519,7 +522,7 @@ def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C
         parties = earlier.get("conflict_with", []) + item.get("conflict_with", [])
         conflict = bool(earlier.get("conflict") or item.get("conflict"))
         if (earlier and earlier["grade"] == item["grade"] and item["grade"] in grades
-                and subject_key(earlier["value"]) != subject_key(item["value"])):
+                and earlier["value"].split() != item["value"].split()):
             conflict = True
             parties += [{k: s[k] for k in ("lane", "loop") if k in s}
                         for s in sources if s.get("grade") == item["grade"]]
@@ -527,8 +530,9 @@ def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C
         winner, other = (item, earlier) if wins else (earlier, item)
         entry = {k: v for k, v in winner.items() if k not in ("lane", "loop")}
         entry.update(sources=sources, conflict=conflict)
-        if "observation" not in entry and "observation" in other:
-            entry["observation"] = other["observation"]
+        proposal = other.get("observation")
+        if proposal and ("observation" not in entry or "text" in proposal and "text" not in entry["observation"]):
+            entry["observation"] = proposal
         if parties:
             entry["conflict_with"] = [p for n, p in enumerate(parties) if p not in parties[:n]]
         merged[key] = entry
@@ -539,53 +543,42 @@ def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C
 
 def open_question(entry: dict[str, Any]) -> dict[str, str]:
     """What stays unknown about one open entry, and the observation that could settle it with its kind. A conflict is
-    for a review: the gate names the lanes that disagree. Otherwise the observation is the one a lane proposed; without
-    one, a person decides how to settle the point."""
+    for a review: the gate names the lanes that disagree. Otherwise the observation is the one a lane proposed, with
+    the gate's sentence in place of a withheld text; without one, a person decides how to settle the point."""
     subject, prop = entry["subject"], entry["property"].replace("_", " ")
+    point = "the " + prop + " of " + subject
     if entry.get("conflict"):
         unknown = "The analysis found different values for the " + prop + "."
-    elif entry["grade"] == "E":
-        unknown = "The " + prop + " is estimated as " + entry["value"].strip() + ", but no check confirmed it."
+        parties = ["the " + p["lane"] + " lane (loop " + str(p["loop"]) + ")" for p in entry["conflict_with"]]
+        who = " and ".join(filter(None, [", ".join(parties[:-1]), parties[-1]]))
+        kind, text = "review", "Compare the evidence of " + who + " for " + point + ", and decide which value holds."
     else:
-        unknown = "The " + prop + " is not known."
-    if entry.get("conflict"):
-        lanes = ["the " + p["lane"] + " lane (loop " + str(p["loop"]) + ")"
-                 for p in entry.get("conflict_with", []) if "lane" in p and "loop" in p]
-        who = ", ".join(lanes[:-1]) + " and " + lanes[-1] if len(lanes) > 1 else "two lanes"
-        proposed = {"kind": "review", "text": "Compare the evidence of " + who + " for the " + prop + " of " + subject
-                                              + ", and decide which value holds."}
-    else:
-        proposed = entry.get("observation") or {
-            "kind": "review", "text": "No lane proposed an observation. A person decides how to settle the " + prop
-                                      + " of " + subject + "."}
-    return {"subject": subject, "property": entry["property"], "unknown": unknown, "kind": proposed["kind"],
-            "observation": proposed["text"]}
+        unknown = ("The " + prop + " is estimated as " + entry["value"].strip() + ", but no check confirmed it."
+                   if entry["grade"] == "E" else "The " + prop + " is not known.")
+        proposed = entry.get("observation")
+        if proposed is None:
+            kind, text = "review", "No lane proposed an observation. A person decides how to settle " + point + "."
+        else:
+            kind = proposed["kind"]
+            text = proposed.get("text") or ("The leak filter withheld the text of the observation a lane proposed to "
+                                            "settle " + point + ".")
+    return {"subject": subject, "property": entry["property"], "unknown": unknown, "kind": kind, "observation": text}
 
 
 def open_questions(entries: list[dict[str, Any]], limit: int | None = None,
-                   named: set[str] | frozenset[str] = frozenset()) -> list[dict[str, str]]:
-    """The open questions of the open entries, at most limit (None: all). Deduplicated: one per subject and property,
-    and one per subject and observation text (two subjects can share a lane's words and still need two observations).
-    Ranked, so the same entries give the same list: subjects that named (the survey's subjects, normalized as key_of
-    does) holds first, then conflicts, then the stronger grade, then the entries more lanes touched, then the order
-    first seen."""
+                   named: set[str] | frozenset[str] = frozenset(), first: tuple[str, ...] = ()) -> list[dict[str, str]]:
+    """The open questions of the open entries (one per entry, so one per subject and property), at most limit (None:
+    all). Ranked, so the same entries give the same list: the kinds in first before all others, then subjects that
+    named (the survey's subjects, normalized as key_of does) holds, then conflicts, then the stronger grade, then the
+    entries more lanes touched, then the order first seen."""
     ranked = []
     for n, entry in enumerate(e for e in entries if e.get("status") == "open"):
-        key = key_of(entry)
-        lanes = {s.get("lane") for s in entry.get("sources") or [] if isinstance(s, dict)}
-        ranked.append(((0 if key[0] in named else 1, 0 if entry.get("conflict") else 1, -RANK[entry["grade"]],
-                        -len(lanes), n), key, entry))
-    ranked.sort(key=lambda r: r[0])
-    questions, keys, observations = [], set(), set()
-    for _, key, entry in ranked:
         question = open_question(entry)
-        seen = (key[0], subject_key(question["observation"]))
-        if key in keys or seen in observations:
-            continue
-        keys.add(key)
-        observations.add(seen)
-        questions.append(question)
-    return questions if limit is None else questions[:limit]
+        lanes = {s.get("lane") for s in entry.get("sources") or [] if isinstance(s, dict)}
+        ranked.append(((question["kind"] not in first, key_of(entry)[0] not in named, not entry.get("conflict"),
+                        -RANK[entry["grade"]], -len(lanes), n), question))
+    ranked.sort(key=lambda r: r[0])
+    return [question for _, question in ranked][:limit]
 
 
 # ---------------------------------------------------------------- canonical subjects

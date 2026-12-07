@@ -693,6 +693,9 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(by_id["vm-wait"]["loop_group"]["max_iterations"], gates.VM_WAIT_ITERATIONS)
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
+        # The result agent's tool runs one check, so it allows what result-check allows for all of them.
+        self.assertEqual(by_id["result-write"]["tools"]["run_check"]["timeout"],
+                         gates.NODE_TIMEOUT_SECONDS["result-check"] * 1000)
         self.assertEqual(sorted("analyze_" + n.replace("-", "_") for n in
                                 [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts") if p.stem != "issue-comment"]), sorted(gates.ACTIONS))
 
@@ -760,6 +763,13 @@ class AnalyzeWorkflowTests(unittest.TestCase):
             self.assertNotIn("observation", item(lane)["required"])
             self.assertEqual(observation["text"]["maxLength"], analyze.OBSERVATION_MAX)
             self.assertEqual(tuple(observation["kind"]["enum"]), analyze.OBSERVATION_KINDS)
+            self.assertEqual(set(item(lane)["properties"]["observation"]["required"]), {"kind", "text"}, lane)
+            note = by_id[lane]["output_format"]["properties"]["notes"]["items"]
+            self.assertEqual(set(note["required"]), analyze.NOTE_KEYS, lane)
+            self.assertEqual((note["properties"]["subject"]["maxLength"], note["properties"]["text"]["maxLength"]),
+                             (analyze.SUBJECT_MAX, analyze.NOTE_MAX), lane)
+        self.assertEqual(by_id["survey"]["output_format"]["properties"]["subjects"]["items"]["maxLength"],
+                         analyze.SUBJECT_MAX)
         writer = (ROOT / "rcf-analyze" / "commands" / "result-write.md").read_text(encoding="utf-8")
         for words in ("$settle.output.notes_path", "`[C]`", "`[E]`", "synthetic bytes"):
             self.assertIn(words, writer)

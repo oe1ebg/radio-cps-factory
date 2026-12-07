@@ -622,20 +622,19 @@ class AnalyzeGates:
 
     def survey_scope(self, survey: Any) -> dict[str, Any]:
         """The data files the question applies to (scope.json), checked against the manifest once, in the first loop;
-        and the survey's subjects: the canonical names for the lanes (subjects.json) and their keys, which rank the
-        open questions (survey.json). Later loops read what the first one wrote; scope.json is written last."""
+        and the survey's subjects: the canonical names for the lanes (subjects.json), which also rank the open
+        questions. Later loops read what the first one wrote; scope.json is written last."""
         if (self.artifacts / "scope.json").is_file():
             return self.read("scope.json")
         survey = as_object(survey)
         scope = analyze.scope_of(survey, analyze.manifest_index(self.read("manifest.json")))
         subjects, problems = analyze.canonical_subjects(survey)
         self.save("subjects.json", {"schema_version": 1, "subjects": subjects, "problems": problems})
-        self.save("survey.json", {"schema_version": 1, "subjects": sorted(map(analyze.subject_key, subjects))})
         self.save("scope.json", scope)
         return scope
 
     def named_subjects(self) -> set[str]:
-        return set(self.read("survey.json", {"subjects": []}).get("subjects") or [])
+        return set(map(analyze.subject_key, self.read("subjects.json", {"subjects": []}).get("subjects") or []))
 
     def analyze_vm_start(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.session_bench()[1].bench_vm_start(data)
@@ -741,12 +740,13 @@ class AnalyzeGates:
 
     def analyze_verify(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of each loop. Checks both lanes' hypotheses against the format and the manifest (a hypothesis with
-        a problem is refused as a whole; the static lane's C and E need a location), leaves out an observation or a
-        search note that the leak filter finds something in, downgrades those that miss the
+        a problem is refused as a whole; the static lane's C and E need a location), leaves out the text of an
+        observation and the whole search note that the leak filter finds something in, downgrades those that miss the
         policy's grading rules, merges them with the earlier loops', runs the policy's checks on the real files and
         the coverage check. A hypothesis of a grade in commit_grades without a conflict is a candidate; it is
         confirmed only when result-check passes with the result's change in place. Everything else is open; at most
-        max_open_questions of it become open questions."""
+        max_open_questions of it become open questions. With the bench, bench work (analyze.BENCH_KINDS) is selected
+        first, and a session is planned only when the selection holds some."""
         number, state, entry = self.loop_state()
         if entry.get("verified"):
             return entry["verified"]
@@ -783,8 +783,10 @@ class AnalyzeGates:
         coverage = self.coverage(folder + "/checks")
         failing = [c["id"] for c in checks if c["exit_code"] != 0]
         candidates = [h for h in merged if h["status"] == "candidate"]
-        questions = analyze.open_questions(merged, analyze.setting(policy, "max_open_questions"), self.named_subjects())
-        plan = bool(questions) and analyze.bench_on(policy) and number < analyze.setting(policy, "max_loops")
+        bench_kinds = analyze.BENCH_KINDS if analyze.bench_on(policy) else ()
+        questions = analyze.open_questions(merged, analyze.setting(policy, "max_open_questions"), self.named_subjects(),
+                                           bench_kinds)
+        plan = any(q["kind"] in bench_kinds for q in questions) and number < analyze.setting(policy, "max_loops")
         self.save(folder + "/hypotheses.json", {"valid": found, "problems": problems, "downgrades": downgrades,
                                                 "notes": notes, "dropped": dropped})
         self.save(folder + "/checks.json", {"checks": checks, "coverage": coverage})
@@ -845,8 +847,11 @@ class AnalyzeGates:
             result = {"status": "NONE", "continue": False, "batch": "", "reason": str(ended or "The loop analysed nothing")}
         elif not verified.get("plan"):
             reason = ("Nothing is open" if not verified.get("open") else
-                      "The policy does not use the bench; the open questions are the session plan"
+                      "The policy does not use the bench; open-questions.json holds what stays open"
                       if not analyze.bench_on(policy) else
+                      "No open question is bench work (" + " or ".join(analyze.BENCH_KINDS) + ")"
+                      if not any(q["kind"] in analyze.BENCH_KINDS
+                                 for q in self.read("loops/" + str(number) + "/open-questions.json")["questions"]) else
                       "The loop limit (max_loops " + str(analyze.setting(policy, "max_loops")) + ") is reached")
             ended = ended or reason
             result = {"status": "NONE", "continue": False, "batch": "", "reason": reason}
@@ -885,8 +890,9 @@ class AnalyzeGates:
     # -- after the loops
     def analyze_settle(self, data: dict[str, Any]) -> dict[str, Any]:
         """What the loops leave: the candidates for the result, and open-questions.json for what stays open (subject,
-        property, what is unknown, an observation that could settle it and its kind): at most max_open_questions, deduplicated and
-        ranked (analyze.open_questions); the rest stay in hypotheses.json. Without the bench this is the session plan."""
+        property, what is unknown, an observation that could settle it and its kind): at most max_open_questions,
+        ranked (analyze.open_questions); the rest stay in hypotheses.json. Its capture and bench_change entries are work
+        for a session at the radio; static and review entries are desk work."""
         state = self.get()[1]
         if state.get("settled"):
             return state["settled"]
@@ -913,9 +919,9 @@ class AnalyzeGates:
 
     def analyze_run_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run one of the policy's analyze checks for the result agent, on the checkout as it is now, as verify and
-        result-check run it. Only while the result is written, and never a change that result-check would not run (a
-        file outside docs_paths and test_paths, or a leak finding). The result only informs the agent; result-check
-        runs every check again and decides."""
+        result-check run it. Only while the result is written, and never a change with a file outside docs_paths and
+        test_paths or with a leak finding. The result only informs the agent: result-check applies further rules, runs
+        every check again and decides."""
         state = self.get()[1]
         if not (state.get("settled") or {}).get("write") or state.get("result_check"):
             raise ValueError("run_check works only while the result is written")
@@ -928,7 +934,8 @@ class AnalyzeGates:
         _, _, problem_codes, leaks = self.result_changes(self.gates(context))
         refused = sorted((problem_codes & {"scope"}) | {r for f in leaks for r in f["reasons"]})
         if refused:
-            raise ValueError("result-check would not run the checks on this change; fix it first: " + ", ".join(refused))
+            raise ValueError("run_check runs no change outside docs_paths and test_paths or with a leak finding; fix it "
+                             "first: " + ", ".join(refused))
         folder = "result/agent-checks"
         number = len(list((self.artifacts / folder).glob(check_id + "-*.log"))) + 1
         result = self.run_command(checks[check_id], check_id + "-" + str(number), folder, context)
@@ -1304,10 +1311,12 @@ class AnalyzeGates:
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url,
                 "reason": "A draft PR to " + target_branch + " is open"}
 
-    def search_notes(self, state: dict[str, Any]) -> list[dict[str, Any]]:
-        """The search notes of every verified loop, in loop order."""
-        return [note for number in sorted(state.get("loops") or {}, key=int)
-                for note in self.read("loops/" + number + "/hypotheses.json", {}).get("notes", [])]
+    def search_notes(self, state: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+        """The search notes of every verified loop, in loop order, and how many records say that notes were left out."""
+        loops = [self.read("loops/" + number + "/hypotheses.json", {})
+                 for number in sorted(state.get("loops") or {}, key=int)]
+        return ([note for loop in loops for note in loop.get("notes", [])],
+                sum("note" in d or d.get("item") == "notes" for loop in loops for d in loop.get("dropped", [])))
 
     def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed, after at
@@ -1355,7 +1364,9 @@ class AnalyzeGates:
                  "- Commit: " + (checked.get("commit") or "none")
                  + (" (draft PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
                     else " (local branch; nothing was pushed)"), ""]
-        notes = self.search_notes(state)
+        notes, left_out = self.search_notes(state)
+        if left_out:
+            lines[-1:-1] = ["- Search notes left out: " + str(left_out) + " (loops/<n>/hypotheses.json, dropped)"]
         if notes:
             lines[-1:-1] = ["- Search notes: " + str(len(notes)) + " (listed below)"]
             lines += ["## Search notes", "",

@@ -304,9 +304,28 @@ class HypothesisTests(unittest.TestCase):
         self.assertEqual([(e["value"], e["grade"], e["status"], e["conflict"]) for e in merged],
                          [("16", "E", "candidate", False)])
 
-    def test_values_that_differ_only_in_case_or_white_space_are_equal(self):
-        merged = analyze.merge([self.item("static", "Little  endian"), self.item("compare", "little endian")], ["C", "E"])
+    def test_values_that_differ_only_in_white_space_are_equal_and_case_counts(self):
+        merged = analyze.merge([self.item("static", "little  endian "), self.item("compare", "little endian")], ["C", "E"])
         self.assertEqual((merged[0]["conflict"], merged[0]["status"]), (False, "candidate"))
+        merged = analyze.merge([self.item("static", "byte R"), self.item("compare", "byte r")], ["C", "E"])
+        self.assertEqual((merged[0]["conflict"], merged[0]["status"]), (True, "open"))
+
+    def test_only_the_lanes_of_the_conflicting_grade_are_parties_also_when_it_is_one_lane(self):
+        merged = analyze.merge([self.item("compare", "", "?"), self.item("static", "16"), self.item("static", "32")],
+                               ["C", "E"])
+        self.assertEqual(merged[0]["conflict_with"], [{"lane": "static", "loop": 1}])
+        observation = analyze.open_questions(merged)[0]["observation"]
+        self.assertIn("static lane (loop 1)", observation)
+        self.assertNotIn("two lanes", observation)
+        self.assertNotIn("compare", observation)
+
+    def test_a_conflict_stays_a_review_when_a_lane_proposed_an_observation(self):
+        proposed = {"observation": {"kind": "capture", "text": "Record one reply."}}
+        merged = analyze.merge([{**self.item("static", "16"), **proposed}, {**self.item("compare", "32"), **proposed}],
+                               ["C", "E"])
+        question = analyze.open_questions(merged)[0]
+        self.assertEqual(question["kind"], "review")
+        self.assertNotIn("Record one reply", question["observation"])
 
     def test_a_conflict_names_the_lanes_and_survives_a_later_loop(self):
         first = analyze.merge([self.item("static", "16"), self.item("compare", "32")], ["C", "E"])
@@ -506,17 +525,26 @@ class OpenQuestionTests(unittest.TestCase):
         self.assertEqual(none["kind"], "review")
         self.assertNotIn("save the radio's data", none["observation"])
 
-    def test_two_subjects_with_the_same_observation_stay_two_questions(self):
+    def test_two_points_with_the_same_observation_stay_two_questions(self):
         shared = {"kind": "capture", "text": "Record one reply."}
         merged = [{**e, "observation": shared} for e in self.entries(("Tail", "length", "?", "static"),
-                                                                     ("Mode", "bit", "?", "static"))]
+                                                                     ("Tail", "bit", "?", "static"))]
         self.assertEqual(len(analyze.open_questions(merged)), 2)
 
-    def test_the_same_observation_counts_once(self):
-        merged = self.entries(("Tail", "length", "?", "static"), ("tail", "bit", "?", "static"))
-        with patch.object(analyze, "open_question", lambda e: {"subject": e["subject"], "property": e["property"],
-                                                                "unknown": "x", "observation": "Save twice."}):
-            self.assertEqual(len(analyze.open_questions(merged, 5)), 1)
+    def test_the_kinds_ranked_first_are_not_cut_off_by_the_limit(self):
+        merged = self.entries(("Tail", "length", "E", "static"), ("Mode", "bit", "?", "static"))
+        merged[1]["observation"] = {"kind": "capture", "text": "Record one reply."}
+        self.assertEqual([q["subject"] for q in analyze.open_questions(merged, 1, {"tail"})], ["Tail"])
+        self.assertEqual([q["subject"] for q in analyze.open_questions(merged, 1, {"tail"}, analyze.BENCH_KINDS)],
+                         ["Mode"])
+
+    def test_a_clean_observation_replaces_a_withheld_one(self):
+        def item(lane, grade, proposed):
+            return {**hypothesis(self.FILES, grade=grade, value="1" if grade == "E" else ""), "lane": lane, "loop": 1,
+                    "observation": proposed}
+        merged = analyze.merge([item("static", "?", {"kind": "static", "text": "Read the caller."}),
+                                item("compare", "E", {"kind": "capture"})])
+        self.assertEqual(analyze.open_questions(merged)[0]["observation"], "Read the caller.")
 
 
 class ScopeTests(unittest.TestCase):
@@ -743,6 +771,11 @@ class DataNameTests(unittest.TestCase):
                      "my_sample-a.bin_reader = 1", "pre-commit.sample", "sample-a.binary"):
             with self.subTest(text):
                 self.assertFalse(self.names(text))
+
+
+def bench_work(files):
+    """An open hypothesis whose observation a bench session can make."""
+    return {**hypothesis(files, grade="E"), "observation": {"kind": "capture", "text": "Record one reply."}}
 
 
 class AnalyzeCase(unittest.TestCase):
@@ -1120,29 +1153,30 @@ class LoopTests(AnalyzeCase):
         final = self.gates.analyze_result({})
         report = (self.root / "artifacts" / "report.md").read_text(encoding="utf-8")
         self.assertIn("## Search notes", report)
+        self.assertIn("Search notes left out: 1", report)
         self.assertIn(note["text"], report)
         self.assertNotIn(leaking["text"], report)
         self.assertNotIn(note["text"], json.dumps([verified, planned, settled, final]) + "".join(self.notices))
 
-    def test_an_observation_the_leak_filter_finds_is_left_out_and_a_clean_one_reaches_the_questions(self):
+    def test_an_observation_the_leak_filter_finds_loses_its_text_and_keeps_its_kind(self):
         self.write(".archon/radio-cps-factory.json",
                    json.dumps({**whole_policy(), "deny_list_env": ["RCF_TEST_DENY"]}))
         self.git("commit", "-qam", "deny list")
         with patch.dict(os.environ, {"RCF_TEST_DENY": "inventedvendortool"}):
             self.started()
             files = self.files()
-            def item(subject, text):
-                return {**hypothesis(files, subject=subject, grade="E"),
-                        "observation": {"kind": "static", "text": text}}
-            static = {"hypotheses": [item("Tail", "Open it in InventedVendorTool."),
+            def item(subject, text, kind="static"):
+                return {**hypothesis(files, subject=subject, grade="E"), "observation": {"kind": kind, "text": text}}
+            static = {"hypotheses": [item("Tail", "Open it in InventedVendorTool.", "capture"),
                                      item("Mode", "Read the caller of the reader.")]}
             _, _, verified, _ = self.one_loop(static=static)
         self.assertEqual((verified["valid"], verified["refused"], verified["open"]), (2, 0, 2))
         dropped = self.artifact("loops/1/hypotheses.json")["dropped"]
         self.assertEqual(dropped, [{"lane": "static", "hypothesis": 1, "item": "observation", "codes": ["deny_term"]}])
         questions = {q["subject"]: q for q in self.artifact("loops/1/open-questions.json")["questions"]}
-        self.assertEqual(questions["Tail"]["kind"], "review")
-        self.assertNotIn("InventedVendorTool", json.dumps(questions))
+        self.assertEqual(questions["Tail"]["kind"], "capture")
+        self.assertNotIn("No lane proposed", questions["Tail"]["observation"])
+        self.assertNotIn("InventedVendorTool", json.dumps([questions, self.artifact("hypotheses.json")]))
         self.assertEqual((questions["Mode"]["kind"], questions["Mode"]["observation"]),
                          ("static", "Read the caller of the reader."))
 
@@ -1171,7 +1205,7 @@ class LoopTests(AnalyzeCase):
             self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": stub.path("jobs")})
             self.started()
             files = self.files()
-            _, _, verified, planned = self.one_loop(static={"hypotheses": [hypothesis(files, grade="E")]})
+            _, _, verified, planned = self.one_loop(static={"hypotheses": [bench_work(files)]})
         self.assertEqual((verified["open"], verified["plan"]), (1, False))
         self.assertIn("loop limit", planned["reason"])
 
@@ -1203,8 +1237,7 @@ class LoopTests(AnalyzeCase):
                 # The resume runs the iteration again: the same loop, and both lanes run.
                 self.assertEqual(self.gates.analyze_loop_start({"decision": ""})["loop"], 1)
                 self.assertTrue(self.gates.analyze_session_end({})["analyse"])
-                verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [
-                    hypothesis(self.files(), grade="E")]}))
+                verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [bench_work(self.files())]}))
                 self.assertEqual((verified["loop"], verified["plan"]), (1, True))
 
     def test_a_second_failure_of_the_same_loop_ends_the_loops(self):
@@ -1507,10 +1540,9 @@ class SessionTests(AnalyzeCase):
     def planned(self, status="PASS"):
         self.started()
         files = self.files()
-        _, _, verified, _ = None, None, None, None
         self.gates.analyze_loop_start({"decision": ""})
         self.gates.analyze_session_end({})
-        verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [hypothesis(files, grade="E")]}))
+        verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [bench_work(files)]}))
         self.assertEqual((verified["open"], verified["plan"]), (1, True))
         started = self.gates.analyze_plan_start({})
         self.assertEqual(conforms("plan-start", started), [])
@@ -1548,6 +1580,14 @@ class SessionTests(AnalyzeCase):
             "files": [{"name": "read-1.img", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}]}),
             encoding="utf-8")
         (folder / "RESULTS.md").write_text("Read.\nDONE\n", encoding="utf-8")
+
+    def test_without_bench_work_no_session_is_planned_and_the_reason_says_so(self):
+        self.started()
+        files = self.files()
+        _, _, verified, planned = self.one_loop(static={"hypotheses": [hypothesis(files, grade="E")]})
+        self.assertEqual((verified["open"], verified["plan"]), (1, False))
+        self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
+        self.assertIn("bench work", planned["reason"])
 
     def test_a_vm_plan_without_the_job_key_ends_the_loops_with_the_keys_reason(self):
         del self.env[bench_gates.bench.JOB_KEY_ENV]
@@ -1701,7 +1741,7 @@ class SessionVmStartTests(AnalyzeCase):
         files = self.files()
         self.gates.analyze_loop_start({"decision": ""})
         self.gates.analyze_session_end({})
-        verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [hypothesis(files, grade="E")]}))
+        verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [bench_work(files)]}))
         self.assertEqual((verified["open"], verified["plan"]), (1, True))
         self.gates.analyze_plan_start({})
         checked = self.gates.analyze_plan_check({"report": json.dumps({"summary": "Read the radio.", "steps": steps})})
