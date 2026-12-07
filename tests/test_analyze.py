@@ -1321,7 +1321,7 @@ class SessionTests(AnalyzeCase):
         self.assertEqual(json.loads(started["commands"])[0]["id"], "mark")
         plan = {"summary": "Read the radio.", "steps": [
             {"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
-            {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+            {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
             {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}]}
         checked = self.gates.analyze_plan_check({"report": json.dumps(plan)})
         self.assertEqual(checked["status"], "PASS", checked["problems"])
@@ -1515,7 +1515,7 @@ class SessionVmStartTests(AnalyzeCase):
         return names
 
     def test_vm_start_starts_only_the_gui_agent_and_its_result_fits_the_node(self):
-        self.plan_batch([{"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
+        self.plan_batch([{"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
                           "agent": "gui"}])
         answer = {"decision": "approve", "text": ""}
         with patch.object(bench_gates.BenchGates, "run_record", return_value=record()):

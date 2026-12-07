@@ -768,6 +768,19 @@ nodes:
                             type: array
                             items:
                               type: string
+                          optional:
+                            type: array
+                            items:
+                              type: string
+                          program:
+                            type: string
+                            maxLength: 100
+                          version:
+                            type: string
+                            maxLength: 100
+                          model:
+                            type: string
+                            maxLength: 100
                         required: [kind]
                         additionalProperties: false
                   required: [summary, steps]
@@ -776,7 +789,7 @@ nodes:
               - id: plan-check
                 display:
                   label: "Plan gate"
-                  text: "Checks every command id, param, step order, output name and the step count against the bench policy."
+                  text: "Checks commands, params, step order, outputs, program facts and step count against the bench policy; a plan without steps stops."
                 mutates_checkout: false
                 depends_on: [experiment]
                 script: plan-check

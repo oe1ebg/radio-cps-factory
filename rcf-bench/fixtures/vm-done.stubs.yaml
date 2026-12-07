@@ -13,7 +13,7 @@ plan:
   summary: Capture one read of the radio.
   steps:
     - {kind: command, id: capture-start, params: {name: read-1}, phase: before}
-    - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
+    - {kind: vm, text: Read the radio and save the image. Export the zone list when the radio has zones., program: Example CPS, version: "1.0", model: Example-1, outputs: [read-1.img, zones-1.csv], optional: [zones-1.csv]}
     - {kind: command, id: capture-stop, params: {}, phase: after}
 plan-check: {status: PASS, done: true, round: 1, problems: []}
 plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: false}
