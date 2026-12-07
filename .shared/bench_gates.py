@@ -986,9 +986,9 @@ class BenchGates:
                                  bench.plan_agent(plan, policy))
         job["approved_at"] = approval["at"]
         vm = bool(numbered(plan, "vm"))
-        job_data, sheet_data = bench.job_bytes(job), bench.sheet_bytes(job)
+        job_data, sheet_data = bench.job_bytes(job), bench.sheet_text(job).encode("utf-8")
         # Before the job folder and the before steps: a key that cannot sign stops the batch before it acts on the bench.
-        signature = sign_job(self.job_key(), bench.signed_message(job_data, sheet_data)) if vm else b""
+        signature = sign_job(self.job_key(), job_data + sheet_data) if vm else b""
         alias, jobs = self.host(policy), self.jobs(policy)
         # Recorded before the lock: finish releases it (only while this run holds it) also when dispatch fails.
         self.update(approval=approval, stage="DISPATCH", started={"job_id": job["job_id"], "at": iso(now), "vm": vm})

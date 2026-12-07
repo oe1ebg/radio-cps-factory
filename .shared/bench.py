@@ -468,32 +468,11 @@ def sheet_text(job: dict[str, Any]) -> str:
 # named by the policy.
 JOB_KEY_ENV = "FACTORY_BENCH_JOB_KEY"
 JOB_NAMESPACE = "rcf-bench-job"
-JOB_SIGNER = "rcf-bench-job"  # the principal of the factory's key in the VM's allowed signers file
 JOB_SIGNATURE = "JOB.sig"
-SIGNED_FILES = ("JOB.json", "SHEET.md")  # in the order the message joins them
 
 
 def job_bytes(job: dict[str, Any]) -> bytes:
     return (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-
-
-def sheet_bytes(job: dict[str, Any]) -> bytes:
-    return sheet_text(job).encode("utf-8")
-
-
-def signed_message(job_data: bytes, sheet_data: bytes) -> bytes:
-    return job_data + sheet_data
-
-
-def allowed_signers_line(public_key: str) -> str:
-    """The line of the VM's allowed signers file: the factory's job key, valid for the job namespace only."""
-    return JOB_SIGNER + ' namespaces="' + JOB_NAMESPACE + '" ' + public_key.strip()
-
-
-def verify_argv(ssh_keygen: str, signers: str, signature: str) -> list[str]:
-    """The verify command of a signed job; the message comes on standard input. docs/bench-agent.md shows the same
-    command for Windows, and a test holds the two equal."""
-    return [ssh_keygen, "-Y", "verify", "-f", signers, "-I", JOB_SIGNER, "-n", JOB_NAMESPACE, "-s", signature]
 
 
 def job_status(files: dict[str, bytes | None]) -> dict[str, str]:
