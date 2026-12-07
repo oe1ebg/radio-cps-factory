@@ -57,6 +57,7 @@ REA_SERVER = "rea"
 PODMAN_SECONDS = 60
 SESSION_FOLDER = "bench-"  # outputs of a session go to <data folder>/bench-<job id>/
 DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # raw data in an added line
+LANE_TEXT_CODES = leakguard.DIFF_CODES + DATA_CODES  # what a lane's observation and search notes must be free of
 # The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
 # codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
 END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
@@ -77,7 +78,7 @@ TARGET_MOVED = "the target moved; the result stays local"
 ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
            "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
            "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
-           "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
+           "analyze_run_check", "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
 
 
 class ContextState:
@@ -244,10 +245,10 @@ class AnalyzeGates:
         log.parent.mkdir(parents=True, exist_ok=True)
         rcf.write_command_log(log, result["argv"], result["stdout"], result["stderr"])
         return {"id": label, "exit_code": result["exit_code"], "timed_out": result["timed_out"], "stdout": result["stdout"],
-                "log": str(log)}
+                "stderr": result["stderr"], "log": str(log)}
 
     def run_checks(self, folder: str) -> list[dict[str, Any]]:
-        return [{k: v for k, v in self.run_command(c, c["id"], folder).items() if k != "stdout"}
+        return [{k: v for k, v in self.run_command(c, c["id"], folder).items() if k not in ("stdout", "stderr")}
                 for c in self.policy()["checks"]]
 
     def coverage(self, folder: str, context: dict[str, Any] | None = None) -> dict[str, int] | None:
@@ -612,6 +613,7 @@ class AnalyzeGates:
                  "reason": ("A batch of loop " + str(number - 1) + " waits for its session" if session
                             else "Loop " + str(number) + " analyses the data folder"),
                  "grading": analyze.grading_text(policy), "scope": str(self.artifacts / "scope.json"),
+                 "subjects": str(self.artifacts / "subjects.json"),
                  "scope_files": scope["files"], "scope_all": scope["all"]}
         loops[str(number)] = {"start": start}
         state.update(loop=number, loop_open=number, loops=loops, stage="LOOP")
@@ -620,17 +622,15 @@ class AnalyzeGates:
 
     def survey_scope(self, survey: Any) -> dict[str, Any]:
         """The data files the question applies to (scope.json), checked against the manifest once, in the first loop;
-        and the survey's subjects (survey.json), which rank the open questions. Later loops read what the first one
-        wrote."""
+        and the survey's subjects: the canonical names for the lanes (subjects.json) and their keys, which rank the
+        open questions (survey.json). Later loops read what the first one wrote; scope.json is written last."""
         if (self.artifacts / "scope.json").is_file():
             return self.read("scope.json")
         survey = as_object(survey)
         scope = analyze.scope_of(survey, analyze.manifest_index(self.read("manifest.json")))
-        subjects = []
-        if isinstance(survey, dict) and isinstance(survey.get("hypotheses"), list):
-            subjects = sorted({analyze.subject_key(h["subject"]) for h in survey["hypotheses"]
-                               if isinstance(h, dict) and isinstance(h.get("subject"), str) and h["subject"].strip()})
-        self.save("survey.json", {"schema_version": 1, "subjects": subjects})
+        subjects, problems = analyze.canonical_subjects(survey)
+        self.save("subjects.json", {"schema_version": 1, "subjects": subjects, "problems": problems})
+        self.save("survey.json", {"schema_version": 1, "subjects": sorted(map(analyze.subject_key, subjects))})
         self.save("scope.json", scope)
         return scope
 
@@ -741,7 +741,8 @@ class AnalyzeGates:
 
     def analyze_verify(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of each loop. Checks both lanes' hypotheses against the format and the manifest (a hypothesis with
-        a problem is refused as a whole; the static lane's C and E need a location), downgrades those that miss the
+        a problem is refused as a whole; the static lane's C and E need a location), leaves out an observation or a
+        search note that the leak filter finds something in, downgrades those that miss the
         policy's grading rules, merges them with the earlier loops', runs the policy's checks on the real files and
         the coverage check. A hypothesis of a grade in commit_grades without a conflict is a candidate; it is
         confirmed only when result-check passes with the result's change in place. Everything else is open; at most
@@ -756,13 +757,26 @@ class AnalyzeGates:
         found: list[dict[str, Any]] = []
         problems: list[str] = []
         downgrades: list[dict[str, Any]] = []
+        notes: list[dict[str, Any]] = []
+        dropped: list[dict[str, Any]] = []
+        gates = self.gates()
+        terms, literals = gates.terms(), gates.literals()
+
+        def scan(text: str) -> list[str]:
+            return leakguard.scan_text(text, terms, LANE_TEXT_CODES, literals=literals)
+
         for lane in LANES:
-            valid, refused, lowered = analyze.lane_results(as_object(data.get(lane)), files, limit,
-                                                           need_location=lane == "static",
-                                                           grading=policy.get("grading"), matches=rcf.matches)
+            output = as_object(data.get(lane))
+            valid, refused, lowered, withheld = analyze.lane_results(output, files, limit,
+                                                                     need_location=lane == "static",
+                                                                     grading=policy.get("grading"),
+                                                                     matches=rcf.matches, scan=scan)
+            noted, left_out = analyze.lane_notes(output, scan)
             found += [{**h, "lane": lane, "loop": number} for h in valid]
             problems += [lane + " " + p for p in refused]
             downgrades += [{"lane": lane, **d} for d in lowered]
+            notes += [{"lane": lane, "loop": number, **note} for note in noted]
+            dropped += [{"lane": lane, **d} for d in withheld + left_out]
         merged = analyze.merge(self.read("hypotheses.json", []) + found, analyze.commit_grades(policy))
         folder = "loops/" + str(number)
         checks = self.run_checks(folder + "/checks")
@@ -771,7 +785,8 @@ class AnalyzeGates:
         candidates = [h for h in merged if h["status"] == "candidate"]
         questions = analyze.open_questions(merged, analyze.setting(policy, "max_open_questions"), self.named_subjects())
         plan = bool(questions) and analyze.bench_on(policy) and number < analyze.setting(policy, "max_loops")
-        self.save(folder + "/hypotheses.json", {"valid": found, "problems": problems, "downgrades": downgrades})
+        self.save(folder + "/hypotheses.json", {"valid": found, "problems": problems, "downgrades": downgrades,
+                                                "notes": notes, "dropped": dropped})
         self.save(folder + "/checks.json", {"checks": checks, "coverage": coverage})
         self.save(folder + "/open-questions.json", {"schema_version": 1, "loop": number, "questions": questions})
         self.save("hypotheses.json", merged)
@@ -870,7 +885,7 @@ class AnalyzeGates:
     # -- after the loops
     def analyze_settle(self, data: dict[str, Any]) -> dict[str, Any]:
         """What the loops leave: the candidates for the result, and open-questions.json for what stays open (subject,
-        property, what is unknown, an observation that could settle it): at most max_open_questions, deduplicated and
+        property, what is unknown, an observation that could settle it and its kind): at most max_open_questions, deduplicated and
         ranked (analyze.open_questions); the rest stay in hypotheses.json. Without the bench this is the session plan."""
         state = self.get()[1]
         if state.get("settled"):
@@ -895,6 +910,31 @@ class AnalyzeGates:
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
         return result
+
+    def analyze_run_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Run one of the policy's analyze checks for the result agent, on the checkout as it is now, as verify and
+        result-check run it. Only while the result is written, and never a change that result-check would not run (a
+        file outside docs_paths and test_paths, or a leak finding). The result only informs the agent; result-check
+        runs every check again and decides."""
+        state = self.get()[1]
+        if not (state.get("settled") or {}).get("write") or state.get("result_check"):
+            raise ValueError("run_check works only while the result is written")
+        context = self.context()
+        checks = {c["id"]: c for c in context["analyze"]["checks"]}
+        check_id = str(data.get("id") or "")
+        if check_id not in checks:
+            raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's analyze checks are "
+                             + ", ".join(checks))
+        _, _, problem_codes, leaks = self.result_changes(self.gates(context))
+        refused = sorted((problem_codes & {"scope"}) | {r for f in leaks for r in f["reasons"]})
+        if refused:
+            raise ValueError("result-check would not run the checks on this change; fix it first: " + ", ".join(refused))
+        folder = "result/agent-checks"
+        number = len(list((self.artifacts / folder).glob(check_id + "-*.log"))) + 1
+        result = self.run_command(checks[check_id], check_id + "-" + str(number), folder, context)
+        return {"id": check_id, "exit_code": -1 if result["timed_out"] else result["exit_code"],
+                "timed_out": result["timed_out"], "tail": rcf.tail(result["stdout"] + "\n" + result["stderr"], 4000),
+                "log": result["log"]}
 
     def tracked_changes(self) -> list[str]:
         return [line for line in rcf.git(self.cwd, "status", "--porcelain=v1", "--untracked-files=no").splitlines() if line]
@@ -1264,6 +1304,11 @@ class AnalyzeGates:
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url,
                 "reason": "A draft PR to " + target_branch + " is open"}
 
+    def search_notes(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+        """The search notes of every verified loop, in loop order."""
+        return [note for number in sorted(state.get("loops") or {}, key=int)
+                for note in self.read("loops/" + number + "/hypotheses.json", {}).get("notes", [])]
+
     def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed, after at
         least one verified loop), and for a change that the checks did not confirm. A run whose loops ended before
@@ -1310,6 +1355,13 @@ class AnalyzeGates:
                  "- Commit: " + (checked.get("commit") or "none")
                  + (" (draft PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
                     else " (local branch; nothing was pushed)"), ""]
+        notes = self.search_notes(state)
+        if notes:
+            lines[-1:-1] = ["- Search notes: " + str(len(notes)) + " (listed below)"]
+            lines += ["## Search notes", "",
+                      "What the lanes looked at and ruled out. These are not findings.", ""]
+            lines += ["- " + n["lane"] + ", loop " + str(n["loop"]) + ": " + n["subject"] + ": " + n["text"]
+                      for n in notes] + [""]
         self.save("report.md", "\n".join(lines))
         if context:
             self.update(result={"ok": ok, "status": status})

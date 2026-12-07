@@ -315,7 +315,13 @@ nodes:
         scope_note:
           type: string
           maxLength: 500
-      required: [summary, hypotheses, scope, scope_note]
+        subjects:
+          type: array
+          maxItems: 100  # SUBJECTS_MAX in .shared/analyze.py
+          items:
+            type: string
+            maxLength: 80
+      required: [summary, subjects, hypotheses, scope, scope_note]
       additionalProperties: false
 
   # ---------------------------------------------------------------- loops
@@ -365,7 +371,9 @@ nodes:
                 type: integer
               scope_all:
                 type: boolean
-            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all]
+              subjects:
+                type: string
+            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all, subjects]
             additionalProperties: false
 
         # Only for an approved batch with a VM step when the bench policy names a VM agent (agents).
@@ -578,9 +586,34 @@ nodes:
                     location:
                       type: string
                       maxLength: 200
+                    observation:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          enum: [static, capture, bench_change, review]
+                        text:
+                          type: string
+                          maxLength: 300
+                      required: [kind, text]
+                      additionalProperties: false
                   required: [subject, property, value, grade, evidence, location]
                   additionalProperties: false
-            required: [hypotheses]
+              notes:
+                type: array
+                maxItems: 50  # NOTES_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    subject:
+                      type: string
+                      maxLength: 80
+                    text:
+                      type: string
+                      maxLength: 200
+                  required: [subject, text]
+                  additionalProperties: false
+            required: [hypotheses, notes]
             additionalProperties: false
 
         - id: compare
@@ -635,9 +668,34 @@ nodes:
                     location:
                       type: string
                       maxLength: 200
+                    observation:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          enum: [static, capture, bench_change, review]
+                        text:
+                          type: string
+                          maxLength: 300
+                      required: [kind, text]
+                      additionalProperties: false
                   required: [subject, property, value, grade, evidence]
                   additionalProperties: false
-            required: [hypotheses]
+              notes:
+                type: array
+                maxItems: 50  # NOTES_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    subject:
+                      type: string
+                      maxLength: 80
+                    text:
+                      type: string
+                      maxLength: 200
+                  required: [subject, text]
+                  additionalProperties: false
+            required: [hypotheses, notes]
             additionalProperties: false
 
         - id: verify
@@ -909,7 +967,7 @@ nodes:
   - id: result-write
     display:
       label: "Result"
-      text: "An agent writes the docs change with grade markers, the notes with locations and evidence files, and one data-free test of code on synthetic bytes."
+      text: "An agent writes the docs with grade markers, the notes and one data-free test on synthetic bytes, and can run the policy's checks."
     depends_on: [settle]
     when: "$settle.output.write == true"
     command: result-write
@@ -919,6 +977,33 @@ nodes:
     allowed_tools: [Read, Grep, Glob, Write, Edit]
     idle_timeout: 900000
     maxBudgetUsd: 6
+    tools:
+      run_check:
+        description: "Run one of the analyze policy's checks by its id on the checkout as it is now, through the gate: without device access, with the data folder variable set. Use it to see whether your test passes. It refuses a change outside docs_paths and test_paths or with a leak finding. Files the check writes that the project does not ignore are removed afterwards. result-check runs every check again and decides."
+        script: run-check
+        input_schema:
+          type: object
+          properties:
+            id:
+              type: string
+              description: "The id of a check in the policy's analyze.checks"
+          required: [id]
+          additionalProperties: false
+        output_schema:
+          type: object
+          properties:
+            id:
+              type: string
+            exit_code:
+              type: integer
+            timed_out:
+              type: boolean
+            tail:
+              type: string
+            log:
+              type: string
+          required: [id, exit_code, timed_out, tail, log]
+        timeout: 7200000
     output_format:
       type: object
       properties:

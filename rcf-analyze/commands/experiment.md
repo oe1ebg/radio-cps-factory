@@ -4,7 +4,9 @@ The question of the run, word for word:
 
 $request.output.request
 
-The open questions, as JSON (`subject`, `property`, what is `unknown`, and a suggested `observation`): $plan-start.output.questions
+The open questions, as JSON (`subject`, `property`, what is `unknown`, a suggested `observation` and its `kind`): $plan-start.output.questions
+
+Plan steps for the questions of kind `capture` and `bench_change`. A question of kind `static` (another static reading) or `review` (a person decides) is not bench work: leave it out and name it in `summary`. When no question is bench work, return `"steps": []`.
 
 The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value):
 

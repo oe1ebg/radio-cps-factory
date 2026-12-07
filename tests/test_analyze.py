@@ -292,8 +292,71 @@ class HypothesisTests(unittest.TestCase):
         self.assertEqual((conflict[0]["status"], conflict[0]["conflict"]), ("open", True))
         questions = analyze.open_questions(conflict + analyze.merge([{**weak, "subject": "Tail"}]))
         self.assertEqual([q["subject"] for q in questions], ["Header block", "Tail"])
-        self.assertEqual(set(questions[0]), {"subject", "property", "unknown", "observation"})
+        self.assertEqual(set(questions[0]), {"subject", "property", "unknown", "kind", "observation"})
         self.assertNotIn("sample-a.bin", json.dumps(questions))
+
+    def item(self, lane, value, grade="E", subject="Header block", loop=1):
+        return {**hypothesis(self.FILES, grade=grade, subject=subject, value=value,
+                             name=None if grade == "?" else "sample-a.bin"), "lane": lane, "loop": loop}
+
+    def test_a_search_that_found_nothing_does_not_conflict_with_a_finding(self):
+        merged = analyze.merge([self.item("static", "16"), self.item("compare", "", "?", "header  BLOCK")], ["C", "E"])
+        self.assertEqual([(e["value"], e["grade"], e["status"], e["conflict"]) for e in merged],
+                         [("16", "E", "candidate", False)])
+
+    def test_values_that_differ_only_in_case_or_white_space_are_equal(self):
+        merged = analyze.merge([self.item("static", "Little  endian"), self.item("compare", "little endian")], ["C", "E"])
+        self.assertEqual((merged[0]["conflict"], merged[0]["status"]), (False, "candidate"))
+
+    def test_a_conflict_names_the_lanes_and_survives_a_later_loop(self):
+        first = analyze.merge([self.item("static", "16"), self.item("compare", "32")], ["C", "E"])
+        stored = json.loads(json.dumps(first))
+        later = analyze.merge(stored + [self.item("static", "", "?", loop=2)], ["C", "E"])
+        for entries in (first, analyze.merge(stored, ["C", "E"]), later):
+            self.assertEqual((entries[0]["status"], entries[0]["conflict"]), ("open", True))
+            self.assertEqual(entries[0]["conflict_with"], [{"lane": "static", "loop": 1}, {"lane": "compare", "loop": 1}])
+            question = analyze.open_questions(entries)[0]
+            self.assertEqual(question["kind"], "review")
+            for words in ("static lane (loop 1)", "compare lane (loop 1)"):
+                self.assertIn(words, question["observation"])
+        self.assertEqual([s.get("lane") for s in later[0]["sources"]], ["static", "compare", "static"])
+
+    def test_a_malformed_observation_refuses_the_hypothesis_and_a_blank_one_counts_as_none(self):
+        good = hypothesis(self.FILES, grade="E")
+        proposed = {"kind": "capture", "text": "Record one reply."}
+        self.assertEqual(analyze.hypothesis_problems({**good, "observation": proposed}, self.FILES), [])
+        for name, bad in {"not an object": "Record one reply.", "kind": {**proposed, "kind": "guess"},
+                          "two lines": {**proposed, "text": "a\nb"}, "too long": {**proposed, "text": "x" * 301},
+                          "extra key": {**proposed, "who": "x"}, "no kind": {"text": "x"}}.items():
+            with self.subTest(name):
+                problems = analyze.hypothesis_problems({**good, "observation": bad}, self.FILES)
+                self.assertTrue(problems)
+                self.assertNotIn("Record one reply", " ".join(problems))
+        valid, problems = analyze.lane_hypotheses({"hypotheses": [{**good, "observation": {**proposed, "text": " "}}]},
+                                                  self.FILES, 5)
+        self.assertEqual((len(valid), "observation" in valid[0], problems), (1, False, []))
+
+    def test_search_notes_are_checked_and_capped(self):
+        note = {"subject": "Reply reader", "text": "The class only formats text."}
+        output = {"notes": [note, {**note, "extra": 1}, {**note, "text": "a\nb"}, {**note, "text": "x" * 201},
+                            {**note, "subject": "SECRETNAME"}]}
+        notes, dropped = analyze.lane_notes(output, lambda text: ["deny_term"] if "SECRETNAME" in text else [])
+        self.assertEqual(notes, [note])
+        self.assertEqual([d["note"] for d in dropped], [2, 3, 4, 5])
+        self.assertEqual(dropped[-1]["codes"], ["deny_term"])
+        self.assertNotIn("SECRETNAME", json.dumps(dropped))
+        self.assertEqual(len(analyze.lane_notes({"notes": [note] * 51})[0]), 50)
+        self.assertEqual(analyze.lane_notes({}), ([], []))
+        self.assertEqual(analyze.lane_notes({"notes": "x"})[0], [])
+
+    def test_canonical_subjects_keep_the_first_spelling_once_and_name_bad_entries_by_number(self):
+        survey = {"subjects": ["Flag  field", "Tail", "bad\nname"],
+                  "hypotheses": [{"subject": "flag field"}, {"subject": "Mode"}, {"subject": "s" * 81}]}
+        subjects, problems = analyze.canonical_subjects(survey)
+        self.assertEqual(subjects, ["Flag  field", "Tail", "Mode"])
+        self.assertEqual([p.split(" must")[0] for p in problems], ["subject 3", "hypothesis 3 subject"])
+        many = analyze.canonical_subjects({"subjects": ["Bit " + str(n) for n in range(101)]})
+        self.assertEqual((len(many[0]), len(many[1])), (100, 1))
 
     def test_a_location_is_one_line_and_the_static_lane_needs_it_for_c_and_e(self):
         good = hypothesis(self.FILES)
@@ -374,12 +437,12 @@ class GradingTests(unittest.TestCase):
                 self.assertEqual(analyze.apply_grading(item, rule, rcf.matches)[0]["grade"], grade)
 
     def test_without_the_key_nothing_changes(self):
-        valid, problems, downgrades = analyze.lane_results({"hypotheses": [self.item("notes.txt")]}, self.FILES, 5)
+        valid, problems, downgrades, _ = analyze.lane_results({"hypotheses": [self.item("notes.txt")]}, self.FILES, 5)
         self.assertEqual(([h["grade"] for h in valid], problems, downgrades), (["C"], [], []))
 
     def test_the_lane_records_each_downgrade_by_number(self):
         output = {"hypotheses": [self.item("app/v2/main.bin", "captures/read-1.bin"), {"bad": 1}, self.item("notes.txt")]}
-        valid, problems, downgrades = analyze.lane_results(output, self.FILES, 5, True, GRADING, rcf.matches)
+        valid, problems, downgrades, _ = analyze.lane_results(output, self.FILES, 5, True, GRADING, rcf.matches)
         self.assertEqual([h["grade"] for h in valid], ["C", "E"])
         self.assertEqual({p.split(":")[0] for p in problems}, {"hypothesis 2"})
         self.assertEqual(downgrades, [{"hypothesis": 3, "from": "C", "to": "E",
@@ -426,6 +489,28 @@ class OpenQuestionTests(unittest.TestCase):
                          [("Tone  code", "encoding"), ("Power", "scale"), ("Mode", "offset")])
         self.assertEqual(analyze.open_questions(merged, 3, {"tone code"}), ranked)  # deterministic
         self.assertEqual(analyze.open_questions(merged, 0), [])
+
+    def test_an_open_question_takes_the_lanes_observation_and_its_kind(self):
+        def item(lane, grade, text=None):
+            proposed = {"observation": {"kind": "static", "text": text}} if text else {}
+            return {**hypothesis(self.FILES, grade=grade, value="1" if grade == "E" else ""), "lane": lane,
+                    "loop": 1, **proposed}
+        question = lambda *items: analyze.open_questions(analyze.merge(list(items)))[0]  # noqa: E731
+        proposed = question(item("static", "?", "Read the caller of the reader."))
+        self.assertEqual((proposed["kind"], proposed["observation"]), ("static", "Read the caller of the reader."))
+        self.assertEqual(question(item("static", "E", "From the stronger."), item("compare", "?", "From the weaker."))
+                         ["observation"], "From the stronger.")
+        self.assertEqual(question(item("static", "E"), item("compare", "?", "From the weaker."))["observation"],
+                         "From the weaker.")
+        none = question(item("static", "?"))
+        self.assertEqual(none["kind"], "review")
+        self.assertNotIn("save the radio's data", none["observation"])
+
+    def test_two_subjects_with_the_same_observation_stay_two_questions(self):
+        shared = {"kind": "capture", "text": "Record one reply."}
+        merged = [{**e, "observation": shared} for e in self.entries(("Tail", "length", "?", "static"),
+                                                                     ("Mode", "bit", "?", "static"))]
+        self.assertEqual(len(analyze.open_questions(merged)), 2)
 
     def test_the_same_observation_counts_once(self):
         merged = self.entries(("Tail", "length", "?", "static"), ("tail", "bit", "?", "static"))
@@ -1019,6 +1104,63 @@ class LoopTests(AnalyzeCase):
         self.assertEqual([q["subject"] for q in questions], ["Tail 4", "Tail 1"])
         self.assertEqual(len(self.artifact("hypotheses.json")), 5)  # the rest stay in the hypotheses
 
+    def test_search_notes_are_no_candidates_and_the_report_lists_them(self):
+        self.write_policy(commit_grades=["C", "E"])
+        self.git("commit", "-qam", "commit E")
+        self.started()
+        note = {"subject": "Reply reader", "text": "The class only formats text."}
+        leaking = {"subject": "Reply reader", "text": "00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff 00 11 22 33 44 55 66 77"}
+        compare = {"hypotheses": [], "notes": [note, leaking]}
+        _, _, verified, planned = self.one_loop(compare=compare)
+        self.assertEqual((verified["valid"], verified["candidates"], verified["open"]), (1, 1, 0))
+        stored = self.artifact("loops/1/hypotheses.json")
+        self.assertEqual(stored["notes"], [{"lane": "compare", "loop": 1, **note}])
+        self.assertEqual([(d["lane"], d["note"]) for d in stored["dropped"]], [("compare", 2)])
+        settled = self.gates.analyze_settle({})
+        final = self.gates.analyze_result({})
+        report = (self.root / "artifacts" / "report.md").read_text(encoding="utf-8")
+        self.assertIn("## Search notes", report)
+        self.assertIn(note["text"], report)
+        self.assertNotIn(leaking["text"], report)
+        self.assertNotIn(note["text"], json.dumps([verified, planned, settled, final]) + "".join(self.notices))
+
+    def test_an_observation_the_leak_filter_finds_is_left_out_and_a_clean_one_reaches_the_questions(self):
+        self.write(".archon/radio-cps-factory.json",
+                   json.dumps({**whole_policy(), "deny_list_env": ["RCF_TEST_DENY"]}))
+        self.git("commit", "-qam", "deny list")
+        with patch.dict(os.environ, {"RCF_TEST_DENY": "inventedvendortool"}):
+            self.started()
+            files = self.files()
+            def item(subject, text):
+                return {**hypothesis(files, subject=subject, grade="E"),
+                        "observation": {"kind": "static", "text": text}}
+            static = {"hypotheses": [item("Tail", "Open it in InventedVendorTool."),
+                                     item("Mode", "Read the caller of the reader.")]}
+            _, _, verified, _ = self.one_loop(static=static)
+        self.assertEqual((verified["valid"], verified["refused"], verified["open"]), (2, 0, 2))
+        dropped = self.artifact("loops/1/hypotheses.json")["dropped"]
+        self.assertEqual(dropped, [{"lane": "static", "hypothesis": 1, "item": "observation", "codes": ["deny_term"]}])
+        questions = {q["subject"]: q for q in self.artifact("loops/1/open-questions.json")["questions"]}
+        self.assertEqual(questions["Tail"]["kind"], "review")
+        self.assertNotIn("InventedVendorTool", json.dumps(questions))
+        self.assertEqual((questions["Mode"]["kind"], questions["Mode"]["observation"]),
+                         ("static", "Read the caller of the reader."))
+
+    def test_the_lanes_get_the_canonical_subjects_and_they_rank_the_open_questions(self):
+        self.write_policy(max_open_questions=1)
+        self.git("commit", "-qam", "one question")
+        self.started()
+        files = self.files()
+        survey = {"summary": "x", "subjects": ["Flag bit"], "hypotheses": [], "scope": [], "scope_note": ""}
+        static = {"hypotheses": [hypothesis(files, subject="Tail", grade="E"),
+                                 hypothesis(files, subject="flag  bit", grade="?", value="", name=None)]}
+        start, _, _, _ = self.one_loop(survey=json.dumps(survey), static=static)
+        self.assertEqual(conforms("loop-start", start), [])
+        listed = json.loads(Path(start["subjects"]).read_text(encoding="utf-8"))
+        self.assertEqual((listed["subjects"], listed["problems"]), (["Flag bit"], []))
+        self.assertEqual([q["subject"] for q in self.artifact("loops/1/open-questions.json")["questions"]], ["flag  bit"])
+        self.assertNotIn("Flag bit", json.dumps(start) + json.dumps(self.state.value))
+
     def test_the_loop_limit_ends_the_loops(self):
         self.write_policy(bench=True, max_loops=1)
         self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True, max_loops=1),
@@ -1148,6 +1290,42 @@ class ResultTests(AnalyzeCase):
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
         self.assertIn("Coverage before: 1/2, after: 2/2", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_run_check_runs_a_policy_check_for_the_result_agent_and_keeps_its_files(self):
+        self.write("check.py", CHECK.replace("sys.exit(", "print('checked'); open('report.txt', 'w').write('x'); sys.exit("))
+        self.git("commit", "-qam", "a check that leaves a file")
+        self.ready_to_write()
+        self.write_result()
+        result = self.gates.analyze_run_check({"id": "decode"})
+        self.assertEqual((result["id"], result["exit_code"], result["timed_out"]), ("decode", 0, False))
+        self.assertIn("checked", result["tail"])
+        self.assertEqual(Path(result["log"]).parent, self.root / "artifacts" / "result" / "agent-checks")
+        self.assertEqual(rcf.changed(self.repo), ["docs/header.md", "docs/notes.md", "tests/test_header.py"])
+        self.write("docs/header.md", "WRONG\n")
+        self.assertEqual(self.gates.analyze_run_check({"id": "decode"})["exit_code"], 1)
+        self.write_result()
+        self.assertEqual(self.gates.analyze_result_check({})["status"], "COMMITTED")
+        with self.assertRaisesRegex(ValueError, "only while the result is written"):
+            self.gates.analyze_run_check({"id": "decode"})
+
+    def test_run_check_refuses_an_unknown_id_and_a_change_result_check_would_not_run(self):
+        self.started()
+        self.one_loop()
+        with self.assertRaisesRegex(ValueError, "only while the result is written"):
+            self.gates.analyze_run_check({"id": "decode"})
+        self.gates.analyze_settle({})
+        with self.assertRaisesRegex(ValueError, "decode"):
+            self.gates.analyze_run_check({"id": "coverage"})
+        for name, text, code in (("check.py", "open('ran', 'w')\n", "scope"),
+                                 ("tests/test_header.py", "DATA = '" + DATA_ENV + "'\n", "data_name")):
+            with self.subTest(code):
+                self.write(name, text)
+                with self.assertRaisesRegex(ValueError, code):
+                    self.gates.analyze_run_check({"id": "decode"})
+                self.assertFalse((self.root / "artifacts" / "result" / "agent-checks").exists())
+                self.git("reset", "-q")
+                self.git("checkout", "-q", "--", "check.py")
+                (self.repo / "tests" / "test_header.py").unlink(missing_ok=True)
 
     def test_the_settled_result_names_the_notes_file(self):
         self.ready_to_write()

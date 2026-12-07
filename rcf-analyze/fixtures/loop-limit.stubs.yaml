@@ -11,18 +11,21 @@ denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
+  subjects: []
   summary: The repository documents nothing about the question.
   hypotheses: []
   scope: []
   scope_note: The survey could not tell which files apply.
-loop-start: {loop: 2, session: true, vm_start: false, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true}
+loop-start: {loop: 2, session: true, vm_start: false, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: "Dispatched: the VM job is written"}
 vm-check: {state: done, waiting: false, next_at: "2026-01-01T00:05:00Z", reason: RESULTS.md ends with DONE}
 collect: {status: DONE, outputs: 1, folder: OUT-FOLDER, reason: Every step passed}
 session-end: {loop: 2, session: DONE, analyse: true, outputs: 1, files: 3, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 static:
+  notes: []
   hypotheses: []
 compare:
+  notes: []
   hypotheses: []
 verify: {loop: 2, valid: 1, refused: 0, downgraded: 0, candidates: 0, open: 1, checks_pass: true, failing: [], covered: 3, total: 10, plan: true, questions: QUESTIONS-FILE}
 plan-start: {plan: true, round: 1, brief: "none: this is the first plan", commands: "[]", max_steps: 20, questions: QUESTIONS-FILE}
