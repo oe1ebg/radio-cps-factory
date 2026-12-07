@@ -250,7 +250,7 @@ Limits:
 
 - Table rows, list items, folder names and underlined (setext) headings are not read.
 - Other words that start like an ID are refused too: with the letters `P`, a new heading `P25 mode`. Choose letters that your headings and file names do not otherwise use.
-- Two runs with the same key that run at the same time can choose the same ID. With `publication: "pull-request"` one analysis runs at a time per repository. With `"local"`, do not start two runs on the same issue or question at once.
+- Two runs with the same key can choose the same ID when neither sees the other's result. With `publication: "pull-request"` one analysis runs at a time per repository, and an open result PR stops the next one. With `"local"`, merge the result of a run before you start another on the same issue or question.
 
 ## Fresh base
 
