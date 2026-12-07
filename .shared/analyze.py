@@ -137,7 +137,7 @@ def validate_notes_dir(value: Any, docs_paths: list[str], matches: Any) -> None:
         raise ValueError("Policy analyze notes_dir must be one folder inside the repository, no glob, no trailing /, "
                          "at most " + str(NOTES_PATH_MAX) + " characters")
     # One file name of each key form (question_key): the result's scope rule must accept the notes file.
-    if not all(matches(notes_file({"notes_dir": value}, key, "00000000"), docs_paths) for key in ("1", "q00000000")):
+    if not all(matches(notes_file({"notes_dir": value}, key, "00000000"), docs_paths) for key in (question_key(1, ""), question_key(0, ""))):
         raise ValueError("Policy analyze notes_dir must be a folder whose files are inside docs_paths")
     if value.split("/")[0] in {path.split("/")[0] for path in NEVER_IN_RESULT}:
         raise ValueError("Policy analyze notes_dir must not be " + value)
