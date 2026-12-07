@@ -274,6 +274,11 @@ def read_identity(path: str) -> dict[str, Any]:
     return json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
 
 
+# The signals Archon sends the gate (cancel, abandon, node timeout). execute() hands each one on to the handler that
+# cleanup_on_signal() set, so both must take the same set.
+ARCHON_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
             isolate: bool | None = None, device: str | None = None, hooks: bool = False,
             secrets: Secrets | None = None, stdin: str | None = None) -> dict[str, Any]:
@@ -307,7 +312,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
 
     # Radio commands do not come here: run_radio_command() lets a transfer finish, with the lock held, before the gate stops.
     forward = device is None and threading.current_thread() is threading.main_thread()
-    previous = {number: signal.signal(number, end_with_the_gate) for number in (signal.SIGTERM, signal.SIGINT)} if forward else {}
+    previous = {number: signal.signal(number, end_with_the_gate) for number in ARCHON_SIGNALS} if forward else {}
     timed_out = False
     try:
         process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix), **(env or {}),
@@ -3714,9 +3719,13 @@ class Gates:
         holder: list[Path] = []  # the copy's folder, once made
         copies = oracles_root() / "copies"
 
-        def removed() -> bool:
-            return all(remove_tree(h) for h in holder)
         left = "The temporary copy of the oracle " + check["oracle"] + " could not be removed"
+
+        def removed() -> bool:
+            gone = all(remove_tree(h) for h in holder)
+            if not gone:  # also when the check does not return: a signal, or an error in run()
+                print(left, file=sys.stderr)
+            return gone
         with cleanup_on_signal(removed):
             try:
                 copies.mkdir(parents=True, exist_ok=True)
@@ -5160,7 +5169,7 @@ def cleanup_on_signal(cleanup: Callable[[], Any]) -> Iterator[None]:
         cleanup()
         signal.signal(number, signal.SIG_DFL)
         os.kill(os.getpid(), number)
-    signals = (signal.SIGTERM, signal.SIGINT) if threading.current_thread() is threading.main_thread() else ()
+    signals = ARCHON_SIGNALS if threading.current_thread() is threading.main_thread() else ()
     previous = {number: signal.signal(number, end) for number in signals}
     try:
         yield
@@ -5189,7 +5198,7 @@ def oracle_copy(source: Path, commit: str, target: Path) -> None:
     if commit:
         prefix = git(source, "rev-parse", "--show-prefix")
         tree = commit + ":" + prefix if prefix else commit
-        if execute(["git", "cat-file", "-e", tree], source)["exit_code"] != 0:
+        if prefix and not git(source, "ls-tree", "--full-tree", commit, "--", prefix.rstrip("/")):
             tree = ""
     if not tree:
         shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(".git"))
