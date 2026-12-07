@@ -3,7 +3,7 @@
 Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
 state, its label, its size and that it holds text, and that neither body nor title changed since the label was added.
 The label is the workflow's own factory:* label, or archon-triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
-job (label.actor.login). A refusal is a ValueError with a reason code and a fixed sentence, never text of the issue.
+job (label.actor.login). For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError with a reason code and a fixed sentence, never text of the issue.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ TITLE_LIMIT = 300
 GH_SECONDS = 60
 FIELDS = "number,title,body,state,labels,url"
 POSITIVE = re.compile(r"[1-9][0-9]{0,9}")
+BASELINE_LINE = re.compile(r"(?im)^[ \t]*baseline failing:(.*)$")
 
 REASONS = {
     "issue_invalid": "The issue input is not a positive whole number",
@@ -33,6 +34,9 @@ REASONS = {
     "label_event_missing": "The issue's timeline has no event that added the label the gate checks",
     "issue_edited_after_label": "The issue body was edited at or after the label was added",
     "issue_renamed_after_label": "The issue title was changed at or after the label was added",
+    "baseline_line_invalid": "The issue's Baseline failing line is given more than once, is empty, or holds something that "
+                             "is not a check ID",
+    "baseline_check_unknown": "The issue's Baseline failing line names a check the policy does not have",
 }
 # One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
 # and {repo} from the checkout's remote.
@@ -157,6 +161,20 @@ def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..
         raise refuse("issue_too_long")
     approval = read_history(number, label, cwd, execute)
     return {"request": "# " + title + "\n\n" + body, "issue": number, "source": "issue", **approval}
+
+
+def baseline_line(text: str, known: set[str]) -> list[str]:
+    """The check IDs of the request's `Baseline failing: <id>, <id>` line, sorted; [] without such a line. The IDs are
+    those the policy has (known). Anything else is refused: a line that is read wrongly must not pass as no line."""
+    lines = BASELINE_LINE.findall(text)
+    if not lines:
+        return []
+    ids = [re.sub(r"^`(.*)`$", r"\1", part.strip()) for part in lines[0].split(",")]
+    if len(lines) > 1 or len(set(ids)) != len(ids) or not all(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", x) for x in ids):
+        raise refuse("baseline_line_invalid")
+    if set(ids) - known:
+        raise refuse("baseline_check_unknown", ". The policy's check IDs: " + ", ".join(sorted(known)))
+    return sorted(ids)
 
 
 # -- comments back on the issue (docs/intake.md)

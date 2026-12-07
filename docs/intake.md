@@ -49,6 +49,8 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `label_event_missing` | the issue's timeline has no event that added the label the gate checks (also when more than 100 label and rename events newer than it exist) |
 | `issue_edited_after_label` | the body was last edited at or after the time the label was last added |
 | `issue_renamed_after_label` | the title was changed at or after the time the label was last added |
+| `baseline_line_invalid` | `rcf-deliver` only: the `Baseline failing:` line is given more than once, is empty, or holds something that is not a check ID |
+| `baseline_check_unknown` | `rcf-deliver` only: the line names a check the policy does not have (the message lists the policy's check IDs) |
 
 ### Why the history is checked
 
@@ -56,9 +58,24 @@ A stranger can open an issue, the owner reads it and adds the label, and the aut
 
 The message holds the code and a fixed sentence, never text of the issue.
 
-The request is `# <title>`, a blank line, and the body. The node `request` returns it in `request`, with `issue` and `source` (`message` or `issue`). The prompts of the agents read `$request.output.request`. They never read `$ARGUMENTS` or the tracker. In `rcf-deliver` the node `request` runs after the baseline and before the oracle questions (the first agent). Every other node follows from there.
+The request is `# <title>`, a blank line, and the body. The node `request` returns it in `request`, with `issue` and `source` (`message` or `issue`). The prompts of the agents read `$request.output.request`. They never read `$ARGUMENTS` or the tracker. In `rcf-deliver` the node `request` runs after the read denials and before the baseline, so before the oracle questions (the first agent). Every other node follows from there.
 
 The label may be removed after the start and before the gate runs; the run then fails with `label_missing`. A resumed run does not read the issue again, because Archon keeps the completed node.
+
+## Failing baseline checks
+
+An outside event can make a check fail on the base commit without any commit of the project. `rcf-deliver` then stops at the baseline. To start a run that repairs it, name the checks in a line of the issue body:
+
+```text
+Baseline failing: audit, unit
+```
+
+- The line starts with `Baseline failing:` (spaces or tabs before it are allowed; the label's case does not matter).
+- Then one or more check IDs, separated by commas. Each ID is written exactly as in the policy, once, and may stand in backticks.
+- The IDs are those of the policy's `checks` and of the oracles' checks.
+- A body has at most one such line. A line in a code block counts too.
+
+The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes (docs/architecture.md). A named check that passes on the base commit changes nothing.
 
 ## Triage with archon-triage
 
@@ -150,7 +167,7 @@ A run that started from an issue (`source` is `issue`) posts fixed comments on t
 
 | Event | When | Workflow nodes |
 | --- | --- | --- |
-| `started` | after the request node passed | `issue-start` (all three) |
+| `started` | after the request node passed; in `rcf-deliver`, after the baseline too | `issue-start` (all three) |
 | `waiting` | before each owner approval wait | `issue-spec-ask`, `issue-path-ask`, `issue-radio-ask` (deliver); `issue-ask` (bench, analyze) |
 | `ended` | after `result`, before the node that stops; `publish` does not wait for it | `issue-end` (all three); `issue-spec-stopped` (deliver, a specification that did not pass) |
 | `triaged` | after the route gate of `rcf-triage` | `issue-triaged` (triage only; see Triage with archon-triage) |

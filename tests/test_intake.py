@@ -329,6 +329,29 @@ class GateActionTests(IntakeCase):
         self.assertEqual(analyze.state.value["request"], {"issue": 7, "source": "issue"})  # publish reads the number
 
 
+class BaselineLineTests(unittest.TestCase):
+    KNOWN = {"unit", "audit"}
+
+    def test_a_body_without_the_line_names_nothing(self):
+        for text in ("", "# T\n\nBody", "An issue line (for example `Baseline failing: <id>, <id>`) in a sentence."):
+            self.assertEqual(intake.baseline_line(text, self.KNOWN), [], text)
+
+    def test_the_line_gives_the_ids(self):
+        for text, ids in (("Baseline failing: audit", ["audit"]), ("# T\r\n\r\n  baseline FAILING:unit ,  `audit`\r\n", ["audit", "unit"])):
+            self.assertEqual(intake.baseline_line(text, self.KNOWN), ids, text)
+
+    def test_a_line_that_cannot_be_read_is_refused(self):
+        for text in ("Baseline failing:", "Baseline failing: unit,,audit", "Baseline failing: Unit", "Baseline failing: unit, unit",
+                     "Baseline failing: unit and audit", "Baseline failing: unit\nBaseline failing: audit"):
+            with self.assertRaisesRegex(ValueError, "baseline_line_invalid", msg=text):
+                intake.baseline_line(text, self.KNOWN)
+
+    def test_an_unknown_id_is_refused_without_repeating_the_issue(self):
+        with self.assertRaisesRegex(ValueError, "baseline_check_unknown") as caught:
+            intake.baseline_line("Baseline failing: zzz-secret", self.KNOWN)
+        self.assertNotIn("zzz-secret", str(caught.exception))
+
+
 class DeliverRoutingTests(unittest.TestCase):
     """rcf-deliver takes the same optional input and request node as the other workflows (issue #232)."""
     def doc(self):
@@ -339,7 +362,7 @@ class DeliverRoutingTests(unittest.TestCase):
         self.assertEqual(doc["inputs"]["issue"]["default"], "")
         self.assertIn("factory:deliver", doc["inputs"]["issue"]["description"])
         top = {n["id"]: n for n in doc["nodes"]}
-        self.assertEqual((top["request"]["script"], top["request"]["depends_on"]), ("request", ["baseline"]))
+        self.assertEqual((top["request"]["script"], top["request"]["depends_on"]), ("request", ["denials"]))
         self.assertNotIn("with", top["request"])
         self.assertEqual(top["request"]["output_format"]["properties"]["source"]["enum"], ["message", "issue"])
         self.assertIn("request", top["oracle-questions"]["depends_on"])  # the first agent, and so the ancestor of every other
@@ -392,6 +415,27 @@ class DeliverGateTests(contracts_rcf.Repo):
         for record in ({"issue": 0}, {"issue": -3}, {"issue": "7"}, {"issue": True}, {"issue": None}, {}):
             self.gates.update(intake=record)
             self.assertNotIn("Fixes", self.body(), record)
+
+    def with_line(self, line, source="issue"):
+        got = {**self.issue_request(7), "request": "# T\n\nB\n\n" + line, "source": source}
+        with patch.object(intake, "request", return_value=got):
+            return self.gates.request({"issue": 7})
+
+    def test_the_issue_line_records_the_named_project_and_oracle_checks(self):
+        self.start()
+        self.with_line("Baseline failing: unit, conformance")
+        self.assertEqual(self.gates.state.get()[1]["intake"], {"issue": 7, "baseline_allowed": ["conformance", "unit"]})
+
+    def test_an_unknown_check_in_the_issue_line_stops_the_run_and_records_nothing(self):
+        self.start()
+        with self.assertRaisesRegex(ValueError, "baseline_check_unknown"):
+            self.with_line("Baseline failing: unit, audit")
+        self.assertNotIn("intake", self.gates.state.get()[1])
+
+    def test_a_typed_message_names_no_checks(self):
+        self.start()
+        self.with_line("Baseline failing: unit", source="message")
+        self.assertNotIn("intake", self.gates.state.get()[1])
 
     def test_a_refused_issue_fails_the_gate_and_records_nothing(self):
         self.start()
@@ -590,7 +634,8 @@ class CommentWiringTests(unittest.TestCase):
     def test_the_start_comment_follows_the_request_gate(self):
         for name in self.NAMES:
             node = self.by_id(name)["issue-start"]
-            self.assertEqual((node["depends_on"], node["with"]["event"]), (["request"], "started"))
+            after = ["request", "baseline"] if name == "rcf-deliver" else ["request"]  # a failed baseline posts nothing
+            self.assertEqual((node["depends_on"], node["with"]["event"]), (after, "started"), name)
 
     def test_every_owner_approval_has_a_waiting_comment_before_it(self):
         waits = {"rcf-deliver": {"spec-review", "path-review", "radio-session"}, "rcf-bench": {"approve"}, "rcf-analyze": {"approve"}}

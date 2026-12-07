@@ -472,21 +472,23 @@ class BaselineOrderTests(unittest.TestCase):
     The baseline must finish before any node that follows init starts (issue #199)."""
     def test_every_node_that_follows_init_waits_for_the_baseline(self):
         top = {n["id"]: n for n in load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"]}
-        # init, then the agents' read denials (issue #200), then the baseline: every agent follows both.
+        # init, then the agents' read denials (issue #200), then the request gate (no agent), whose issue line the
+        # baseline reads (issue #285), then the baseline: every agent follows them.
         self.assertEqual(top["denials"]["depends_on"], ["init"])
-        self.assertEqual(top["baseline"]["depends_on"], ["denials"])
+        self.assertEqual(top["request"]["depends_on"], ["denials"])
+        self.assertEqual(top["baseline"]["depends_on"], ["request"])
         for name, node in top.items():
-            if {"init", "denials"} & set(node.get("depends_on") or []) and name not in ("denials", "baseline"):
+            if {"init", "denials", "request"} & set(node.get("depends_on") or []) and name not in ("denials", "request", "baseline"):
                 self.assertIn("baseline", node["depends_on"], name)
         # Everything else follows from those nodes: no other node may start from init or from preflight alone.
         for name, node in top.items():
-            if name not in ("preflight", "init", "denials", "baseline"):
+            if name not in ("preflight", "init", "denials", "request", "baseline"):
                 self.assertTrue(node.get("depends_on"), name)
 
     def test_the_baseline_is_on_the_card_of_preflight_and_init(self):
         doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
         cards = [c for phase in doc["display"]["phases"] for c in phase["cards"] if "baseline" in c["covers"]]
-        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "denials", "baseline", "request", "issue-start"]])
+        self.assertEqual([c["covers"] for c in cards], [["preflight", "init", "denials", "request", "baseline", "issue-start"]])
 
 
 class AgentSettingsTests(unittest.TestCase):
