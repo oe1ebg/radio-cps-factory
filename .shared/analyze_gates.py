@@ -5,7 +5,8 @@ hypotheses and the manifest are in analyze.py. A bench session runs the gates of
 one instance per analysis loop: its own state document, its own artifacts folder, the approve node inside the loop
 and a job number per loop. The run state is the native Archon state document rcf/analyze/<run id>; evidence (the
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
-policy's default publication "local" nothing of an analysis run leaves the machine. With "pull-request" the publish gate
+policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
+session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight, and
 publish takes a released lock back). Node outputs and notices carry states and counts, never radio, vendor or
@@ -275,7 +276,8 @@ class AnalyzeGates:
         gates = bench_gates.BenchGates(cwd=self.cwd, artifacts=self.artifacts / "loops" / str(number) / "bench",
                                        run_id=self.run_id, state=state, archon=self.archon, clock=self.clock,
                                        environ=self.environ, live=self.live, approve_node=APPROVE_NODE,
-                                       job_number=number, embedded=True)
+                                       job_number=number, embedded=True,
+                                       data=lambda: (self.data_dir(), self.read("manifest.json")))
         if create:
             revision, value = state.get()
             if not value.get("context"):
@@ -283,7 +285,8 @@ class AnalyzeGates:
                 if not isinstance(policy, dict):
                     raise ValueError("The policy's analyze key does not use the bench")
                 value.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
-                                      "policy_digest": rcf.sha(policy), "created_at": rcf.now()}, stage="PLAN")
+                                      "policy_digest": rcf.sha(policy), "commit": gates.run_commit(),
+                                      "created_at": rcf.now()}, stage="PLAN")
                 state.put(revision, value)
         return gates
 

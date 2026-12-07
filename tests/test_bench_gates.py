@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / ".shared"))
 from sshstub import SshStub  # noqa: E402
+import analyze  # noqa: E402
 import bench  # noqa: E402
 import bench_gates  # noqa: E402
 import rcf  # noqa: E402
@@ -924,6 +925,191 @@ class JobSignatureTests(BenchCase):
         self.assertEqual(len(self.stub.calls()), calls)  # no lock, no folder, no before step
         self.assertNotIn("started", self.state.value)
         self.assertFalse(Path(self.stub.path("before-1")).exists())
+
+
+FACTORY = b"factory\x00settings\r\n\xff" + SECRET.encode()
+
+
+def input_plan(*inputs):
+    steps = vm_plan()["steps"]
+    return vm_plan(steps=[steps[0], dict(steps[1], inputs=list(inputs)), steps[2]])
+
+
+class InputCase(BenchCase):
+    """A repository with a committed settings file; data() adds a data folder as rcf-analyze has one."""
+    def setUp(self):
+        super().setUp()
+        (self.repo / "defaults").mkdir()
+        (self.repo / "defaults" / "factory.dat").write_bytes(FACTORY)
+        os.symlink("factory.dat", self.repo / "defaults" / "link.dat")
+        self.commit()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", "inputs")
+
+    def data(self, **files):
+        folder = self.root / "data"
+        folder.mkdir()
+        for name, content in files.items():
+            (folder / (name + ".bin")).write_bytes(content)
+        os.symlink("sample.bin", folder / "alias.bin")
+        manifest = analyze.build_manifest(folder)
+        self.gates.data = lambda: (folder, manifest)
+        return folder
+
+    def checked(self, *inputs):
+        self.gates.bench_preflight({})
+        self.gates.bench_plan_start({})
+        return self.gates.bench_plan_check({"report": input_plan(*inputs)})
+
+    def approved_dispatch(self):
+        with patch.object(self.gates, "run_record", return_value=record()):
+            return self.gates.bench_dispatch({"decision": APPROVE})
+
+
+class InputPlanTests(InputCase):
+    def assertRefused(self, path, why):
+        checked = self.checked(path)
+        self.assertEqual(checked["status"], "REWORK")
+        self.assertTrue(any(why in p for p in checked["problems"]), checked["problems"])
+
+    def test_a_repository_input_is_the_committed_content_and_the_owner_sees_its_hash(self):
+        (self.repo / "defaults" / "factory.dat").write_bytes(b"changed after the commit")
+        self.assertEqual(self.checked("defaults/factory.dat")["status"], "PASS")
+        digest = hashlib.sha256(FACTORY).hexdigest()
+        expected = [{"path": "defaults/factory.dat", "root": "repository", "name": "factory.dat", "sha256": digest,
+                     "bytes": len(FACTORY)}]
+        self.assertEqual(self.state.value["planning"]["inputs"], expected)
+        batch = self.gates.bench_plan_result({})["batch"]
+        self.assertIn(digest, batch)
+        self.assertIn("defaults/factory.dat", batch)
+        self.assertNotIn(SECRET, batch)
+
+    def test_what_the_repository_does_not_hold_as_a_file_is_refused(self):
+        (self.repo / "untracked.dat").write_bytes(b"x")
+        for path, why in (("untracked.dat", "the run has no data folder"), ("defaults/none.dat", "not tracked"),
+                          ("defaults/link.dat", "symbolic link"), ("defaults", "is not a file"),
+                          ("../repo/defaults/factory.dat", "relative path")):
+            with self.subTest(path=path):
+                self.assertRefused(path, why)
+                self.state.value.pop("planning")
+
+    def test_the_sizes_of_one_input_and_of_all_are_bounded(self):
+        with patch.object(bench, "INPUT_MAX_BYTES", len(FACTORY) - 1):
+            self.assertRefused("defaults/factory.dat", "is larger than")
+        self.state.value.pop("planning")
+        with patch.object(bench, "INPUTS_MAX_BYTES", len(FACTORY) - 1):
+            self.assertRefused("defaults/factory.dat", "together")
+
+    def test_an_unreadable_data_file_is_a_problem_that_names_no_machine_path(self):
+        folder = self.data(sample=b"data bytes")
+        (folder / "sample.bin").chmod(0)
+        checked = self.checked("sample.bin")
+        self.assertEqual(checked["status"], "REWORK")
+        self.assertNotIn(str(self.root), " ".join(checked["problems"]))
+
+    def test_a_data_file_of_the_manifest_passes(self):
+        self.data(sample=b"data bytes")
+        self.assertEqual(self.checked("sample.bin", "defaults/factory.dat")["status"], "PASS")
+        self.assertEqual([i["root"] for i in self.state.value["planning"]["inputs"]], ["data", "repository"])
+
+    def test_a_data_link_a_changed_file_and_an_unlisted_file_are_refused(self):
+        folder = self.data(sample=b"data bytes", changed=b"before")
+        (folder / "changed.bin").write_bytes(b"after")
+        (folder / "late.bin").write_bytes(b"not in the manifest")
+        for path, why in (("alias.bin", "symbolic link"), ("changed.bin", "changed since"),
+                          ("late.bin", "neither in the data folder's manifest")):
+            with self.subTest(path=path):
+                self.assertRefused(path, why)
+                self.state.value.pop("planning")
+
+    def test_a_path_in_both_roots_is_refused(self):
+        (self.repo / "sample.bin").write_bytes(b"x")
+        self.commit()
+        self.data(sample=b"data bytes")
+        self.assertRefused("sample.bin", "in both")
+
+    def test_the_copies_count_against_the_dispatch_time(self):
+        full = bench_policy(lock_wait_seconds=14400, commands=[
+            {"id": "mark", "argv": [TOUCH, "{name}"], "params": {"name": "^[a-z0-9-]{1,40}$"},
+             "timeout_seconds": 21600 - 14400 - rcf.GATE_MARGIN_SECONDS - 100}])
+        self.assertEqual(bench_gates.timing_problems(input_plan(), full), [])
+        self.assertTrue(bench_gates.timing_problems(input_plan("a.dat"), full))
+
+
+class InputDispatchTests(InputCase):
+    def planned_with(self, *inputs):
+        self.assertEqual(self.checked(*inputs)["status"], "PASS")
+        self.gates.bench_plan_result({})
+
+    def test_dispatch_writes_each_input_before_the_signed_job_and_collect_leaves_in_alone(self):
+        folder = self.data(sample=b"data bytes " + SECRET.encode())
+        self.planned_with("defaults/factory.dat", "sample.bin")
+        self.approved_dispatch()
+        job = json.loads((self.job_dir() / "JOB.json").read_text(encoding="utf-8"))
+        for item, content in zip(job["inputs"], (FACTORY, (folder / "sample.bin").read_bytes())):
+            copy = (self.job_dir() / "in" / item["name"]).read_bytes()
+            self.assertEqual((copy, item["sha256"], item["bytes"]),
+                             (content, hashlib.sha256(content).hexdigest(), len(content)))
+        writes = [c["command"] for c in self.stub.calls() if ".partial" in (c["command"] or "")]
+        order = [name for call in writes for name in ("in/factory.dat", "in/sample.bin", "SHEET.md", "JOB.sig", "JOB.json")
+                 if call.endswith("/" + name)]
+        self.assertEqual(order, ["in/factory.dat", "in/sample.bin", "SHEET.md", "JOB.sig", "JOB.json"])
+        files = {name: (self.job_dir() / name).read_bytes() for name in ("JOB.json", "SHEET.md", "JOB.sig")}
+        self.assertTrue(JobSignatureTests.verifies(self, files))
+        self.assertNotIn("sample.bin", "".join(self.notices))
+        self.vm_agent_done()
+        self.gates.bench_vm_check({})
+        self.assertEqual(self.gates.bench_collect({})["status"], "DONE")
+        self.assertFalse((self.root / "artifacts" / "job" / "in").exists())
+        self.gates.bench_finish({})
+        self.assertFalse(self.job_dir().exists())
+
+    def test_a_commit_after_the_run_started_does_not_change_a_repository_input(self):
+        self.gates.bench_preflight({})
+        self.git("rm", "-q", "defaults/factory.dat")
+        self.commit()
+        self.gates.bench_plan_start({})
+        self.assertEqual(self.gates.bench_plan_check({"report": input_plan("defaults/factory.dat")})["status"], "PASS")
+        self.gates.bench_plan_result({})
+        self.approved_dispatch()
+        self.assertEqual((self.job_dir() / "in" / "factory.dat").read_bytes(), FACTORY)
+
+    def test_an_input_changed_after_the_approval_stops_dispatch_before_the_bench(self):
+        folder = self.data(sample=b"approved")
+        self.planned_with("sample.bin")
+        (folder / "sample.bin").write_bytes(b"another!")
+        with self.assertRaisesRegex(ValueError, "changed since the owner approved"):
+            self.approved_dispatch()
+        self.assertFalse(self.job_dir().exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_a_copy_that_does_not_match_leaves_no_ready_job(self):
+        self.planned_with("defaults/factory.dat")
+        real = bench_gates.remote.read_file
+
+        def read(alias, path, limit, **kwargs):
+            return b"torn" if "/in/" in path else real(alias, path, limit, **kwargs)
+        with patch.object(bench_gates.remote, "read_file", side_effect=read), \
+                self.assertRaisesRegex(ValueError, "does not match its hash"):
+            self.approved_dispatch()
+        self.assertFalse((self.job_dir() / "JOB.json").exists())
+        self.gates.bench_finish({})
+        self.assertFalse(self.job_dir().exists())
+
+    def test_an_in_folder_of_a_before_step_stops_dispatch(self):
+        self.planned_with("defaults/factory.dat")
+
+        def before(plan, phase, job_id):
+            (self.job_dir() / "in").mkdir()
+            return []
+        with patch.object(self.gates, "run_steps", side_effect=before), \
+                self.assertRaisesRegex(ValueError, "before step wrote"):
+            self.approved_dispatch()
+        self.assertEqual(list((self.job_dir() / "in").iterdir()), [])
+        self.assertFalse((self.job_dir() / "JOB.json").exists())
 
 
 class CheckTheJobDocTests(unittest.TestCase):
