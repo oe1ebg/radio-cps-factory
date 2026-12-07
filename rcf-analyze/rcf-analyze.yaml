@@ -720,7 +720,9 @@ nodes:
                       type: integer
                     questions:
                       type: string
-                  required: [plan, round, brief, commands, max_steps, questions]
+                    manifest:
+                      type: string
+                  required: [plan, round, brief, commands, max_steps, questions, manifest]
                   additionalProperties: false
 
               - id: experiment
@@ -781,6 +783,12 @@ nodes:
                           model:
                             type: string
                             maxLength: 100
+                          inputs:
+                            type: array
+                            maxItems: 5
+                            items:
+                              type: string
+                              maxLength: 300
                         required: [kind]
                         additionalProperties: false
                   required: [summary, steps]

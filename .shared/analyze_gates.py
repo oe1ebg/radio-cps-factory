@@ -275,7 +275,8 @@ class AnalyzeGates:
         gates = bench_gates.BenchGates(cwd=self.cwd, artifacts=self.artifacts / "loops" / str(number) / "bench",
                                        run_id=self.run_id, state=state, archon=self.archon, clock=self.clock,
                                        environ=self.environ, live=self.live, approve_node=APPROVE_NODE,
-                                       job_number=number, embedded=True)
+                                       job_number=number, embedded=True,
+                                       data=lambda: (self.data_dir(), self.read("manifest.json")))
         if create:
             revision, value = state.get()
             if not value.get("context"):
@@ -283,7 +284,8 @@ class AnalyzeGates:
                 if not isinstance(policy, dict):
                     raise ValueError("The policy's analyze key does not use the bench")
                 value.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
-                                      "policy_digest": rcf.sha(policy), "created_at": rcf.now()}, stage="PLAN")
+                                      "policy_digest": rcf.sha(policy), "commit": gates.run_commit(),
+                                      "created_at": rcf.now()}, stage="PLAN")
                 state.put(revision, value)
         return gates
 
@@ -797,7 +799,8 @@ class AnalyzeGates:
         commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy["commands"]]
         return {**started, "commands": json.dumps(commands, ensure_ascii=False),
                 "max_steps": bench.setting(policy, "max_steps"),
-                "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json")}
+                "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json"),
+                "manifest": str(self.artifacts / "manifest.json")}
 
     def analyze_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.bench(self.loop_state()[0]).bench_plan_check(data)

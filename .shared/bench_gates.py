@@ -3,13 +3,15 @@
 rcf.py's main() hands every action that starts with "bench_" to BenchGates. The rules of the plan, the job files and
 the outputs are in bench.py; every remote step goes through remote.py. The run state is the native Archon state
 document rcf/bench/<run id>; evidence (the plan, command logs, the job's files and outputs, the analysis) is in the
-run's artifacts. Nothing of a bench run leaves the machine. Node outputs and notices carry states, counts, step
+run's artifacts. Nothing of a bench run leaves the machine, except that the input files the owner approved with the
+batch go to the bench host and the VM for the job's life. Node outputs and notices carry states, counts, step
 numbers and command ids, never the output of a bench command or a file of the job.
 """
 from __future__ import annotations
 
 import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
@@ -115,9 +117,10 @@ def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
         return sum(commands[s["id"]].get("timeout_seconds", 300) for _, s in numbered(plan, "command", phase)
                    if s.get("id") in commands)
     problems = []
-    before = bench.setting(policy, "lock_wait_seconds") + total("before") + rcf.GATE_MARGIN_SECONDS
+    copies = 2 * bench.INPUT_COPY_SECONDS * len(bench.inputs_of(plan))
+    before = bench.setting(policy, "lock_wait_seconds") + total("before") + copies + rcf.GATE_MARGIN_SECONDS
     if before > NODE_TIMEOUT_SECONDS["dispatch"]:
-        problems.append("The lock wait and the before steps may take " + str(before) + " seconds; dispatch allows "
+        problems.append("The lock wait, the before steps and the copies of the inputs may take " + str(before) + " seconds; dispatch allows "
                         + str(NODE_TIMEOUT_SECONDS["dispatch"]) + ". Use fewer or shorter steps")
     after = total("after") + FETCH_SECONDS + rcf.GATE_MARGIN_SECONDS
     if after > min(NODE_TIMEOUT_SECONDS["collect"], NODE_TIMEOUT_SECONDS["finish"]):
@@ -126,9 +129,10 @@ def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
     return problems
 
 
-def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest: str) -> str:
+def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest: str,
+               inputs: list[dict[str, Any]] | None = None, commit: str = "") -> str:
     """The whole batch in plain text, for the owner's approval: every bench command with the argv that runs, every
-    VM step with its program and its outputs."""
+    VM step with its program, inputs and outputs, and the content of every input file by its hash."""
     commands = {c["id"]: c for c in policy["commands"]}
     lines = ["Bench batch of run " + run_id + ". Approve to run it exactly as written; reject to stop the run. The "
              "approval covers this batch only (digest " + digest[:16] + ").", ""]
@@ -150,6 +154,14 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
             outputs = [name + (" (optional)" if name in optional else "") for name in step.get("outputs", [])]
             lines += [str(n) + ". VM agent" + (" " + agent if agent else "") + ": " + step["text"].strip(),
                       "   Program: " + program, "   Outputs: " + (", ".join(outputs) or "none")]
+            if step.get("inputs"):
+                lines.append("   Inputs: " + ", ".join(bench.input_name(p) + " (from " + p + ")" for p in step["inputs"]))
+    if inputs:
+        lines += ["", "Input files. Approval sends exactly this content to the bench host and the VM; it is removed with "
+                  "the job folder:"]
+        for item in inputs:
+            root = "data folder" if item["root"] == "data" else "repository at " + commit[:12]
+            lines.append("- " + item["path"] + ": " + root + ", " + str(item["bytes"]) + " bytes, sha256 " + item["sha256"])
     wait = bench.setting(policy, "wait_seconds")
     if numbered(plan, "vm"):
         lines += ["", "The VM job may take up to " + str(wait) + " seconds; the run checks it every "
@@ -257,8 +269,12 @@ class BenchGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
                  environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None,
-                 approve_node: str = APPROVE_NODE, job_number: int = 1, embedded: bool = False):
-        """approve_node, job_number and embedded let another workflow run the bench steps (rcf-analyze, docs/analyze.md):
+                 approve_node: str = APPROVE_NODE, job_number: int = 1, embedded: bool = False,
+                 data: Callable[[], tuple[Path, dict[str, Any]]] | None = None):
+        """data gives the run's data folder and its manifest, the second root of VM step inputs (None: the run has no
+        data folder, an input is a repository file).
+
+        approve_node, job_number and embedded let another workflow run the bench steps (rcf-analyze, docs/analyze.md):
         the step name Archon records the owner's answer under (a loop body node is <group>.<node>), the number of the
         run's job, and embedded=True when the host workflow owns the agents' read denials and the run's end, so a
         rejection and finish leave the denials in place and finish does not fail for the host's failed nodes."""
@@ -284,6 +300,7 @@ class BenchGates:
         if type(job_number) is not int or job_number < 1:
             raise ValueError("The job number must be a whole number from 1")
         self.approve_node, self.job_number, self.embedded = approve_node, job_number, embedded
+        self.data = data
 
     # -- storage
     def save(self, name: str, value: Any) -> Path:
@@ -391,6 +408,87 @@ class BenchGates:
             return [str(exc)]
         return []
 
+    def run_commit(self) -> str:
+        """The commit the run's repository inputs come from: HEAD when the bench context is made."""
+        return rcf.git(self.cwd, "rev-parse", "--verify", "HEAD^{commit}")
+
+    # -- input files of VM steps: a path relative to the data folder or to the repository at the run's commit
+    def repository_entry(self, path: str) -> tuple[str, int] | None:
+        """(mode, bytes) of path in the tree of the run's commit, or None. The checkout's working files do not count."""
+        listed = rcf.git(self.cwd, "--literal-pathspecs", "ls-tree", "-l", "-z", self.context()["commit"], "--", path)
+        for entry in listed.split("\0"):
+            facts, _, name = entry.partition("\t")
+            if name == path:
+                mode, _, _, size = facts.split()
+                return mode, int(size) if size.isdigit() else 0
+        return None
+
+    def input_bytes(self, root: str, path: str) -> bytes:
+        """The content of an input from its root, at most INPUT_MAX_BYTES + 1 bytes. A repository input is the blob of
+        the run's commit. A data input is a regular file with no symbolic link on its way from the data folder."""
+        if root == "repository":
+            got = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "cat-file", "blob",
+                                  self.context()["commit"] + ":" + path], cwd=self.cwd, capture_output=True, timeout=60)
+            if got.returncode != 0:
+                raise ValueError("Input " + path + " cannot be read from the repository")
+            return got.stdout[:bench.INPUT_MAX_BYTES + 1]
+        file = self.data()[0]
+        for part in path.split("/"):
+            file = file / part
+            if file.is_symlink():
+                raise ValueError("Input " + path + " names a symbolic link")
+        if not file.is_file():
+            raise ValueError("Input " + path + " is not a file in the data folder")
+        with file.open("rb") as handle:
+            return handle.read(bench.INPUT_MAX_BYTES + 1)
+
+    def resolve_input(self, path: str, manifest: dict[str, Any]) -> dict[str, Any]:
+        """The record {path, root, name, sha256, bytes} of one input; ValueError when neither or both roots hold it, or
+        what holds it is no file that may go to the VM."""
+        tracked = self.repository_entry(path)
+        listed = manifest.get(path)
+        if tracked and listed:
+            raise ValueError("Input " + path + " names a file in both the data folder and the repository")
+        if not tracked and not listed:
+            raise ValueError("Input " + path + (" is neither in the data folder's manifest nor" if self.data else
+                             ": the run has no data folder and the file is not") + " tracked at the run's commit")
+        if tracked:
+            root, (mode, size) = "repository", tracked
+            if mode == "120000":
+                raise ValueError("Input " + path + " names a symbolic link")
+            if mode not in ("100644", "100755"):
+                raise ValueError("Input " + path + " is not a file")
+        else:
+            root, size = "data", listed["bytes"]
+            if listed.get("link"):
+                raise ValueError("Input " + path + " names a symbolic link")
+        too_large = ValueError("Input " + path + " is larger than " + str(bench.INPUT_MAX_BYTES) + " bytes")
+        if size > bench.INPUT_MAX_BYTES:
+            raise too_large
+        content = self.input_bytes(root, path)
+        if len(content) > bench.INPUT_MAX_BYTES:
+            raise too_large
+        digest = hashlib.sha256(content).hexdigest()
+        if root == "data" and digest != listed["sha256"]:
+            raise ValueError("Input " + path + " changed since the data folder's manifest")
+        return {"path": path, "root": root, "name": bench.input_name(path), "sha256": digest, "bytes": len(content)}
+
+    def resolve_inputs(self, plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+        """(records, problems) of the inputs of a plan that passed bench.plan_problems."""
+        paths = bench.inputs_of(plan)
+        manifest = {f["path"]: f for f in self.data()[1]["files"]} if paths and self.data else {}
+        records: list[dict[str, Any]] = []
+        problems: list[str] = []
+        for path in paths:
+            try:
+                records.append(self.resolve_input(path, manifest))
+            except ValueError as exc:
+                problems.append(str(exc))
+        total = sum(r["bytes"] for r in records)
+        if total > bench.INPUTS_MAX_BYTES:
+            problems.append("The inputs have " + str(total) + " bytes together; at most " + str(bench.INPUTS_MAX_BYTES))
+        return records, problems
+
     # -- request
     def bench_request(self, data: dict[str, Any]) -> dict[str, Any]:
         """The request of the run for the agents: the run's message, or the title and body of the issue the intake gate
@@ -443,7 +541,8 @@ class BenchGates:
         revision, state = self.get()
         if not state.get("context"):
             state.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
-                                  "policy_digest": result["policy_digest"], "created_at": rcf.now()}, stage="PLAN")
+                                  "policy_digest": result["policy_digest"], "commit": self.run_commit(),
+                                  "created_at": rcf.now()}, stage="PLAN")
             self.state.put(revision, state)
         elif state["context"].get("policy_digest") != result["policy_digest"]:
             raise ValueError("The bench policy changed since this run started; start a new run")
@@ -513,8 +612,9 @@ class BenchGates:
         return {"plan": True, "round": number, "brief": brief}
 
     def bench_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Check the plan against the bench policy (bench.plan_problems) and the node timeouts. PASS, REWORK with the
-        problems, or STOPPED after PLAN_ROUNDS plans. A plan with an empty steps list stops at once: the planner returns
+        """Check the plan against the bench policy (bench.plan_problems), the node timeouts and the input files. PASS
+        records each input's content by hash (inputs.json), which the owner approves and dispatch copies. REWORK with
+        the problems, or STOPPED after PLAN_ROUNDS plans. A plan with an empty steps list stops at once: the planner returns
         one when a fact the batch needs is missing, and a rework could only guess it."""
         policy = self.policy()
         plan = as_object(data.get("report"))
@@ -522,6 +622,7 @@ class BenchGates:
         number = planning.get("round", 1)
         saved = self.save("plans/" + str(number) + ".json", plan if plan is not None else {})
         empty = isinstance(plan, dict) and plan.get("steps") == []
+        inputs: list[dict[str, Any]] = []
         if empty:
             problems = ["The planner returned no steps: a fact the batch needs is missing; the summary in " + str(saved)
                         + " says which"]
@@ -529,14 +630,18 @@ class BenchGates:
             problems = bench.plan_problems(plan, policy)
             if not problems:
                 problems = timing_problems(plan, policy)
+            if not problems:
+                inputs, problems = self.resolve_inputs(plan)
         problems = problems[:PROBLEMS_MAX]
         if not problems:
             status = "PASS"
             self.save("plan.json", plan)
+            if inputs:
+                self.save("inputs.json", {"commit": self.context()["commit"], "inputs": inputs})
         else:
             status = "STOPPED" if empty or number >= PLAN_ROUNDS else "REWORK"
         self.update(planning={**planning, "round": number, "checked": number, "status": status, "problems": problems,
-                              **({"digest": rcf.sha(plan)} if status == "PASS" else {})})
+                              **({"digest": rcf.sha(plan), "inputs": inputs} if status == "PASS" else {})})
         return {"status": status, "done": status != "REWORK", "round": number, "problems": problems}
 
     def bench_plan_result(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -559,7 +664,7 @@ class BenchGates:
                 self.update(stage="STOPPED", stopped=problems[0])
                 return {"status": "STOPPED", "reason": problems[0], "batch": "", "plan_file": "", "digest": "",
                         "vm_start": False}
-        text = batch_text(self.run_id, plan, policy, digest)
+        text = batch_text(self.run_id, plan, policy, digest, planning["inputs"], self.context()["commit"])
         self.save("batch.txt", text + "\n")
         self.update(stage="APPROVAL")
         self.notice("plan", "Bench batch planned: " + str(len(plan["steps"])) + " steps; the owner's approval is next",
@@ -951,7 +1056,8 @@ class BenchGates:
     def bench_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock, runs the
         job folder (for a VM step, or a command that uses {job}), the before steps on the bench host and, for a VM step,
-        the job for the VM agent: signed first, then written as SHEET.md, JOB.sig and JOB.json last."""
+        the job for the VM agent: signed first, then written as the inputs in in/, SHEET.md, JOB.sig and JOB.json last.
+        Each input must still have the content the owner approved, here and in its copy on the bench host."""
         revision, state = self.get()
         if state.get("dispatch"):
             return state["dispatch"]  # a resume: the batch was dispatched
@@ -981,9 +1087,11 @@ class BenchGates:
                 state.pop(key, None)
             state["attempt"] = attempt
             self.state.put(revision, state)
+        # Before the lock and the job folder: a changed input stops the batch before it acts on the bench.
+        inputs = [(item, self.approved_input(item)) for item in planning["inputs"]]
         now = self.clock()
         job = bench.job_document(self.run_id, self.job_number, plan, approval["approved_by"], now, bench.setting(policy, "wait_seconds"),
-                                 bench.plan_agent(plan, policy))
+                                 bench.plan_agent(plan, policy), planning["inputs"])
         job["approved_at"] = approval["at"]
         vm = bool(numbered(plan, "vm"))
         job_data, sheet_data = bench.job_bytes(job), bench.sheet_text(job).encode("utf-8")
@@ -1013,6 +1121,8 @@ class BenchGates:
                              + " on the bench host; its log is in the run's artifacts")
         if vm:
             self.update(job={"job_id": job["job_id"], "deadline_at": job["deadline_at"], "written": True})
+            if inputs:
+                self.write_inputs(alias, folder + "/" + bench.IN_FOLDER, inputs)
             # JOB.json last: it makes the folder a job for the VM agent, so a job is never seen without its signature.
             remote.write_file(alias, folder + "/SHEET.md", sheet_data)
             remote.write_file(alias, folder + "/" + bench.JOB_SIGNATURE, signature)
@@ -1022,8 +1132,32 @@ class BenchGates:
                   "reason": "Dispatched" + (": the VM job is written" if vm else ": no VM step")}
         self.update(stage="VM" if vm else "COLLECT", dispatch=result)
         self.notice("dispatch", "Bench batch dispatched: " + str(len(ran)) + " bench commands ran, "
-                    + str(len(numbered(plan, "vm"))) + " VM steps", stage="dispatch", status="vm" if vm else "no-vm")
+                    + str(len(numbered(plan, "vm"))) + " VM steps" + (", " + str(len(inputs)) + " inputs" if inputs else ""),
+                    stage="dispatch", status="vm" if vm else "no-vm")
         return result
+
+    def approved_input(self, item: dict[str, Any]) -> bytes:
+        """The content of an input, only while it is what the owner approved."""
+        content = self.input_bytes(item["root"], item["path"])
+        if hashlib.sha256(content).hexdigest() != item["sha256"]:
+            raise ValueError("Input " + item["path"] + " changed since the owner approved the batch; start the batch again")
+        return content
+
+    def write_inputs(self, alias: str, folder: str, inputs: list[tuple[dict[str, Any], bytes]]) -> None:
+        """Make in/ and write each input into it, read back and compared. in/ must not exist: what a before step put
+        there would go to the VM agent as the factory's."""
+        made = remote.run(alias, ["sh", "-c", 'umask 077; if [ -e "$1" ] || [ -L "$1" ]; then exit 4; fi; mkdir -- "$1"',
+                                  "sh", folder], 60)
+        if made["exit_code"] == 4:
+            raise ValueError("A before step wrote {job}/in; in/ holds the batch's inputs")
+        if made["exit_code"] != 0:
+            raise remote.failure(made, "Making the folder of the inputs failed")
+        for item, content in inputs:
+            path = folder + "/" + item["name"]
+            remote.write_file(alias, path, content, timeout=bench.INPUT_COPY_SECONDS)
+            copy = remote.read_file(alias, path, len(content), timeout=bench.INPUT_COPY_SECONDS)
+            if copy is None or hashlib.sha256(copy).hexdigest() != item["sha256"]:
+                raise ValueError("Input " + item["path"] + ": the copy on the bench host does not match its hash")
 
     def run_steps(self, plan: dict[str, Any], phase: str, job_id: str | None) -> list[dict[str, Any]]:
         """Run the plan's command steps of one phase on the bench host, in order, and log each into the run's

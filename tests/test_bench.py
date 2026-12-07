@@ -443,6 +443,34 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.problems({"steps": [{"kind": "vm", "text": "Look.", "program": "none", "outputs": []}]}), [])
 
 
+def input_plan(*steps_inputs):
+    """plan() with these inputs in its two VM steps."""
+    steps = deepcopy(plan()["steps"])
+    for step, inputs in zip(steps[1:3], steps_inputs):
+        step["inputs"] = inputs
+    return plan(steps=steps)
+
+
+class InputPlanTests(unittest.TestCase):
+    def problems(self, *steps_inputs):
+        return bench.plan_problems(input_plan(*steps_inputs), policy_bench())
+
+    def test_relative_paths_pass_and_a_path_in_two_steps_is_one_input(self):
+        five = ["defaults/factory.dat", "a.dat", "b.dat", "c.dat", "d.dat"]
+        self.assertEqual(self.problems(five, five), [])
+        self.assertEqual(bench.inputs_of(input_plan(five, ["a.dat"])), five)
+
+    def test_what_is_no_relative_path_or_no_usable_name_is_refused(self):
+        for inputs in ("a.dat", [3], ["/etc/a.dat"], ["../a.dat"], ["x/../a.dat"], ["x//a.dat"], ["./a.dat"],
+                       ["x\\a.dat"], ["a\nb"], ["x/" * 200 + "a"], ["a.dat", "a.dat"], ["a b.dat"], ["a."], ["aux.txt"],
+                       ["x/COM1"], ["a.dat", "b.dat", "c.dat", "d.dat", "e.dat", "f.dat"], ["x/A.dat", "y/a.dat"]):
+            with self.subTest(inputs=inputs):
+                self.assertTrue(self.problems(inputs))
+
+    def test_names_that_collide_across_steps_are_refused(self):
+        self.assertTrue(self.problems(["x/a.dat"], ["y/a.dat"]))
+
+
 class JobTests(unittest.TestCase):
     def job(self, **kwargs):
         args = {"run_id": RUN_ID, "n": 2, "plan": plan(), "approved_by": "owner", "now": NOW, "wait_seconds": 3600}
@@ -471,6 +499,23 @@ class JobTests(unittest.TestCase):
         finish = text.split("## When you finish")[1]
         expected = next(line for line in finish.splitlines() if "read-1.img" in line)
         self.assertNotIn("zones-1.csv", expected)
+
+    def test_inputs_go_into_the_job_and_the_sheet_by_name_and_hash(self):
+        record = {"path": "private-folder/factory.dat", "root": "data", "name": "factory.dat", "sha256": "ab" * 32,
+                  "bytes": 7}
+        job = self.job(plan=input_plan(["private-folder/factory.dat"]), inputs=[record])
+        self.assertEqual(job["inputs"], [{"name": "factory.dat", "sha256": "ab" * 32, "bytes": 7}])
+        self.assertEqual(job["steps"][0]["inputs"], ["factory.dat"])
+        self.assertNotIn("inputs", job["steps"][1])
+        text = bench.sheet_text(job)
+        self.assertIn("factory.dat: sha256 " + "ab" * 32 + ", 7 bytes", text)
+        self.assertIn("Inputs in in/: factory.dat", text)
+        self.assertNotIn("private-folder", text + json.dumps(job))  # the source path stays with the factory
+
+    def test_a_job_without_inputs_has_no_trace_of_them(self):
+        job = self.job(plan=input_plan([]), inputs=[])
+        self.assertEqual(job, self.job())
+        self.assertNotIn("in/", bench.sheet_text(job))
 
     def test_the_job_names_its_agent(self):
         self.assertNotIn("agent", self.job())

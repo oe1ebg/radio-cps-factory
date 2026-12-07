@@ -179,6 +179,8 @@ A session is one rcf-bench batch, run by rcf-bench's gates (`.shared/bench_gates
 
 Only the outputs of VM steps reach the data folder; bench-host commands leave only their logs.
 
+**Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM for the job's life: at most 5 files and 20 MiB together, each approved by the owner with its hash, removed with the job folder, never copied back. A data input must be in the run's manifest and still match it. Data file paths appear in the run's local records and the approval text, and file names also in the job's `JOB.json` and `SHEET.md`; never in notices, issue comments, the PR body or commits.
+
 ## No bench
 
 Without `bench: true`, the loops never plan a session. `settle` writes `open-questions.json`: at most `max_open_questions` entries, each with `subject`, `property`, `unknown` (what is not known) and `observation` (a suggested observation in plain words). This is the session plan for the operator, and the run is useful before a radio is there.
