@@ -746,7 +746,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
             self.assertIn("$loop-start.output.grading", text, lane)
             self.assertIn("$loop-start.output.scope", text, lane)
         writer = (ROOT / "rcf-analyze" / "commands" / "result-write.md").read_text(encoding="utf-8")
-        for words in ("$settle.output.notes_path", "`[C]`", "`[E]`", "synthetic bytes"):
+        for words in ("$settle.output.notes_path", "$settle.output.notes_new", "`[C]`", "`[E]`", "synthetic bytes"):
             self.assertIn(words, writer)
 
     def test_the_manifest_names_the_analyze_entrypoint(self):

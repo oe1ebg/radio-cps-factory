@@ -903,7 +903,9 @@ nodes:
           type: string
         notes_path:
           type: string
-      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path]
+        notes_new:
+          type: boolean
+      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new]
       additionalProperties: false
 
   - id: result-write

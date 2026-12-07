@@ -18,7 +18,7 @@ vm-check: {state: failed, waiting: false, next_at: "2026-01-01T00:05:00Z", reaso
 collect: {status: FAILED, outputs: 0, folder: OUT-FOLDER, reason: "The VM job ended failed: The VM agent wrote FAILED"}
 session-end: {loop: 2, session: FAILED, analyse: false, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 plan-result: {status: NONE, continue: false, batch: "", reason: The session of loop 1 ended failed}
-settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The session of loop 1 ended failed, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The session of loop 1 ended failed, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the session of loop 1 ended failed", report: REPORT-FILE}

@@ -173,6 +173,7 @@ class PolicyTests(unittest.TestCase):
         self.check({**whole_policy(bench=True, max_loops=5), "bench": bench_policy()})
         self.check(whole_policy(grading=GRADING, commit_grades=["C", "E"], max_open_questions=0))
         self.check(whole_policy(grading={"E": {"kinds": [["captures/**"]]}}, commit_grades=["C"], max_open_questions=20))
+        self.check(whole_policy(notes_path=None, notes_dir="docs/notes"))
         rcf.validate_policy({**DELIVERY, "analyze": analyze_policy()})  # a delivery policy may hold the key
 
     def test_every_rule_refuses(self):
@@ -209,6 +210,15 @@ class PolicyTests(unittest.TestCase):
             "notes_path glob": whole_policy(notes_path="docs/*.md"),
             "notes_path up": whole_policy(notes_path="docs/../notes.md"),
             "notes_path folder": whole_policy(notes_path="docs/"),
+            "notes_path and notes_dir": whole_policy(notes_dir="docs/notes"),
+            "notes_dir outside docs_paths": whole_policy(notes_path=None, notes_dir="notes"),
+            "notes_dir glob": whole_policy(notes_path=None, notes_dir="docs/n*"),
+            "notes_dir trailing /": whole_policy(notes_path=None, notes_dir="docs/notes/"),
+            "notes_dir up": whole_policy(notes_path=None, notes_dir="docs/../notes"),
+            "notes_dir deeper than the glob": whole_policy(notes_path=None, notes_dir="docs/notes",
+                                                           docs_paths=["docs/*.md"]),
+            "notes_dir of the run's own files": whole_policy(notes_path=None, notes_dir=".rcf-analyze",
+                                                             docs_paths=["docs/**", ".rcf-analyze/*.md"]),
             "grading empty": whole_policy(grading={}),
             "grading for ?": whole_policy(grading={"?": {"min_files": 1}}),
             "grading rule empty": whole_policy(grading={"C": {}}),
@@ -585,6 +595,30 @@ class ResultRuleTests(unittest.TestCase):
                          ["docs", "manual/re"])
         self.assertTrue(analyze.reads_docs("open('manual/re/x.txt')", ["manual/re/*.txt"], "manual/re/notes.txt"))
         self.assertTrue(analyze.reads_docs("Path('manual') / 're'", ["manual/re/*.txt"], "manual/re/notes.txt"))
+
+    def test_a_test_that_names_the_notes_folder_is_found(self):
+        # docs_paths without a fixed folder: only the notes_dir rule can find these.
+        for source in ("open('records/found/x.txt')", 'ROOT / "records/found"', "glob(ROOT, 'records/found/*')"):
+            with self.subTest(source):
+                self.assertTrue(analyze.reads_docs(source, ["**"], notes_dir="records/found"))
+        for source in ("notes = []", "release_notes/1", "decode(bytes(16))"):
+            with self.subTest(source):
+                self.assertFalse(analyze.reads_docs(source, ["**"], notes_dir="notes"))
+
+    def test_the_question_key_is_the_issue_or_a_hash_of_the_message(self):
+        self.assertEqual(analyze.question_key(287, "Read it"), "287")
+        self.assertEqual(analyze.question_key(0, "abc"), "qba7816bf")  # SHA-256 of "abc" begins ba7816bf
+
+    def test_only_the_new_notes_file_may_change_in_notes_dir(self):
+        own = "docs/notes/1-abcdef01.md"
+        self.assertEqual(analyze.notes_dir_problems([("A", own)], "docs/notes", own), [])
+        for name, entries, count in (("own edited", [("M", own)], 1), ("own missing", [], 1),
+                                     ("another edited", [("A", own), ("M", "docs/notes/old.md")], 1),
+                                     ("only another", [("D", "docs/notes/old.md")], 2)):
+            with self.subTest(name):
+                problems = analyze.notes_dir_problems(entries, "docs/notes", own)
+                self.assertEqual(len(problems), count, problems)
+                self.assertNotIn("old.md", " ".join(problems))
 
 
 class ManifestTests(unittest.TestCase):
@@ -1152,7 +1186,7 @@ class ResultTests(AnalyzeCase):
     def test_the_settled_result_names_the_notes_file(self):
         self.ready_to_write()
         settled = self.state.value["settled"]
-        self.assertEqual(settled["notes_path"], "docs/notes.md")
+        self.assertEqual((settled["notes_path"], settled["notes_new"]), ("docs/notes.md", False))
         self.assertEqual(self.artifact("candidates.json")["candidates"][0]["location"], LOCATION)
 
     def test_a_wrapped_paragraph_with_its_marker_is_committed(self):
@@ -1278,6 +1312,25 @@ class ResultTests(AnalyzeCase):
                 else:
                     self.assertEqual(leaks, [])
 
+    def test_files_in_subfolders_of_docs_paths_get_the_marker_rule_and_the_leak_filter(self):
+        finding = "The header block is 16 bytes long"
+        cases = {"unmarked": ("docs/undecoded/u-1.md", finding + ".\n", "REFUSED", ["facts"]),
+                 "marked": ("docs/undecoded/u-1.md", finding + " [C].\n", "COMMITTED", None),
+                 "leak": ("docs/notes/n-1.md", "See /home/someone/data\n", "REFUSED", ["path"])}
+        for name, (path, text, status, codes) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.ready_to_write()
+                self.write_result()
+                self.write(path, text)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual(result["status"], status, result["reason"])
+                saved = self.artifact("result-check.json")
+                if codes:
+                    self.assertEqual(saved["codes"], codes)
+                if codes == ["path"]:
+                    self.assertEqual(saved["leaks"], [{"file": path, "reasons": ["path"]}])
+
     def test_a_failing_check_leaves_everything_open(self):
         self.ready_to_write()
         self.write_result(docs="WRONG\n")
@@ -1309,6 +1362,71 @@ class ResultTests(AnalyzeCase):
             with self.assertRaises(ValueError):
                 self.gates.analyze_result({})
         self.assertFalse((self.repo / analyze_gates.MCP_DIR).exists())  # cleaned up before it failed
+
+
+class NotesDirResultTests(AnalyzeCase):
+    """analyze.notes_dir: each result adds one new notes file and touches no other file of that folder."""
+    EARLIER = "docs/notes/earlier.md"
+
+    def setUp(self):
+        super().setUp()
+        self.write_policy(notes_path=None, notes_dir="docs/notes")
+        self.write(self.EARLIER, "- [C] An earlier finding.\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "notes folder")
+
+    def write_policy(self, **overrides):
+        policy = whole_policy(**overrides)
+        policy["analyze"] = {k: v for k, v in policy["analyze"].items() if v is not None}
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy))
+
+    def settled(self, issue=0):
+        self.started()
+        self.gates.save("request.json", {"schema_version": 1, "request": "abc", "issue": issue,
+                                         "source": "issue" if issue else "message"})
+        self.one_loop()
+        return self.gates.analyze_settle({})
+
+    def write_result(self, notes_file, notes=None):
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
+        self.write("tests/test_header.py", TEST_SOURCE)
+        self.write(notes_file, notes_line() if notes is None else notes)
+
+    def test_the_run_gets_its_own_notes_file_and_commits_it(self):
+        for issue, name in ((0, "docs/notes/qba7816bf-abcdef01.md"), (287, "docs/notes/287-abcdef01.md")):
+            with self.subTest(issue=issue):
+                self.setUp()
+                settled = self.settled(issue)
+                self.assertEqual(conforms("settle", settled), [])
+                self.assertEqual((settled["notes_path"], settled["notes_new"]), (name, True))
+                self.write_result(name)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual(result["status"], "COMMITTED", result["reason"])
+                self.assertIn(name, self.git("show", "--name-only", "--format=", "HEAD").splitlines())
+
+    def test_a_change_to_the_notes_folder_other_than_the_new_file_is_refused(self):
+        earlier = self.EARLIER
+        cases = {
+            "an earlier file edited": (lambda own: self.write(earlier, "- [C] Changed.\n"), ["notes"]),
+            "an earlier file deleted": (lambda own: (self.repo / earlier).unlink(), ["notes"]),
+            "an earlier file moved out": (lambda own: (self.repo / earlier).rename(self.repo / "docs/moved.md"), ["notes"]),
+            "a second notes file": (lambda own: self.write("docs/notes/second.md", "More.\n"), ["notes"]),
+            "a nested file": (lambda own: self.write("docs/notes/sub/x.md", "More.\n"), ["notes"]),
+            "no candidate line": (lambda own: self.write(own, "Nothing.\n"), ["facts"]),
+            "the line in an earlier file": (lambda own: (self.repo / own).rename(self.repo / earlier), ["facts", "notes"]),
+        }
+        for name, (change, codes) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                own = self.settled()["notes_path"]
+                self.write_result(own)
+                change(own)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
+                self.assertEqual(self.artifact("result-check.json")["codes"], codes)
+                self.assertNotIn(LOCATION, result["reason"])
+                self.assertEqual(rcf.changed(self.repo), [])
+                self.assertEqual((self.repo / earlier).read_text(encoding="utf-8"), "- [C] An earlier finding.\n")
 
 
 class SessionTests(AnalyzeCase):

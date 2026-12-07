@@ -60,7 +60,7 @@ DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # 
 # The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
 # codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
 END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
-PROBLEM_CODES = ("empty", "scope", "test", "facts")
+PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes")
 REFUSED_CODES = PROBLEM_CODES + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name") + DATA_CODES
 PROBLEMS_MAX = 50
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
@@ -553,6 +553,12 @@ class AnalyzeGates:
             self.update(request={"issue": found["issue"], "source": found["source"]})
         return found
 
+    def notes_file(self) -> str:
+        """The run's notes file, from the policy and the recorded request: the result prompt and the result gate use
+        this one path."""
+        request = self.read("request.json", {"request": "", "issue": 0})
+        return analyze.notes_file(self.policy(), analyze.question_key(request["issue"], request["request"]), self.run_id)
+
     # -- intake
     def analyze_intake(self, data: dict[str, Any]) -> dict[str, Any]:
         """Hash every file of the data folder into manifest.json in the run's artifacts. On a resume the folder must
@@ -890,7 +896,7 @@ class AnalyzeGates:
                   "hypotheses": str(self.artifacts / "candidates.json"),
                   "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
                   "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
-                  "notes_path": policy["notes_path"]}
+                  "notes_path": self.notes_file(), "notes_new": "notes_dir" in policy}
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
@@ -937,10 +943,17 @@ class AnalyzeGates:
             return fresh.get("coverage_before") or {}
         return (state.get("context") or {}).get("coverage_before") or {}
 
+    def folder_changes(self, folder: str) -> list[tuple[str, str]]:
+        """git's (status, path) for every change below one folder, deletions too. New files must be intent-to-add
+        (round_changes)."""
+        listed = rcf.git(self.cwd, "--literal-pathspecs", "diff", "--no-renames", "--name-status", "-z", "HEAD", "--",
+                         folder).split("\0")
+        return list(zip(listed[0::2], listed[1::2]))
+
     def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
-        """The files the result agent changed, the problems of its change (scope, test, grade markers and notes), their
-        PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
-        and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
+        """The files the result agent changed, the problems of its change (scope, test, grade markers, notes and
+        notes_dir), their PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses
+        (rcf-deliver's diff filter) and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
         a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
         policy = self.policy()
         names = rcf.changed(self.cwd)
@@ -981,7 +994,8 @@ class AnalyzeGates:
                 codes.update(leakguard.scan_text(leakguard.mask_literals(line, evidence), [], ("base64",)))
             if name in tests and analyze.names_data_file(added, data_paths, data_files):
                 codes.add("data_name")
-            if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy["notes_path"]):
+            if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy.get("notes_path", ""),
+                                                    policy.get("notes_dir", "")):
                 docs_readers += 1
             elif name not in tests and rcf.matches(name, policy["docs_paths"]):
                 # The marker rule reads whole Markdown blocks, so it needs the file, not only its added lines.
@@ -995,14 +1009,19 @@ class AnalyzeGates:
                             "synthetic bytes, never the docs")
             problem_codes.add("test")
         if names:
-            notes_file = self.cwd / policy["notes_path"]
+            own = self.notes_file()
+            if "notes_dir" in policy:
+                layout = analyze.notes_dir_problems(self.folder_changes(policy["notes_dir"]), policy["notes_dir"], own)
+                problems += layout
+                if layout:
+                    problem_codes.add("notes")
+            path = self.cwd / own
             try:
-                notes = (notes_file.read_text(encoding="utf-8")
-                         if notes_file.is_file() and not notes_file.is_symlink() else None)
+                notes = path.read_text(encoding="utf-8") if path.is_file() and not path.is_symlink() else None
             except (OSError, UnicodeError):
                 notes = None
             candidates = self.read("candidates.json", {"candidates": []})["candidates"]
-            facts = analyze.fact_problems(candidates, added_docs, notes, policy["notes_path"])
+            facts = analyze.fact_problems(candidates, added_docs, notes, own)
             problems += facts
             if facts:
                 problem_codes.add("facts")
@@ -1020,8 +1039,8 @@ class AnalyzeGates:
     def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of the result: only paths in docs_paths and test_paths, at least one test and no test that reads
         the docs, a grade marker on every docs line that records a finding, every finding with its location and
-        evidence files in the notes file, nothing the leak filter finds, and every check and the coverage check pass
-        with the change in place. Then one commit with the
+        evidence files in the notes file (with notes_dir a new file, the only change in that folder), nothing the leak
+        filter finds, and every check and the coverage check pass with the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
         the run's artifacts) and nothing is confirmed."""
         state = self.get()[1]
