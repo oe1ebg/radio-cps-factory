@@ -6,44 +6,7 @@ This document is the contract between the pack, the oracle repository's policy a
 
 ## Policy (`analyze` key in `.archon/radio-cps-factory.json`)
 
-```json
-"analyze": {
-  "data_env": "FACTORY_ANALYZE_DATA",
-  "checks": [{"id": "decode", "argv": ["python3", "-m", "unittest"], "timeout_seconds": 600}],
-  "coverage": {"argv": ["python3", "tools/coverage.py"], "timeout_seconds": 300},
-  "rea_image": "ghcr.io/<owner>/<name>@sha256:<64 hex digits>",
-  "max_hypotheses": 50,
-  "docs_paths": ["docs/**"],
-  "test_paths": ["tests/**"],
-  "notes_path": "docs/RE_NOTES.md",
-  "grading": {"C": {"min_files": 2, "kinds": [["app/**"], ["captures/**"]]}},
-  "commit_grades": ["C", "E"],
-  "max_open_questions": 3,
-  "bench": true,
-  "max_loops": 2,
-  "publication": "local"
-}
-```
-
-| Key | Rule |
-| --- | --- |
-| `data_env` | Required. The name of the machine variable that holds the data folder: an absolute path on the Archon host, outside the checkout, without `:` or `,`. The value is in `~/.archon/.env`, never in the policy. |
-| `checks` | Required. The repository's checks as `{id, argv, timeout_seconds}`, with the rules of the policy's `checks` (argv arrays, no shell, 1–7200 s). They run on the real files: the gate sets the `data_env` variable for them. |
-| `coverage` | Required. `{argv, timeout_seconds}`. Prints one JSON object `{"covered": int, "total": int}` on stdout, `0 <= covered <= total`. The run's measure: before (preflight), after each loop, and with the result's change. |
-| `rea_image` | Required. The rea-container image pinned by digest, `ghcr.io/<owner>/<name>@sha256:<64 hex>`. A tag without a digest is refused. The run never pulls: preflight checks that the image is on the machine (`podman image exists`). |
-| `max_hypotheses` | 1–200, default 50: valid hypotheses per lane and loop. |
-| `docs_paths`, `test_paths` | Required. 1–20 globs inside the repository: the only paths the result commit may touch. They may not cover the policy file, `.claude/settings.json` or `.rcf-analyze/`. |
-| `notes_path` | Required. One file path (no glob) inside `docs_paths`: the notes file where the result records each finding with its grade, location and evidence files ([Result](#result)). It is required because the static lane's `C` and `E` always carry a location. |
-| `grading` | Optional. The repository's grading rules, per grade `C` and `E`: `{min_files, kinds}`. `min_files` (1–10, default 1): the evidence names at least that many different files. `kinds` (0–5 groups): each group is a list of 1–20 globs, relative to the data folder, and at least one evidence file must match a glob of each group. See [Grading](#grading). Missing: `C` and `E` need one evidence file. |
-| `commit_grades` | Optional. `["C"]` (default) or `["C", "E"]`: the grades the result may commit. |
-| `max_open_questions` | 0–20, default 3: open questions per run (and per loop for the experiment plan). |
-| `bench` | Optional. `true`: plan bench sessions for open questions with the repository's `bench` key ([bench.md](bench.md)), which must then be valid. Missing or `false`: no session. |
-| `max_loops` | 1–5, default 2: analysis loops per run. |
-| `publication` | `"local"` (default): the result commit stays on the run's branch. `"pull-request"`: the `publish` gate pushes it and opens a draft PR to the policy's `target_branch` on `target_remote` (default `main` on `origin`), and one analysis runs at a time per repository ([Publication](#publication)). Any other value is a policy error. |
-
-The checks and the coverage check together may take at most 6900 s (the `verify` and `result-check` nodes allow 7200 s, minus the gate margin). They run under the gate's isolation: no device access unless the policy's `allow_device_access` is `true`, none of the factory's secrets. The policy's `deny_list_env` and `leak_allow_literals` apply to the result's leak filter.
-
-`rcf.validate_policy` checks the key in any policy that has it, so `rcf-deliver` refuses a misspelled `analyze` key too.
+The `analyze` key, with every setting, its default and its limits, is in [Project policy reference](policy.md#analyze-key-analyze).
 
 ## Machine
 

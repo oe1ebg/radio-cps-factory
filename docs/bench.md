@@ -68,11 +68,11 @@ One job is one folder `<FACTORY_BENCH_JOBS>/<job-id>/`. `job-id` is `<run id fir
 
 Files the **gate** writes (the VM agent never changes them):
 
-- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`. `agent` is the id of the VM agent the job is for (see `agents` under Policy); it is left out only when the policy names no agent. `steps` are the batch's VM steps, each `{n, text, outputs: [names], program, version, model, optional: [names]}`: `version` and `model` only with a vendor program, `optional` only when the step has optional outputs. `expected` lists the output names the job must deliver: every output that is not optional. An optional output may be absent from `out/`.
+- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`. `agent` is the id of the VM agent the job is for (see `agents` in the [bench key](policy.md#bench-key-bench)); it is left out only when the policy names no agent. `steps` are the batch's VM steps, each `{n, text, outputs: [names], program, version, model, optional: [names]}`: `version` and `model` only with a vendor program, `optional` only when the step has optional outputs. `expected` lists the output names the job must deliver: every output that is not optional. An optional output may be absent from `out/`.
 - `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for and the rule to build and run in a local work folder, not on the share ([Work folder](bench-agent.md#work-folder)). Its first line is `# Job <job_id>`.
 - `JOB.sig`: the SSH signature (`ssh-keygen -Y sign`, namespace `rcf-bench-job`) of the bytes of `JOB.json` followed directly by the bytes of `SHEET.md`, made with the [job signing key](#job-signing-key). The signed bytes hold `job_id`, `run_id`, the approval (`approved`, `approved_by`, `approved_at`) and `deadline_at`.
 - `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
-- Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under Policy). The VM agent reads them as the steps say. `collect` does not copy them. They are not signed: anyone who can write the share can change them before or during the job, and a step that builds or runs them runs what the share holds.
+- Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under [Bench commands](policy.md#bench-commands)). The VM agent reads them as the steps say. `collect` does not copy them. They are not signed: anyone who can write the share can change them before or during the job, and a step that builds or runs them runs what the share holds.
 
 The gate writes `SHEET.md`, then `JOB.sig`, then `JOB.json` last. `JOB.json` makes a folder a job for the VM agent, so the agent never sees a job of the gate without its signature.
 
@@ -119,45 +119,7 @@ A batch does not poll for the lock. It takes a place in a queue and waits withou
 
 ## Policy (`bench` key in `.archon/radio-cps-factory.json`)
 
-```json
-"bench": {
-  "host_env": "FACTORY_BENCH_HOST",
-  "jobs_env": "FACTORY_BENCH_JOBS",
-  "vm_env": "FACTORY_BENCH_VM",
-  "libvirt_uri_env": "FACTORY_BENCH_LIBVIRT_URI",
-  "agents": [{"id": "cli", "task": "Bench CLI agent"}, {"id": "gui", "task": "Bench GUI agent"}],
-  "agent_start_seconds": 600,
-  "vm_tools": "tools/bench-vm.winget.yaml",
-  "commands": [
-    {"id": "capture-start", "argv": ["..."], "params": {"name": "^[a-z0-9-]{1,40}$"}, "timeout_seconds": 60},
-    {"id": "capture-stop", "argv": ["..."], "timeout_seconds": 60}
-  ],
-  "max_steps": 20,
-  "wait_seconds": 86400,
-  "poll_seconds": 300,
-  "lock_wait_seconds": 600,
-  "queue_wait_seconds": 86400
-}
-```
-
-- `agents` (optional, needs `vm_env`) lists the VM agents: 1 to 4 entries `{id, task}`. `id` is a lowercase letter, then at most 19 lowercase letters, digits or `-`, and unique. `task` is the name of that agent's Windows scheduled task (see the rule under Bench settings). The example has a command agent (`cli`) and a GUI agent (`gui`); the ids are the owner's choice, the plan agent sees only the ids.
-- `agent_task` is refused: preflight stops with the replacement `agents: [{"id": "<id>", "task": "<your agent_task value>"}]`. Pick an id for the agent: jobs carry it, and the agent set up for that id claims only jobs with it.
-- `vm_tools` (optional, needs `agents`) is the path, in the target repository, of a WinGet configuration file with pinned versions: the tools the VM needs for this project's jobs. Relative, `A-Z a-z 0-9 . _ - /` only, no `.` or `..` part. See [VM tools](#vm-tools).
-- `commands` are the only bench-host commands a batch may use. A batch step names a command by `id` and gives values for its `params`; each value must match its pattern. `{param}` in `argv` is replaced as a whole element or inside one element; nothing else is expanded.
-- `{job}` in `argv` is reserved: it is replaced by the absolute path of this run's job folder on the bench host, `<FACTORY_BENCH_JOBS>/<job id>`. A command that uses it declares nothing for it. A policy that declares a param named `job` is refused, and a plan cannot set it: the gate supplies it. The executable (`argv[0]`) cannot be `{job}`. The owner's text shows `{job}` as written.
-- Bench commands run on the bench host as the SSH user, without the factory's secrets (they never reach the bench host).
-
-A project's policy holds no machine paths, so `{job}` is how a command reaches a folder the VM agent can see. Example: deliver a source checkout for a VM step through the bench host's own git credentials.
-
-```json
-{"id": "source-clone", "argv": ["git", "clone", "--no-checkout", "<repository URL>", "{job}/src"], "timeout_seconds": 600},
-{"id": "source-checkout", "argv": ["git", "-C", "{job}/src", "checkout", "--detach", "{commit}"],
- "params": {"commit": "^[0-9a-f]{40}$"}, "timeout_seconds": 300}
-```
-
-The job folder is made before the before steps (see `dispatch`), so what they put there stays. `collect` copies only the job protocol files (`CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md`, `out/`); anything else the commands put in the folder stays on the bench host and goes with the folder in `finish`.
-
-A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_env": "FACTORY_BENCH_CHECKOUTS"`. Its `port_env` then holds the port path on the bench host.
+The `bench` key, with every setting, its default and its limits, is in [Project policy reference](policy.md#bench-key-bench).
 
 ## `rcf-bench` workflow
 
@@ -262,7 +224,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
 
 `JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The owner's batch text names the agent in front of each VM step, its program line, and marks optional outputs.
 
-Bench settings: `max_steps` 1–100 (default 20), `wait_seconds` 60–604800 (default 86400), `poll_seconds` 10–3600 (default 300, at most `wait_seconds`), `lock_wait_seconds` 0–14400 (default 600; the wait of a radio check in `rcf-deliver` and of `dispatch` when the queue check did not take the lock), `queue_wait_seconds` 60–604800 (default 86400: how long a batch waits in the bench queue), `agent_start_seconds` 60–3600 (default 600: the time for the VM to boot and the agent to start). The `task` of an agent in `agents` is the name of a VM agent's scheduled task: 1 to 100 characters of `[A-Za-z0-9 ._-]`, not starting or ending with a space; `agents` needs `vm_env`. A command's `timeout_seconds` is 1–7200 (default 300). `vm_env` and `libvirt_uri_env` are optional; `host_env` and `jobs_env` are required.
+The defaults and limits of `max_steps` and the other settings are in [Bench key](policy.md#bench-key-bench).
 
 ## Job state
 

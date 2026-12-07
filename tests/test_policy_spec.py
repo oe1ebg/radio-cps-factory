@@ -5,9 +5,21 @@ import subprocess
 import unittest
 
 import test_rcf as T
+from analyze import ANALYZE_KEYS  # test_rcf puts .shared on sys.path
+from bench import BENCH_KEYS
 
 rcf, policy, PY = T.rcf, T.policy, T.PY
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def documented_keys(heading):
+    """The names in the first column of the table of one section of docs/policy.md."""
+    text = (ROOT / "docs" / "policy.md").read_text(encoding="utf-8")
+    documented = set()
+    for line in text.split("\n" + heading, 1)[1].split("\n## ", 1)[0].splitlines():
+        if line.startswith("| `"):
+            documented |= {name.strip("` ") for name in line.split("|")[1].split(",")}
+    return documented
 
 
 class PolicyTypeTests(unittest.TestCase):
@@ -56,14 +68,20 @@ class PolicyTypeTests(unittest.TestCase):
         self.refused("Unknown policy keys: allow_devices, protected_path\\.", protected_path=[], allow_devices=True)
 
     def test_every_documented_key_is_known(self):
-        """The policy table in docs/architecture.md and the gate's list of keys name the same keys."""
+        """The policy table in docs/policy.md and the gate's list of keys name the same keys."""
+        self.assertEqual(documented_keys("## Project policy"), set(rcf.POLICY_KEYS))
+
+    def test_every_documented_bench_key_is_known(self):
+        self.assertEqual(documented_keys("## Bench key"), set(BENCH_KEYS))
+
+    def test_every_documented_analyze_key_is_known(self):
+        self.assertEqual(documented_keys("## Analyze key"), set(ANALYZE_KEYS))
+
+    def test_the_architecture_page_leads_to_the_policy_table(self):
+        """The gate's unknown-key message sends the reader to docs/architecture.md."""
         text = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
-        table = text.split("## Project policy", 1)[1].split("\n## ", 1)[0]
-        documented = set()
-        for line in table.splitlines():
-            if line.startswith("| `"):
-                documented |= {name.strip("` ") for name in line.split("|")[1].split(",")}
-        self.assertEqual(documented, set(rcf.POLICY_KEYS))
+        section = text.split("\n## Project policy", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("](policy.md#project-policy-archonradio-cps-factoryjson)", section)
 
     def test_every_key_the_gates_read_is_known(self):
         source = (ROOT / ".shared" / "rcf.py").read_text(encoding="utf-8")
