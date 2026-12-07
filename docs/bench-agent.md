@@ -1,18 +1,28 @@
 # Bench VM agent: standing instructions
 
-The standing instructions of the agents in the bench VM: the text below the line. They follow the jobs folder protocol in [bench.md](bench.md). Each agent's setup tells it the jobs folder and its own id; this text calls them "the jobs folder you were told" and "your id". The part above the line is the one-time setup of the VM.
+The standing instructions of the agents in the bench VM, and the one-time setup of that VM.
+The text below the line is what each agent follows; the part above the line is for the owner.
+
+**Contents**
+
+- [Set up the VM (once)](#set-up-the-vm-once)
+  - [Windows](#windows), [Local instruction folder](#local-instruction-folder), [Claude settings](#claude-settings), [Scheduled tasks](#scheduled-tasks)
+  - [UI tools for the command agent](#ui-tools-for-the-command-agent), [Tools for the build (VM tools)](#tools-for-the-build-vm-tools)
+  - [What the gate checks, and what it does not](#what-the-gate-checks-and-what-it-does-not)
+- Below the line: [Check the job](#check-the-job) and the agent's instructions
+- [See also](#see-also)
+
+- They follow the jobs folder protocol in [bench.md](bench.md).
+- Each agent's setup tells it the jobs folder and its own id; this text calls them "the jobs folder you were told" and "your id".
+- The part above the line is the one-time setup of the VM.
 
 ## Set up the VM (once)
 
-With `agents` in the bench policy, the run starts the VM and the agent the job needs itself ([VM agent start](bench.md#vm-agent-start)). A policy names one agent or several. There are two kinds, and a job names the agent it needs:
-
-- the **command agent**: Claude Code in a terminal. It runs commands and builds. When the VM has mcp-windows ([UI tools for the command agent](#ui-tools-for-the-command-agent)), it also operates program windows, unattended. A window job addressed to it is its own job: it never hands one to the GUI agent.
-- the **GUI agent**: the Claude desktop app with computer use. It operates windows (for example the vendor software) in the jobs addressed to it.
+With `agents` in the bench policy, the run starts the VM and the agent the job needs itself ([VM agent start](bench.md#vm-agent-start)). A policy names one agent or several, and a job names the agent it needs. Each is a **command agent**: Claude Code in a terminal. It runs commands and builds. With mcp-windows ([UI tools for the command agent](#ui-tools-for-the-command-agent)), it also operates program windows (for example the vendor software), unattended. A window job addressed to it is its own job.
 
 After a reboot, the VM starts, Windows logs the user on, and each agent's scheduled task starts it. Each agent then wakes itself every two minutes (`/loop`), checks the jobs folder once, and does a job when one is ready. The gate never sends an agent a message: work comes only through the jobs folder.
 
-- The command agent runs fully unattended, also when it operates windows.
-- The GUI agent needs the owner twice per app start: to open its session with one word, and to allow each program once in that session when computer use first asks for it. Computer-use approvals last for one session. There is no allow list, no settings key, and a scheduled run of the desktop app cannot get them at all (it fails with "can't be approved during a scheduled run"). So a desktop scheduled task cannot do GUI work unattended.
+The command agent runs fully unattended, also when it operates windows.
 
 ### Windows
 
@@ -71,11 +81,15 @@ In the agents' user settings (`%USERPROFILE%\.claude\settings.json`; UTF-8 witho
 - `crossSessionInbound: refuse` and the denied tools: other sessions on the same account cannot reach the agents at all, and the agents cannot reach them. The owner still reaches them through Remote Control.
 - `disableAllHooks`: plugins synced from the owner's account bring hooks that would run in every round (and fail in PowerShell without Git Bash).
 - `bypassPermissions`: an unattended agent must never stop on a permission prompt. What bounds it: only approved jobs, no messages, read-only instructions, the VM as a sandbox with snapshots.
-- `allow`: the desktop app does not take `defaultMode` from this file for its sessions; the allow rules do apply there.
+- `allow`: a session that does not take `defaultMode` from this file still applies these allow rules.
 
 ### Scheduled tasks
 
-One Windows scheduled task per agent, under the name in its `task`. Both use the same principal and settings: the gate refuses a task that does not run with highest privileges (`-RunLevel Highest`), whose user is not a member of the local Administrators group, or that is not interactive (`-LogonType Interactive`). The vendor software needs administrator rights and the user's desktop. The gate never reads a task's password, because the task has none. The gate counts an agent as running while its task is `Running`, so each task's program must keep running as long as the agent does.
+- One Windows scheduled task per agent, under the name in its `task`.
+- Each uses the same principal and settings: the gate refuses a task that does not run with highest privileges (`-RunLevel Highest`), whose user is not a member of the local Administrators group, or that is not interactive (`-LogonType Interactive`).
+- The vendor software needs administrator rights and the user's desktop.
+- The gate never reads a task's password, because the task has none.
+- The gate counts an agent as running while its task is `Running`, so each task's program must keep running as long as the agent does.
 
 ```powershell
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "<user>"
@@ -84,7 +98,7 @@ $principal = New-ScheduledTaskPrincipal -UserId "<user>" -LogonType Interactive 
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 ```
 
-**Command agent.** The task starts Claude Code in the jobs folder, with this file as its standing instructions and a `/loop` as its first prompt. The loop wakes the session every two minutes for one check (`LOOP.md`):
+The task starts Claude Code in the jobs folder, with this file as its standing instructions and a `/loop` as its first prompt. The loop wakes the session every two minutes for one check (`LOOP.md`):
 
 ```powershell
 $command = "& '<path to claude.exe>' --remote-control '<session name>' --append-system-prompt-file '<instruction folder>\bench-agent.md' '/loop 2m You are the agent <agent id>. Follow <instruction folder>\LOOP.md.'"
@@ -92,29 +106,9 @@ $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoExit -
 Register-ScheduledTask -TaskName "<task of the command agent>" -Action $action -Trigger $trigger -Principal $principal -Settings $settings
 ```
 
-**GUI agent.** The task starts the Claude desktop app and waits for it (`Start-Process -Wait`); a launcher that ends after it opens the app leaves the task `Ready` while the app runs. The app is a packaged app whose folder changes with every update, so the task looks it up when it starts:
-
-```powershell
-$command = "Start-Process -Wait -FilePath (Join-Path (Get-AppxPackage -Name '<package name>' | Select-Object -First 1).InstallLocation '<path of the program in the package>')"
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -Command $command"
-Register-ScheduledTask -TaskName "<task of the GUI agent>" -Action $action -Trigger $trigger -Principal $principal -Settings $settings
-```
-
-Start the app only through the task. An app that is already open without administrator rights takes over a new start, the task ends at once, never reaches `Running`, and `vm-start` fails closed.
-
-### GUI agent: inside the desktop app
-
-The desktop app takes no prompt argument and opens no session by itself; `CLAUDE.md` only gives context to a session that has started. Set it up once:
-
-1. A local working folder, `<GUI working folder>` (for example `C:\bench-gui`). The app refuses a shared or virtual drive as a working folder, also through a symbolic link; the agent reaches the jobs folder by full path or with PowerShell.
-2. A `CLAUDE.md` in that folder: the agent's id, the jobs folder's full path and how to reach it, pointers to `<instruction folder>\bench-agent.md` and `<instruction folder>\LOOP.md`, and a start rule: "When this session starts, whatever the first message says, set up the work loop yourself: every 2 minutes, follow `<instruction folder>\LOOP.md` (`/loop 2m …`). Then do the first round at once." It also says: when computer use asks to allow a program, wait for the owner; never work around it with another tool when the step asks for the program's window.
-3. In the app's settings, **Connect new sessions to Remote Control**, so the owner can watch. Remote Control is a switch (the **Environment** card of the session details panel), not a slash command, in the desktop app. Its consent dialog appears once.
-
-After every app start (a reboot, an app restart), the owner opens a session in `<GUI working folder>` and types `start`, then allows each program once when computer use asks. Do not use a desktop scheduled task for the GUI agent: its runs claim jobs and then fail them, because they cannot get computer-use approval.
-
 ### UI tools for the command agent
 
-The command agent can operate program windows without the desktop app, through a Windows UI Automation MCP server: [mcp-windows](https://github.com/sbroenne/mcp-windows), a self-contained executable that speaks stdio and sends no telemetry. With it, GUI steps run unattended. Set it up once:
+The command agent operates program windows through a Windows UI Automation MCP server: [mcp-windows](https://github.com/sbroenne/mcp-windows), a self-contained executable that speaks stdio and sends no telemetry. With it, GUI steps run unattended. Set it up once:
 
 1. Download a pinned release (the Windows x64 zip and its `SHA256SUMS.txt`) and check the zip's SHA-256 against that file. Copy the zip into the VM and check it there again.
 2. Unpack it into `<instruction folder>\mcp-windows`. It inherits the folder's protection: only administrators can change it.
@@ -137,7 +131,11 @@ A project can name the tools its jobs need in a WinGet configuration file with p
 2. Make sure the VM runs, the guest agent answers and the agents' user is logged on (the task runs only then).
 3. Run `python3 tools/bench_vm_tools.py <path of the vm_tools file in the target checkout>`. The flags default to the `FACTORY_BENCH_*` settings (`--host`, `--vm`, `--libvirt-uri`, `--jobs`, `--tools-dir`); the VM account comes from `--vm-user` or `FACTORY_BENCH_VM_USER` (the helper only). `--timeout-seconds` limits the apply (default 3 hours).
 
-The helper takes the bench lock (it refuses when a batch or a radio check holds it, and never breaks a lock), snapshots the VM (`pre_tools_<12 hex of the SHA256>`), copies the file into the VM, runs `winget configure --enable` and then `winget configure -f <file>` in a one-off scheduled task as the VM user (highest run level, interactive logon; winget does not work reliably as SYSTEM), and tries the configure once more when the first run fails. After a successful configure the task runs `winget configure test -f <file>`: exit 0 means every unit of the file is in its wanted state. The helper prints that output. Only when both exit with 0 does it write `<sha256>.applied` in the fingerprint folder and take the snapshot `tools_<12 hex>`. On a failure of either it prints the end of the winget log, writes no fingerprint and leaves `pre_tools_<12 hex>` as the way back.
+- The helper takes the bench lock (it refuses when a batch or a radio check holds it, and never breaks a lock), snapshots the VM (`pre_tools_<12 hex of the SHA256>`), copies the file into the VM, runs `winget configure --enable` and then `winget configure -f <file>` in a one-off scheduled task as the VM user (highest run level, interactive logon; winget does not work reliably as SYSTEM), and tries the configure once more when the first run fails.
+- After a successful configure the task runs `winget configure test -f <file>`: exit 0 means every unit of the file is in its wanted state.
+- The helper prints that output.
+- Only when both exit with 0 does it write `<sha256>.applied` in the fingerprint folder and take the snapshot `tools_<12 hex>`.
+- On a failure of either it prints the end of the winget log, writes no fingerprint and leaves `pre_tools_<12 hex>` as the way back.
 
 A running agent keeps the PATH it started with. Restart the command agent's task after an apply, so its shell finds the new tools.
 
@@ -145,7 +143,20 @@ One VM can serve several projects: each applied file has its own fingerprint, an
 
 ### What the gate checks, and what it does not
 
-The gate signs every job; the agent checks the signature ([Check the job](#check-the-job)). The gate cannot see that check: that the agent refuses a job without a valid signature rests on these instructions and on the allowed signers file in the instruction folder. The gate checks that the agent's task runs elevated, interactively, as an administrator, and that it is `Running`. With `vm_tools` in the policy it also checks that the VM holds the fingerprint of the tools file; it does not check that the tools still work. It does not check that an agent session is working. A job that no agent claims stays unclaimed until its deadline, and the run then ends as expired.
+- The gate signs every job; the agent checks the signature ([Check the job](#check-the-job)).
+- The gate cannot see that check: that the agent refuses a job without a valid signature rests on these instructions and on the allowed signers file in the instruction folder.
+- The gate checks that the agent's task runs elevated, interactively, as an administrator, and that it is `Running`.
+- With `vm_tools` in the policy it also checks that the VM holds the fingerprint of the tools file; it does not check that the tools still work.
+- It does not check that an agent session is working.
+- A job that no agent claims stays unclaimed until its deadline, and the run then ends as expired.
+
+## See also
+
+- [Bench](bench.md): the jobs folder protocol, VM agent start and VM tools
+- [Bench key](policy.md#bench-key-bench): `agents`, `vm_tools` and the other settings
+- [Setup](setup.md): the machine checklist
+- [Glossary](glossary.md)
+
 
 ---
 

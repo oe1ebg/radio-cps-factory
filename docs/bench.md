@@ -1,6 +1,6 @@
 # Bench: remote radio host and VM agent
 
-The radios and the vendor software are not on the Archon host. They are on a **bench host**: a Linux machine with the radios on USB and a Windows VM that runs the vendor software. A **VM agent** (a Claude session inside the VM) operates the vendor software. There are two kinds: a **command agent** (Claude Code in a terminal: it runs commands and builds) and a **GUI agent** (the Claude desktop app: it operates a program's window). A policy names one or several; each job names the one it needs. This document is the contract between the pack, the bench host and the VM agent.
+The radios and the vendor software are not on the Archon host. They are on a **bench host**: a Linux machine with the radios on USB and a Windows VM that runs the vendor software. A **VM agent** (a Claude session inside the VM) operates the vendor software. It is a **command agent**: Claude Code in a terminal that runs commands and builds, and operates a program's window through [mcp-windows](bench-agent.md#ui-tools-for-the-command-agent). A policy names one or several; each job names the one it needs. This document is the contract between the pack, the bench host and the VM agent.
 
 Two parts of the pack use the bench:
 
@@ -147,14 +147,14 @@ Nothing of a bench run leaves the machine: no push, no PR. Node outputs and noti
 
 With `agents` in the policy, the run starts the VM and the VM agent itself: the task of the agent the job names, and no other. The VM agent must run as administrator: the vendor software often fails to start without it. The gate checks this; it never trusts the agent's word.
 
-Inside the VM, the owner registers a Windows scheduled task once ([bench-agent.md](bench-agent.md), "Set up the VM"). A command agent's task starts Claude Code in a terminal with the standing instructions as its first prompt and Remote Control on. A GUI agent's task starts the Claude desktop app, which takes no prompt: the owner opens its session once (see [bench-agent.md](bench-agent.md)). Each agent has its own task; `vm-start` reads and starts only the task of the agent the job names. The task runs with the highest privileges and only when the user is logged on (interactive logon; the VM uses autologon). The pack holds no Windows password and runs no network service in Windows.
+Inside the VM, the owner registers a Windows scheduled task once ([bench-agent.md](bench-agent.md), "Set up the VM"). A command agent's task starts Claude Code in a terminal with the standing instructions as its first prompt and Remote Control on. Each agent has its own task; `vm-start` reads and starts only the task of the agent the job names. The task runs with the highest privileges and only when the user is logged on (interactive logon; the VM uses autologon). The pack holds no Windows password and runs no network service in Windows.
 
 `vm-start` (gate action `bench_vm_start`) talks to the VM through the QEMU guest agent: `virsh [-c <uri>] qemu-agent-command <domain> '<json>'` over SSH on the bench host. It checks the owner's approval against Archon's record first, as `dispatch` does. Then:
 
 1. Reads the domain state (`virsh domstate`). `shut off`: `virsh start`. `running`: goes on. Any other state fails. When `virsh start` fails, the gate reads the state again and goes on if the domain is `running`.
 2. Pings the guest agent (`guest-ping`) every 5 seconds until it answers.
 3. Reads the task through the guest agent: `guest-exec` of Windows PowerShell with `-NoProfile -NonInteractive -Command <script>`, then `guest-exec-status` until the command exits. The script prints the task's `State`, `Principal.RunLevel` and `Principal.LogonType` as enum names, and `Admin`: whether the task's user is a member of the local Administrators group (by its well-known SID `S-1-5-32-544`), in one JSON object. It never reads `schtasks` text, so the guest's language does not matter. While this run has just started the VM, a failed read is tried again (the Task Scheduler may not be ready), within the deadline.
-4. Fails unless `RunLevel` is `Highest`, `Admin` is true and `LogonType` is `Interactive`. Highest privileges elevate only an administrator: for another user the task would run without administrator rights. Membership through a nested or domain group does not count; make the user a direct member. A missing or disabled task fails too. The gate checks that the task runs elevated and is running; it does not check that a session inside the app or terminal is working (for a GUI agent, that the owner's session is open). The message names the setting and the rule.
+4. Fails unless `RunLevel` is `Highest`, `Admin` is true and `LogonType` is `Interactive`. Highest privileges elevate only an administrator: for another user the task would run without administrator rights. Membership through a nested or domain group does not count; make the user a direct member. A missing or disabled task fails too. The gate checks that the task runs elevated and is running; it does not check that a session inside the terminal is working. The message names the setting and the rule.
 5. `State` `Running`: done, the agent was already started. Otherwise runs `Start-ScheduledTask` and reads the state every 5 seconds until it is `Running`. When it is not running at the deadline, the run fails with a hint to check that autologon is set up, because the task runs only when its user is logged on.
 
 All steps share one deadline: `agent_start_seconds` from the start of the node. The calls are argv arrays; the guest agent's JSON is built with `json.dumps` and passed as one argument. The task name matches `[A-Za-z0-9 ._-]` only, so it is safe inside single quotes in the script; the gate checks it again before it builds the script. Every answer that is not what the gate expects fails closed, with a short reason and none of the guest's output.
@@ -206,7 +206,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
   "summary": "One paragraph for the owner: what the batch captures or finds out.",
   "steps": [
     {"kind": "command", "id": "capture-start", "params": {"name": "read-1"}, "phase": "before"},
-    {"kind": "vm", "agent": "gui", "text": "Read the radio in the vendor software and save the image. Export the zone list when the radio has zones.",
+    {"kind": "vm", "agent": "cli", "text": "Read the radio in the vendor software and save the image. Export the zone list when the radio has zones.",
      "program": "Example CPS", "version": "1.0", "model": "Example-1", "outputs": ["read-1.img", "zones-1.csv"], "optional": ["zones-1.csv"]},
     {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"}
   ]
