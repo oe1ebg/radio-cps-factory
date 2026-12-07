@@ -137,7 +137,7 @@ def validate_notes_dir(value: Any, docs_paths: list[str], matches: Any) -> None:
         raise ValueError("Policy analyze notes_dir must be one folder inside the repository, no glob, no trailing /, "
                          "at most " + str(NOTES_PATH_MAX) + " characters")
     # One file name of each key form (question_key): the result's scope rule must accept the notes file.
-    if not all(matches(value + "/" + key + "-00000000.md", docs_paths) for key in ("1", "q00000000")):
+    if not all(matches(notes_file({"notes_dir": value}, key, "00000000"), docs_paths) for key in ("1", "q00000000")):
         raise ValueError("Policy analyze notes_dir must be a folder whose files are inside docs_paths")
     if value.split("/")[0] in {path.split("/")[0] for path in NEVER_IN_RESULT}:
         raise ValueError("Policy analyze notes_dir must not be " + value)
@@ -682,19 +682,6 @@ def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, list[l
     return problems
 
 
-def notes_dir_problems(entries: list[tuple[str, str]], notes_dir: str, own: str) -> list[str]:
-    """With notes_dir the run's notes file is new and the only change in that folder. entries are git's (status, path)
-    pairs below notes_dir, a move as a deletion and an addition. Problems never name another file."""
-    problems = []
-    if ("A", own) not in entries:
-        problems.append("The notes file " + own + " is not new; a result adds its own notes file")
-    others = sum(path != own for _, path in entries)
-    if others:
-        problems.append(str(others) + " other files changed in notes_dir " + notes_dir
-                        + "; a result adds only its own notes file")
-    return problems
-
-
 def docs_heads(globs: list[str]) -> list[str]:
     """The fixed leading folders of each glob ("docs/**" gives "docs"); a glob that starts with a wildcard gives none."""
     heads = []
@@ -713,14 +700,12 @@ def reads_docs(source: str, docs_paths: list[str], notes_path: str = "", notes_d
     """A static look at a test's source: does it name a docs path or a Markdown file? It finds a docs folder named
     as a string or followed by /, the notes path, the notes folder, and a string that ends in .md. It cannot see a
     path built at run time from pieces, or a docs file read by code outside the test."""
-    for head in docs_heads(docs_paths):
-        first = re.escape(head.split("/")[0])
-        if re.search(r"(?<![\w.-])" + re.escape(head) + r"/", source) or re.search(r"[\"']" + first + r"[\"'/]", source):
-            return True
+    # (folder followed by /, folder as a string): never a bare word, a folder name such as "notes" is also one.
+    folders = [(head, head.split("/")[0]) for head in docs_heads(docs_paths)]
     if notes_dir:
-        # As a path or a whole string only: a folder name such as "notes" is also an ordinary word.
-        folder = re.escape(notes_dir)
-        if re.search(r"(?<![\w.-])" + folder + r"/|[\"']" + folder + r"[\"'/]", source):
+        folders.append((notes_dir, notes_dir))
+    for path, quoted in folders:
+        if re.search(r"(?<![\w.-])" + re.escape(path) + r"/|[\"']" + re.escape(quoted) + r"[\"'/]", source):
             return True
     return bool(notes_path) and notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
 

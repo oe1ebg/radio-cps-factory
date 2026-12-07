@@ -609,17 +609,6 @@ class ResultRuleTests(unittest.TestCase):
         self.assertEqual(analyze.question_key(287, "Read it"), "287")
         self.assertEqual(analyze.question_key(0, "abc"), "qba7816bf")  # SHA-256 of "abc" begins ba7816bf
 
-    def test_only_the_new_notes_file_may_change_in_notes_dir(self):
-        own = "docs/notes/1-abcdef01.md"
-        self.assertEqual(analyze.notes_dir_problems([("A", own)], "docs/notes", own), [])
-        for name, entries, count in (("own edited", [("M", own)], 1), ("own missing", [], 1),
-                                     ("another edited", [("A", own), ("M", "docs/notes/old.md")], 1),
-                                     ("only another", [("D", "docs/notes/old.md")], 2)):
-            with self.subTest(name):
-                problems = analyze.notes_dir_problems(entries, "docs/notes", own)
-                self.assertEqual(len(problems), count, problems)
-                self.assertNotIn("old.md", " ".join(problems))
-
 
 class ManifestTests(unittest.TestCase):
     def setUp(self):
@@ -1403,6 +1392,16 @@ class NotesDirResultTests(AnalyzeCase):
                 result = self.gates.analyze_result_check({})
                 self.assertEqual(result["status"], "COMMITTED", result["reason"])
                 self.assertIn(name, self.git("show", "--name-only", "--format=", "HEAD").splitlines())
+
+    def test_a_result_test_that_names_the_notes_folder_is_refused(self):
+        # docs_paths without a fixed folder, and no .md string in the test: only the notes_dir rule can find it.
+        self.write_policy(notes_path=None, notes_dir="docs/notes", docs_paths=["**/*.md"])
+        self.git("commit", "-qam", "docs anywhere")
+        self.write_result(self.settled()["notes_path"])
+        self.write("tests/test_header.py", TEST_SOURCE + "\nFOLDER = 'docs/notes'\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
+        self.assertEqual(self.artifact("result-check.json")["codes"], ["test"])
 
     def test_a_change_to_the_notes_folder_other_than_the_new_file_is_refused(self):
         earlier = self.EARLIER

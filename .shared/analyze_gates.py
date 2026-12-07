@@ -553,12 +553,6 @@ class AnalyzeGates:
             self.update(request={"issue": found["issue"], "source": found["source"]})
         return found
 
-    def notes_file(self) -> str:
-        """The run's notes file, from the policy and the recorded request: the result prompt and the result gate use
-        this one path."""
-        request = self.read("request.json", {"request": "", "issue": 0})
-        return analyze.notes_file(self.policy(), analyze.question_key(request["issue"], request["request"]), self.run_id)
-
     # -- intake
     def analyze_intake(self, data: dict[str, Any]) -> dict[str, Any]:
         """Hash every file of the data folder into manifest.json in the run's artifacts. On a resume the folder must
@@ -892,11 +886,13 @@ class AnalyzeGates:
             self.save("fresh-base.json", fresh)
             self.update(fresh_base=fresh)
         reason = str(state.get("ended") or "The loops ended")
+        request = self.read("request.json", {"request": "", "issue": 0})
+        notes_file = analyze.notes_file(policy, analyze.question_key(request["issue"], request["request"]), self.run_id)
         result = {"write": bool(candidates), "candidates": len(candidates), "open": len(questions),
                   "hypotheses": str(self.artifacts / "candidates.json"),
                   "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
                   "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
-                  "notes_path": self.notes_file(), "notes_new": "notes_dir" in policy}
+                  "notes_path": notes_file, "notes_new": "notes_dir" in policy}
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
@@ -943,17 +939,11 @@ class AnalyzeGates:
             return fresh.get("coverage_before") or {}
         return (state.get("context") or {}).get("coverage_before") or {}
 
-    def folder_changes(self, folder: str) -> list[tuple[str, str]]:
-        """git's (status, path) for every change below one folder, deletions too. New files must be intent-to-add
-        (round_changes)."""
-        listed = rcf.git(self.cwd, "--literal-pathspecs", "diff", "--no-renames", "--name-status", "-z", "HEAD", "--",
-                         folder).split("\0")
-        return list(zip(listed[0::2], listed[1::2]))
-
-    def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
-        """The files the result agent changed, the problems of its change (scope, test, grade markers, notes and
+    def result_changes(self, gates: rcf.Gates, own: str) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
+        """The files the result agent changed (own is the notes file settle named), the problems of its change (scope, test, grade markers, notes and
         notes_dir), their PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses
-        (rcf-deliver's diff filter) and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
+        (rcf-deliver's diff filter) and raw data in any added line, and in a test also any name of the data folder (the
+        test must run without it). A test that names
         a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
         policy = self.policy()
         names = rcf.changed(self.cwd)
@@ -1009,11 +999,16 @@ class AnalyzeGates:
                             "synthetic bytes, never the docs")
             problem_codes.add("test")
         if names:
-            own = self.notes_file()
             if "notes_dir" in policy:
-                layout = analyze.notes_dir_problems(self.folder_changes(policy["notes_dir"]), policy["notes_dir"], own)
-                problems += layout
-                if layout:
+                # names holds deletions and both ends of a move; a problem never names another file.
+                folder = policy["notes_dir"]
+                others = sum(n.startswith(folder + "/") and n != own for n in names)
+                if not any(n == own and is_new for n, _, is_new in changes):
+                    problems.append("The notes file " + own + " is not new; a result adds its own notes file")
+                    problem_codes.add("notes")
+                if others:
+                    problems.append(str(others) + " other files changed in notes_dir " + folder
+                                    + "; a result adds only its own notes file")
                     problem_codes.add("notes")
             path = self.cwd / own
             try:
@@ -1050,7 +1045,7 @@ class AnalyzeGates:
         settled = state.get("settled") or {}
         gates = self.gates(context)
         gates.clear_sandbox_leftovers()
-        names, problems, problem_codes, leaks = self.result_changes(gates)
+        names, problems, problem_codes, leaks = self.result_changes(gates, settled["notes_path"])
         status, commit, failing, coverage, codes = "REFUSED", "", [], None, []
         if problems or leaks:
             codes = sorted(c for c in problem_codes | {r for f in leaks for r in f["reasons"]} if c in REFUSED_CODES)
