@@ -714,8 +714,8 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertIn("continue", by_id["plan-result"]["output_format"]["required"])
         self.assertIn("$plan-result.output.continue", loops["loop_group"]["until_bash"])
         self.assertEqual(by_id["session-end"]["trigger_rule"], "all_done")
-        for lane in ("static", "compare"):
-            self.assertEqual(by_id[lane]["when"], "$session-end.output.analyse == true")
+        # the gate names a failed lane by these node ids
+        self.assertEqual(tuple(n["id"] for n in body if n.get("when") == "$session-end.output.analyse == true"), gates.LANES)
 
     def test_finish_follows_every_node_and_the_result_decides(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}

@@ -7,8 +7,9 @@ and a job number per loop. The run state is the native Archon state document rcf
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
 policy's default publication "local" nothing of an analysis run leaves the machine. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
-analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight). Node
-outputs and notices carry states and counts, never radio, vendor or tool-output content.
+analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight, and
+publish takes a released lock back). Node outputs and notices carry states and counts, never radio, vendor or
+tool-output content.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ import rcf  # noqa: E402
 
 STATE_PREFIX = "rcf/analyze/"
 LOOP_GROUP = "loops"
+LANES = ("static", "compare")  # the agent nodes of each loop
 APPROVE_NODE = LOOP_GROUP + ".approve"  # the step name Archon records the owner's answer under
 LOOPS_MAX = analyze.LIMITS["max_loops"][2]  # max_iterations of the loops group in rcf-analyze.yaml
 PLAN_ROUNDS = bench_gates.PLAN_ROUNDS  # max_iterations of the planning loop
@@ -411,7 +413,8 @@ class AnalyzeGates:
 
     def take_lock(self) -> list[str]:
         """Take the repository's lock with this run's ID by compare-and-set. A holder that is live keeps it; a holder
-        that has ended is taken over. A resume finds its own ID. Any doubt is a problem: the run does not start."""
+        that has ended is taken over. A resume finds its own ID. Any doubt is a problem: preflight does not start the
+        run, and publish pushes nothing."""
         try:
             store = self.lock_state()
             revision, value = store.get()
@@ -580,12 +583,18 @@ class AnalyzeGates:
     def analyze_loop_start(self, data: dict[str, Any]) -> dict[str, Any]:
         """The first node of each loop: the next loop number, and whether a batch of the previous loop waits for its
         session (the owner answered it at the end of that loop). vm_start comes from the checked plan, the policy and
-        the answer; vm-start checks the answer against Archon's record."""
+        the answer; vm-start checks the answer against Archon's record. A resume of an open loop gets its stored
+        start; once the loop's session ended, without the session, so the repeat of a loop whose lane failed does not
+        touch the bench host again."""
         revision, state = self.get()
         policy = self.context()["analyze"]
         loops = state.get("loops") or {}
-        if isinstance(state.get("loop_open"), int):  # a resume of this loop
-            return loops[str(state["loop_open"])]["start"]
+        if isinstance(state.get("loop_open"), int):
+            entry = loops[str(state["loop_open"])]
+            if not entry.get("session_end"):
+                return entry["start"]
+            return {**entry["start"], "session": False, "vm_start": False,
+                    "reason": "Loop " + str(state["loop_open"]) + " repeats its lanes; its session ended"}
         number = state.get("loop", 0) + 1
         previous = loops.get(str(number - 1)) or {}
         session = bool(previous.get("planned")) and not state.get("ended")
@@ -657,12 +666,13 @@ class AnalyzeGates:
         """After the session nodes, in every loop. With a session: rcf-bench's finish for it (the after steps if
         collect did not run them, CANCELLED when the job is not done, a copy of what exists, the job folder goes, the
         lock is released), then the verified outputs of a done session go into the data folder and the manifest. A
-        rejected or failed session ends the loops. Decides whether the lanes run."""
+        rejected or failed session ends the loops. Decides whether the lanes run: not after the loops ended (a loop
+        whose lanes failed twice)."""
         number, state, entry = self.loop_state()
         if entry.get("session_end"):
-            return entry["session_end"]
+            return {**entry["session_end"], "analyse": entry["session_end"]["analyse"] and not state.get("ended")}
         start = entry.get("start") or {}
-        session, analyse, outputs, ended = "NONE", True, 0, None
+        session, analyse, outputs, ended = "NONE", not state.get("ended"), 0, None
         if start.get("session"):
             gates = self.bench(number - 1)
             dispatched = gates.get()[1].get("dispatch") or {}
@@ -745,7 +755,7 @@ class AnalyzeGates:
         found: list[dict[str, Any]] = []
         problems: list[str] = []
         downgrades: list[dict[str, Any]] = []
-        for lane in ("static", "compare"):
+        for lane in LANES:
             valid, refused, lowered = analyze.lane_results(as_object(data.get(lane)), files, limit,
                                                            need_location=lane == "static",
                                                            grading=policy.get("grading"), matches=rcf.matches)
@@ -791,14 +801,28 @@ class AnalyzeGates:
     def analyze_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.bench(self.loop_state()[0]).bench_plan_check(data)
 
+    def failed_lanes(self) -> list[str]:
+        """The lanes that failed in this iteration of the loops group, from Archon's node outcomes. A failed lane fails
+        the group at the end of its iteration, and a resume runs that iteration again and so replaces the lane's entry,
+        so a failed lane entry is always this iteration's. Outcomes that are missing name no failed lane, so a doubt
+        lets the loop count."""
+        nodes = rcf.node_outcomes()
+        return [lane for lane in LANES if any(n.get("node_id") == LOOP_GROUP + "." + lane and n.get("state") == "failed"
+                                              for n in nodes)]
+
     def analyze_plan_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The last gate of each loop, also when the loop analysed nothing: PASS with the batch for the owner when a
-        plan passed (the loops go on after the owner's answer), else NONE or STOPPED and the loops end."""
+        plan passed (the loops go on after the owner's answer), else NONE or STOPPED and the loops end. A loop whose
+        lane failed stays open and does not count: Archon fails the loops group, and the resume repeats the loop under
+        its number. A second failure of the same loop ends the loops; the resume then closes it without the lanes."""
         number, state, entry = self.loop_state()
         if entry.get("plan_result"):
             return entry["plan_result"]
         policy = self.policy()
         verified = entry.get("verified") or {}
+        failed = [] if verified else self.failed_lanes()
+        if failed:
+            return self.interrupted(number, failed)
         ended = state.get("ended")
         planned = False
         if not verified:
@@ -826,6 +850,21 @@ class AnalyzeGates:
             state["ended"] = ended
         self.state.put(revision, state)
         return result
+
+    def interrupted(self, number: int, failed: list[str]) -> dict[str, Any]:
+        revision, state = self.get()
+        entry = state["loops"][str(number)]
+        entry["interrupted"] = attempts = int(entry.get("interrupted", 0)) + 1
+        lanes = " and ".join(failed) + (" lane" if len(failed) == 1 else " lanes")
+        if attempts == 1:
+            reason = ("Loop " + str(number) + ": the " + lanes + " failed; resume the run to repeat the loop (it does not "
+                      "count toward max_loops)")
+        else:
+            reason = "The lanes of loop " + str(number) + " failed twice; the loops end"
+            state["ended"] = state.get("ended") or reason
+        self.state.put(revision, state)
+        self.notice("interrupted-" + str(number) + "-" + str(attempts), reason, stage="loop", status="interrupted")
+        return {"status": "NONE", "continue": False, "batch": "", "reason": reason}
 
     # -- after the loops
     def analyze_settle(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1127,8 +1166,11 @@ class AnalyzeGates:
         publication pull-request and a committed result: push the run's branch without force and open a draft PR to
         the target branch, only when the commit is HEAD, the checkout has no tracked change, the base was fresh and
         the target has not moved since, every commit after the target carries the automation signature, the branch is
-        a result branch, and the title, body and commit messages pass the outbound leak filter. Any refusal pushes
-        nothing (NOT_PUBLISHED, with the reason). Never a merge, never ready."""
+        a result branch, this run holds the repository's lock, and the title, body and commit messages pass the
+        outbound leak filter. A run that no longer holds the lock (an earlier publish pass of a resumed run released
+        it) takes it back by compare-and-set when it is free or its holder has ended, then checks for an open result
+        PR as preflight does. Any refusal pushes nothing (NOT_PUBLISHED, with the reason). Never a merge, never
+        ready."""
         try:
             state = self.get()[1]
         except ValueError:
@@ -1177,7 +1219,11 @@ class AnalyzeGates:
             return refuse("The result was not built on a fresh base (" + str(fresh.get("reason") or "not recorded")
                           + ")", branch=branch)
         if not self.holds_lock():
-            return refuse("Another run holds the repository's analysis lock", branch=branch)
+            # A resumed run: an earlier publish pass released the lock, and preflight does not run again. While the
+            # lock was free another run may have opened a result PR, so the check comes after the take.
+            problems = self.take_lock() or self.open_result_pr_problems()
+            if problems:
+                return refuse(problems[0], branch=branch)
         recorded = fresh["target_sha"]
         gates = self.gates(context, base_sha=recorded)
         ref = "refs/remotes/" + remote + "/" + target_branch
@@ -1218,8 +1264,9 @@ class AnalyzeGates:
                 "reason": "A draft PR to " + target_branch + " is open"}
 
     def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed), and for
-        a change that the checks did not confirm. Writes report.md into the run's artifacts."""
+        """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed, after at
+        least one verified loop), and for a change that the checks did not confirm. A run whose loops ended before
+        any loop was verified (its lanes failed twice) is INCOMPLETE. Writes report.md into the run's artifacts."""
         try:
             state = self.get()[1]
         except ValueError:
@@ -1233,8 +1280,10 @@ class AnalyzeGates:
             status, reason = "PREFLIGHT", "Preflight: " + "; ".join(problems)[:600]
         elif checked:
             status, reason = checked["status"], checked["reason"]
-        elif settled:
+        elif settled and any(loop.get("verified") for loop in (state.get("loops") or {}).values()):
             status, reason = "OPEN", "Nothing confirmed: " + settled.get("reason", "")
+        elif settled:
+            status, reason = "INCOMPLETE", "Nothing was analysed: " + settled.get("reason", "")
         else:
             status, reason = "INCOMPLETE", "The analysis did not reach its result"
         publication = state.get("publication") or {}

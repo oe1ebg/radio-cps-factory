@@ -310,14 +310,68 @@ class PublishTests(PublishCase):
         self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
         self.assertIn(PR_URL, (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
 
-    def test_a_result_without_the_lock_is_not_published(self):
+    def listed_in_publish(self):
+        return [c for c in self.gh_calls if c[1:3] == ["pr", "list"]]
+
+    def test_a_result_while_a_live_run_holds_the_lock_is_not_published(self):
         self.committed()
         self.lock.value = {"run_id": OTHER_RUN, "taken_at": "2026-01-01T00:00:00Z"}
+        self.gh_calls.clear()
         published = self.publish()
         self.assertEqual(published["status"], "NOT_PUBLISHED")
-        self.assertIn("lock", published["reason"])
+        self.assertIn(analyze_gates.LOCK_HELD, published["reason"])
         self.assertFalse(self.remote_has_branch())
         self.assertEqual(self.lock.value["run_id"], OTHER_RUN)
+        self.assertEqual(self.gh_calls, [])
+
+    def test_a_resumed_publish_takes_the_released_lock_and_opens_the_pr(self):
+        for holder in ({}, {"run_id": OTHER_RUN, "taken_at": "2026-01-01T00:00:00Z"}):
+            with self.subTest(holder=holder):
+                self.setUp()
+                self.alive[OTHER_RUN] = False
+                self.committed()
+                self.lock.value = dict(holder)  # an earlier publish pass released it, or a later run ended with it
+                self.gh_calls.clear()
+                published = self.publish()
+                self.assertEqual(published["status"], "PR_OPEN", published["reason"])
+                self.assertTrue(self.remote_has_branch())
+                self.assertEqual([c[1:3] for c in self.gh_calls], [["pr", "list"], ["pr", "create"]])
+                self.assertEqual(self.lock.value, {})
+                self.assertEqual(self.artifact("publication.json")["lock"], "released")
+
+    def test_a_held_lock_publishes_without_listing_prs(self):
+        self.committed()
+        self.gh_calls.clear()
+        self.assertEqual(self.publish()["status"], "PR_OPEN")
+        self.assertEqual(self.listed_in_publish(), [])
+
+    def test_a_retaken_lock_is_not_published_while_a_result_pr_may_be_open(self):
+        cases = {"open PR": ("[" + json.dumps({"number": 7, "headRefName": analyze_gates.RUN_BRANCH_PREFIX + "0123"})
+                             + "]", 0, analyze_gates.OPEN_PR.format(7)),
+                 "gh fails": ("", 1, analyze_gates.PR_LIST_FAILED)}
+        for name, (listed, exit_code, reason) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.committed()
+                self.lock.value = {}
+                self.listed, self.listed_exit = listed, exit_code
+                published = self.publish()
+                self.assertEqual(published["status"], "NOT_PUBLISHED")
+                self.assertIn(reason, published["reason"])
+                self.assertFalse(self.remote_has_branch())
+                self.assertEqual(self.lock.value, {})
+
+    def test_a_lost_compare_and_set_in_publish_is_not_published(self):
+        self.committed()
+        self.lock.value = {}
+
+        def conflict(revision, value):
+            raise ValueError("CAS conflict")
+        self.lock.put = conflict
+        published = self.publish()
+        self.assertEqual(published["status"], "NOT_PUBLISHED")
+        self.assertIn(analyze_gates.LOCK_HELD, published["reason"])
+        self.assertFalse(self.remote_has_branch())
 
     def test_the_body_holds_fixed_fields_only(self):
         self.started()

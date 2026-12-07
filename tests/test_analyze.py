@@ -705,6 +705,7 @@ class AnalyzeCase(unittest.TestCase):
                                           "FACTORY_SIGNING_CONFIG": str(identity), DATA_ENV: str(self.data)})
         patched.start()
         self.addCleanup(patched.stop)
+        os.environ.pop("NODE_OUTCOMES_FILE", None)
         self.state = MemoryState()
         self.benches: dict[int, MemoryState] = {}
         self.now = NOW
@@ -726,6 +727,22 @@ class AnalyzeCase(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout
+
+    def outcomes(self, *failed, iteration=1, other=()):
+        """Archon's node outcomes as plan-result sees them inside the loops group, in the shape Archon writes them: the
+        listing is taken before plan-result starts, so it has no entry of its own; earlier iterations keep their
+        entries. A failed entry per lane in failed and per node in other, in this iteration."""
+        def node(node_id, state, number):
+            return {"node_id": "loops." + node_id, "state": state,
+                    "loop_group_path": [{"groupId": "loops", "iteration": number}]}
+        nodes = [{"node_id": "loops", "state": "running"}]
+        for number in range(1, iteration):
+            nodes += [node(n, "completed", number) for n in ("session-end", "static", "compare", "verify", "plan-result")]
+        nodes.append(node("session-end", "completed", iteration))
+        nodes += [node(n, "failed", iteration) for n in (*failed, *other)]
+        path = self.root / "outcomes.json"
+        path.write_text(json.dumps({"run_id": RUN_ID, "nodes": nodes}), encoding="utf-8")
+        return patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path)})
 
     def write(self, name, text):
         path = self.repo / name
@@ -1003,6 +1020,77 @@ class LoopTests(AnalyzeCase):
             _, _, verified, planned = self.one_loop(static={"hypotheses": [hypothesis(files, grade="E")]})
         self.assertEqual((verified["open"], verified["plan"]), (1, False))
         self.assertIn("loop limit", planned["reason"])
+
+    def bench_started(self, max_loops):
+        """A started run whose policy uses the bench, with max_loops; the bench host is a stand-in."""
+        self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True, max_loops=max_loops),
+                                                                 "bench": bench_policy()}))
+        self.git("commit", "-qam", "bench")
+        stub = SshStub()
+        stub.__enter__()
+        self.addCleanup(stub.__exit__, None, None, None)
+        Path(stub.path("jobs")).mkdir()
+        self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": stub.path("jobs")})
+        self.started()
+
+    def test_a_loop_whose_lane_failed_is_repeated_and_does_not_count(self):
+        for failed in (("static",), ("compare",), ("static", "compare")):
+            with self.subTest(failed=failed):
+                self.setUp()
+                self.bench_started(max_loops=2)
+                self.gates.analyze_loop_start({"decision": ""})
+                self.gates.analyze_session_end({})
+                with self.outcomes(*failed):
+                    planned = self.gates.analyze_plan_result({})
+                self.assertEqual(conforms("plan-result", planned), [])
+                self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
+                self.assertEqual(self.state.value["loop_open"], 1)
+                self.assertNotIn("ended", self.state.value)
+                # The resume runs the iteration again: the same loop, and both lanes run.
+                self.assertEqual(self.gates.analyze_loop_start({"decision": ""})["loop"], 1)
+                self.assertTrue(self.gates.analyze_session_end({})["analyse"])
+                verified = self.gates.analyze_verify(self.lanes(static={"hypotheses": [
+                    hypothesis(self.files(), grade="E")]}))
+                self.assertEqual((verified["loop"], verified["plan"]), (1, True))
+
+    def test_a_second_failure_of_the_same_loop_ends_the_loops(self):
+        self.bench_started(max_loops=2)
+        for _ in range(2):
+            self.gates.analyze_loop_start({"decision": ""})
+            self.assertTrue(self.gates.analyze_session_end({})["analyse"])
+            with self.outcomes("static"):
+                planned = self.gates.analyze_plan_result({})
+        self.assertIn("ended", self.state.value)
+        self.assertEqual(self.state.value["loop_open"], 1)
+        # The resume closes the loop without running the lanes.
+        self.assertEqual(self.gates.analyze_loop_start({"decision": ""})["loop"], 1)
+        self.assertFalse(self.gates.analyze_session_end({})["analyse"])
+        planned = self.gates.analyze_plan_result({})
+        self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
+        self.assertIsNone(self.state.value["loop_open"])
+        self.assertEqual(self.state.value["loop"], 1)
+        # Nothing was analysed, so the run does not end as a successful OPEN.
+        self.gates.analyze_settle({})
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"], final["open"]), (False, "INCOMPLETE", 0))
+
+    def test_a_loop_that_failed_otherwise_still_counts(self):
+        cases = {"no outcomes": None, "another node": {"other": ("verify",)}}
+        for name, outcomes in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.started()
+                self.gates.analyze_loop_start({"decision": ""})
+                self.gates.analyze_session_end({})
+                if outcomes is None:
+                    planned = self.gates.analyze_plan_result({})
+                else:
+                    failed = outcomes.pop("failed", ())
+                    with self.outcomes(*failed, **outcomes):
+                        planned = self.gates.analyze_plan_result({})
+                self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
+                self.assertIsNone(self.state.value["loop_open"])
+                self.assertEqual(self.gates.analyze_loop_start({"decision": ""})["loop"], 2)
 
     def test_the_data_folder_must_not_change_during_the_run(self):
         self.started()
@@ -1316,6 +1404,9 @@ class SessionTests(AnalyzeCase):
         self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
         self.assertIn("rejected", planned["reason"])
         self.assertIn("rejected", self.gates.analyze_settle({})["reason"])
+        # Loop 1 was analysed, so the run ends OPEN although loop 2 was not.
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "OPEN"))
 
     def test_a_failed_session_ends_the_loops(self):
         self.planned()
@@ -1327,6 +1418,27 @@ class SessionTests(AnalyzeCase):
         self.assertEqual((end["session"], end["analyse"], end["outputs"]), ("FAILED", False, 0))
         self.assertFalse((self.jobs / ".lock").exists())
         self.assertFalse((self.data / ("bench-" + RUN_ID[:8] + "-1")).exists())
+
+    def test_a_repeated_loop_does_not_run_its_session_again(self):
+        self.planned()
+        self.next_loop()
+        self.vm_agent_done()
+        self.gates.analyze_vm_check({})
+        self.gates.analyze_collect({})
+        end = self.gates.analyze_session_end({})
+        self.assertEqual(end["outputs"], 1)
+        with self.outcomes("static", iteration=2):
+            self.assertEqual(self.gates.analyze_plan_result({})["continue"], False)
+        calls = len(self.stub.calls())
+        start = self.gates.analyze_loop_start({"decision": ""})
+        self.assertEqual(conforms("loop-start", start), [])
+        self.assertEqual((start["loop"], start["session"], start["vm_start"]), (2, False, False))
+        self.assertEqual(self.gates.analyze_session_end({}), end)
+        self.assertEqual(len(self.stub.calls()), calls)
+        files = self.files()
+        verified = self.gates.analyze_verify(self.lanes(compare={"hypotheses": [
+            hypothesis(files, name="bench-" + RUN_ID[:8] + "-1/read-1.img")]}))
+        self.assertEqual((verified["loop"], verified["candidates"]), (2, 1))
 
     def test_the_answer_must_match_archons_record_of_the_loops_approve_node(self):
         self.planned()
