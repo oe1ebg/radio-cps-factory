@@ -30,10 +30,10 @@ This repository holds one Archon workflow pack (Archon 0.18): a delivery process
 
 ## Before you commit
 
-`tools/ci.sh` runs all of these checks, the same way CI does (`.github/workflows/ci.yml`, on macOS and Ubuntu, and in the merge queue). It needs `python3`, `bun`, `git` and `archon` on `PATH`. The steps it runs:
+`tools/ci.sh` runs all of these checks, the same way CI does (`.github/workflows/ci.yml`, on macOS and Ubuntu; the merge queue runs Ubuntu only, macOS runs on the PR and after the merge). It needs `python3`, `bun`, `git` and `archon` on `PATH`. The steps it runs:
 
 ```sh
-python3 -m unittest discover -s tests
+python3 tools/run_tests.py   # the tests of `python3 -m unittest discover -s tests`, one worker per CPU
 # Every workflow: each folder <name> with <name>/<name>.yaml. With this checkout linked (tools/rcf_release.py --dev):
 for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && archon validate workflows "$w"; done
 # Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml) of every workflow. Run them on a copy of the pack, not behind the --dev link.
