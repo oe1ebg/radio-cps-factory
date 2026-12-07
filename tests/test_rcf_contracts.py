@@ -560,6 +560,8 @@ class BenchWorkflowTests(unittest.TestCase):
             step = node["output_format"]["properties"]["steps"]["items"]["properties"]
             for field in ("program", "version", "model"):
                 self.assertEqual(step[field]["maxLength"], bench.FACT_MAX, (workflow, field))
+            self.assertEqual((step["inputs"]["maxItems"], step["inputs"]["items"]["maxLength"]),
+                             (bench.INPUTS_MAX, bench.INPUT_PATH_MAX), workflow)
 
     def test_the_denials_run_first_and_again_on_every_resume(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}

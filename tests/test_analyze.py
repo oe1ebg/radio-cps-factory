@@ -1526,6 +1526,8 @@ class ResultTests(AnalyzeCase):
 class SessionTests(AnalyzeCase):
     """Loop 1 leaves a question open and plans a batch; the owner answers; loop 2 runs the session with rcf-bench's
     gates and takes the outputs into the data folder."""
+    inputs: list[str] = []
+
     def setUp(self):
         super().setUp()
         self.stub = SshStub()
@@ -1551,7 +1553,8 @@ class SessionTests(AnalyzeCase):
         self.assertEqual(json.loads(started["commands"])[0]["id"], "mark")
         plan = {"summary": "Read the radio.", "steps": [
             {"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
-            {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+            {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
+             "inputs": self.inputs},
             {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}]}
         checked = self.gates.analyze_plan_check({"report": json.dumps(plan)})
         self.assertEqual(checked["status"], "PASS", checked["problems"])
@@ -1560,6 +1563,12 @@ class SessionTests(AnalyzeCase):
         if status == "PASS":
             self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
         return result
+
+    def test_a_session_takes_a_data_file_of_the_manifest_as_an_input(self):
+        self.inputs = ["sub/sample-b.bin"]
+        self.planned()
+        self.next_loop()
+        self.assertEqual((self.job_dir() / "in" / "sample-b.bin").read_bytes(), b"other")
 
     def next_loop(self, decision="approve"):
         answer = {"decision": decision, "text": ""}
