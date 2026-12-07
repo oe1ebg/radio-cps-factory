@@ -18,7 +18,12 @@ The text below the line is what each agent follows; the part above the line is f
 
 ## Set up the VM (once)
 
-With `agents` in the bench policy, the run starts the VM and the agent the job needs itself ([VM agent start](bench.md#vm-agent-start)). A policy names one agent or several, and a job names the agent it needs. Each is a **command agent**: Claude Code in a terminal. It runs commands and builds. With mcp-windows ([UI tools for the command agent](#ui-tools-for-the-command-agent)), it also operates program windows (for example the vendor software), unattended. A window job addressed to it is its own job.
+- With `agents` in the bench policy, the run starts the VM and the agent the job needs itself ([VM agent start](bench.md#vm-agent-start)).
+- A policy names one agent or several, and a job names the agent it needs.
+- Each is a **command agent**: Claude Code in a terminal.
+- It runs commands and builds.
+- With mcp-windows ([UI tools for the command agent](#ui-tools-for-the-command-agent)), it also operates program windows (for example the vendor software), unattended.
+- A window job addressed to it is its own job.
 
 After a reboot, the VM starts, Windows logs the user on, and each agent's scheduled task starts it. Each agent then wakes itself every two minutes (`/loop`), checks the jobs folder once, and does a job when one is ready. The gate never sends an agent a message: work comes only through the jobs folder.
 
@@ -127,7 +132,9 @@ How far UI Automation reaches depends on the program. Menus, standard dialogs an
 
 A project can name the tools its jobs need in a WinGet configuration file with pinned versions (policy field `vm_tools`, see [VM tools](bench.md#vm-tools)). `vm-start` checks that the VM has the fingerprint of that file and never installs. The owner, or a coordinating session, applies the file once with the helper, while no batch runs:
 
-1. In the VM: choose the fingerprint folder `<tools folder>\applied`, for example `C:\BenchTools\applied`, and let only administrators write to `<tools folder>` (the helper puts the copy of the file in `<tools folder>\tools`). Set `FACTORY_BENCH_VM_TOOLS_DIR` on the bench host machine settings to the fingerprint folder (see [bench.md](bench.md#machine-settings-archonenv)). Letters, digits, `.`, `_` and `-` only, no spaces.
+1. In the VM: choose the fingerprint folder `<tools folder>\applied`, for example `C:\BenchTools\applied`, and let only administrators write to `<tools folder>` (the helper puts the copy of the file in `<tools folder>\tools`).
+   - Set `FACTORY_BENCH_VM_TOOLS_DIR` on the bench host machine settings to the fingerprint folder (see [bench.md](bench.md#machine-settings-archonenv)).
+   - Letters, digits, `.`, `_` and `-` only, no spaces.
 2. Make sure the VM runs, the guest agent answers and the agents' user is logged on (the task runs only then).
 3. Run `python3 tools/bench_vm_tools.py <path of the vm_tools file in the target checkout>`. The flags default to the `FACTORY_BENCH_*` settings (`--host`, `--vm`, `--libvirt-uri`, `--jobs`, `--tools-dir`); the VM account comes from `--vm-user` or `FACTORY_BENCH_VM_USER` (the helper only). `--timeout-seconds` limits the apply (default 3 hours).
 

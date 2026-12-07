@@ -97,7 +97,9 @@ The repository root is the plugin root: `archon-plugin.json` declares the entryp
 
 The repository that `rcf-deliver` changes.
 
-1. [ ] **Add the policy file** `.archon/radio-cps-factory.json`: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold. It never holds an oracle path, a repository reference or a deny-list term. Every key is in [Project policy](policy.md#project-policy-archonradio-cps-factoryjson).
+1. [ ] **Add the policy file** `.archon/radio-cps-factory.json`: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold.
+   - It never holds an oracle path, a repository reference or a deny-list term.
+   - Every key is in [Project policy](policy.md#project-policy-archonradio-cps-factoryjson).
 2. [ ] **Protect the policy file.** List it in `protected_paths`.
 3. [ ] **Set each variable the policy names** in `~/.archon/.env`, then restart ([Machine setup](#machine-setup)).
 4. [ ] **Say how CI works.** The project's CI must run on draft PRs. For a repository without CI, set `ci_checks: false` ([Publish](architecture.md#10-publish)).
