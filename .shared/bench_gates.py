@@ -125,7 +125,7 @@ def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
 
 def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest: str) -> str:
     """The whole batch in plain text, for the owner's approval: every bench command with the argv that runs, every
-    VM step with its outputs."""
+    VM step with its program and its outputs."""
     commands = {c["id"]: c for c in policy["commands"]}
     lines = ["Bench batch of run " + run_id + ". Approve to run it exactly as written; reject to stop the run. The "
              "approval covers this batch only (digest " + digest[:16] + ").", ""]
@@ -141,8 +141,12 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
                 lines += ["   {job} is this run's job folder on the bench host."]
         else:
             agent = bench.plan_agent(plan, policy)
+            program = ("none (no vendor program)" if step["program"] == bench.PROGRAM_NONE else
+                       step["program"] + ", version " + step["version"] + ", radio model " + step["model"])
+            optional = step.get("optional", [])
+            outputs = [name + (" (optional)" if name in optional else "") for name in step.get("outputs", [])]
             lines += [str(n) + ". VM agent" + (" " + agent if agent else "") + ": " + step["text"].strip(),
-                      "   Outputs: " + (", ".join(step.get("outputs", [])) or "none")]
+                      "   Program: " + program, "   Outputs: " + (", ".join(outputs) or "none")]
     wait = bench.setting(policy, "wait_seconds")
     if numbered(plan, "vm"):
         lines += ["", "The VM job may take up to " + str(wait) + " seconds; the run checks it every "
@@ -460,21 +464,27 @@ class BenchGates:
 
     def bench_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """Check the plan against the bench policy (bench.plan_problems) and the node timeouts. PASS, REWORK with the
-        problems, or STOPPED after PLAN_ROUNDS plans."""
+        problems, or STOPPED after PLAN_ROUNDS plans. A plan with an empty steps list stops at once: the planner returns
+        one when a fact the batch needs is missing, and a rework could only guess it."""
         policy = self.policy()
         plan = as_object(data.get("report"))
         planning = self.get()[1].get("planning") or {}
         number = planning.get("round", 1)
-        self.save("plans/" + str(number) + ".json", plan if plan is not None else {})
-        problems = bench.plan_problems(plan, policy)
-        if not problems:
-            problems = timing_problems(plan, policy)
+        saved = self.save("plans/" + str(number) + ".json", plan if plan is not None else {})
+        empty = isinstance(plan, dict) and plan.get("steps") == []
+        if empty:
+            problems = ["The planner returned no steps: a fact the batch needs is missing; the summary in " + str(saved)
+                        + " says which"]
+        else:
+            problems = bench.plan_problems(plan, policy)
+            if not problems:
+                problems = timing_problems(plan, policy)
         problems = problems[:PROBLEMS_MAX]
         if not problems:
             status = "PASS"
             self.save("plan.json", plan)
         else:
-            status = "STOPPED" if number >= PLAN_ROUNDS else "REWORK"
+            status = "STOPPED" if empty or number >= PLAN_ROUNDS else "REWORK"
         self.update(planning={**planning, "round": number, "checked": number, "status": status, "problems": problems,
                               **({"digest": rcf.sha(plan)} if status == "PASS" else {})})
         return {"status": status, "done": status != "REWORK", "round": number, "problems": problems}
@@ -484,7 +494,7 @@ class BenchGates:
         policy = self.policy()
         planning = self.get()[1].get("planning") or {}
         if planning.get("status") != "PASS":
-            reason = ("The plan still had problems after " + str(PLAN_ROUNDS) + " plans: " + "; ".join(planning.get("problems", []))[:600]
+            reason = ("The plan still had problems after " + str(planning.get("checked", PLAN_ROUNDS)) + " plans: " + "; ".join(planning.get("problems", []))[:600]
                       if planning.get("status") in ("STOPPED", "REWORK") else "The planning loop ended without a plan")
             self.update(stage="STOPPED", stopped=reason)
             return {"status": "STOPPED", "reason": reason, "batch": "", "plan_file": "", "digest": "", "vm_start": False}

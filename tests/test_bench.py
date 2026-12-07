@@ -41,11 +41,19 @@ def policy_bench(**overrides):
 def plan(**overrides):
     base = {"summary": "Capture one read.",
             "steps": [{"kind": "command", "id": "capture-start", "params": {"name": "read-1"}, "phase": "before"},
-                      {"kind": "vm", "text": "Read the radio in the vendor software.", "outputs": ["read-1.img"]},
-                      {"kind": "vm", "text": "Save the log.", "outputs": ["read-1.log"]},
+                      {"kind": "vm", "program": "Example CPS", "version": "1.0", "model": "Example-1",
+                       "text": "Read the radio in the vendor software.", "outputs": ["read-1.img"]},
+                      {"kind": "vm", "program": "none", "text": "Save the log.", "outputs": ["read-1.log"]},
                       {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"}]}
     base.update(overrides)
     return base
+
+
+def optional_plan():
+    """plan() with an optional output in its second VM step."""
+    steps = deepcopy(plan()["steps"])
+    steps[2].update(outputs=["read-1.log", "zones-1.csv"], optional=["zones-1.csv"])
+    return plan(steps=steps)
 
 
 class ValidateBenchTests(unittest.TestCase):
@@ -286,7 +294,7 @@ class PlanTests(unittest.TestCase):
 
     def test_valid_plan_passes(self):
         self.assertEqual(self.problems(plan()), [])
-        self.assertEqual(self.problems({"steps": [{"kind": "vm", "text": "Look.", "outputs": []}]}), [])
+        self.assertEqual(self.problems({"steps": [{"kind": "vm", "program": "none", "text": "Look.", "outputs": []}]}), [])
 
     def test_shape(self):
         self.assertProblem([], "must be an object")
@@ -297,7 +305,7 @@ class PlanTests(unittest.TestCase):
         self.assertProblem(plan(steps="x"), "non-empty list")
 
     def test_step_count(self):
-        steps = [{"kind": "vm", "text": "Step.", "outputs": []}] * 6
+        steps = [{"kind": "vm", "program": "none", "text": "Step.", "outputs": []}] * 6
         self.assertProblem(plan(steps=steps), "6 steps; the policy allows 5")
         self.assertEqual(self.problems(plan(steps=steps[:5])), [])
 
@@ -346,7 +354,7 @@ class PlanTests(unittest.TestCase):
 
     def test_the_agent_of_a_vm_step(self):
         one, two = self.agents("cli"), self.agents("cli", "gui")
-        step = {"kind": "vm", "text": "Do it.", "outputs": []}
+        step = {"kind": "vm", "program": "none", "text": "Do it.", "outputs": []}
         self.assertEqual(self.problems({"steps": [step]}, one), [])  # one agent: the step may leave it out
         self.assertEqual(self.problems({"steps": [dict(step, agent="cli")]}, one), [])
         self.assertEqual(self.problems({"steps": [dict(step, agent="gui")]}, two), [])
@@ -354,7 +362,7 @@ class PlanTests(unittest.TestCase):
 
     def test_the_agent_of_a_vm_step_refused(self):
         one, two = self.agents("cli"), self.agents("cli", "gui")
-        step = {"kind": "vm", "text": "Do it.", "outputs": []}
+        step = {"kind": "vm", "program": "none", "text": "Do it.", "outputs": []}
         self.assertProblem({"steps": [dict(step, agent="gui")]}, "Step 1: agent must be one of: cli", one)
         self.assertProblem({"steps": [dict(step, agent="")]}, "agent must be one of", one)
         self.assertProblem({"steps": [dict(step, agent=None)]}, "agent must be one of", one)
@@ -365,25 +373,25 @@ class PlanTests(unittest.TestCase):
 
     def test_one_batch_is_one_job_for_one_agent(self):
         two = self.agents("cli", "gui")
-        a = {"kind": "vm", "text": "A.", "outputs": ["a.bin"], "agent": "cli"}
-        b = {"kind": "vm", "text": "B.", "outputs": ["b.bin"], "agent": "gui"}
+        a = {"kind": "vm", "program": "none", "text": "A.", "outputs": ["a.bin"], "agent": "cli"}
+        b = {"kind": "vm", "program": "none", "text": "B.", "outputs": ["b.bin"], "agent": "gui"}
         self.assertEqual(self.problems({"steps": [a, dict(b, agent="cli")]}, two), [])
         self.assertProblem({"steps": [a, b]}, "name several agents (cli, gui); one batch is one job for one agent", two)
         # One step without an agent and one with: the policy has one agent, so both mean it.
         one = self.agents("cli")
-        self.assertEqual(self.problems({"steps": [dict(a), {"kind": "vm", "text": "B.", "outputs": []}]}, one), [])
+        self.assertEqual(self.problems({"steps": [dict(a), {"kind": "vm", "program": "none", "text": "B.", "outputs": []}]}, one), [])
         # With several agents a step that leaves it out is refused, so it cannot hide a second agent.
-        self.assertProblem({"steps": [a, {"kind": "vm", "text": "B.", "outputs": []}]}, "must name one of", two)
+        self.assertProblem({"steps": [a, {"kind": "vm", "program": "none", "text": "B.", "outputs": []}]}, "must name one of", two)
 
     def test_plan_agent(self):
-        step = {"kind": "vm", "text": "Do it.", "outputs": []}
+        step = {"kind": "vm", "program": "none", "text": "Do it.", "outputs": []}
         self.assertEqual(bench.plan_agent({"steps": [dict(step, agent="gui")]}, self.agents("cli", "gui")), "gui")
         self.assertEqual(bench.plan_agent({"steps": [step]}, self.agents("cli")), "cli")
         self.assertIsNone(bench.plan_agent({"steps": [step]}, policy_bench()))
 
     def test_vm_steps(self):
         def vm(**fields):
-            step = {"kind": "vm", "text": "Do it.", "outputs": ["a.bin"]}
+            step = {"kind": "vm", "program": "none", "text": "Do it.", "outputs": ["a.bin"]}
             step.update(fields)
             return plan(steps=[step])
         self.assertProblem(vm(text=""), "text must be")
@@ -391,11 +399,48 @@ class PlanTests(unittest.TestCase):
         self.assertProblem(vm(outputs="a.bin"), "outputs must be a list")
         for name in ("a/b", "..", ".", "", "a b", "x" * 101, 5):
             self.assertProblem(vm(outputs=[name]), "output names are")
-        self.assertProblem(vm(extra=1), "a VM step is {kind, text, outputs, agent}")
-        steps = [{"kind": "vm", "text": "A.", "outputs": ["a.bin"]}, {"kind": "vm", "text": "B.", "outputs": ["a.bin"]}]
+        self.assertProblem(vm(extra=1), "a VM step is {")
+        steps = [{"kind": "vm", "program": "none", "text": "A.", "outputs": ["a.bin"]}, {"kind": "vm", "program": "none", "text": "B.", "outputs": ["a.bin"]}]
         self.assertProblem(plan(steps=steps), "Step 2: output a.bin is named twice")
         self.assertProblem(plan(steps=[{"kind": "shell", "text": "x"}]), "kind must be command or vm")
         self.assertProblem(plan(steps=["x"]), "Step 1 must be an object")
+
+
+    def test_a_vm_step_names_its_program(self):
+        named = {"kind": "vm", "text": "Read it.", "outputs": [], "program": "Example CPS", "version": "1.0",
+                 "model": "Example-1"}
+        self.assertEqual(self.problems({"steps": [named]}), [])
+        self.assertEqual(self.problems({"steps": [{"kind": "vm", "text": "Build it.", "outputs": [], "program": "none"}]}),
+                         [])
+        without = {k: v for k, v in named.items() if k != "program"}
+        self.assertProblem({"steps": [without]}, "Step 1: program is required")
+        for field in ("version", "model"):
+            self.assertProblem({"steps": [{k: v for k, v in named.items() if k != field}]},
+                               "Step 1: a step that drives a vendor program names its " + field)
+            other = "model" if field == "version" else "version"
+            self.assertProblem({"steps": [{k: v for k, v in dict(named, program="none").items() if k != other}]},
+                               "program none names no version or model")
+        for field in ("program", "version", "model"):
+            for bad in ("", "  ", "Secret-Tool" + "x" * 90, "Secret\nTool", "Secret\x7fTool", "Secret\u2028Tool", 5, None):
+                problems = self.problems({"steps": [dict(named, **{field: bad})]})
+                self.assertTrue(any(field + " must be 1..100 characters" in p for p in problems), (field, bad, problems))
+                self.assertFalse(any("Secret" in p for p in problems), problems)
+
+    def test_optional_outputs(self):
+        def vm(outputs, optional):
+            return {"steps": [{"kind": "vm", "text": "Read; export the zones when there are any.", "program": "none",
+                               "outputs": outputs, "optional": optional}]}
+        self.assertEqual(self.problems(vm(["read-1.img", "zones-1.csv"], ["zones-1.csv"])), [])
+        self.assertEqual(self.problems(vm(["read-1.img"], [])), [])
+        self.assertProblem(vm(["read-1.img"], ["zones-1.csv"]), "Step 1: optional output zones-1.csv is not one of")
+        self.assertProblem(vm(["read-1.img", "zones-1.csv"], ["zones-1.csv", "zones-1.csv"]),
+                           "optional output zones-1.csv is named twice")
+        for bad in ("zones-1.csv", [5], {"zones-1.csv": True}, None):
+            self.assertProblem(vm(["read-1.img", "zones-1.csv"], bad), "optional must be a list of output names")
+        self.assertProblem(vm(["zones-1.csv"], ["zones-1.csv"]), "Step 1: every output is optional")
+        self.assertProblem(vm(["a.csv", "b.csv"], ["b.csv", "a.csv"]), "every output is optional")
+        self.assertProblem(vm([{"name": "a.csv"}], ["a.csv"]), "output names are")
+        self.assertEqual(self.problems({"steps": [{"kind": "vm", "text": "Look.", "program": "none", "outputs": []}]}), [])
 
 
 class JobTests(unittest.TestCase):
@@ -411,10 +456,21 @@ class JobTests(unittest.TestCase):
         self.assertIs(job["approved"], True)
         self.assertEqual(job["approved_at"], "2026-01-02T03:04:05Z")
         self.assertEqual(job["deadline_at"], "2026-01-02T04:04:05Z")
-        self.assertEqual(job["steps"], [{"n": 1, "text": "Read the radio in the vendor software.", "outputs": ["read-1.img"]},
-                                        {"n": 2, "text": "Save the log.", "outputs": ["read-1.log"]}])
+        self.assertEqual(job["steps"], [{"n": 1, "text": "Read the radio in the vendor software.", "outputs": ["read-1.img"],
+                                         "program": "Example CPS", "version": "1.0", "model": "Example-1"},
+                                        {"n": 2, "text": "Save the log.", "outputs": ["read-1.log"], "program": "none"}])
         self.assertEqual(job["expected"], ["read-1.img", "read-1.log"])
         json.dumps(job)
+
+    def test_optional_outputs_are_not_expected(self):
+        job = self.job(plan=optional_plan())
+        self.assertEqual(job["steps"][1]["optional"], ["zones-1.csv"])
+        self.assertEqual(job["expected"], ["read-1.img", "read-1.log"])
+        text = bench.sheet_text(job)
+        self.assertIn("Optional: zones-1.csv", text)
+        finish = text.split("## When you finish")[1]
+        expected = next(line for line in finish.splitlines() if "read-1.img" in line)
+        self.assertNotIn("zones-1.csv", expected)
 
     def test_the_job_names_its_agent(self):
         self.assertNotIn("agent", self.job())
@@ -443,6 +499,9 @@ class JobTests(unittest.TestCase):
         self.assertIn("# Job abcdef01-2", text)
         self.assertIn("1. Read the radio in the vendor software.", text)
         self.assertIn("Outputs in out/: read-1.log", text)
+        self.assertIn("Program: Example CPS, version 1.0, radio model Example-1.", text)
+        self.assertIn("Program: none.", text)
+        self.assertNotIn("Optional", text)
         self.assertIn("Do not ask again", text)
         self.assertIn("last line is DONE", text)
         self.assertNotIn("capture-start", text)
@@ -572,6 +631,19 @@ class VerifyTests(unittest.TestCase):
         self.result["files"] = self.result["files"][:1]
         self.write()
         self.assertEqual(self.problems(), ["Expected output read-1.log is missing"])
+
+    def test_an_absent_optional_output_passes(self):
+        self.job = bench.job_document(RUN_ID, 1, optional_plan(), "owner", NOW, 3600)
+        self.assertEqual(self.problems(), [])  # zones-1.csv was not made
+        data = b"zone\n"
+        (self.dir / "out" / "zones-1.csv").write_bytes(data)
+        self.result["files"].append({"name": "zones-1.csv", "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
+        self.write()
+        self.assertEqual(self.problems(), [])  # made, and delivered
+        (self.dir / "out" / "read-1.img").unlink()
+        self.result["files"] = [f for f in self.result["files"] if f["name"] != "read-1.img"]
+        self.write()
+        self.assertEqual(self.problems(), ["Expected output read-1.img is missing"])
 
     def test_size_and_hash(self):
         (self.dir / "out" / "read-1.log").write_bytes(b"LOG\n")
