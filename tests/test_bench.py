@@ -21,6 +21,7 @@ spec.loader.exec_module(bench)
 rcf_spec = importlib.util.spec_from_file_location("rcf_for_bench", SHARED / "rcf.py")
 rcf = importlib.util.module_from_spec(rcf_spec)
 rcf_spec.loader.exec_module(rcf)
+import remote  # noqa: E402
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 RUN_ID = "abcdef0123456789"
@@ -464,7 +465,7 @@ class InputPlanTests(unittest.TestCase):
         for inputs in ("a.dat", [3], ["/etc/a.dat"], ["../a.dat"], ["x/../a.dat"], ["x//a.dat"], ["./a.dat"],
                        ["x\\a.dat"], ["a\nb"], ["x/" * 200 + "a"], ["a.dat", "a.dat"], ["a b.dat"], ["a."], ["aux.txt"],
                        ["x/COM1"], ["a.dat", "b.dat", "c.dat", "d.dat", "e.dat", "f.dat"], ["x/A.dat", "y/a.dat"],
-                       ["x/.cfg.partial", "y/CFG"]):
+                       ["x/" + remote.temporary_name("cfg"), "y/CFG"]):
             with self.subTest(inputs=inputs):
                 self.assertTrue(self.problems(inputs))
 

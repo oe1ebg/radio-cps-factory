@@ -37,6 +37,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+import remote
+
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 COMMAND_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 PARAM_NAME = re.compile(r"[a-z][a-z0-9_]*")
@@ -342,7 +344,7 @@ def input_set_problems(paths: list[str]) -> list[str]:
         if other != path:
             problems.append("Inputs " + other + " and " + path + " would have the same name in in/")
     for name, path in names.items():
-        other = names.get("." + name + ".partial")  # the transfer's temporary name (remote.write_file)
+        other = names.get(remote.temporary_name(name).lower())
         if other:
             problems.append("The copy of input " + path + " to in/ would remove input " + other)
     return problems
