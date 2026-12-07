@@ -842,7 +842,7 @@ class AnalyzeGates:
                 result = {"status": "PASS", "continue": True, "batch": planned_result["batch"],
                           "reason": "A batch waits for the owner's approval"}
             else:
-                ended = ended or "No experiment plan passed the plan gate"
+                ended = ended or "The experiment plan stopped: " + planned_result["reason"]
                 result = {"status": "STOPPED", "continue": False, "batch": "", "reason": planned_result["reason"]}
         revision, state = self.get()
         state["loops"][str(number)].update(plan_result=result, planned=planned)

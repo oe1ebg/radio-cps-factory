@@ -1326,7 +1326,7 @@ class SessionTests(AnalyzeCase):
         self.git("commit", "-qam", "bench")
         self.gates = self.make()
 
-    def planned(self):
+    def planned(self, status="PASS"):
         self.started()
         files = self.files()
         _, _, verified, _ = None, None, None, None
@@ -1345,8 +1345,10 @@ class SessionTests(AnalyzeCase):
         checked = self.gates.analyze_plan_check({"report": json.dumps(plan)})
         self.assertEqual(checked["status"], "PASS", checked["problems"])
         result = self.gates.analyze_plan_result({})
-        self.assertEqual((result["status"], result["continue"]), ("PASS", True))
-        self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+        self.assertEqual((result["status"], result["continue"]), (status, status == "PASS"))
+        if status == "PASS":
+            self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+        return result
 
     def next_loop(self, decision="approve"):
         answer = {"decision": decision, "text": ""}
@@ -1368,6 +1370,12 @@ class SessionTests(AnalyzeCase):
             "files": [{"name": "read-1.img", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}]}),
             encoding="utf-8")
         (folder / "RESULTS.md").write_text("Read.\nDONE\n", encoding="utf-8")
+
+    def test_a_vm_plan_without_the_job_key_ends_the_loops_with_the_keys_reason(self):
+        del self.env[bench_gates.bench.JOB_KEY_ENV]
+        planned = self.planned("STOPPED")
+        self.assertIn(bench_gates.bench.JOB_KEY_ENV, planned["reason"])
+        self.assertIn(bench_gates.bench.JOB_KEY_ENV, self.gates.analyze_settle({})["reason"])
 
     def test_an_approved_session_runs_with_the_bench_gates_and_feeds_the_next_loop(self):
         self.planned()
