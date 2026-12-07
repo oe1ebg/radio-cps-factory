@@ -157,54 +157,12 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - `tools/rcf_sweep.py <project>` lists the worktrees that Archon created for runs that are no longer live. A failed run counts as live, because `archon workflow resume` can continue it. With `--apply` it saves unpushed commits in a bundle, changes in a binary-safe diff, and untracked and ignored files in archives (it never overwrites an earlier salvage file), then removes those worktrees. It keeps every worktree that Archon does not list or that is outside Archon's workspaces directory, so a worktree you made by hand stays. `--apply` refuses when Archon cannot report its worktrees or its live runs. The tool acts on that one project only. `archon isolation cleanup` and `archon complete` act on every registered project.
 - The pack keeps two things on purpose. A run's local branch stays, so a later run can continue from it; `archon complete <branch>` removes the worktree and the local branch and keeps the remote branch. No code deletes the `rcf/orders/*` state documents; remove one with `archon state delete <name>`.
 
-## Install
-
-The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
-
-| Use | Install | Run |
-| --- | --- | --- |
-| Published release | `archon plugin add oe1ebg/radio-cps-factory@v1.0.0` (public repository only) | `archon workflow run oe1ebg/radio-cps-factory:rcf-deliver "…"` |
-| Development, or a private repository | `python3 tools/rcf_release.py --dev`, or `python3 tools/rcf_release.py v1.0.0` for a signed tag | `archon workflow run rcf-deliver "…"` |
-
-Use one of the two on a machine, not both. A run freezes the pack it starts with, so an install or update affects only new runs. The pack does not include Archon's bundled workflows, so it works installed as well as linked.
-
-Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automation identity, see [Install](../README.md#install)), `FACTORY_GH_TOKEN` (optional, the automation account's token), each deny list variable the policies name, and each oracle source and oracle runner variable. Agents and the commands the gate runs cannot read that file. For a repository reference, the oracle desk keeps one clone per oracle under `~/.archon/radio-cps-factory/oracles/`, fetches it before each run and checks out the reference detached. That clone is outside every project repository and is reused, so it leaves nothing behind. Set them there, not only in your shell: after an approval the run continues in the Archon server, which does not see your shell's variables. Neither the oracle path nor its repository reference appears in a project repository.
 
 ## Project policy: `.archon/radio-cps-factory.json`
 
 Preflight refuses a key that the policy table does not name, and a value of the wrong type.
 The table, with the `bench` and `analyze` keys, is in [Project policy reference](policy.md#project-policy-archonradio-cps-factoryjson).
 
-## Run
-
-```sh
-archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"
-archon workflow approve RUN_ID "decision"   # specification gate, when asked
-archon workflow abandon RUN_ID              # a failed run you will not resume
-```
-
-Follow runs with `archon workflow attention --notices --since 24h`, run in the project's checkout. From elsewhere, add `--project <owner/name>`, or `--all` for every project: without either, the command lists only the current directory's project. Besides the waits (specification review, path review, radio session), each run posts one notice per event, labelled `stage`, `status` and, for rounds, `round`:
-- the specification decision;
-- each round's verdict;
-- the publication, with the PR link;
-- the escalation, which also ends the run.
-
-A notice says what happened in status words and counts. It never carries oracle content or file contents. A resumed node does not repeat a notice, and a notice that cannot be sent never fails a gate.
-
-To continue an escalated run, start a new run from its kept branch: `--input target_ref=refs/heads/<branch>`. Init checks that the ref exists and decides the PR base. If the branch is on the remote, the PR goes to it. If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths. The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits. The leak filter scans every commit the PR carries.
-
-**Reuse of an approved specification (`reuse_spec=<run ID>`, with `target_ref`).** Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:
-
-1. The run's state document `rcf/orders/<run ID>` exists in this project (state is per project) and records an `approved_spec_digest` and who approved (`approval`).
-2. `approved-spec.json` of that run, read with `archon workflow artifacts <run ID> approved-spec.json`, hashes to that digest. Archon 0.18 removes the artifacts of runs that ended more than `retention.days` ago (default 14), so only a run inside that window can be reused; an older one is refused with that reason.
-3. The specification gate runs again on it with the current policy and spec file: spec IDs, protected paths, safety rules, size limits, the leak filter, and the owner's text. The derived `safety` and `radio_checks` must equal the approved ones. Paths the owner approved later must not be protected now.
-4. Every reason for owner approval that the gate gives now must be among the reasons the earlier run recorded in its `spec_check` state. The PR-carry reason is excluded: the owner chose it with `target_ref`. A new reason stops the run; the owner starts it again without `reuse_spec`. A reuse never opens an approval wait and never replaces a decision.
-
-On success the gate writes the same `approved-spec.json` (same digest, with `owner_decision` and `path_approvals`), records `approval.reused_from` and the PASS decision, and adds a note to `00-specification.md`. `spec-decide` then returns PASS in the first iteration, so the `specification`, `spec-check` and `spec-review` nodes are skipped by their existing `when` and dependencies. Any refusal fails the `init` node with its reason.
-
-Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, verdict), `pr-body.md`, `publication.json`.
-
-Check results bind to the commit and to the git-ignored files in the run checkout, such as build output and caches. A check can pass or fail because of such a file. The gate keeps them on purpose, for speed, and does not clean them between rounds.
 
 ## Reuse of Archon's bundled workflows
 
