@@ -152,7 +152,8 @@ def bench_policy(**overrides):
 def vm_plan(**overrides):
     base = {"summary": "Mark, read, mark again.",
             "steps": [{"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
-                      {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+                      {"kind": "vm", "program": "Example CPS", "version": "1.0", "model": "Example-1",
+                       "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
                       {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}]}
     base.update(overrides)
     return base
@@ -275,7 +276,7 @@ class PreflightTests(BenchCase):
 
     def test_unset_machine_variables_are_named(self):
         del self.env["FACTORY_BENCH_HOST"]
-        self.refused("FACTORY_BENCH_HOST")
+        self.refused("FACTORY_BENCH_HOST", "~/.archon/.env", "archon serve", "wake")
 
     def test_a_failed_ssh_connection_is_refused(self):
         self.stub.set_mode("fail")
@@ -384,18 +385,40 @@ class PlanTests(BenchCase):
         self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
         self.assertIn("VM agent: Read the radio and save the image.", result["batch"])
         self.assertIn("Outputs: read-1.img", result["batch"])
+        self.assertIn("Program: Example CPS, version 1.0, radio model Example-1", result["batch"])
         self.assertIn(result["digest"][:16], result["batch"])
         self.assertEqual(self.state.value["stage"], "APPROVAL")
 
     def test_the_gate_stops_after_four_plans(self):
         for number in range(1, bench_gates.PLAN_ROUNDS + 1):
             self.assertEqual(self.gates.bench_plan_start({})["round"], number)
-            checked = self.gates.bench_plan_check({"report": {"steps": []}})
+            checked = self.gates.bench_plan_check({"report": {"steps": [{"kind": "shell"}]}})
             self.assertEqual(checked["done"], number == bench_gates.PLAN_ROUNDS)
         self.assertEqual(checked["status"], "STOPPED")
         result = self.gates.bench_plan_result({})
         self.assertEqual((result["status"], result["batch"]), ("STOPPED", ""))
         self.assertIn("after 4 plans", result["reason"])
+
+    def test_a_plan_without_steps_stops_at_once(self):
+        # The planner returns no steps when a program fact is missing; a rework could only guess it.
+        self.gates.bench_plan_start({})
+        checked = self.gates.bench_plan_check({"report": {"summary": "The radio model is not named.", "steps": []}})
+        self.assertEqual((checked["status"], checked["done"], checked["round"]), ("STOPPED", True, 1))
+        self.assertFalse(self.gates.bench_plan_start({})["plan"])
+        result = self.gates.bench_plan_result({})
+        self.assertEqual((result["status"], result["batch"]), ("STOPPED", ""))
+        self.assertIn("after 1 plans", result["reason"])
+        saved = self.gates.artifacts / "plans" / "1.json"
+        self.assertIn(str(saved), result["reason"])
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["summary"], "The radio model is not named.")
+
+    def test_the_batch_text_marks_optional_outputs(self):
+        step = dict(vm_plan()["steps"][1], outputs=["read-1.img", "zones-1.csv"], optional=["zones-1.csv"])
+        plan = vm_plan(steps=[vm_plan()["steps"][0], step, vm_plan()["steps"][2]])
+        text = bench_gates.batch_text(RUN_ID, plan, bench_policy(), "0" * 64)
+        self.assertIn("Outputs: read-1.img, zones-1.csv (optional)", text)
+        none = bench_gates.batch_text(RUN_ID, agent_plan(), bench_policy(), "0" * 64)
+        self.assertIn("Program: none", none)
 
     def test_a_plan_changed_after_its_check_is_refused(self):
         self.gates.bench_plan_start({})
@@ -486,7 +509,7 @@ class DispatchTests(BenchCase):
     def test_job_is_the_job_folder_made_before_the_before_steps(self):
         self.job_policy()
         plan = vm_plan(steps=[{"kind": "command", "id": "drop", "params": {"name": "src-marker"}, "phase": "before"},
-                              {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+                              {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
                               {"kind": "command", "id": "look", "params": {"name": "src-marker"}, "phase": "after"}])
         result = self.dispatched(plan)
         self.assertTrue(result["vm"])
@@ -582,7 +605,7 @@ class DispatchTests(BenchCase):
 
     def test_a_failed_before_step_fails_dispatch_and_finish_cleans_up(self):
         plan = vm_plan(steps=[{"kind": "command", "id": "fail", "params": {}, "phase": "before"},
-                              {"kind": "vm", "text": "Read.", "outputs": []},
+                              {"kind": "vm", "program": "none", "text": "Read.", "outputs": []},
                               {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}])
         with self.assertRaises(ValueError) as caught:
             self.dispatched(plan)
@@ -1612,7 +1635,7 @@ class VmStartTests(VmCase):
 
 
 def agent_plan(agent=None, **overrides):
-    step = {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]}
+    step = {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]}
     if agent is not None:
         step["agent"] = agent
     return vm_plan(steps=[step], **overrides)
@@ -1677,7 +1700,7 @@ class VmToolsTests(VmCase):
 
     def test_a_missing_machine_setting_fails_closed_before_the_vm_is_used(self):
         del self.env["FACTORY_BENCH_VM_TOOLS_DIR"]
-        self.refused("FACTORY_BENCH_VM_TOOLS_DIR", "is not set")
+        self.refused("FACTORY_BENCH_VM_TOOLS_DIR", "is not set", "archon serve")
         self.assertEqual(self.kinds(), [])
 
     def test_a_setting_that_is_no_plain_windows_folder_is_refused(self):
@@ -1768,7 +1791,7 @@ class TwoAgentsTests(VmCase):
         result = self.gates.bench_plan_check({"report": agent_plan()})
         self.assertEqual(result["status"], "REWORK")
         self.assertIn("the policy has several agents", result["problems"][0])
-        steps = agent_plan("cli")["steps"] + [{"kind": "vm", "text": "More.", "outputs": [], "agent": "gui"}]
+        steps = agent_plan("cli")["steps"] + [{"kind": "vm", "program": "none", "text": "More.", "outputs": [], "agent": "gui"}]
         self.gates.bench_plan_start({})
         result = self.gates.bench_plan_check({"report": vm_plan(steps=steps)})
         self.assertEqual(result["status"], "REWORK")

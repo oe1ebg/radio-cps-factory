@@ -1235,11 +1235,20 @@ class RoundTests(Repo):
             "-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"), "log", "-1", "--format=%G?"))
         self.assertEqual(self.git("log", "-1", "--format=%s"), "feat(channels): widen the field")
         self.assertFalse((self.repo / ".factory-qa").exists())
-        self.assertTrue(self.gates.result({})["ready"])
+        self.assertEqual(self.gates.result({})["status"], "READY")
         published = self.gates.publish({})
         self.assertEqual(published["status"], "PUSHED")
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
+
+    def test_a_ready_verdict_on_a_changed_checkout_is_escalated_not_ready(self):
+        """Issue #244: the ended comment posts this status; a stopped run must never read `result READY`."""
+        self.approved()
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        self.write("stray.txt", "x\n")
+        result = self.gates.result({})
+        self.assertEqual((result["ready"], result["status"]), (False, "ESCALATED"))
 
     def remote_refs(self):
         return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",

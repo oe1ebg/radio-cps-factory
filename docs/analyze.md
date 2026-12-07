@@ -88,7 +88,7 @@ archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, 
 
 ## Nodes
 
-1. `preflight`: Archon 0.18, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before. With `bench: true` also rcf-bench's preflight checks of the bench host. With `publication: "pull-request"` also no open result PR and the repository's lock ([Publication](#publication)). Problems name variables and rules, never values. Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
+1. `preflight`: Archon 0.18, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before. With `bench: true` also rcf-bench's preflight checks of the bench host. With `publication: "pull-request"` also no open result PR and the repository's lock ([Publication](#publication)). Problems name variables and rules, never values. A running `archon serve` and wake watcher (`archon workflow wake --watch`) read `~/.archon/.env` only when they start: after you set the data variable there, restart both. Without the restart, every step the server executes fails with "The machine variable … is not set": `preflight` when the server started the run, or the first step after an approval when the CLI started it. Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
 2. `denials` (always, also on every resume): the agents' read denials as in `rcf-bench` (the delivery denials and `~/.ssh`), and the static lane's MCP configuration (see below).
 3. `intake` (gate): hashes every file of the data folder into `manifest.json` (relative path, sha256, size). A symbolic link that leaves the folder, a broken link and a special file are refused. A link inside the folder is hashed as its target. Agents never fetch anything.
 4. `survey` (agent, read-only): what the repository already knows about the question, hypotheses for the lanes, and the scope: the data files the question applies to ([Scope](#scope)).
@@ -97,7 +97,7 @@ archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, 
    - the session of that batch, with rcf-bench's gates: `vm-start`, `dispatch`, `vm-wait`/`vm-check`, `collect`, then `session-end`. See [Sessions](#sessions).
    - `static` and `compare` (agents, in parallel): typed hypotheses.
    - `verify` (gate): checks the hypotheses, applies the grading rules, runs the checks on the real files and the coverage check.
-   - `planning` (only with open questions, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans.
+   - `planning` (only with open questions, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans; a plan with no steps stops the planning at once.
    - `plan-result`: the batch as plain text for the owner, or the end of the loops.
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
 6. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
@@ -205,7 +205,7 @@ What the gate cannot check:
 - The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; only the `.md` rule applies then.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
-Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit.
+Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A run with nothing confirmed ends `OPEN`, without a commit. A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3), and the leak filter's codes (rule 5). The ended comment on the issue posts them ([intake.md](intake.md)).
 
 ## Fresh base
 

@@ -783,6 +783,16 @@ class PreflightTests(AnalyzeCase):
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (False, "PREFLIGHT"))
 
+    def test_an_unset_data_variable_names_the_server_restart(self):
+        self.assertEqual(self.gates.analyze_preflight({})["problems"], [])
+        self.setUp()
+        self.env.pop(DATA_ENV)
+        problems = " ".join(self.gates.analyze_preflight({})["problems"])
+        self.assertIn(DATA_ENV, problems)
+        self.assertIn("~/.archon/.env", problems)
+        self.assertIn("archon serve", problems)
+        self.assertIn("wake", problems)
+
     def test_problems_are_named_without_values(self):
         cases = {"unset data": lambda: self.env.pop(DATA_ENV),
                  "data inside the checkout": lambda: self.env.update({DATA_ENV: str(self.repo / "docs")}),
@@ -1064,14 +1074,14 @@ class ResultTests(AnalyzeCase):
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
 
     def test_docs_without_markers_notes_without_the_location_and_a_test_of_the_docs_are_refused(self):
-        cases = {"no marker": ({"docs": "The header block is 16 bytes long.\n"}, "without its grade marker"),
-                 "no location": ({"notes": notes_line(location="somewhere")}, "candidate 1: no line of the notes"),
-                 "no notes": ({"notes": ""}, "candidate 1: no line of the notes"),
+        cases = {"no marker": ({"docs": "The header block is 16 bytes long.\n"}, "without its grade marker", "facts"),
+                 "no location": ({"notes": notes_line(location="somewhere")}, "candidate 1: no line of the notes", "facts"),
+                 "no notes": ({"notes": ""}, "candidate 1: no line of the notes", "facts"),
                  "test reads the docs": ({"test": "def test_docs():\n    assert 'header' in open('docs/header.md').read()\n"},
-                                         "tests name a docs path or a Markdown file"),
+                                         "tests name a docs path or a Markdown file", "test"),
                  "test globs markdown": ({"test": "import pathlib\nFILES = list(pathlib.Path('.').rglob('*.md'))\n"},
-                                         "tests name a docs path or a Markdown file")}
-        for name, (parts, reason) in cases.items():
+                                         "tests name a docs path or a Markdown file", "test")}
+        for name, (parts, reason, code) in cases.items():
             with self.subTest(name):
                 self.setUp()
                 self.ready_to_write()
@@ -1080,13 +1090,14 @@ class ResultTests(AnalyzeCase):
                 self.assertEqual((result["status"], result["commit"], result["confirmed"]), ("REFUSED", "", 0))
                 self.assertIn(reason, result["reason"])
                 self.assertNotIn(LOCATION, result["reason"])
+                self.assertEqual(self.artifact("result-check.json")["codes"], [code])
                 self.assertEqual(rcf.changed(self.repo), [])
                 self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
 
     def test_a_change_outside_the_paths_or_without_a_test_is_refused_and_removed(self):
-        for name, files in (("outside", {"docs/header.md": "x\n", "tests/test_x.py": "x = 1\n", "check.py": "x\n"}),
-                            ("no test", {"docs/header.md": "x\n"}),
-                            ("nothing", {})):
+        for name, files, code in (("outside", {"docs/header.md": "x\n", "tests/test_x.py": "x = 1\n", "check.py": "x\n"}, ["facts", "scope"]),
+                                  ("no test", {"docs/header.md": "x\n"}, ["facts", "test"]),
+                                  ("nothing", {}, ["empty"])):
             with self.subTest(name):
                 self.setUp()
                 self.ready_to_write()
@@ -1094,6 +1105,7 @@ class ResultTests(AnalyzeCase):
                     self.write(path, text)
                 result = self.gates.analyze_result_check({})
                 self.assertEqual((result["status"], result["commit"], result["confirmed"]), ("REFUSED", "", 0))
+                self.assertEqual(self.artifact("result-check.json")["codes"], code)
                 self.assertEqual(rcf.changed(self.repo), [])
                 self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
                 if files:
@@ -1101,13 +1113,14 @@ class ResultTests(AnalyzeCase):
 
     def test_the_leak_filter_withholds_raw_data_and_data_names(self):
         dump = " ".join("%02x" % i for i in range(40))
-        for name, files in (("hex dump", {"docs/header.md": "Bytes: " + dump + "\n", "tests/test_h.py": "x = 1\n"}),
-                            ("path", {"docs/header.md": "See /home/someone/data\n", "tests/test_h.py": "x = 1\n"}),
-                            ("data file in the test", {"docs/header.md": "ok\n",
-                                                       "tests/test_h.py": "open('sample-a.bin')\n"}),
-                            ("data variable in the test", {"docs/header.md": "ok\n",
-                                                           "tests/test_h.py": "import os\nos.environ['" + DATA_ENV + "']\n"}),
-                            ("binary", {"docs/header.md": "ok\n", "tests/test_h.bin": "\0\1"})):
+        # Each file's docs have no notes, so the fact rule refuses them too.
+        for name, files, code in (("hex dump", {"docs/header.md": "Bytes: " + dump + "\n", "tests/test_h.py": "x = 1\n"}, "hex_dump"),
+                                  ("path", {"docs/header.md": "See /home/someone/data\n", "tests/test_h.py": "x = 1\n"}, "path"),
+                                  ("data file in the test", {"docs/header.md": "ok\n",
+                                                             "tests/test_h.py": "open('sample-a.bin')\n"}, "data_name"),
+                                  ("data variable in the test", {"docs/header.md": "ok\n", "tests/test_h.py":
+                                                                 "import os\nos.environ['" + DATA_ENV + "']\n"}, "data_name"),
+                                  ("binary", {"docs/header.md": "ok\n", "tests/test_h.bin": "\0\1"}, "binary")):
             with self.subTest(name):
                 self.setUp()
                 self.ready_to_write()
@@ -1117,9 +1130,10 @@ class ResultTests(AnalyzeCase):
                 self.assertEqual(result["status"], "REFUSED", name)
                 self.assertIn("leak filter", result["reason"])
                 self.assertEqual(rcf.changed(self.repo), [])
-                leaks = self.artifact("result-check.json")["leaks"]
-                self.assertTrue(leaks)
-                self.assertNotIn("someone", json.dumps(leaks))
+                saved = self.artifact("result-check.json")
+                self.assertEqual(saved["codes"], sorted(["facts", code]))
+                self.assertTrue(saved["leaks"])
+                self.assertNotIn("someone", json.dumps(saved["leaks"]))
 
     def test_a_word_that_is_a_data_basename_is_no_data_name(self):
         # A clone in the data folder lists clone/.git/config. The word "config" in the test is fine; the path is not.
@@ -1157,6 +1171,10 @@ class ResultTests(AnalyzeCase):
                 leaks = self.artifact("result-check.json").get("leaks", [])
                 if status == "REFUSED":
                     self.assertEqual(leaks, [{"file": "docs/notes.md", "reasons": ["base64"]}])
+                    self.gates.analyze_finish({})
+                    final = self.gates.analyze_result({})
+                    self.assertEqual((final["ok"], final["codes"]), (False, "base64"))
+                    self.assertEqual(conforms("result", final), [])
                 else:
                     self.assertEqual(leaks, [])
 
@@ -1169,7 +1187,7 @@ class ResultTests(AnalyzeCase):
         self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
         self.gates.analyze_finish({})
         final = self.gates.analyze_result({})
-        self.assertEqual((final["ok"], final["status"]), (True, "UNCONFIRMED"))
+        self.assertEqual((final["ok"], final["status"], final["codes"]), (True, "UNCONFIRMED", "decode"))
 
     def test_nothing_confirmed_ends_open_without_a_commit(self):
         self.started()
@@ -1178,7 +1196,8 @@ class ResultTests(AnalyzeCase):
         self.assertFalse(settled["write"])
         self.gates.analyze_finish({})
         final = self.gates.analyze_result({})
-        self.assertEqual((final["ok"], final["status"]), (True, "OPEN"))
+        self.assertEqual((final["ok"], final["status"], final["codes"]), (True, "OPEN", ""))
+        self.assertEqual(final["open"], settled["open"])
         self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
 
     def test_a_failed_node_fails_finish_and_result(self):
@@ -1221,7 +1240,7 @@ class SessionTests(AnalyzeCase):
         self.assertEqual(json.loads(started["commands"])[0]["id"], "mark")
         plan = {"summary": "Read the radio.", "steps": [
             {"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
-            {"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
+            {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"]},
             {"kind": "command", "id": "mark", "params": {"name": "after-1"}, "phase": "after"}]}
         checked = self.gates.analyze_plan_check({"report": json.dumps(plan)})
         self.assertEqual(checked["status"], "PASS", checked["problems"])
@@ -1394,7 +1413,7 @@ class SessionVmStartTests(AnalyzeCase):
         return names
 
     def test_vm_start_starts_only_the_gui_agent_and_its_result_fits_the_node(self):
-        self.plan_batch([{"kind": "vm", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
+        self.plan_batch([{"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
                           "agent": "gui"}])
         answer = {"decision": "approve", "text": ""}
         with patch.object(bench_gates.BenchGates, "run_record", return_value=record()):

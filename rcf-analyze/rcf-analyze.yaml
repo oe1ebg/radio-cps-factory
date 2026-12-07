@@ -768,6 +768,19 @@ nodes:
                             type: array
                             items:
                               type: string
+                          optional:
+                            type: array
+                            items:
+                              type: string
+                          program:
+                            type: string
+                            maxLength: 100
+                          version:
+                            type: string
+                            maxLength: 100
+                          model:
+                            type: string
+                            maxLength: 100
                         required: [kind]
                         additionalProperties: false
                   required: [summary, steps]
@@ -776,7 +789,7 @@ nodes:
               - id: plan-check
                 display:
                   label: "Plan gate"
-                  text: "Checks every command id, param, step order, output name and the step count against the bench policy."
+                  text: "Checks commands, params, step order, outputs, program facts and step count against the bench policy; a plan without steps stops."
                 mutates_checkout: false
                 depends_on: [experiment]
                 script: plan-check
@@ -1011,13 +1024,17 @@ nodes:
           type: string
         report:
           type: string
+        codes:
+          type: string
+        open:
+          type: integer
       required: [ok, status, reason]
       additionalProperties: true
 
   - id: issue-end
     display:
       label: "Comment: ended"
-      text: "Posts a fixed comment on the issue that the run ended, with a status word. A failed comment never stops the run."
+      text: "Posts a fixed comment on the issue that the run ended, with a status word and the gate's result status and reason codes. A failed comment never stops the run."
     mutates_checkout: false
     depends_on: [result]
     script: issue-comment
@@ -1034,6 +1051,15 @@ nodes:
       ok:
         from: $result.output.ok
         if_skipped: false
+      status:
+        from: $result.output.status
+        if_skipped: ""
+      codes:
+        from: $result.output.codes
+        if_skipped: ""
+      open:
+        from: $result.output.open
+        if_skipped: 0
     output_format:
       type: object
       properties:
