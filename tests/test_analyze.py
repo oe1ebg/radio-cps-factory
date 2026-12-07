@@ -702,7 +702,9 @@ class AnalyzeCase(unittest.TestCase):
         self.podman.write_text(FAKE_PODMAN.format(python=PY), encoding="utf-8")
         self.podman.chmod(0o755)
         (tools / "image-present").write_text("", encoding="utf-8")
-        self.env = {DATA_ENV: str(self.data)}
+        job_key = keys / "job-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(job_key)], check=True)
+        self.env = {DATA_ENV: str(self.data), bench_gates.bench.JOB_KEY_ENV: str(job_key)}
         patched = patch.dict(os.environ, {"ARCHON_HOME": str(self.root / "archon-home"),
                                           "FACTORY_SIGNING_CONFIG": str(identity), DATA_ENV: str(self.data)})
         patched.start()
@@ -850,6 +852,14 @@ class PreflightTests(AnalyzeCase):
             result = self.gates.analyze_preflight({})
             self.assertFalse(result["ready"])
             self.assertIn("FACTORY_BENCH_JOBS", " ".join(result["problems"]))
+            self.setUp()
+            self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(bench=True), "bench": bench_policy()}))
+            self.git("commit", "-qam", "bench")
+            self.env.update({"FACTORY_BENCH_HOST": stub.alias, "FACTORY_BENCH_JOBS": str(jobs)})
+            Path(self.env[bench_gates.bench.JOB_KEY_ENV]).chmod(0o644)
+            result = self.gates.analyze_preflight({})
+            self.assertFalse(result["ready"])
+            self.assertIn(bench_gates.bench.JOB_KEY_ENV, " ".join(result["problems"]))
 
 
 class DenialAndIntakeTests(AnalyzeCase):

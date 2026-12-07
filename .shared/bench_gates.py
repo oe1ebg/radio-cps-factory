@@ -17,7 +17,10 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -231,6 +234,62 @@ def fingerprint_script(folder: str, sha: str) -> str:
             "{ 'present' } else { 'absent' }")
 
 
+def keygen(argv: list[str], stdin: Any = subprocess.DEVNULL) -> subprocess.CompletedProcess[bytes] | None:
+    """Run an ssh-keygen argv for the job key. No prompt can open (no terminal, no askpass), so an encrypted key fails
+    at once. None: it did not end in time."""
+    try:
+        return subprocess.run(argv, stdin=stdin, capture_output=True, timeout=30, start_new_session=True,
+                              env={**os.environ, "SSH_ASKPASS_REQUIRE": "never"})
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def sign_job(key: Path, message: bytes) -> bytes:
+    """The SSH signature (JOB.sig) of message with the job key. ssh-keygen asks before it overwrites a signature file,
+    so it signs in a fresh folder. The error never names the key's path."""
+    with tempfile.TemporaryDirectory(prefix="rcf-job-") as tmp:
+        path = Path(tmp) / "message"
+        path.write_bytes(message)
+        signed = keygen(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", bench.JOB_NAMESPACE, str(path)])
+        signature = Path(str(path) + ".sig")
+        if signed is None or signed.returncode != 0 or not signature.is_file():
+            raise ValueError(bench.JOB_KEY_ENV + ": the job signing key cannot sign; it must be an unencrypted SSH private key")
+        return signature.read_bytes()
+
+
+def public_key(key: Path) -> str:
+    derived = keygen(["ssh-keygen", "-y", "-f", str(key)])
+    if derived is None or derived.returncode != 0 or not derived.stdout.strip():
+        raise ValueError(bench.JOB_KEY_ENV + ": no public key can be read from the job signing key; it must be an "
+                         "unencrypted SSH private key")
+    return derived.stdout.decode("ascii", "replace").strip()
+
+
+def signature_verifies(message: bytes, signature: bytes, signers: str) -> bool:
+    """Whether signature is the job key's signature of message, for signers, the allowed signers line of a key."""
+    with tempfile.TemporaryDirectory(prefix="rcf-job-") as tmp:
+        files = {name: Path(tmp) / name for name in ("message", "signers", bench.JOB_SIGNATURE)}
+        files["message"].write_bytes(message)
+        files["signers"].write_text(signers + "\n", encoding="ascii")
+        files[bench.JOB_SIGNATURE].write_bytes(signature)
+        with open(files["message"], "rb") as stdin:
+            verified = keygen(bench.verify_argv("ssh-keygen", str(files["signers"]), str(files[bench.JOB_SIGNATURE])), stdin)
+        return verified is not None and verified.returncode == 0
+
+
+def job_check(folder_name: str, files: dict[str, bytes | None], signers: str, now: datetime) -> list[str]:
+    """The check the VM agent runs before it acts on a job (docs/bench-agent.md, "Check the job"), on the bytes of
+    JOB.json, SHEET.md and JOB.sig: the signature for signers, then bench.signed_job_problems."""
+    job_data, sheet_data, signature = (files.get(name) for name in (*bench.SIGNED_FILES, bench.JOB_SIGNATURE))
+    if signature is None:
+        return [bench.JOB_SIGNATURE + " is missing: the job is not signed"]
+    if job_data is None or sheet_data is None:
+        return [name + " is missing" for name in bench.SIGNED_FILES if files.get(name) is None]
+    if not signature_verifies(bench.signed_message(job_data, sheet_data), signature, signers):
+        return ["The signature of JOB.json and SHEET.md does not verify"]
+    return bench.signed_job_problems(folder_name, job_data, sheet_data, now)
+
+
 class BenchGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
@@ -342,6 +401,46 @@ class BenchGates:
             raise ValueError("Invalid job ID")
         return self.jobs() + "/" + job_id
 
+    def job_key(self) -> Path:
+        """The job signing key (bench.JOB_KEY_ENV): a regular file only its owner can read. The errors name the
+        variable, never the path."""
+        value = self.environ.get(bench.JOB_KEY_ENV, "").strip()
+        if not value:
+            raise ValueError(rcf.unset_machine_variable(bench.JOB_KEY_ENV, "the key that signs the VM agent's jobs"))
+        key = Path(value).expanduser()
+        try:
+            mode = key.lstat().st_mode
+        except OSError:
+            raise ValueError(bench.JOB_KEY_ENV + ": the job signing key does not exist") from None
+        if not stat.S_ISREG(mode):
+            raise ValueError(bench.JOB_KEY_ENV + ": the job signing key must be a regular file, not a link")
+        if mode & 0o077:
+            raise ValueError(bench.JOB_KEY_ENV + ": the job signing key must have mode 0600 or stricter")
+        return key
+
+    def job_key_problems(self, required: bool) -> list[str]:
+        """Empty when the job key signs and its signature verifies, or when it is not set and not required."""
+        if not required and not self.environ.get(bench.JOB_KEY_ENV, "").strip():
+            return []
+        try:
+            key = self.job_key()
+            message = b"radio-cps-factory job key check\n"
+            if not signature_verifies(message, sign_job(key, message), bench.allowed_signers_line(public_key(key))):
+                raise ValueError(bench.JOB_KEY_ENV + ": a signature of the job signing key does not verify")
+        except ValueError as exc:
+            return [str(exc)]
+        return []
+
+    def sign(self, job: dict[str, Any], job_data: bytes, sheet_data: bytes, now: datetime) -> bytes:
+        """JOB.sig of a job, after the check the VM agent runs passes on it."""
+        key = self.job_key()
+        signature = sign_job(key, bench.signed_message(job_data, sheet_data))
+        problems = job_check(job["job_id"], {"JOB.json": job_data, "SHEET.md": sheet_data, bench.JOB_SIGNATURE: signature},
+                             bench.allowed_signers_line(public_key(key)), now)
+        if problems:
+            raise ValueError("The signed job does not pass its own check: " + "; ".join(problems))
+        return signature
+
     # -- request
     def bench_request(self, data: dict[str, Any]) -> dict[str, Any]:
         """The request of the run for the agents: the run's message, or the title and body of the issue the intake gate
@@ -375,6 +474,7 @@ class BenchGates:
                 problems.append("Bench queue_wait_seconds / poll_seconds needs " + str(rounds) + " queue checks; the queue "
                                 "loop allows " + str(QUEUE_ITERATIONS) + ". Raise poll_seconds or lower queue_wait_seconds")
             problems += self.remote_problems(policy)
+            problems += self.job_key_problems(False)
         try:
             denial_settings(self.cwd)
         except ValueError as exc:
@@ -502,6 +602,13 @@ class BenchGates:
         digest = rcf.sha(plan)
         if digest != planning.get("digest") or bench.plan_problems(plan, policy):
             raise ValueError("The plan changed after its check")
+        if numbered(plan, "vm"):
+            # Dispatch signs the job; without a usable key the owner learns it here, before the approval.
+            problems = self.job_key_problems(True)
+            if problems:
+                self.update(stage="STOPPED", stopped=problems[0])
+                return {"status": "STOPPED", "reason": problems[0], "batch": "", "plan_file": "", "digest": "",
+                        "vm_start": False}
         text = batch_text(self.run_id, plan, policy, digest)
         self.save("batch.txt", text + "\n")
         self.update(stage="APPROVAL")
@@ -894,7 +1001,7 @@ class BenchGates:
     def bench_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock, runs the
         job folder (for a VM step, or a command that uses {job}), the before steps on the bench host and, for a VM step,
-        the job for the VM agent (SHEET.md, then JOB.json last)."""
+        the job for the VM agent: signed before the lock, then written as SHEET.md, JOB.sig and JOB.json last."""
         revision, state = self.get()
         if state.get("dispatch"):
             return state["dispatch"]  # a resume: the batch was dispatched
@@ -929,6 +1036,9 @@ class BenchGates:
                                  bench.plan_agent(plan, policy))
         job["approved_at"] = approval["at"]
         vm = bool(numbered(plan, "vm"))
+        job_data, sheet_data = bench.job_bytes(job), bench.sheet_bytes(job)
+        # Before the lock and the bench host: a key that cannot sign stops the batch with nothing to clean up.
+        signature = self.sign(job, job_data, sheet_data, now) if vm else b""
         alias, jobs = self.host(policy), self.jobs(policy)
         # Recorded before the lock: finish releases it (only while this run holds it) also when dispatch fails.
         self.update(approval=approval, stage="DISPATCH", started={"job_id": job["job_id"], "at": iso(now), "vm": vm})
@@ -953,8 +1063,10 @@ class BenchGates:
                              + " on the bench host; its log is in the run's artifacts")
         if vm:
             self.update(job={"job_id": job["job_id"], "deadline_at": job["deadline_at"], "written": True})
-            remote.write_file(alias, folder + "/SHEET.md", bench.sheet_text(job).encode("utf-8"))
-            remote.write_file(alias, folder + "/JOB.json", (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            # JOB.json last: it makes the folder a job for the VM agent, so a job is never seen without its signature.
+            remote.write_file(alias, folder + "/SHEET.md", sheet_data)
+            remote.write_file(alias, folder + "/" + bench.JOB_SIGNATURE, signature)
+            remote.write_file(alias, folder + "/JOB.json", job_data)
             self.save("job.json", job)  # the job as written; job/ holds the copy of the job folder
         result = {"approved": True, "vm": vm, "job_id": job["job_id"], "steps_run": len(ran),
                   "reason": "Dispatched" + (": the VM job is written" if vm else ": no VM step")}

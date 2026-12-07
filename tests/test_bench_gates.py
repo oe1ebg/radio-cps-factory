@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / ".shared"))
 from sshstub import SshStub  # noqa: E402
+import bench  # noqa: E402
 import bench_gates  # noqa: E402
 import rcf  # noqa: E402
 
@@ -125,6 +126,17 @@ else:
 """
 
 
+def make_job_key(folder, name="job-key"):
+    """A new unencrypted ed25519 key in folder, mode 0600, as docs/bench.md says to make the job signing key."""
+    key = Path(folder) / name
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rcf-bench-job", "-f", str(key)], check=True)
+    return key
+
+
+def signers_of(key):
+    return bench.allowed_signers_line(Path(str(key) + ".pub").read_text(encoding="utf-8"))
+
+
 class MemoryState:
     def __init__(self):
         self.revision, self.value = 0, {}
@@ -186,7 +198,9 @@ class BenchCase(unittest.TestCase):
         self.addCleanup(self.stub.__exit__, None, None, None)
         self.jobs = Path(self.stub.path("jobs"))
         self.jobs.mkdir()
-        self.env = {"FACTORY_BENCH_HOST": self.stub.alias, "FACTORY_BENCH_JOBS": str(self.jobs)}
+        self.key = make_job_key(self.root)
+        self.env = {"FACTORY_BENCH_HOST": self.stub.alias, "FACTORY_BENCH_JOBS": str(self.jobs),
+                    bench.JOB_KEY_ENV: str(self.key)}
         # Archon's environment files and the signing variable must not come from this machine.
         home = patch.dict(os.environ, {"ARCHON_HOME": str(self.root / "archon-home")})
         home.start()
@@ -477,9 +491,9 @@ class DispatchTests(BenchCase):
         self.assertTrue(self.artifact("commands/1-mark.log").startswith("$ " + TOUCH + " before-1"))
         approval = json.loads(self.artifact("approval.json"))
         self.assertEqual((approval["decision"], approval["via"], approval["occurrence"]), ("approve", "cli", "occ-1"))
-        # JOB.json is written last: the VM agent picks a job by it.
+        # JOB.json is written last: the VM agent picks a job by it, and its signature is already there.
         writes = [c["command"] for c in self.stub.calls() if c["ok"] and "partial" in c["command"]]
-        self.assertTrue(writes[-1].rstrip("'").endswith("/JOB.json"), writes[-1])
+        self.assertEqual([w.rstrip("'").rsplit("/", 1)[1] for w in writes[-3:]], ["SHEET.md", "JOB.sig", "JOB.json"])
         # A resume returns the same result and runs nothing again.
         calls = len(self.stub.calls())
         self.assertEqual(self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}}), result)
@@ -799,6 +813,129 @@ class DispatchTests(BenchCase):
             self.assertFalse(bench_gates.is_live(OTHER_RUN))
         with patch.object(bench_gates, "rcf", object()):
             self.assertTrue(bench_gates.is_live(OTHER_RUN))
+
+
+class JobSignatureTests(BenchCase):
+    """The gate signs JOB.json and SHEET.md together (docs/bench.md, "Job signing key"); job_check is the check the VM
+    agent runs (docs/bench-agent.md, "Check the job")."""
+    def signed_files(self):
+        self.dispatched()
+        return {name: (self.job_dir() / name).read_bytes() for name in ("JOB.json", "SHEET.md", "JOB.sig")}
+
+    def check(self, files, folder=None, now=None, signers=None):
+        return bench_gates.job_check(folder or self.job_dir().name, files, signers or signers_of(self.key), now or self.now)
+
+    def test_a_signed_job_passes_and_every_change_fails(self):
+        files = self.signed_files()
+        self.assertEqual(self.check(files), [])
+        changed_sheet = files["SHEET.md"].replace(b"Read the radio", b"Wipe the radio")
+        changed_job = files["JOB.json"].replace(b'"approved_by": "', b'"approved_by": "x')
+        bad = "The signature of JOB.json and SHEET.md does not verify"
+        self.assertEqual(self.check({**files, "SHEET.md": changed_sheet}), [bad])
+        self.assertEqual(self.check({**files, "JOB.json": changed_job}), [bad])
+        # The same signed bytes split at another place: the signature holds, the files do not.
+        shifted = {**files, "JOB.json": files["JOB.json"] + files["SHEET.md"][:1], "SHEET.md": files["SHEET.md"][1:]}
+        self.assertEqual(self.check(shifted), ["JOB.json is not a JSON object"])
+
+    def test_a_missing_signature_fails(self):
+        files = self.signed_files()
+        self.assertEqual(self.check({**files, "JOB.sig": None}), ["JOB.sig is missing: the job is not signed"])
+
+    def test_a_job_moved_to_another_folder_fails(self):
+        problems = self.check(self.signed_files(), folder="99999999-1")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("job_id", problems[0])
+
+    def test_a_job_after_its_deadline_fails(self):
+        files = self.signed_files()
+        deadline = json.loads(files["JOB.json"])["deadline_at"]
+        self.assertEqual(self.check(files, now=bench_gates.parse_time(deadline) - timedelta(seconds=1)), [])
+        problems = self.check(files, now=bench_gates.parse_time(deadline))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("deadline_at", problems[0])
+
+    def test_another_key_or_another_namespace_fails(self):
+        files = self.signed_files()
+        other = make_job_key(self.root, "other-key")
+        bad = ["The signature of JOB.json and SHEET.md does not verify"]
+        self.assertEqual(self.check(files, signers=signers_of(other)), bad)
+        message = bench.signed_message(files["JOB.json"], files["SHEET.md"])
+        self.assertEqual(self.check({**files, "JOB.sig": bench_gates.sign_job(other, message)}), bad)
+        git_signature = self.root / "message"
+        git_signature.write_bytes(message)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(self.key), "-n", "git", str(git_signature)],
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(self.check({**files, "JOB.sig": (self.root / "message.sig").read_bytes()}), bad)
+
+    def test_a_vm_plan_without_the_key_stops_before_the_approval(self):
+        del self.env[bench.JOB_KEY_ENV]
+        result = self.planned()
+        self.assertEqual((result["status"], result["vm_start"], result["batch"]), ("STOPPED", False, ""))
+        self.assertIn(bench.JOB_KEY_ENV, result["reason"])
+        self.assertEqual(self.state.value["stage"], "STOPPED")
+
+    def test_a_plan_without_a_vm_step_needs_no_key(self):
+        del self.env[bench.JOB_KEY_ENV]
+        result = self.dispatched({"steps": [{"kind": "command", "id": "mark", "params": {"name": "only"}, "phase": "before"}]})
+        self.assertEqual((result["approved"], result["vm"]), (True, False))
+
+    def test_a_broken_key_fails_preflight_without_its_path(self):
+        encrypted = self.root / "encrypted"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "a passphrase", "-f", str(encrypted)], check=True)
+        no_key = self.root / "no-key"
+        no_key.write_text("not a key\n", encoding="utf-8")
+        no_key.chmod(0o600)
+        readable = self.root / "readable"
+        shutil.copy(self.key, readable)
+        readable.chmod(0o644)
+        link = self.root / "link"
+        link.symlink_to(self.key)
+        for key in (encrypted, no_key, readable, link, self.root / "missing"):
+            with self.subTest(key=key.name):
+                self.env[bench.JOB_KEY_ENV] = str(key)
+                with self.assertRaises(ValueError) as caught:
+                    self.gates.bench_preflight({})
+                self.assertIn(bench.JOB_KEY_ENV, str(caught.exception))
+                self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_an_unset_key_passes_preflight(self):
+        del self.env[bench.JOB_KEY_ENV]
+        self.assertTrue(self.gates.bench_preflight({})["ready"])
+
+    def test_a_key_that_went_away_after_plan_result_fails_dispatch_before_the_bench_host(self):
+        self.assertEqual(self.planned()["status"], "PASS")
+        self.key.unlink()
+        calls = len(self.stub.calls())
+        with patch.object(self.gates, "run_record", return_value=record()), self.assertRaises(ValueError) as caught:
+            self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}})
+        self.assertIn(bench.JOB_KEY_ENV, str(caught.exception))
+        self.assertEqual(len(self.stub.calls()), calls)  # no lock, no folder, no before step
+        self.assertNotIn("started", self.state.value)
+        self.assertFalse(Path(self.stub.path("before-1")).exists())
+
+
+class CheckTheJobDocTests(unittest.TestCase):
+    """docs/bench-agent.md shows the VM agent the check for Windows. It must run the command the tests run."""
+    def block(self):
+        text = (HERE.parent / "docs" / "bench-agent.md").read_text(encoding="utf-8")
+        section = text.split("\n## Check the job\n", 1)[1].split("\n## ", 1)[0]
+        return [line.strip() for line in section.split("```bat\n", 1)[1].split("```", 1)[0].splitlines() if line.strip()]
+
+    def test_the_documented_verify_is_the_tested_one(self):
+        copy, verify = [line.replace("<instruction folder>", "C:\\bench").replace("<name>", "abcdef01-1")
+                        for line in self.block()]
+        folder = "C:\\work\\signed\\abcdef01-1\\"
+        argv, stdin = verify.removeprefix('cmd /d /c "').removesuffix('"').split(" < ")
+        self.assertEqual(stdin, folder + "job.msg")
+        self.assertEqual(argv.split(" "), bench.verify_argv("C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe",
+                                                            "C:\\bench\\rcf-bench-job.allowed_signers",
+                                                            folder + bench.JOB_SIGNATURE))
+        self.assertEqual(copy, 'cmd /d /c "copy /b /y ' + "+".join(folder + name for name in bench.SIGNED_FILES)
+                         + " " + folder + 'job.msg >nul"')
+
+    def test_the_documented_allowed_signers_line_is_the_tested_one(self):
+        text = (HERE.parent / "docs" / "bench.md").read_text(encoding="utf-8")
+        self.assertIn("printf '" + bench.allowed_signers_line("%s") + "\\n'", text)
 
 
 class QueueTests(BenchCase):

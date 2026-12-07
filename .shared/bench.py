@@ -462,6 +462,68 @@ def sheet_text(job: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# Job signing (docs/bench.md, "Job signing key"). The gate signs the bytes of JOB.json followed directly by the bytes of
+# SHEET.md with one SSH key; the signature is JOB.sig. The VM agent verifies the same bytes with Windows ssh-keygen
+# before it acts (docs/bench-agent.md, "Check the job"). The private key's path is a machine setting: fixed name, never
+# named by the policy.
+JOB_KEY_ENV = "FACTORY_BENCH_JOB_KEY"
+JOB_NAMESPACE = "rcf-bench-job"
+JOB_SIGNER = "rcf-bench-job"  # the principal of the factory's key in the VM's allowed signers file
+JOB_SIGNATURE = "JOB.sig"
+SIGNED_FILES = ("JOB.json", "SHEET.md")  # in the order the message joins them
+
+
+def job_bytes(job: dict[str, Any]) -> bytes:
+    return (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def sheet_bytes(job: dict[str, Any]) -> bytes:
+    return sheet_text(job).encode("utf-8")
+
+
+def signed_message(job_data: bytes, sheet_data: bytes) -> bytes:
+    return job_data + sheet_data
+
+
+def allowed_signers_line(public_key: str) -> str:
+    """The line of the VM's allowed signers file: the factory's job key, valid for the job namespace only."""
+    return JOB_SIGNER + ' namespaces="' + JOB_NAMESPACE + '" ' + public_key.strip()
+
+
+def verify_argv(ssh_keygen: str, signers: str, signature: str) -> list[str]:
+    """The verify command of a signed job; the message comes on standard input. docs/bench-agent.md shows the same
+    command for Windows, and a test holds the two equal."""
+    return [ssh_keygen, "-Y", "verify", "-f", signers, "-I", JOB_SIGNER, "-n", JOB_NAMESPACE, "-s", signature]
+
+
+def signed_job_problems(folder_name: str, job_data: bytes, sheet_data: bytes, now: datetime) -> list[str]:
+    """What the VM agent checks in the signed files besides the signature: the job belongs in this folder, is approved
+    and is not past its deadline. A signed job replayed under another folder or after its deadline fails here. The
+    problems name files and rules, never content."""
+    try:
+        job = json.loads(job_data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        job = None
+    if not isinstance(job, dict):
+        return ["JOB.json is not a JSON object"]
+    problems = []
+    job_id = job.get("job_id")
+    if job_id != folder_name:
+        problems.append("job_id in JOB.json is not the name of the job folder: the job was moved")
+    if not isinstance(job_id, str) or sheet_data.split(b"\n", 1)[0] != ("# Job " + job_id).encode("utf-8"):
+        problems.append("The first line of SHEET.md is not '# Job <job_id>'")
+    if job.get("approved") is not True:
+        problems.append("approved in JOB.json is not true")
+    try:
+        deadline = datetime.strptime(job.get("deadline_at"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        problems.append("deadline_at in JOB.json is not a time like 2026-01-31T12:00:00Z")
+    else:
+        if deadline <= now:
+            problems.append("deadline_at in JOB.json has passed")
+    return problems
+
+
 def job_status(files: dict[str, bytes | None]) -> dict[str, str]:
     """The state of a job from the contents of CLAIMED, RESULTS.md, FAILED and CANCELLED (None or missing: the file
     is absent). The reason names files and rules, never their content."""
