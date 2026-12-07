@@ -1404,6 +1404,9 @@ class SessionTests(AnalyzeCase):
         self.assertEqual((planned["status"], planned["continue"]), ("NONE", False))
         self.assertIn("rejected", planned["reason"])
         self.assertIn("rejected", self.gates.analyze_settle({})["reason"])
+        # Loop 1 was analysed, so the run ends OPEN although loop 2 was not.
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "OPEN"))
 
     def test_a_failed_session_ends_the_loops(self):
         self.planned()
