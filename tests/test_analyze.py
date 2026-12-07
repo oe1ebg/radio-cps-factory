@@ -538,13 +538,14 @@ class OpenQuestionTests(unittest.TestCase):
         self.assertEqual([q["subject"] for q in analyze.open_questions(merged, 1, {"tail"}, analyze.BENCH_KINDS)],
                          ["Mode"])
 
-    def test_a_clean_observation_replaces_a_withheld_one(self):
+    def test_a_withheld_observation_keeps_its_kind_against_the_weaker_lanes_text(self):
         def item(lane, grade, proposed):
             return {**hypothesis(self.FILES, grade=grade, value="1" if grade == "E" else ""), "lane": lane, "loop": 1,
                     "observation": proposed}
-        merged = analyze.merge([item("static", "?", {"kind": "static", "text": "Read the caller."}),
-                                item("compare", "E", {"kind": "capture"})])
-        self.assertEqual(analyze.open_questions(merged)[0]["observation"], "Read the caller.")
+        lanes = [item("static", "?", {"kind": "review", "text": "Ask the author."}),
+                 item("compare", "E", {"kind": "capture"})]
+        for items in (lanes, lanes[::-1]):
+            self.assertEqual(analyze.open_questions(analyze.merge(items))[0]["kind"], "capture")
 
 
 class ScopeTests(unittest.TestCase):
@@ -1580,6 +1581,18 @@ class SessionTests(AnalyzeCase):
             "files": [{"name": "read-1.img", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}]}),
             encoding="utf-8")
         (folder / "RESULTS.md").write_text("Read.\nDONE\n", encoding="utf-8")
+
+    def test_bench_work_is_selected_within_the_question_limit_and_plans_a_session(self):
+        self.write(".archon/radio-cps-factory.json",
+                   json.dumps({**whole_policy(bench=True, max_open_questions=1), "bench": bench_policy()}))
+        self.git("commit", "-qam", "one question")
+        self.started()
+        files = self.files()
+        change = {**hypothesis(files, subject="Mode", grade="?", value=""),
+                  "observation": {"kind": "bench_change", "text": "Change the mode and read again."}}
+        _, _, verified, _ = self.one_loop(static={"hypotheses": [hypothesis(files, subject="Tail", grade="E"), change]})
+        self.assertTrue(verified["plan"])
+        self.assertEqual([q["subject"] for q in self.artifact("loops/1/open-questions.json")["questions"]], ["Mode"])
 
     def test_without_bench_work_no_session_is_planned_and_the_reason_says_so(self):
         self.started()

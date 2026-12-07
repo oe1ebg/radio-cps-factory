@@ -813,7 +813,7 @@ class AnalyzeGates:
         policy = gates.policy()
         commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy["commands"]]
         return {**started, "commands": json.dumps(commands, ensure_ascii=False),
-                "max_steps": bench.setting(policy, "max_steps"),
+                "max_steps": bench.setting(policy, "max_steps"), "bench_kinds": ", ".join(analyze.BENCH_KINDS),
                 "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json")}
 
     def analyze_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:

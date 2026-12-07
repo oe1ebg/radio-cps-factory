@@ -776,9 +776,11 @@ nodes:
                       type: string
                     max_steps:
                       type: integer
+                    bench_kinds:
+                      type: string
                     questions:
                       type: string
-                  required: [plan, round, brief, commands, max_steps, questions]
+                  required: [plan, round, brief, commands, max_steps, bench_kinds, questions]
                   additionalProperties: false
 
               - id: experiment

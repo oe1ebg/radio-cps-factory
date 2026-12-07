@@ -508,12 +508,12 @@ RANK = {"C": 2, "E": 1, "?": 0}
 
 def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C",)) -> list[dict[str, Any]]:
     """One entry per (subject, property), in the order first seen. The strongest grade wins; on equal grades the later
-    one wins. The entry keeps the winner's observation, or the other one's when the winner has none or only a withheld
-    one and the other has a text. Two values of the same committable grade (grades: C, or C and E) that differ in more
-    than white space are a conflict (case counts: a protocol's R and r are different bytes): the entry is open, and
-    conflict_with names the lanes and loops that reported that grade. An item is a lane's hypothesis (with lane and
-    loop) or an entry of an earlier merge, whose sources and conflict stay. Every entry gets its status: candidate (its
-    grade is in grades, no conflict) or open."""
+    one wins. The entry keeps the winner's observation, also a withheld one, or the other one's when the winner has
+    none. Two values of the same committable grade (grades: C, or C and E) that differ in more than white space are a
+    conflict (case counts: a protocol's R and r are different bytes): the entry is open, and conflict_with names the
+    lanes and loops that reported that grade. An item is a lane's hypothesis (with lane and loop) or an entry of an
+    earlier merge, whose sources and conflict stay. Every entry gets its status: candidate (its grade is in grades, no
+    conflict) or open."""
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for item in items:
         key = key_of(item)
@@ -532,7 +532,7 @@ def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C
         entry = {k: v for k, v in winner.items() if k not in ("lane", "loop")}
         entry.update(sources=sources, conflict=conflict)
         proposal = other.get("observation")
-        if proposal and ("observation" not in entry or "text" in proposal and "text" not in entry["observation"]):
+        if proposal and "observation" not in entry:
             entry["observation"] = proposal
         if parties:
             entry["conflict_with"] = [p for n, p in enumerate(parties) if p not in parties[:n]]
