@@ -154,6 +154,9 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
     if not isinstance(coverage, dict) or set(coverage) - COVERAGE_KEYS or "argv" not in coverage:
         raise ValueError("Policy analyze coverage must be {argv, timeout_seconds}")
     safe_argv(coverage["argv"])
+    if any(p in a for c in [*analyze["checks"], coverage] for a in c["argv"] for p in ("{oracle}", "{oracle_runner}")):
+        raise ValueError("Policy analyze commands must not use {oracle} or {oracle_runner}: they may appear only in an "
+                         "oracle's own checks")
     timeout = coverage.get("timeout_seconds", 300)
     if type(timeout) is not int or not 1 <= timeout <= 7200:
         raise ValueError("Policy analyze coverage timeout_seconds must be 1..7200")

@@ -4642,7 +4642,7 @@ class LiveOracleCheckTests(Repo):
 
     RUNNER_CHECK = {"id": "oracle-decode", "argv": ["{oracle_runner}", "--channels", "16"]}
 
-    def start_runner(self, runner):
+    def start_runner(self, runner, source_env="RCF_LIVE_ORACLE"):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -4650,8 +4650,8 @@ class LiveOracleCheckTests(Repo):
         if runner is not None:
             os.environ["RCF_LIVE_RUNNER"] = runner
         self.start(oracle_checks=DROP, oracle_fixtures=DROP, oracles=[
-            {"id": "fam", "source_env": "RCF_LIVE_ORACLE", "runner_env": "RCF_LIVE_RUNNER", "fixtures": [],
-             "checks": [self.RUNNER_CHECK]}])
+            {"id": "fam", "runner_env": "RCF_LIVE_RUNNER", "fixtures": [], "checks": [self.RUNNER_CHECK],
+             **({"source_env": source_env} if source_env else {})}])
         return self.gates.run_oracle_check({**self.RUNNER_CHECK, "oracle": "fam"})
 
     def test_oracle_runner_runs_the_command_from_its_variable_and_hides_it(self):
@@ -4677,6 +4677,27 @@ class LiveOracleCheckTests(Repo):
                 self.assertIsNone(result["exit_code"])
                 self.assertIn("RCF_LIVE_RUNNER", result["stderr"])
                 self.assertNotIn("secret-decoder", result["stderr"] + result["stdout"])
+
+    def test_oracle_runner_output_masks_the_command_of_an_oracle_without_a_source(self):
+        result = self.start_runner(json.dumps([PY, str(self.oracle_src / "decode.py")]), source_env=None)
+        self.assertEqual(result["exit_code"], 0, result["stderr"])
+        self.assertIn("at {oracle_runner}", result["stdout"])
+        self.assertNotIn("decode.py", result["stdout"] + result["stderr"])
+
+    def test_oracle_runner_output_masks_the_source_folder(self):
+        decoder = str(self.oracle_src.resolve() / "decode.py")
+        with patch.dict(os.environ, {"RCF_LIVE_ORACLE": str(self.oracle_src)}):
+            result = self.start_runner(json.dumps([PY, decoder, "{oracle}"]))
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+        self.assertTrue(result["stderr"].startswith("from {oracle"), result["stderr"])
+        for path in (str(self.root), str(self.root.resolve())):
+            self.assertNotIn(path, result["stdout"] + result["stderr"])
+
+    def test_oracle_runner_with_oracle_needs_a_source(self):
+        result = self.start_runner(json.dumps([PY, "{oracle}/decode.py"]), source_env=None)
+        self.assertIsNone(result["exit_code"])
+        self.assertIn("RCF_LIVE_RUNNER uses {oracle}", result["stderr"])
+        self.assertNotIn("decode.py", result["stderr"])
 
     def copies(self):
         folder = self.root / "home" / "radio-cps-factory" / "oracles" / "copies"
@@ -4744,10 +4765,13 @@ class LiveOracleCheckTests(Repo):
         subprocess.run(["git", "commit", "-qm", "tables"], cwd=self.oracle_src, check=True)
         self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
         check = {"id": "oracle-damaged", "oracle": "default", "argv": [PY, "-c", "pass", "{oracle}"]}
-        for case, spec, source in (("missing file", "HEAD:width.txt", self.oracle_src),
-                                   ("missing folder", "HEAD:tables", self.oracle_src / "tables")):
+        (self.oracle_src / "draft.txt").write_text("uncommitted\n")
+        unreadable_head = lambda: (self.oracle_src / ".git" / "refs" / "heads" / "main").write_text("not a commit\n")
+        for case, damage, source in (("missing file", lambda: self.drop_object("HEAD:width.txt"), self.oracle_src),
+                                     ("missing folder", lambda: self.drop_object("HEAD:tables"), self.oracle_src / "tables"),
+                                     ("unreadable HEAD", unreadable_head, self.oracle_src)):
             with self.subTest(case), patch.dict(os.environ, {"RCF_LIVE_ORACLE": str(source)}):
-                self.drop_object(spec)
+                damage()
                 result = self.gates.run_oracle_check(check)
                 self.assertIsNone(result["exit_code"])
                 self.assertIn("Copying the oracle default", result["stderr"])
@@ -4798,6 +4822,11 @@ class LiveOracleCheckTests(Repo):
         (self.oracle_src / "draft.txt").write_text("untracked\n")
         subprocess.run(["git", "add", "kept.txt", ".gitattributes"], cwd=self.oracle_src, check=True)
         subprocess.run(["git", "commit", "-qm", "kept"], cwd=self.oracle_src, check=True)
+        (self.oracle_src / "tables").mkdir()
+        (self.oracle_src / "tables" / "width.txt").write_text("8\n")
+        subprocess.run(["git", "add", "tables"], cwd=self.oracle_src, check=True)
+        subprocess.run(["git", "commit", "-qm", "tables"], cwd=self.oracle_src, check=True)
+        (self.oracle_src / "tables" / "draft.txt").write_text("untracked\n")
         (self.oracle_src / "staged.txt").write_text("staged\n")
         subprocess.run(["git", "add", "staged.txt"], cwd=self.oracle_src, check=True)
         ignored = self.oracle_src / "local-oracle"
@@ -4806,14 +4835,14 @@ class LiveOracleCheckTests(Repo):
         (self.oracle_src / ".git" / "info" / "exclude").write_text("local-oracle/\n")
         self.start(**{k: v for k, v in self.live_policy().items() if k in ("oracle", "oracle_fixtures", "oracle_checks")})
         lister = [PY, "-c", "import os, sys; print(sorted(os.listdir(sys.argv[1])))", "{oracle}"]
-        for source, listed in ((self.oracle_src, [".gitattributes", "decode.py", "kept.txt", "width.txt"]),
-                               (ignored, ["width.txt"])):
+        for source, listed in ((self.oracle_src, [".gitattributes", "decode.py", "kept.txt", "tables", "width.txt"]),
+                               (self.oracle_src / "tables", ["width.txt"]), (ignored, ["width.txt"])):
             with self.subTest(source.name), patch.dict(os.environ, {"RCF_LIVE_ORACLE": str(source)}):
                 result = self.gates.run_oracle_check({"id": "oracle-list", "oracle": "default", "argv": lister})
                 self.assertEqual(result["exit_code"], 0, result["stderr"])
                 self.assertEqual(result["stdout"].strip(), str(listed))
         status = subprocess.run(["git", "status", "--porcelain"], cwd=self.oracle_src, capture_output=True, text=True)
-        self.assertEqual(status.stdout, "A  staged.txt\n?? draft.txt\n")  # the source's own index is unchanged
+        self.assertEqual(status.stdout, "A  staged.txt\n?? draft.txt\n?? tables/draft.txt\n")  # the source's own index is unchanged
 
 
 class PreflightTests(Repo):
@@ -5057,6 +5086,9 @@ class PreflightTests(Repo):
                 self.assertEqual(len(found), 1, found)
                 self.assertTrue(found[0].startswith("Oracle fam runner variable RCF_TEST_RUNNER "), found)
                 self.assertNotIn("secret-decoder", found[0])
+        with patch.dict(os.environ, {"RCF_TEST_RUNNER": PY + " {oracle}/tool.py"}):  # the oracle has no source
+            self.assertEqual(self.problems(oracle_checks=DROP, oracle_fixtures=DROP, oracles=oracles),
+                             ["Oracle fam runner variable RCF_TEST_RUNNER uses {oracle}, but the oracle has no source_env"])
         with patch.dict(os.environ, {"RCF_TEST_RUNNER": PY + " tool.py"}):
             self.assertTrue(self.preflight(oracle_checks=DROP, oracle_fixtures=DROP, oracles=oracles)["ready"])
 

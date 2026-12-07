@@ -189,6 +189,8 @@ class PolicyTests(unittest.TestCase):
             "coverage key": whole_policy(coverage={"argv": [PY], "other": 1}),
             "shell coverage": whole_policy(coverage={"argv": ["bash", "x"]}),
             "coverage timeout": whole_policy(coverage={"argv": [PY], "timeout_seconds": 0}),
+            "{oracle} in a check": whole_policy(checks=[{"id": "x", "argv": [PY, "{oracle}/x.py"]}]),
+            "{oracle_runner} in coverage": whole_policy(coverage={"argv": ["{oracle_runner}"]}),
             "image tag": whole_policy(rea_image="ghcr.io/example-owner/rea-container:latest"),
             "image elsewhere": whole_policy(rea_image="docker.io/example-owner/rea@sha256:" + "a" * 64),
             "image short digest": whole_policy(rea_image="ghcr.io/example-owner/rea@sha256:abc"),

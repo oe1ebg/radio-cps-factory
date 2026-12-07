@@ -2160,7 +2160,7 @@ class Gates:
                         problems.append("Oracle " + entry["id"] + " variable " + entry["source_env"] + ": " + str(exc))
                 if entry["runner_env"] is not None and any(ORACLE_RUNNER in c["argv"] for c in entry["checks"]):
                     try:
-                        oracle_runner(entry["runner_env"])
+                        oracle_runner(entry)
                     except ValueError as exc:
                         problems.append("Oracle " + entry["id"] + " " + str(exc))
             if policy.get("publication", "pull-request") == "pull-request":
@@ -3699,7 +3699,7 @@ class Gates:
         runner: list[str] = []
         if ORACLE_RUNNER in template:
             try:
-                runner = oracle_runner(str(entry["runner_env"]))
+                runner = oracle_runner(entry)
             except ValueError as exc:
                 return oracle_refusal(check, "The oracle " + check["oracle"] + " " + str(exc))
         argv = [part for a in template for part in (runner if a == ORACLE_RUNNER else [a])]
@@ -5148,20 +5148,21 @@ def parse_oracle_source(value: str) -> dict[str, str]:
 ORACLE_RUNNER = "{oracle_runner}"
 
 
-def oracle_runner(name: str) -> list[str]:
+def oracle_runner(entry: dict[str, Any]) -> list[str]:
     """The command in an oracle's runner_env variable: an argv as a JSON array of strings, or one command line split
     without a shell. An error names the variable, never its value."""
+    name = str(entry["runner_env"])
     value = os.environ.get(name, "").strip()
     if not value:
         raise ValueError("runner variable " + name + " is not set")
     try:
         argv = json.loads(value) if value.startswith("[") else shlex.split(value)
+        safe_argv(argv)
     except ValueError:
-        argv = None
-    if (not isinstance(argv, list) or not argv or any(not isinstance(a, str) or not a for a in argv)
-            or Path(argv[0]).name.lower() in SHELLS):
         raise ValueError("runner variable " + name + " must hold a command without a shell: an argv as a JSON array "
-                         "of strings, or one command line")
+                         "of strings, or one command line") from None
+    if entry["source_env"] is None and any("{oracle}" in a for a in argv):
+        raise ValueError("runner variable " + name + " uses {oracle}, but the oracle has no source_env")
     return argv
 
 
@@ -5202,9 +5203,12 @@ def remove_tree(path: Path) -> bool:
 def oracle_copy(source: Path, commit: str, target: Path) -> None:
     """Write a copy of an oracle checkout to target, a new folder outside every project and denied to the agents:
     the files that source tracks at the pinned commit, as committed, without .git. A local folder with no tracked
-    files there (outside git, or ignored in an enclosing repository) is copied as it is, without .git. The check may
-    write in the copy; the oracle source and the clone stay as they are."""
+    files there (outside git, or ignored in an enclosing repository) is copied as it is, without .git; one in a
+    repository whose commit git cannot read is not copied. The check may write in the copy; the oracle source and the
+    clone stay as they are."""
     tree = ""
+    if not commit and any((folder / ".git").exists() for folder in (source, *source.parents)):
+        raise ValueError("git cannot read the oracle's repository")
     if commit:
         prefix = git(source, "rev-parse", "--show-prefix")
         tree = commit + ":" + prefix if prefix else commit
