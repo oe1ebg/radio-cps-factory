@@ -968,8 +968,7 @@ class AnalyzeGates:
 
     def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
         """The files the result agent changed, the problems of its change (scope, generated files, item IDs, test,
-        grade markers and notes), their
-        PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
+        grade markers and notes), their PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
         and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
         a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
         policy = self.policy()
@@ -1058,8 +1057,8 @@ class AnalyzeGates:
 
     def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of the result: only paths in docs_paths and test_paths, no generated file, no new item ID outside
-        new_id, at least one test and no test that reads the docs, a grade marker on every docs line that records a finding, every finding with its location and
-        evidence files in the notes file, nothing the leak filter finds, and every check and the coverage check pass
+        new_id, at least one test and no test that reads the docs, a grade marker on every docs line that records a
+        finding, every finding with its location and evidence files in the notes file, nothing the leak filter finds, and every check and the coverage check pass
         with the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
         the run's artifacts) and nothing is confirmed."""
