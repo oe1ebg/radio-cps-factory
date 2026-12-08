@@ -1071,13 +1071,11 @@ nodes:
                 type: string
               hypotheses:
                 type: string
-              prior:
-                type: string
               consistency:
                 type: boolean
               code:
                 type: boolean
-            required: [round, brief, hypotheses, prior, consistency, code]
+            required: [round, brief, hypotheses, consistency, code]
             additionalProperties: false
 
         - id: result-write
@@ -1208,9 +1206,7 @@ nodes:
                 type: boolean
               code:
                 type: boolean
-              reason:
-                type: string
-            required: [evidence, completeness, consistency, code, reason]
+            required: [evidence, completeness, consistency, code]
             additionalProperties: false
 
         - id: review-evidence
@@ -1220,7 +1216,9 @@ nodes:
           mutates_checkout: false
           depends_on: [review-lenses]
           when: "$review-lenses.output.evidence == true"
-          command: review-evidence
+          command: review-lens
+          with:
+            lens: evidence
           model: sonnet
           context: fresh
           settingSources: [project]
@@ -1251,9 +1249,7 @@ nodes:
                     text:
                       type: string
                       maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
-                    prior:
-                      type: string
-                  required: [file, line, kind, hypothesis, severity, text, prior]
+                  required: [file, line, kind, hypothesis, severity, text]
                   additionalProperties: false
               resolved:
                 type: array
@@ -1278,7 +1274,9 @@ nodes:
           mutates_checkout: false
           depends_on: [review-lenses]
           when: "$review-lenses.output.completeness == true"
-          command: review-completeness
+          command: review-lens
+          with:
+            lens: completeness
           model: sonnet
           context: fresh
           settingSources: [project]
@@ -1309,9 +1307,7 @@ nodes:
                     text:
                       type: string
                       maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
-                    prior:
-                      type: string
-                  required: [file, line, kind, hypothesis, severity, text, prior]
+                  required: [file, line, kind, hypothesis, severity, text]
                   additionalProperties: false
               resolved:
                 type: array
@@ -1336,7 +1332,9 @@ nodes:
           mutates_checkout: false
           depends_on: [review-lenses]
           when: "$review-lenses.output.consistency == true"
-          command: review-consistency
+          command: review-lens
+          with:
+            lens: consistency
           model: sonnet
           context: fresh
           settingSources: [project]
@@ -1367,9 +1365,7 @@ nodes:
                     text:
                       type: string
                       maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
-                    prior:
-                      type: string
-                  required: [file, line, kind, hypothesis, severity, text, prior]
+                  required: [file, line, kind, hypothesis, severity, text]
                   additionalProperties: false
               resolved:
                 type: array
@@ -1394,7 +1390,9 @@ nodes:
           mutates_checkout: false
           depends_on: [review-lenses]
           when: "$review-lenses.output.code == true"
-          command: review-code
+          command: review-lens
+          with:
+            lens: code
           model: sonnet
           context: fresh
           settingSources: [project]
@@ -1425,9 +1423,7 @@ nodes:
                     text:
                       type: string
                       maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
-                    prior:
-                      type: string
-                  required: [file, line, kind, hypothesis, severity, text, prior]
+                  required: [file, line, kind, hypothesis, severity, text]
                   additionalProperties: false
               resolved:
                 type: array
@@ -1503,7 +1499,7 @@ nodes:
             properties:
               votes:
                 type: array
-                maxItems: 120
+                maxItems: 120  # FINDINGS_MAX per lens of LENSES in .shared/analyze.py
                 items:
                   type: object
                   properties:
@@ -1538,7 +1534,7 @@ nodes:
             properties:
               votes:
                 type: array
-                maxItems: 120
+                maxItems: 120  # FINDINGS_MAX per lens of LENSES in .shared/analyze.py
                 items:
                   type: object
                   properties:
@@ -1573,7 +1569,7 @@ nodes:
             properties:
               votes:
                 type: array
-                maxItems: 120
+                maxItems: 120  # FINDINGS_MAX per lens of LENSES in .shared/analyze.py
                 items:
                   type: object
                   properties:

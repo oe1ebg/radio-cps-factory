@@ -38,10 +38,10 @@ settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, quest
 result-write:
   summary: Documented the header length; the test builds a header in memory.
   files: [docs/header.md, tests/test_header.py]
-review-start: {round: 1, brief: "none: this is the first write", hypotheses: HYPOTHESIS-IDS-FILE, prior: "none: this is the first review", consistency: false, code: false}
+review-start: {round: 1, brief: "none: this is the first round", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false}
 review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: true}
 review-route: {consistency: true, reason: The change adds a docs file only}
-review-lenses: {evidence: true, completeness: true, consistency: true, code: true, reason: Routed}
+review-lenses: {evidence: true, completeness: true, consistency: true, code: true}
 review-evidence: {findings: [], resolved: []}
 review-completeness: {findings: [], resolved: []}
 review-consistency: {findings: [], resolved: []}

@@ -1,15 +1,15 @@
-# The second round of the review: result-write gets the brief of the kept findings, the lenses get the earlier
-# findings, and the verifiers reject what is left, so the result gate runs. A dry run runs a loop group once, so the
+# The second round of the review: result-write gets the brief of the kept findings, the lenses get the same
+# file, and the verifiers reject what is left, so the result gate runs. A dry run runs a loop group once, so the
 # stubs stand for round 2. No stub for review-owner: nothing asks the owner.
 fixture:
   expect: completed
   reached: [settle, review-start, result-write, review-diff, review-route, review-lenses, review-evidence, review-completeness, review-consistency, review-code, review-findings, review-verify-1, review-verify-2, review-verify-3, review-gate, review-end, result-check, finish, publish, result]
   resolved-text-contains:
     result-write: BRIEF-FILE
-    review-evidence: PRIOR-FILE
-    review-completeness: PRIOR-FILE
-    review-consistency: PRIOR-FILE
-    review-code: PRIOR-FILE
+    review-evidence: BRIEF-FILE
+    review-completeness: BRIEF-FILE
+    review-consistency: BRIEF-FILE
+    review-code: BRIEF-FILE
     review-verify-1: FINDINGS-FILE
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
@@ -43,10 +43,10 @@ settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, quest
 result-write:
   summary: Documented the header length; the test builds a header in memory.
   files: [docs/header.md, tests/test_header.py]
-review-start: {round: 2, brief: "BRIEF-FILE", hypotheses: HYPOTHESIS-IDS-FILE, prior: "PRIOR-FILE", consistency: false, code: false}
+review-start: {round: 2, brief: "BRIEF-FILE", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false}
 review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: true}
 review-route: {consistency: true, reason: The change adds a docs file only}
-review-lenses: {evidence: true, completeness: true, consistency: true, code: true, reason: Routed}
+review-lenses: {evidence: true, completeness: true, consistency: true, code: true}
 review-evidence: {findings: [], resolved: []}
 review-completeness: {findings: [], resolved: []}
 review-consistency: {findings: [], resolved: []}

@@ -1718,9 +1718,8 @@ class ResultTests(AnalyzeCase):
 
 
 def finding(file="docs/header.md", line=3, kind="overclaim", hypothesis="H1", severity="blocking",
-            text="The length is not confirmed.", prior=""):
-    return {"file": file, "line": line, "kind": kind, "hypothesis": hypothesis, "severity": severity, "text": text,
-            "prior": prior}
+            text="The length is not confirmed."):
+    return {"file": file, "line": line, "kind": kind, "hypothesis": hypothesis, "severity": severity, "text": text}
 
 
 def votes(finding_id, *real):
@@ -1791,7 +1790,6 @@ class ReviewTests(AnalyzeCase):
         self.assertEqual((found["verify"], gate["rewrite"], gate["ask"], gate["kept"]), (True, True, False, 1))
         start = self.gates.analyze_review_start({})
         self.assertEqual((conforms("review-start", start), start["round"]), ([], 2))
-        self.assertEqual(start["prior"], start["brief"])
         brief = json.loads(Path(start["brief"]).read_text(encoding="utf-8"))["findings"]
         self.assertEqual([(f["id"], f["lens"], f["file"], f["line"], f["hypothesis"], f["text"]) for f in brief],
                          [("R1", "evidence", "docs/header.md", 3, "H1", "The length is not confirmed.")])
@@ -1809,7 +1807,7 @@ class ReviewTests(AnalyzeCase):
     def kept_after_the_rewrite(self):
         self.written()
         self.reviewed({"evidence": [finding()]})
-        _, _, gate = self.reviewed({"evidence": [finding(prior="R1")]})
+        _, _, gate = self.reviewed()
         self.assertEqual((gate["rewrite"], gate["ask"], gate["kept"]), (False, True, 1))
         end = self.gates.analyze_review_end({})
         self.assertEqual((end["ask"], end["kept"]), (True, 1))
@@ -1817,16 +1815,18 @@ class ReviewTests(AnalyzeCase):
         self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
 
     def test_a_rejection_after_the_second_review_withholds_the_change(self):
-        for decision in (json.dumps({"decision": "reject", "text": ""}), ""):
-            with self.subTest(decision=decision):
-                self.setUp()
-                self.kept_after_the_rewrite()
-                result = self.check(decision)
-                self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
-                self.assertEqual(self.artifact("result-check.json")["codes"], ["review"])
-                self.assertTrue((self.root / "artifacts" / "result" / "withheld" / "docs" / "header.md").is_file())
-                self.assertEqual(rcf.changed(self.repo), [])
-                self.assertEqual(self.gates.analyze_result({})["codes"], "review")
+        self.kept_after_the_rewrite()
+        with self.assertRaisesRegex(ValueError, "no answer"):
+            self.check("")
+        self.assertNotIn("decision", self.state.value["review"])
+        self.assertNotEqual(rcf.changed(self.repo), [])
+        result = self.check(json.dumps({"decision": "reject", "text": "The length is wrong."}))
+        self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
+        self.assertEqual(self.artifact("result-check.json")["codes"], ["review"])
+        self.assertTrue((self.root / "artifacts" / "result" / "withheld" / "docs" / "header.md").is_file())
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual(self.gates.analyze_result({})["codes"], "review")
+        self.assertIn("The length is wrong.", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
 
     def test_an_approval_after_the_second_review_runs_the_result_gate_with_all_its_rules(self):
         self.kept_after_the_rewrite()
@@ -1836,9 +1836,15 @@ class ReviewTests(AnalyzeCase):
         self.ready_to_write()
         self.write_result(docs="# Header\n\nThe header block is 16 bytes long.\n")  # no grade marker
         self.reviewed({"evidence": [finding()]})
-        self.reviewed({"evidence": [finding(prior="R1")]})
+        self.reviewed()
         self.assertEqual(self.check({"decision": "approve"})["status"], "REFUSED")
         self.assertEqual(self.artifact("result-check.json")["codes"], ["facts"])
+
+    def test_a_mode_change_after_the_owner_was_asked_is_not_committed(self):
+        self.kept_after_the_rewrite()
+        (self.repo / "tests" / "test_header.py").chmod(0o755)
+        self.assertEqual(self.check({"decision": "approve"})["status"], "REFUSED")
+        self.assertEqual(self.artifact("result-check.json")["codes"], ["review"])
 
     def test_the_second_review_answers_each_earlier_finding_or_it_stays_kept(self):
         two = [finding(), finding(kind="unsupported", hypothesis="")]
@@ -1849,9 +1855,16 @@ class ReviewTests(AnalyzeCase):
         self.assertEqual((gate["resolved"], gate["carried"], gate["kept"], gate["ask"]), (1, 1, 1, True))
         self.assertEqual([f["id"] for f in self.state.value["review"]["kept"]], ["R2"])
 
+    def test_a_note_in_the_second_review_closes_no_kept_finding(self):
+        self.written()
+        self.reviewed({"evidence": [finding()]})
+        _, _, gate = self.reviewed({"evidence": [finding(severity="note", text="The length is still not confirmed.")]})
+        self.assertEqual((gate["kept"], gate["ask"]), (1, True))
+
     def test_a_lens_that_kept_a_finding_runs_again(self):
         self.written()
-        self.reviewed({"consistency": [finding(kind="contradiction", hypothesis="")]})
+        self.reviewed({"consistency": [finding(kind="contradiction", hypothesis="")]},
+                      route={"consistency": True, "reason": "A link changed."})
         lenses, _, _ = self.reviewed(route={"consistency": False, "reason": "Nothing to compare."})
         self.assertTrue(lenses["consistency"])
 
@@ -1867,21 +1880,20 @@ class ReviewTests(AnalyzeCase):
         self.write("docs/header.md", "# Header\n")
         without = {"consistency": False, "evidence": False, "completeness": False, "code": True, "reason": "x"}
         self.assertEqual(lenses(without), (True, True, False, False))  # no code changed
-        for silent in ("", {"reason": "x"}):
-            self.assertEqual(lenses(silent), (True, True, True, False))
+        self.assertEqual(lenses({**without, "consistency": True}), (True, True, True, False))
         self.write("tests/test_header.py", TEST_SOURCE)
         self.assertEqual(lenses({**without, "code": False}), (True, True, False, True))
 
     def test_a_finding_outside_the_diff_or_with_an_unknown_id_is_refused_and_not_verified(self):
         self.written()
         wrong = [finding(file="check.py", line=1), finding(line=99), finding(hypothesis="H99"),
-                 finding(hypothesis=""), finding(kind="missing"), finding(prior="R1"), finding(text="a\nb"),
+                 finding(hypothesis=""), finding(kind="missing"), finding(text="a\nb"),
                  finding(line=True)]
         _, found, gate = self.reviewed({"evidence": wrong})
-        self.assertEqual((found["verify"], found["blocking"], found["refused"], gate["kept"]), (False, 0, 8, 0))
+        self.assertEqual((found["verify"], found["blocking"], found["refused"], gate["kept"]), (False, 0, 7, 0))
         refused = self.artifact("review/1/findings.json")["refused"]
         self.assertEqual([r["codes"] for r in refused], [["anchor"], ["anchor"], ["hypothesis"], ["needs_hypothesis"],
-                                                         ["kind"], ["prior"], ["text"], ["anchor"]])
+                                                         ["kind"], ["text"], ["anchor"]])
         self.assertNotIn("confirmed", json.dumps(refused))
 
     def test_a_missing_lens_answer_or_a_failed_node_leaves_the_round_open(self):

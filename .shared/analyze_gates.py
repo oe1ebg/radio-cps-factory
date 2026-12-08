@@ -7,7 +7,8 @@ and a job number per loop. The run state is the native Archon state document rcf
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
 policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
 session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
-pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
+pushes the signed result commit and opens a draft PR, after the outbound leak filter (the body holds fixed fields and
+the review's notes and accepted findings, each line filtered alone); one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight), or with
 the policy's lock "topic" one per scope and question (the lock gate after the survey). publish takes a released lock
 back. Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
@@ -71,7 +72,7 @@ REFUSED_CODES = (PROBLEM_CODES + ("review",) + leakguard.DIFF_CODES + (leakguard
                  + DATA_CODES)
 PROBLEMS_MAX = 50
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
-# archon/task-<workflow>-<id>), the repository's lock is one native state document, and the PR body has fixed fields.
+# archon/task-<workflow>-<id>) and the repository's lock is one native state document.
 RUN_BRANCH_PREFIX = "archon/task-rcf-analyze-"
 LOCK_KEY = "rcf/analyze-lock"
 # analyze.lock "topic": one document holds every topic holder, so a take of several scope entries is one
@@ -1192,16 +1193,15 @@ class AnalyzeGates:
                     self.read("hypotheses.json", []), questions)})
             lenses = {f["lens"] for f in review.get("kept") or []}
             brief = str(self.artifacts / "review" / str(number - 1) / "brief.json") if number > 1 else ""
-            start = {"round": number, "brief": brief or "none: this is the first write",
+            start = {"round": number, "brief": brief or "none: this is the first round",
                      "hypotheses": str(self.artifacts / "review" / "hypotheses.json"),
-                     "prior": brief or "none: this is the first review",
                      "consistency": "consistency" in lenses, "code": "code" in lenses}
         review.update(open=start, current={})
         self.update(review=review, stage="REVIEW")
         return start
 
     def analyze_review_diff(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The change the reviewers read: its diff, the lines each finding may name, and the hash that result-check
+        """The change the reviewers read: its diff, the lines each finding may name, and the snapshot that result-check
         compares with the checkout. The result changes code when a changed file is a test or is outside the docs."""
         _, start = self.review_state()
         gates = self.gates()
@@ -1223,7 +1223,7 @@ class AnalyzeGates:
                 patch.append(text or "Changed without a line of its own: " + name + "\n")
             files[name] = {"ranges": ranges, "new": is_new, "deleted": not path.exists() and not path.is_symlink()}
         code = any(rcf.matches(n, policy["test_paths"]) or not rcf.matches(n, policy["docs_paths"]) for n in names)
-        diff = {"review": bool(names), "code": code, "digest": analyze.change_digest(self.cwd, names)}
+        diff = {"review": bool(names), "code": code, "snapshot": list(gates.snapshot())}
         patch_path = self.save(folder + "diff.patch", "".join(patch))
         index = self.save(folder + "diff.json", {"schema_version": 1, "files": files, **diff})
         self.record_step("diff", diff)
@@ -1231,22 +1231,20 @@ class AnalyzeGates:
 
     def analyze_review_lenses(self, data: dict[str, Any]) -> dict[str, Any]:
         """Which lenses run. evidence and completeness always; code exactly when the result changes code; the route
-        agent decides consistency alone, and a route without an answer selects it. A lens that kept a finding in the
-        round before runs again."""
+        agent decides consistency alone. A lens that kept a finding in the round before runs again."""
         review, start = self.review_state("diff")
         diff = review["current"]["diff"]
         route = as_object(data.get("route"))
         wanted = route.get("consistency") if isinstance(route, dict) else None
         lenses = {"evidence": diff["review"], "completeness": diff["review"],
-                  "consistency": diff["review"] and (wanted is not False or start["consistency"]),
+                  "consistency": diff["review"] and (wanted is True or start["consistency"]),
                   "code": diff["review"] and (diff["code"] or start["code"])}
         self.record_step("lenses", lenses)
-        reason = str(route.get("reason") or "") if isinstance(route, dict) else "The route gave no answer"
-        return {**lenses, "reason": reason[:300]}
+        return lenses
 
     def analyze_review_findings(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Checks the findings of every selected lens and numbers the valid ones. An earlier kept finding is raised
-        again (a finding with its ID in prior) or resolved by its lens; without either it stays kept."""
+        """Checks the findings of every selected lens and numbers the valid ones. An earlier kept finding stays kept
+        unless its lens resolves it."""
         review, start = self.review_state("diff", "lenses")
         number = start["round"]
         selected = [lens for lens in analyze.LENSES if review["current"]["lenses"][lens]]
@@ -1262,18 +1260,16 @@ class AnalyzeGates:
                     and isinstance(output.get("resolved"), list)):
                 raise ValueError("The " + lens + " lens gave no findings; resume the run to repeat the review")
             prior_ids = {f["id"] for f in earlier if f["lens"] == lens}
-            valid, wrong = analyze.check_findings(lens, output["findings"], anchors, ids, prior_ids)
+            valid, wrong = analyze.check_findings(lens, output["findings"], anchors, ids)
             findings += valid
             refused += wrong
             answered.update({r["id"]: str(r.get("reason") or "") for r in output["resolved"]
                              if isinstance(r, dict) and r.get("id") in prior_ids})
         first = review.get("next", 1)
-        findings = [{"id": "R" + str(n), **f, "status": "note" if f["severity"] == "note" else "open"}
-                    for n, f in enumerate(findings, first)]
-        raised = {f["prior"] for f in findings}
-        resolved = [{"id": i, "reason": reason[:300]} for i, reason in answered.items() if i not in raised]
-        closed = raised | {r["id"] for r in resolved}
-        carried = [f for f in earlier if f["id"] not in closed]
+        findings = [{"id": "R" + str(n), "round": number, **f,
+                     "status": "note" if f["severity"] == "note" else "open"} for n, f in enumerate(findings, first)]
+        resolved = [{"id": i, "reason": reason[:300]} for i, reason in answered.items()]
+        carried = [f for f in earlier if f["id"] not in answered]
         path = self.save("review/" + str(number) + "/findings.json",
                          {"schema_version": 1, "round": number, "findings": findings, "refused": refused,
                           "resolved": resolved, "carried": carried})
@@ -1309,12 +1305,13 @@ class AnalyzeGates:
                   "notes": sum(f["status"] == "note" for f in findings), "resolved": len(record["resolved"]),
                   "carried": len(record["carried"])}
         review.update(open=None, current={}, round=number, outcome=outcome, kept=kept, next=current["next"],
-                      digest=current["diff"]["digest"],
+                      snapshot=current["diff"]["snapshot"],
                       rounds={**review.get("rounds", {}), str(number): {**counts, "refused": len(record["refused"])}})
         self.update(review=review)
         self.save("review/report.md", self.review_report(review))
-        reason = ("No blocking finding is kept" if outcome == "PASSED" else
-                  str(len(kept)) + " blocking findings are kept after round " + str(number))
+        reason = (("No blocking finding is kept" if outcome == "PASSED" else
+                   str(len(kept)) + " blocking findings are kept after round " + str(number))
+                  + "; " + str(len(record["refused"])) + " findings refused")
         self.notice("review-" + str(number), "Analysis review round " + str(number) + ": " + str(len(kept))
                     + " kept, " + str(counts["demoted"] + counts["notes"]) + " notes, " + str(len(record["refused"]))
                     + " refused", stage="review", status=outcome.lower())
@@ -1328,7 +1325,7 @@ class AnalyzeGates:
             lines += ["## Round " + number, ""]
             lines += ["- " + status + ": " + finding_line(f)
                       for status in ("kept", "demoted", "note") for f in record["findings"] if f["status"] == status]
-            lines += ["- carried, no answer from its lens: " + finding_line(f) for f in record["carried"]]
+            lines += ["- carried, not resolved by its lens: " + finding_line(f) for f in record["carried"]]
             lines += ["- resolved " + r["id"] + ": " + " ".join(r["reason"].split()) for r in record["resolved"]]
             lines += ["- refused: " + r["lens"] + " finding " + str(r["finding"]) + " (" + ", ".join(r["codes"]) + ")"
                       for r in record["refused"]]
@@ -1336,13 +1333,16 @@ class AnalyzeGates:
         return "\n".join(lines)
 
     def review_findings_for_owner(self, state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """The notes of the last round, and the kept findings the owner accepted."""
+        """The notes of every round, and the kept findings the owner accepted."""
         review = state.get("review") or {}
-        if not review.get("round"):
-            return [], []
-        record = self.read("review/" + str(review["round"]) + "/findings.json")
-        notes = [f for f in record["findings"] if f["status"] in ("note", "demoted")]
+        notes = [f for number in sorted(review.get("rounds") or {}, key=int)
+                 for f in self.read("review/" + number + "/findings.json")["findings"]
+                 if f["status"] in ("note", "demoted")]
         return notes, review["kept"] if review.get("decision") == "approve" else []
+
+    @staticmethod
+    def refused_findings(review: dict[str, Any]) -> int:
+        return sum(r["refused"] for r in review["rounds"].values())
 
     def analyze_review_end(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the review loop: whether the owner decides. The text for the owner has counts and a path, no
@@ -1363,19 +1363,22 @@ class AnalyzeGates:
 
     def review_refusal(self, decision: Any) -> str:
         """Why the review does not let result-check commit: "" for a passed review, or one the owner approved, of the
-        change as it is in the checkout now. Records the owner's answer."""
+        change as it is in the checkout now. Records the owner's answer. Without an answer of the owner the gate fails,
+        so a resume asks again."""
         review = self.get()[1].get("review") or {}
         outcome = review.get("outcome")
         if review.get("open") or outcome not in ("PASSED", "ASK"):
             return "The result has no finished review"
         if outcome == "ASK":
             answer = as_object(decision)
-            approved = isinstance(answer, dict) and answer.get("decision") == "approve"
-            review["decision"] = "approve" if approved else "reject"
+            decision = answer.get("decision") if isinstance(answer, dict) else None
+            if decision not in ("approve", "reject"):
+                raise ValueError("The review has no answer from the owner; resume the run to ask again")
+            review.update(decision=decision, owner_text=str(answer.get("text") or ""))
             self.update(review=review)
-            if not approved:
+            if decision == "reject":
                 return "The owner did not approve the result with its kept review findings"
-        if analyze.change_digest(self.cwd, rcf.changed(self.cwd)) != review["digest"]:
+        if list(self.gates(self.context()).snapshot()) != review["snapshot"]:
             return "The change is not the one the review read"
         return ""
 
@@ -1549,8 +1552,8 @@ class AnalyzeGates:
                 copy.write_bytes(path.read_bytes())
 
     def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The gate of the result: a passed review (or one the owner approved) of exactly this change, only paths in docs_paths and test_paths, no generated file, no new item ID outside
-        new_id, at least one test and no test that reads the docs, a grade marker on every docs line that records a
+        """The gate of the result: a passed review (or one the owner approved) of exactly this change, only paths in
+        docs_paths and test_paths, no generated file, no new item ID outside new_id, at least one test and no test that reads the docs, a grade marker on every docs line that records a
         finding, every finding with its location and evidence files in the notes file (with notes_dir a new file, the
         only change in that folder), nothing the leak filter finds, and every check and the coverage check pass with
         the change in place. Then one commit with the
@@ -1671,39 +1674,38 @@ class AnalyzeGates:
                              + ". Or end it: archon workflow abandon " + self.run_id)
 
     # -- publication
-    def review_section(self, state: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
-        """The review in the PR body: its counts, the notes and the findings the owner accepted. A reviewer wrote each
+    def review_section(self, state: dict[str, Any]) -> list[str]:
+        """The review's lines in the PR body: the notes and the findings the owner accepted. A reviewer wrote each
         line, so each passes the outbound leak filter alone: a line with a finding is left out whole, never edited.
-        The lines stand in a code block, where GitHub reads no mention and no closing keyword. Also the reason codes
-        of each line left out."""
+        The lines stand in a code block, where GitHub reads no mention and no closing keyword."""
         review = state.get("review") or {}
         rounds = review.get("rounds") or {}
         if not rounds:
-            return [], []
+            return []
         notes, accepted = self.review_findings_for_owner(state)
         gates = self.gates(state.get("context"))
         terms, allow, literals = gates.terms(), gates.allow(), gates.literals()
         lines: list[str] = []
-        withheld: list[dict[str, Any]] = []
+        withheld: list[list[str]] = []
         for title, findings in (("Review notes", notes), ("Review findings the owner accepted", accepted)):
             clean = []
             for line in map(finding_line, findings):
                 found = leakguard.scan_outbound({"note": line}, terms, allow, literals)
                 if found:
-                    withheld.append({"reasons": found[0]["reasons"]})
+                    withheld.append(found[0]["reasons"])
                 else:
                     clean.append(line)
             if clean:
                 lines += ["", "**" + title + ":**", "", "```text", *clean, "```"]
         if withheld:
-            codes = sorted({code for w in withheld for code in w["reasons"]})
+            codes = sorted({code for reasons in withheld for code in reasons})
             lines += ["", str(len(withheld)) + " review notes withheld by the outbound leak filter (" + ", ".join(codes)
                       + ")"]
-        return lines, withheld
+        return lines
 
-    def pr_text(self, state: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
+    def pr_text(self, state: dict[str, Any]) -> tuple[str, str]:
         """The result PR's title and body: fixed fields, built by the gate, and the review's lines that passed the
-        leak filter (also what the filter withheld, as reason codes). The question is the request the request
+        leak filter. The question is the request the request
         gate recorded. The last line closes the issue only for a complete result: committed, nothing open."""
         checked, settled = state.get("result_check") or {}, state.get("settled") or {}
         request = self.read("request.json", {"request": "", "issue": 0})
@@ -1726,14 +1728,13 @@ class AnalyzeGates:
         if review.get("rounds"):
             notes, _ = self.review_findings_for_owner(state)
             lines += ["| Review | rounds: " + str(review["round"]) + ", kept: " + str(len(review["kept"]))
-                      + ", notes: " + str(len(notes)) + " |"]
-        review_lines, withheld = self.review_section(state)
-        lines += review_lines + ["", "This PR stays a draft; the owner reviews and merges it."]
+                      + ", notes: " + str(len(notes)) + ", refused: " + str(self.refused_findings(review)) + " |"]
+        lines += self.review_section(state) + ["", "This PR stays a draft; the owner reviews and merges it."]
         if isinstance(issue, int) and issue > 0:
             complete = checked.get("status") == "COMMITTED" and settled.get("open", 0) == 0
             lines += ["", ("Fixes #" if complete else "Refs #") + str(issue)]
         title = "docs: record " + str(settled.get("candidates", 0)) + " graded findings of an analysis run"
-        return title, "\n".join(lines) + "\n", withheld
+        return title, "\n".join(lines) + "\n"
 
     def analyze_publish(self, data: dict[str, Any]) -> dict[str, Any]:
         """After finish. publication local, or no committed result: nothing leaves the machine (KEPT_LOCAL, SKIPPED).
@@ -1818,22 +1819,20 @@ class AnalyzeGates:
         if unsigned:
             return refuse(str(len(unsigned)) + " commits after the target lack the automation signature", branch=branch,
                           target_sha=target)
-        title, body, withheld = self.pr_text(state)
-        reviewed = {"review_withheld": withheld} if withheld else {}
+        title, body = self.pr_text(state)
         commits = rcf.git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
         leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, gates.terms(), gates.allow(),
                                         gates.literals())
         if leaks:
             return refuse("The outbound leak filter withheld the PR (" + ", ".join(
                 x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + ")", branch=branch, target_sha=target,
-                leaks=leaks, **reviewed)
+                leaks=leaks)
         host, problem = rcf.forge_remote_problem(self.cwd, remote)
         if problem:
             return refuse(problem, branch=branch, target_sha=target)
         body_file = self.save("pr-body.md", body)
         scope = ({"scope_record": self.write_pr_scope(branch, step["entries"], step["question"])}
                  if step.get("entries") else {})
-        scope.update(reviewed)
         push = rcf.forge_execute(["git", "push", remote, "HEAD:refs/heads/" + branch], self.cwd, timeout=300, host=host)
         if push["exit_code"] != 0:
             return refuse("The push was refused", branch=branch, target_sha=target, **scope)
@@ -1844,7 +1843,7 @@ class AnalyzeGates:
             return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target, **scope,
                     "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the branch"}
         unrecorded = ("; its scope record could not be written, so it stops every topic run until it is merged or closed"
-                      if scope.get("scope_record", "written") != "written" else "")
+                      if scope and scope["scope_record"] != "written" else "")
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url, **scope,
                 "reason": "A draft PR to " + target_branch + " is open" + unrecorded}
 
@@ -1862,8 +1861,11 @@ class AnalyzeGates:
             return []
         notes, accepted = self.review_findings_for_owner(state)
         lines = ["## Review", "", "- Rounds: " + str(review["round"]) + ", outcome: " + review["outcome"]
-                 + ", kept: " + str(len(review["kept"])) + ", owner decision: " + str(review.get("decision") or "none"),
+                 + ", kept: " + str(len(review["kept"])) + ", refused: " + str(self.refused_findings(review))
+                 + ", owner decision: " + str(review.get("decision") or "none"),
                  "- Every finding: review/report.md"]
+        if review.get("owner_text"):
+            lines.append("- Owner's text: " + " ".join(review["owner_text"].split()))
         lines += ["- Note: " + finding_line(f) for f in notes]
         lines += ["- Accepted by the owner: " + finding_line(f) for f in accepted]
         return lines + [""]
@@ -1937,7 +1939,7 @@ class AnalyzeGates:
 
 def finding_line(finding: dict[str, Any]) -> str:
     named = " (" + finding["hypothesis"] + ")" if finding["hypothesis"] else ""
-    return (finding["id"] + " " + finding["file"] + ":" + str(finding["line"]) + " " + finding["kind"] + named + ": "
+    return (finding["id"] + " (round " + str(finding["round"]) + ") " + finding["file"] + ":" + str(finding["line"]) + " " + finding["kind"] + named + ": "
             + finding["text"])
 
 

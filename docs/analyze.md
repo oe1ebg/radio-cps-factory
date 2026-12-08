@@ -85,9 +85,11 @@ In an oracle repository whose policy has an `analyze` key, with the data folder 
 archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-analyze "The question"   # installed
 archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"                         # linked
 archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
+archon workflow approve RUN_ID          # or review findings still kept (review-owner); reject withholds the result
 archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, logs, report
 ```
 
+- The run has two kinds of wait. The attention text says which one: a bench session, or the [review](#review) of the result.
 - The run commits the docs and one data-free test on its branch only when every check passes with them.
 - With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository (or, with `lock: "topic"`, per topic).
 - What stays open is in the run's artifacts as `open-questions.json`.
@@ -379,7 +381,7 @@ The ended comment on the issue posts them ([intake.md](intake.md)).
 
 ## Review
 
-`result-check` cannot tell whether the text says what the evidence supports. The `review` group does that before it, one round per write. None of its agents wrote the result. Each runs in a fresh session with `Read`, `Grep` and `Glob` only, under the workflow's sandbox: no network, no device, no write access, and it posts nothing.
+`result-check` cannot tell whether the text says what the evidence supports. The `review` group does that before it, one round per write. The four lenses share one prompt (`review-lens`), and each node names its lens. None of its agents wrote the result. Each runs in a fresh session with `Read`, `Grep` and `Glob` only, under the workflow's sandbox: no network, no device, no write access, and it posts nothing.
 
 ```text
 review-start -> result-write -> review-diff -> review-route -> review-lenses -> lenses
@@ -394,7 +396,7 @@ review-start -> result-write -> review-diff -> review-route -> review-lenses -> 
 |---|---|---|---|
 | `evidence` | each claim matches the grade and evidence of a hypothesis | `overclaim`, `unsupported` | always |
 | `completeness` | every `fact` and `open` entry appears | `missing` | always |
-| `consistency` | no contradiction with the docs; new IDs and cross-links | `contradiction` | when the route agent (small model) asks for it, or gives no answer |
+| `consistency` | no contradiction with the docs; new IDs and cross-links | `contradiction` | when the route agent (small model) asks for it |
 | `code` | the code part of the diff, with the evidence bar of a code review: proved defects only | `code` | when the result changes code |
 
 A result changes code when a changed file matches `test_paths`, or does not match `docs_paths`. So the data-free test counts.
@@ -409,7 +411,6 @@ A result changes code when a changed file matches `test_paths`, or does not matc
 | `hypothesis` | the hypothesis ID does not exist |
 | `needs_hypothesis` | an `overclaim` or `missing` finding names no ID |
 | `kind` | the kind is not one of the lens |
-| `prior` | `prior` names no kept finding of this lens from the round before |
 | `text` | empty, more than one line, or too long |
 | `shape` | any other malformed finding |
 
@@ -421,12 +422,14 @@ A result changes code when a changed file matches `test_paths`, or does not matc
 - Kept findings after round 1: `result-write` runs once more, with `review/1/brief.json` as its brief.
 - Kept findings after round 2: the owner decides.
 
-**Round 2** answers each finding that round 1 kept. Its lens runs again and either resolves it or raises it again (`prior`), which is voted like a new finding. A finding without an answer stays kept.
+**Round 2** checks each finding that round 1 kept. Its lens runs again and resolves it when it is fixed. A finding that its lens does not resolve stays kept, without a second vote, with the file and line of round 1. A new finding, also a note, closes no earlier one.
 
 **The owner's stop.** `review-owner` waits; nothing is committed or published meanwhile. The findings are in `review/report.md`.
 
 - **Approve:** `result-check` runs on the change as written, with all its rules. A draft PR lists the accepted findings.
 - **Reject:** `result-check` withholds the change (a copy stays in `result/withheld/`): `REFUSED` with `review`.
+- Without an answer of the owner, `result-check` fails and the change stays in the checkout; a resume asks again.
+- The owner's text is written to `report.md`. Nothing executes it, and it goes into no PR.
 
 **Failure.** A failed review agent fails the `review` group, and the run fails through `finish` and `result`. The round stays open. A resume repeats it: `result-write` continues from its own change.
 
@@ -495,8 +498,8 @@ With `publication: "pull-request"`:
   - It pushes only a `COMMITTED` result, and only when the commit is HEAD, the checkout has no tracked change, the base was fresh, the target has not moved past the commit the fast-forward recorded (it fetches again), every commit after the target carries the automation signature, and the branch is a result branch (`archon/task-rcf-analyze-…`), neither the target branch nor a detached HEAD.
   - A moved target ends as `NOT_PUBLISHED` ("the target moved; the result stays local"): start a new run.
 - **Title and body.** The title is the commit subject.
-  - The body has fixed fields, built by the gate: the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
-  - With a review: its counts, its notes and, after the owner's approval, the accepted findings, in a code block. Each line passes the outbound leak filter alone. A line with a finding is left out whole, and the body says how many were left out, with reason codes only. `publication.json` records them as `review_withheld`.
+  - The gate builds the body. Its fixed fields are the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
+  - With a review: its counts (also the refused findings), the notes of every round and, after the owner's approval, the accepted findings, in a code block. Each line names its round; its file line is the one of that round. Each line passes the outbound leak filter alone. A line with a finding is left out whole, and the body says how many were left out, with reason codes only.
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
   - The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
 - **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then `gh pr create --draft --base <target_branch> --head <branch>`. Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
@@ -526,7 +529,7 @@ With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; 
 
 ## Evidence and outputs
 
-- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `review/` (hypothesis IDs, per round the diff, findings and brief, and `report.md`), `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the review's notes, the search notes and how many were left out). With `publication: "local"` the review's notes stay in these files.
+- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `review/` (hypothesis IDs, per round the diff, findings and brief, and `report.md`), `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the notes of every review round, the refused count, the owner's text, the search notes and how many were left out). With `publication: "local"` the review's notes stay in these files.
 - Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
 
 ## Check the result commit's signature

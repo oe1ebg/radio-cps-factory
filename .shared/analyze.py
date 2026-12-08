@@ -893,7 +893,7 @@ LENS_KINDS = {"evidence": ("overclaim", "unsupported"), "completeness": ("missin
               "consistency": ("contradiction",), "code": ("code",)}
 NEEDS_HYPOTHESIS = ("overclaim", "missing")  # kinds about a hypothesis, so they always name one
 SEVERITIES = ("blocking", "note")
-FINDING_KEYS = {"file", "line", "kind", "hypothesis", "severity", "text", "prior"}
+FINDING_KEYS = {"file", "line", "kind", "hypothesis", "severity", "text"}
 FINDINGS_MAX, FINDING_TEXT_MAX = 30, 300
 HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -935,25 +935,9 @@ def diff_hunks(name: str, old: bytes, new: bytes) -> tuple[str, list[list[int]]]
     return "".join(line + "\n" for line in diff), ranges
 
 
-def change_digest(root: Path, names: list[str]) -> str:
-    """One hash of the changed files as they are now, so a gate can tell that they are still the reviewed ones."""
-    entries = []
-    for name in sorted(names):
-        path = root / name
-        if path.is_symlink():
-            state = "link " + os.readlink(path)
-        elif path.is_file():
-            state = "file " + hashlib.sha256(path.read_bytes()).hexdigest()
-        else:
-            state = "directory" if path.exists() else "deleted"
-        entries.append([name, state])
-    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
-
-
-def finding_problems(lens: str, item: Any, anchors: dict[str, list[list[int]]], ids: set[str],
-                     prior_ids: set[str]) -> list[str]:
+def finding_problems(lens: str, item: Any, anchors: dict[str, list[list[int]]], ids: set[str]) -> list[str]:
     """The codes of one lens finding the gate refuses: it must name a line of a hunk of the reviewed diff, only
-    hypothesis IDs that exist, a kind of its lens, and in prior an earlier kept finding of its lens."""
+    hypothesis IDs that exist and a kind of its lens."""
     if not isinstance(item, dict) or set(item) != FINDING_KEYS or item["severity"] not in SEVERITIES:
         return ["shape"]
     codes = []
@@ -968,20 +952,17 @@ def finding_problems(lens: str, item: Any, anchors: dict[str, list[list[int]]], 
             codes.append("needs_hypothesis")
     elif not isinstance(item["hypothesis"], str) or item["hypothesis"] not in ids:
         codes.append("hypothesis")
-    if item["prior"] != "" and (not isinstance(item["prior"], str) or item["prior"] not in prior_ids):
-        codes.append("prior")
     if not one_line(item["text"], FINDING_TEXT_MAX):
         codes.append("text")
     return codes
 
 
-def check_findings(lens: str, findings: list[Any], anchors: dict[str, list[list[int]]], ids: set[str],
-                   prior_ids: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def check_findings(lens: str, findings: list[Any], anchors: dict[str, list[list[int]]],
+                   ids: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """One lens's findings: the valid ones, and for each refused one its number and codes, never its text."""
     valid, refused = [], []
     for number, item in enumerate(findings, 1):
-        codes = (["shape"] if number > FINDINGS_MAX
-                 else finding_problems(lens, item, anchors, ids, prior_ids))
+        codes = ["shape"] if number > FINDINGS_MAX else finding_problems(lens, item, anchors, ids)
         if codes:
             refused.append({"lens": lens, "finding": number, "codes": codes})
         else:

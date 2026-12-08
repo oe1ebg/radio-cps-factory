@@ -770,8 +770,15 @@ class AnalyzeWorkflowTests(unittest.TestCase):
             self.assertEqual(tuple(item["properties"]["kind"]["enum"]), analyze.LENS_KINDS[lens])
             self.assertEqual(tuple(item["properties"]["severity"]["enum"]), analyze.SEVERITIES)
             self.assertEqual(item["properties"]["text"]["maxLength"], analyze.FINDING_TEXT_MAX)
+        prompt = (ROOT / "rcf-analyze" / "commands" / "review-lens.md").read_text(encoding="utf-8")
+        self.assertIn(" and ".join("`" + kind + "`" for kind in analyze.NEEDS_HYPOTHESIS) + " always name one", prompt)
+        for lens in analyze.LENSES:
+            self.assertEqual(body["review-" + lens]["with"], {"lens": lens})
+            self.assertIn("### Lens `" + lens + "`", prompt)
         for n in range(1, gates.VERIFIERS + 1):
             self.assertEqual(body["review-verify-" + str(n)]["when"], "$review-findings.output.verify == true")
+            self.assertEqual(body["review-verify-" + str(n)]["output_format"]["properties"]["votes"]["maxItems"],
+                             analyze.FINDINGS_MAX * len(analyze.LENSES))
         for node in ("review-lenses", "review-findings", "review-gate"):
             self.assertEqual(body[node]["trigger_rule"], "all_done", node)
         # The gates read these inputs by name, and a dry run does not check them.

@@ -449,18 +449,18 @@ class PublishTests(PublishCase):
         notes = [base.finding(severity="note", text="Fixes #7 would read better."),
                  base.finding(severity="note", text="Compare /home/someone/x.")]
         body = self.reviewed_result(notes)
-        self.assertIn("```text\nR1 docs/header.md:3 overclaim (H1): Fixes #7 would read better.\n```", body)
+        self.assertIn("```text\nR1 (round 1) docs/header.md:3 overclaim (H1): Fixes #7 would read better.\n```", body)
         self.assertIn("1 review notes withheld by the outbound leak filter (path)", body)
-        record = self.artifact("publication.json")
-        self.assertEqual(record["review_withheld"], [{"reasons": ["path"]}])
-        for text in (body, json.dumps(record)):
+        for text in (body, json.dumps(self.artifact("publication.json"))):
             self.assertNotIn("someone", text)
             self.assertNotIn("Compare", text)
 
     def test_the_body_lists_the_findings_the_owner_accepted(self):
-        body = self.reviewed_result([base.finding()], [base.finding(prior="R1")])
-        self.assertIn("| Review | rounds: 2, kept: 1, notes: 0 |", body)
-        self.assertIn("**Review findings the owner accepted:**\n\n```text\nR2 docs/header.md:3", body)
+        note = base.finding(severity="note", text="The title could be shorter.")
+        body = self.reviewed_result([base.finding(), note, base.finding(line=99)], [])
+        self.assertIn("| Review | rounds: 2, kept: 1, notes: 1, refused: 1 |", body)
+        self.assertIn("**Review notes:**\n\n```text\nR2 (round 1) docs/header.md:3", body)  # from before the rewrite
+        self.assertIn("**Review findings the owner accepted:**\n\n```text\nR1 (round 1) docs/header.md:3", body)
 
     def test_fixes_only_for_a_complete_result_from_an_issue(self):
         self.committed()
@@ -471,7 +471,7 @@ class PublishTests(PublishCase):
                 state = json.loads(json.dumps(self.state.value))
                 state["request"] = request
                 state["settled"]["open"] = open_count
-                _, body, _ = self.gates.pr_text(state)
+                _, body = self.gates.pr_text(state)
                 tail = body.rstrip("\n").splitlines()[-1]
                 if last:
                     self.assertEqual(tail, last)
