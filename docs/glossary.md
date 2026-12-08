@@ -45,7 +45,7 @@ The reverse-engineered knowledge about a radio protocol that a product is built 
 
 ## Oracle repository
 
-The repository that holds an oracle, where `rcf-bench` and `rcf-analyze` run. See [setup](setup.md#oracle-repository-setup).
+The repository that holds an oracle, where `rcf-bench` and `rcf-analyze` run. See [setup](oracle-repo-setup.md).
 
 ## Policy
 
@@ -57,7 +57,7 @@ The repository of the radio programming software that `rcf-deliver` changes. See
 
 ## Publication
 
-What leaves the machine at the end of a run: a push and a draft pull request, or nothing. In analysis, the analyze key `publication` chooses ([Publication](analyze.md#publication)). See [architecture](architecture.md#10-publish).
+What leaves the machine at the end of a run. In delivery, the policy key `publication` chooses: a push and a draft pull request (default), a push only, or nothing ([architecture](architecture.md#10-publish)). In analysis, the analyze key `publication` chooses: a local commit (default) or a draft pull request ([Publication](analyze.md#publication)).
 
 ## Round
 

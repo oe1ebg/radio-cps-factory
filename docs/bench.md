@@ -18,6 +18,7 @@ This page describes the machine settings, the job protocol, the lock, `rcf-bench
 - [VM tools](#vm-tools)
 - [Remote radio checks in `rcf-deliver`](#remote-radio-checks-in-rcf-deliver)
 - [Plan format](#plan-format)
+- [Inputs](#inputs)
 - [Job state](#job-state)
 - [See also](#see-also)
 
@@ -101,17 +102,19 @@ One job is one folder `<FACTORY_BENCH_JOBS>/<job-id>/`. `job-id` is `<run id fir
 
 Files the **gate** writes (the VM agent never changes them):
 
-- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent}`.
+- `JOB.json`: `{schema_version: 1, job_id, run_id, created_at, approved: true, approved_by, approved_at, steps: [...], expected: [...], deadline_at, agent, inputs}`.
   - `agent` is the id of the VM agent the job is for (see `agents` in the [bench key](policy.md#bench-key-bench)); it is left out only when the policy names no agent.
-  - `steps` are the batch's VM steps, each `{n, text, outputs: [names], program, version, model, optional: [names]}`: `version` and `model` only with a vendor program, `optional` only when the step has optional outputs.
+  - `steps` are the batch's VM steps, each `{n, text, outputs: [names], program, version, model, optional: [names]}`: `version` and `model` only with a vendor program, `optional` only when the step has optional outputs, `inputs` (names in `in/`) only when the step has inputs.
+  - The job's `inputs` lists each file in `in/` as `{name, sha256, bytes}`, only when the plan has [inputs](#inputs).
   - `expected` lists the output names the job must deliver: every output that is not optional.
   - An optional output may be absent from `out/`.
-- `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for and the rule to build and run in a local work folder, not on the share ([Work folder](bench-agent.md#work-folder)). Its first line is `# Job <job_id>`.
+- `SHEET.md`: the same steps in plain text for the VM agent, with the id of the agent the job is for and the rule to build and run in a local work folder, not on the share ([Work folder](bench-agent.md#work-folder)). With inputs it lists each name with its hash and size and the rule to [check them](bench-agent.md#check-the-inputs). Its first line is `# Job <job_id>`.
 - `JOB.sig`: the SSH signature (`ssh-keygen -Y sign`, namespace `rcf-bench-job`) of the bytes of `JOB.json` followed directly by the bytes of `SHEET.md`, made with the [job signing key](#job-signing-key). The signed bytes hold `job_id`, `run_id`, the approval (`approved`, `approved_by`, `approved_at`) and `deadline_at`.
+- `in/<name>`: the [input files](#inputs) of the VM steps, only when the plan has them. `in/` is then the gate's alone. The signature binds the files through their hashes in `JOB.json`. `collect` does not copy `in/` back; `finish` removes it with the job folder.
 - `CANCELLED`: written when the run stops waiting (deadline, cancel, failure). The VM agent stops and writes nothing more.
 - Other folders the bench commands put there for the steps, for example a source tree at `src/` (see `{job}` under [Bench commands](policy.md#bench-commands)). The VM agent reads them as the steps say. `collect` does not copy them. They are not signed: anyone who can write the share can change them before or during the job, and a step that builds or runs them runs what the share holds.
 
-The gate writes `SHEET.md`, then `JOB.sig`, then `JOB.json` last. `JOB.json` makes a folder a job for the VM agent, so the agent never sees a job of the gate without its signature.
+The gate writes the files of `in/`, then `SHEET.md`, then `JOB.sig`, then `JOB.json` last. `JOB.json` makes a folder a job for the VM agent, so the agent never sees a job of the gate without its signature.
 
 Files the **VM agent** writes:
 
@@ -193,6 +196,7 @@ archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or fin
 archon workflow approve RUN_ID          # run the batch exactly as shown; reject stops the run
 ```
 
+- A VM job is part of a batch: describe the work in the request. The plan agent writes the VM steps ([Plan format](#plan-format)).
 - The run pauses once, for the owner's approval of the whole batch.
 - With `agents` in the policy, it then starts the VM and the VM agent the batch needs when they are not running ([VM agent start](#vm-agent-start)).
 - Then it waits for the VM agent without holding a process: a durable wait between status checks.
@@ -214,7 +218,7 @@ sequenceDiagram
   O->>G: approve
   G->>H: queue: ticket, then the bench lock
   G->>H: vm-start: VM and agent task
-  G->>H: dispatch: before steps, SHEET.md, JOB.sig, JOB.json
+  G->>H: dispatch: before steps, approved input files, SHEET.md, JOB.sig, JOB.json
   V->>H: check the signed job, write CLAIMED
   V->>H: write out/, RESULT.json, RESULTS.md
   G->>H: vm-wait: status checks between durable waits
@@ -222,7 +226,7 @@ sequenceDiagram
   H-->>G: copy of the job files and outputs
   G->>G: analyse: read-only agent
   G->>H: finish: remove the job folder, release the lock
-  Note over G,H: Nothing of a bench run leaves the machine: no push, no PR
+  Note over G,H: No push, no PR. Only approved input files leave the Archon host
 ```
 
 `rcf-bench/rcf-bench.yaml`, entrypoint `rcf-bench`. Runs in an oracle repository, one batch per run, in a worktree. Input: the request (what to capture or find out), as the run's message, or the optional input `issue` ([Issue intake](intake.md)).
@@ -232,10 +236,10 @@ The `request` gate node, after the read denials, gives the agents the request as
 1. `preflight`: Archon 0.18, the policy's `bench` key (only that key is checked), the machine variables it names, the [job signing key](#job-signing-key) when `FACTORY_BENCH_JOB_KEY` is set (it signs a test message), SSH reachable (`true`), jobs folder a writable folder, VM running when `vm_env` is set (`virsh domstate`, with `-c <uri>` when `libvirt_uri_env` is set; with `agents` the VM may be `running` or `shut off`, and any other state, such as `paused` or `crashed`, or a missing domain, is a problem), and that the `vm-wait` loop can hold `wait_seconds / poll_seconds` checks and the `queue` loop `queue_wait_seconds / poll_seconds` checks (each at most 10000 iterations, two spare).
    - Records the bench policy in the run state.
 2. `denials` (always, also on every resume): the agents' read denials in the checkout's `.claude/settings.json`, as in `rcf-deliver`, plus `~/.ssh`.
-3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait and the before steps fit `dispatch`, and the after steps and the copy fit `collect` and `finish`.
+3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait, the before steps and the copies of the inputs fit `dispatch`, and the after steps and the copy fit `collect` and `finish`, then each [input](#inputs) against its root.
    - Problems go back to `plan`; after the fourth plan the gate stops.
    - A plan with no steps stops at once: the planner returns one when a fact the batch needs (a program, its version, the radio model) is missing, and names the fact in its summary.
-4. `plan-result`: the whole batch in plain text, with every bench command's argv and the plan's digest. A plan that did not pass ends the run. So does a plan with a VM step when the [job signing key](#job-signing-key) is not set or cannot sign: the owner sees the reason before the approval.
+4. `plan-result`: the whole batch in plain text, with every bench command's argv, every [input file](#inputs) with its hash, and the plan's digest. A plan that did not pass ends the run. So does a plan with a VM step when the [job signing key](#job-signing-key) is not set or cannot sign: the owner sees the reason before the approval.
 5. `approve` (wait, approval form): the owner's only approval.
 6. `queue` (loop, only for an approved batch, directly after `approve`): `queue-check` checks the owner's answer against Archon's record on the first call, writes this run's ticket, drops tickets of ended runs, and takes the bench lock (purpose `batch`) when its ticket is the oldest and the lock is free (see [The bench queue](#the-bench-queue)).
    - While the batch waits, `queue-pause` is a durable wait to the next check, `poll_seconds` later.
@@ -247,8 +251,8 @@ The `request` gate node, after the read denials, gives the agents the request as
    - The VM and the agent stay up when the run ends.
 8. `dispatch`: checks the node's answer against Archon's record of it (`archon workflow get <run> --events`, event `wait_answered` of `approve`).
    - A rejection ends the run here; nothing runs on the bench host.
-   - An approval takes the bench lock again (the queue check holds it, so this does not wait; `lock_wait_seconds` matters only when the queue check did not run), makes the job folder (removes a leftover of an earlier attempt of this run first) when the plan has a VM step or any command uses `{job}`, runs the before steps and, when the plan has a VM step, writes `SHEET.md`, `JOB.sig`, then `JOB.json`.
-   - It signs the job before it makes the job folder or runs a before step; a key that cannot sign fails `dispatch` there, `finish` releases the lock, and a VM that `vm-start` started stays up.
+   - An approval takes the bench lock again (the queue check holds it, so this does not wait; `lock_wait_seconds` matters only when the queue check did not run), makes the job folder (removes a leftover of an earlier attempt of this run first) when the plan has a VM step or any command uses `{job}`, runs the before steps and, when the plan has a VM step, writes the [inputs](#inputs) into `in/`, then `SHEET.md`, `JOB.sig`, then `JOB.json`.
+   - It reads every input again and signs the job before it makes the job folder or runs a before step; a key that cannot sign, or an input that changed since the approval, fails `dispatch` there, `finish` releases the lock, and a VM that `vm-start` started stays up.
    - A batch without a VM step and without `{job}` makes no folder.
    - With `{job}` and no VM step the folder holds only what the commands put there.
    - `approved_by` is the name Archon recorded for the answer; when it recorded none (an answer from the CLI), it names the channel.
@@ -263,13 +267,15 @@ The `request` gate node, after the read denials, gives the agents the request as
 12. `finish` (always): the after steps if `collect` did not run them, `CANCELLED` when the job is not done, a copy of what exists (for a VM job only), then the job folder, also one made only for `{job}` or left by a failed dispatch, and the run's queue ticket go and the lock is released (only while this run holds it); the agents' read denials go. A part that fails fails `finish`.
 13. `result`: writes the analysis into the run's artifacts (`analysis.json`, `report.md`) and decides. A batch without a result (stopped at the plan, rejected, failed, expired) ends the run cancelled with the reason.
 
-The run state is the native state document `rcf/bench/<run id>`.
+### Read the result
+
+The run state is the native state document `rcf/bench/<run id>`. Read the artifacts with `archon workflow artifacts RUN_ID`; `report.md` and `analysis.json` hold the analysis.
 
 The run's artifacts hold the plans (`plans/<n>.json`, `plan.json`), `batch.txt`, `approval.json`, `job.json`, the command logs (`commands/<step>-<id>.log`), the copy of the job folder (`job/`), `vm-start.json`, `collect.json`, `vm-status.json`, `finish.json`, and the analysis.
 
 A resumed `dispatch` after a failed attempt starts again from a clean record and keeps the earlier copy as `job-attempt-<n>/`.
 
-Nothing of a bench run leaves the machine: no push, no PR. Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
+Nothing of a bench run leaves the machine: no push, no PR. The one exception is the [input files](#inputs) the owner approved: they go to the bench host and the VM ([Inputs](#inputs) says who removes them). Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
 
 ## VM agent start
 
@@ -368,7 +374,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
   "steps": [
     {"kind": "command", "id": "capture-start", "params": {"name": "read-1"}, "phase": "before"},
     {"kind": "vm", "agent": "cli", "text": "Read the radio in the vendor software and save the image. Export the zone list when the radio has zones.",
-     "program": "Example CPS", "version": "1.0", "model": "Example-1", "outputs": ["read-1.img", "zones-1.csv"], "optional": ["zones-1.csv"]},
+     "program": "Example CPS", "version": "1.0", "model": "Example-1", "outputs": ["read-1.img", "zones-1.csv"], "optional": ["zones-1.csv"], "inputs": ["defaults/factory.dat"]},
     {"kind": "command", "id": "capture-stop", "params": {}, "phase": "after"}
   ]
 }
@@ -388,6 +394,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
   - A step without `program` is refused, so the facts cannot be left out by omission.
   - The planner never guesses one: when the request and the repository do not give it, it returns `steps: []`, and the gate stops.
 - `optional` (in a `vm` step) names outputs of that step that it makes only in some cases. Each is one of the step's `outputs`, at most once. A step whose every output is optional is refused: it needs at least one required output, for example a note of what it found. Optional outputs are not in `JOB.json` `expected`, so `collect` accepts the job without them.
+- `inputs` (in a `vm` step) names files the step needs: see [Inputs](#inputs).
 - A plan has at most `max_steps` steps. A plan without a VM step is bench-host work only: no job goes to the VM agent, and the run does not wait.
 - In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param, except the reserved `{job}`, which the gate fills (a plan cannot give it). Other braces are literal text. The executable (`argv[0]`) is fixed.
 - Problems name the step number, the command id and the param name, never the value.
@@ -395,6 +402,28 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
 `JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The owner's batch text names the agent in front of each VM step, its program line, and marks optional outputs.
 
 The defaults and limits of `max_steps` and the other settings are in [Bench key](policy.md#bench-key-bench).
+
+## Inputs
+
+A VM step may need a file it cannot make itself, for example a factory-default settings file for a vendor program that cannot create a new one. `"inputs": ["<path>", ...]` names such files. Each file goes unfiltered from the Archon host to the bench host and the VM. `finish` removes it with the job folder on the bench host. The VM agent removes its local copies ([Work folder](bench-agent.md#work-folder)); no gate can check that.
+
+**Roots.** A path is relative to one of two roots, and the gate looks it up in both:
+
+- the run's data folder: a file of the run's manifest. Only an `rcf-analyze` [session](analyze.md#sessions) has this root; `rcf-bench` has no data folder. The manifest is the run's at the session's plan check, with the outputs of earlier sessions.
+- the repository: a file tracked at the run's commit (`HEAD` when the run, or the session, starts). The content is the committed one (the git blob), never the working file.
+
+A path that names a file in both roots is refused, and so is one in neither.
+
+**Rules** (`plan-check`; a problem names a path only when the path itself is acceptable, and never file content):
+
+- A relative path of at most 300 printable characters with `/` between its parts: no `\`, no leading `/`, no empty, `.` or `..` part.
+- Not a symbolic link, and for the data folder not reached through one. A folder is not an input.
+- The name in `in/` is the last part of the path: 1 to 100 characters of `[A-Za-z0-9._-]`, not ending in `.`, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). Two different paths whose names differ only in case are refused, and so are names `x` and `.x.partial` together: the transfer's temporary file for `x` would remove the other. The same path in several steps is one file; twice in one step is refused. The gate never renames a file.
+- At most 5 different files per plan, 10 MiB each, 20 MiB together. `dispatch` may use 300 seconds for each of the two transfers of a file (write and read back); the plan's time budget counts them.
+
+**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` in the run's state. The owner's batch text lists path, root, size and SHA-256, so the approval covers that content. `dispatch` reads each file again before it takes the lock or runs a before step; a changed file fails it. After the before steps it makes `{job}/in` (a before step that made `in` itself fails `dispatch`), writes each file with the same transfer as the job files, reads it back and compares the hash. A mismatch fails `dispatch` before `JOB.json` exists, so the job is never ready. `JOB.json`, which is signed, holds each name, hash and size, and the VM agent [checks them](bench-agent.md#check-the-inputs) before use.
+
+**Where the names appear.** Source paths stay on the Archon host (plans, problems, the run's state, `batch.txt`, the approval text). `JOB.json` and `SHEET.md` hold the names in `in/`. Notices carry the number of inputs only.
 
 ## Job state
 

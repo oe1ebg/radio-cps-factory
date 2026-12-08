@@ -54,7 +54,17 @@ archon --cwd /path/to/project workflow run rcf-deliver "Describe the change" \
 
 ### Failing baseline
 
-Before any agent starts, the baseline gate runs the project's checks on the untouched base commit. When a check already fails there, the run stops and names the check and its log. For an order that repairs the target, go on with the failing baseline:
+Before any agent starts, the baseline gate runs the project's checks on the untouched base commit. When a check already fails there, the run stops and names the check and its log.
+
+For an order that repairs the target from an issue, name the failing checks in a line of the issue body ([Failing baseline checks](intake.md#failing-baseline-checks)):
+
+```text
+Baseline failing: audit
+```
+
+Only the named checks may fail on the base commit. The specification review asks you to approve them, the run is ready only when they pass, and the PR body names the repaired checks.
+
+For a run that you start by hand, go on with the failing baseline:
 
 ```sh
 archon --cwd /path/to/project workflow run rcf-deliver "Fix the failing check" --input baseline=continue
@@ -66,7 +76,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Fix the failing check" -
 
 ## Approve the specification
 
-The owner is asked when the specification has questions, decisions, new dependencies or safety paths, when it needs a radio session, or when the order is large.
+The owner is asked when the specification has questions, decisions, new dependencies or safety paths, when it needs a radio session, when checks named in the issue fail on the base commit, or when the order is large.
 
 | The specification | The owner can |
 | --- | --- |
@@ -96,7 +106,7 @@ A resumed node does not repeat a notice, and a notice that cannot be sent never 
 
 ## Read the result
 
-- A ready candidate is published as a draft PR. When the PR leaves draft is in [Publish](architecture.md#10-publish).
+- A ready candidate is published as the policy key `publication` says: by default as a draft PR; with `push` the branch is pushed without a PR; with `none` it stays local. When a PR leaves draft is in [Publish](architecture.md#10-publish).
 - Otherwise the run sends an escalation notice with the reason and ends cancelled; nothing is pushed ([Escalation](architecture.md#escalation)).
 
 Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, verdict), `pr-body.md`, `publication.json`.
@@ -129,7 +139,8 @@ archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" 
 - At init, before any agent starts, the gate checks that the earlier run belongs to this project and that its `approved-spec.json` matches the approved digest in its run state.
 - It then runs the specification gate on it again with the current policy and spec file.
 - The run stops with the reason if any check fails, or if the current gate gives a reason for owner approval that the earlier approval did not cover.
-- In that case, start the run without `reuse_spec`.
+- The baseline gate also stops the run, after it ran the checks, when a check named in the issue fails on the base commit and the earlier approval did not show it.
+- In these cases, start the run without `reuse_spec`.
 - A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands.
 - The run's `00-specification.md` says so.
 
@@ -144,7 +155,8 @@ Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:
 
 - On success the gate writes the same `approved-spec.json` (same digest, with `owner_decision` and `path_approvals`), records `approval.reused_from` and the PASS decision, and adds a note to `00-specification.md`.
 - `spec-decide` then returns PASS in the first iteration, so the `specification`, `spec-check` and `spec-review` nodes are skipped by their existing `when` and dependencies.
-- Any refusal fails the `init` node with its reason.
+- Any refusal of these checks fails the `init` node with its reason.
+- One more check follows after the checks ran, at the `baseline` node: when a check named in the issue fails on the base commit and the reused specification did not show it (`baseline_failing_allowed`), that node stops the run.
 
 ## Resume or abandon a run
 

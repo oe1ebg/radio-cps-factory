@@ -23,7 +23,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 ## Overview
 
 - `radio-cps-factory` is an Archon 0.18 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
-- It delivers one change per run as a signed branch and a PR.
+- It delivers one change per run as a signed branch and, by default, a PR.
 - It never merges and never force-pushes.
 - Agents never access a device; the physical radio is used only in a radio session planned with the operator, after the candidate was validated against the project and the oracle.
 
@@ -44,9 +44,9 @@ The diagram shows one delivery run: the gates that decide, the agents that propo
 
 ```mermaid
 flowchart TD
-  preflight["preflight, init, denials (gates)"] --> baseline["baseline gate: checks on the base commit"]
-  baseline --> request["request gate"]
-  request --> desk["oracle desk: oracle-questions, rcf-oracle, answers (only with an oracle)"]
+  preflight["preflight, init, denials (gates)"] --> request["request gate"]
+  request --> baseline["baseline gate: checks on the base commit"]
+  baseline --> desk["oracle desk: oracle-questions, rcf-oracle, answers (only with an oracle)"]
   desk --> specify["specification (agent), spec-check (gate)"]
   specify -->|"questions or approval needed"| review["spec-review: the owner decides"]
   review -->|"rework"| specify
@@ -68,20 +68,20 @@ flowchart TD
   verdict -->|"stop"| finish
   radio --> finish["finish"]
   finish --> result["result gate"]
-  result -->|"ready"| publish["publish gate: leak filter, push without force, draft PR"]
-  publish --> ci["ci gate: wait for the checks, mark ready only when all pass"]
+  result -->|"ready"| publish["publish gate: leak filter, push without force, draft PR by default"]
+  publish -->|"a PR to the target branch"| ci["ci gate: wait for the checks, mark ready only when all pass"]
   result -->|"not ready"| escalated["escalated-stop: notice, run cancelled, nothing pushed"]
 ```
 
 In short:
 
 1. **Preflight**: Archon version, project policy, signing identity, deny lists, device isolation, oracle sources, disk space and worktree count.
-2. **Baseline**: the project's checks and every oracle's checks run on the untouched base commit. A check that already fails stops the run before an agent starts. A pass is stored per project and reused for the same commit, policy and oracle fixtures.
+2. **Baseline**: the project's checks and every oracle's checks run on the untouched base commit. A check that already fails stops the run before an agent starts, unless the issue names it as one the run repairs. A pass is stored per project and reused for the same commit, policy and oracle fixtures.
 3. **Oracle desk**: protocol questions go to one read-only child run per oracle. Only answers that pass a deterministic leak filter come back.
-4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies, radio-safety changes and large orders.
+4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked for decisions, new dependencies, radio-safety changes, large orders and named failing baseline checks.
 5. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
 6. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
-7. **Publication**: a push without force and a draft pull request, after a leak check of the PR text. A checks gate then waits for the project's checks of the published commit, and marks the PR ready only when they all passed, the PR has no conflict and its base is the target branch. Otherwise it stays a draft.
+7. **Publication**: by default a push without force and a draft pull request, after a leak check of the PR text (the policy key `publication` can choose a push only, or nothing). For a PR to the target branch, a checks gate then waits for the project's checks of the published commit, and marks the PR ready only when they all passed, the PR has no conflict and its base is the target branch. Otherwise it stays a draft.
 
 The steps in detail follow.
 
@@ -158,15 +158,27 @@ The gate writes `.claude/settings.json` into the checkout with permission deny r
 
 **A failing check**
 
-- A failing check fails the node and names each failing check ID with its log, like a preflight problem.
-- The input `baseline=continue` goes on with a failing baseline, for an order that repairs the target: the run state records the failing check IDs (`baseline`), and every round's brief names them as `baseline_failing`.
+- The request gate (node `request`, no agent) runs before the baseline: a run from an issue records the check IDs of the issue's `Baseline failing:` line ([Failing baseline checks](intake.md#failing-baseline-checks)).
+- A failing check that the line does not name, or a named check that gave no result (for example an oracle check that could not run), fails the node, which names each such check ID with its log, like a preflight problem.
+- A timeout is a failure of the check.
+
+**Going on with a failing baseline**
+
+Two ways go on with a failing baseline, for an order that repairs the target:
+
+- The issue line lets only the named checks fail: the status is `ALLOWED`, the run state records which of them failed (`allowed_failing`), and the owner approves them with the specification.
+- The input `baseline=continue` lets every failing check through.
+
+In both, the run state records the failing check IDs (`baseline`), and every round's brief names them as `baseline_failing`.
+
+- With `reuse_spec`, the reused specification must have shown every named check that fails, or the node stops the run.
 - The checkpoint still decides every verdict.
 
 **Reuse of a pass**
 
 - A pass is stored in the project's state document `rcf/baseline`, keyed by the base commit, the policy digest and the oracle fixture digest (the newest 40 passes).
 - A later run with the same key runs nothing and records `reused_from`, the earlier run's ID.
-- A failure is never stored or reused.
+- A failure is never stored or reused, with or without named checks.
 - The `baseline` node does not declare `mutates_checkout: false`: checks change ignored files.
 
 ### 5. Oracle desk
@@ -192,7 +204,9 @@ Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, wit
 
 **When the owner is asked**
 
-- The owner is asked only when the specification has decisions, new dependencies or safety paths, or when the order is large (more than `approve_over_requirements` requirements or `approve_over_affected_paths` affected paths).
+- The owner is asked when the specification has decisions, new dependencies or safety paths, or when the order is large (more than `approve_over_requirements` requirements or `approve_over_affected_paths` affected paths).
+- The owner is always asked when checks named in the issue fail on the base commit: the gate puts them into the specification as `baseline_failing_allowed`, inside its digest, and the owner approves or rejects them.
+- To change them, reject the specification without text (a rejection with text reworks it with the same checks), edit the issue line, then remove the label and add it again. With the pack's binding, adding the label starts the new run; start it by hand only without a binding.
 - The owner's text at approval becomes `owner_decision` in the approved specification, inside its digest, and the implementer and QA follow it.
 - The leak filter checks that text first.
 
@@ -311,6 +325,7 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 #### Verdict
 
 - The verdict is ready, repair, or stop (blocked, no progress or round limit).
+- Ready needs every policy and oracle check to pass at the candidate commit, those that failed on the base commit included.
 - No progress means: the same commit, the same failing checks (by id and exit code: at the same commit their output differs only by noise such as build-cache lines) and the same QA coverage as the previous round, and the checkpoint withheld or reverted nothing that the previous round did not already lose.
 - A file that the leak filter withholds for the first time gets another round, so the implementer sees its reason codes.
 
@@ -391,13 +406,32 @@ Every merge of the target (the round's merge, this recomputation and the PR refr
 
 - When the branch the run builds on (the stack parent, or a published `target_ref`) is no longer on the remote, the gate checks whether its commits are in the target branch.
 - If they are, its PR was merged and the run continues on the target branch.
-- If they are not, the gate stops at round start, verdict or publish, before any push, and names the branch: restore the branch on the remote and resume the run, or start a new run with `target_ref` set to this run's branch.
+- If they are not, a stack parent's PR is read from the forge (`gh pr view`, with the token rule of [Forge credentials](#forge-credentials)).
+- When that PR is merged into the target branch, with any merge method, and the answer matches the parent (its number, base and head branch, a head revision that holds the parent commits the run has, and a merge commit in the target branch), the run continues on the target branch too.
+- A failed call, an unreadable answer, one that does not match, or a head revision that this checkout never fetched (the parent got a commit after the run's last fetch) counts as not merged, and the stop names which; restoring the branch lets the next action fetch that head.
+- A confirmed answer is kept in the run state once the action that confirmed it has written that state, so a later action whose forge read fails still continues on the target branch; a round start that fails before its state write keeps none.
+- Otherwise, the gate stops at round start, verdict or publish, before any push, and names the branch: restore the branch on the remote and resume the run, or start a new run with `target_ref` set to this run's branch.
 
 #### Stack parent merged and kept
 
+**When it counts as merged**
+
 - A repository may keep a branch after its PR is merged.
 - When the tip of the branch the run builds on is in the target branch, the gate treats it as merged: the run continues on the target branch and the PR goes there.
-- Like the deleted case, this relies on merge commits; a squash-merged parent is not seen as merged.
+- For a stack parent the forge's record of its PR counts too, as in the deleted case, so a squash or rebase merge is seen as merged.
+- A published `target_ref` and a run that continues its own PR have no parent PR and keep the commit check only.
+
+**After a squash or rebase merge**
+
+- The sync round merges the target, and a conflict where both changed the same lines goes to the implementer like any sync conflict.
+- The run's PR still lists the parent's original commits (no rebase, no replay), but its diff, and the own commits that the scope, signature and unchanged-candidate rules judge, hold only the run's changes.
+
+**A PR published while the parent was open**
+
+- It goes to the parent branch and is stacked: its description says to merge the parent first.
+- GitHub moves it to the target branch when the parent branch is deleted; when the branch is kept, the owner changes its base.
+- Its diff holds only the run's changes once the target is merged into it: the owner merges it into the PR's branch, by hand or with a run adopted onto the PR.
+- `tools/rcf_refresh.py --apply`, or preflight with `refresh_prs` (see [`tools/rcf_refresh.py`](#toolsrcf_refreshpy)), does it only for a PR that GitHub shows as behind or conflicting, which a PR without a conflict often is not, and pushes no merge that still conflicts.
 
 #### Sync round
 
@@ -443,7 +477,9 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 ### 10. Publish
 
 - Leak filter on the PR title, body and commit messages, then a push without force and a draft PR.
+- The policy key [`publication`](policy.md#project-policy-archonradio-cps-factoryjson) chooses what follows the scan: `pull-request` (default) does that; `push` pushes the branch and opens no PR; `none` pushes nothing and keeps the branch local.
 - `publish` always leaves the PR a draft and never marks one ready.
+- The PR body names the checks that failed on the base commit and pass at the candidate (`Repaired baseline checks`).
 
 **An existing PR**
 
@@ -524,21 +560,17 @@ Confidential knowledge from an oracle must never reach a project repository. Con
 
 Archon may keep its local records of oracle runs. They stay on the machine.
 
-The diagram shows what the leak filter scans, and where.
+The diagram shows what the leak filter scans, and where. An arrow with a label that names a scan is filtered.
 
 ```mermaid
-flowchart LR
+flowchart TD
   oracle["oracle: confidential"] --> answer["rcf-oracle agent: read-only"]
-  answer --> filter["rcf-oracle filter node: every string of the answer"]
-  filter --> parent["parent run: filters the answer again"]
-  parent --> agents["delivery agents"]
-  owner["owner's approval text"] -->|"leak filter"| agents
-  agents --> files["changed files of each round"]
-  files -->|"checkpoint scan"| commit["commit on the run's branch"]
-  agents --> spec["specification text that publish sends"]
-  spec -->|"spec-check scan"| outbound["PR title, body, commit messages"]
-  commit --> outbound
-  outbound -->|"publish scan"| github["GitHub"]
+  answer -->|"filter node scan, then the parent's scan"| agents["delivery agents"]
+  approval["owner's text at an approval"] -->|"leak filter"| agents
+  feedback["owner's specification answers and rework feedback"] -->|"no scan"| spec["specification agent"]
+  spec -->|"spec-check scan of the text publish sends"| agents
+  agents -->|"checkpoint scan of changed files"| commit["commit on the run's branch"]
+  commit -->|"publish scan of PR title, body, commit messages"| github["GitHub"]
 ```
 
 How the pack keeps it out:
@@ -682,8 +714,9 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 **Bench sessions**
 
-- For what stays open, an agent plans a bench batch in the rcf-bench plan format, the owner approves it once, and the next loop runs it with rcf-bench's gates (same lock, approval record and job protocol) and takes the verified outputs into the data folder.
-- Without the bench, the run writes `open-questions.json` as the session plan.
+- When an open question is bench work (kind `capture` or `bench_change`), an agent plans a bench batch for it in the rcf-bench plan format, the owner approves it once, and the next loop runs it with rcf-bench's gates (same lock, approval record and job protocol) and takes the verified outputs into the data folder.
+- A VM step may name [input files](bench.md#inputs) from the data folder or the repository: after the owner approved them by hash, they go unfiltered to the bench host and the VM, at most 5 files and 20 MiB. The run removes the job folder on the bench host; the VM agent removes its own copies, which no gate can check.
+- The run writes what stays open to `open-questions.json`: `capture` and `bench_change` entries are work at the radio, the others desk work.
 
 **Result and publication**
 

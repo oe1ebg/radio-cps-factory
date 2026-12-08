@@ -11,7 +11,8 @@ unpinned=$(grep -hnE '^[[:space:]]*(-[[:space:]]+)?uses:' .github/workflows/*.ym
 [ -z "$unpinned" ] || { printf 'not pinned to a commit SHA:\n%s\n' "$unpinned"; exit 1; }
 
 echo "== unit tests"
-python3 -m unittest discover -s tests
+# Split by test method over one worker per CPU; same tests as `python3 -m unittest discover -s tests`.
+python3 tools/run_tests.py
 
 echo "== workflows"
 # A workflow is a folder <name> with <name>/<name>.yaml. archon validate reads it from a pack copy, so this

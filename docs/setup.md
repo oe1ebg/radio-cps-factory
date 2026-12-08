@@ -1,6 +1,6 @@
 # Setup: machine, product repository, oracle repository
 
-Three checklists, in the order you need them, and how to update Archon or the pack.
+The setup checklists for the machine and a product repository, where to find the oracle repository checklist, and how to update Archon or the pack.
 Each step is one action. Machine values stay on the machine; repository values are in the policy file.
 
 **Contents**
@@ -103,23 +103,14 @@ The repository that `rcf-deliver` changes.
 2. [ ] **Protect the policy file.** List it in `protected_paths`.
 3. [ ] **Set each variable the policy names** in `~/.archon/.env`, then restart ([Machine setup](#machine-setup)).
 4. [ ] **Say how CI works.** The project's CI must run on draft PRs. For a repository without CI, set `ci_checks: false` ([Publish](architecture.md#10-publish)).
-5. [ ] **Keep the oracle's tool names out of tracked files,** when needed: an oracle's `runner_env` names the variable that holds the oracle's own command. The gate runs it for that oracle's checks, in a temporary copy of the oracle ([`oracle_checks` and `oracles`](policy.md#project-policy-archonradio-cps-factoryjson)).
+5. [ ] **Keep the oracle's tool names out of tracked files,** when needed: an oracle's `runner_env` names the variable that holds the oracle's own command. The gate runs it in the project checkout, only where a check of that oracle holds the argument `{oracle_runner}`. A check that names `{oracle}` also gets the path of a temporary copy of the oracle ([`oracle_checks` and `oracles`](policy.md#project-policy-archonradio-cps-factoryjson)).
 6. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)). Only an oracle repository binds `rcf-triage` ([triage setup](intake.md#setup)).
 7. [ ] **Check it.** Start one run ([Start a run](deliver.md#start-a-run)). Preflight names every problem before an agent starts.
 
 ## Oracle repository setup
 
 The repository that holds the reverse-engineering oracle, where `rcf-bench` and `rcf-analyze` run.
-A fuller guide is planned in [issue #237](https://github.com/oe1ebg/radio-cps-factory/issues/237).
-
-1. [ ] **Add the policy file** `.archon/radio-cps-factory.json` with a [`bench` key](policy.md#bench-key-bench), an [`analyze` key](policy.md#analyze-key-analyze), or both.
-2. [ ] **For analysis:** lay out the [data folder](analyze.md#data-folder-layout) and set the variable that `analyze.data_env` names.
-3. [ ] **Choose where results go:** `analyze.publication` is `local` (default) or `pull-request`. With `pull-request`, one result PR is open at a time, and the run needs `gh` and push access ([Publication](analyze.md#publication)).
-4. [ ] **For the bench:** set the bench variables and set up the VM ([Bench](bench.md)).
-5. [ ] **When a product repository uses this oracle,** its policy names the source with `source_env`, and optionally the oracle's own command with `runner_env`. Oracle checks run on a temporary copy of the oracle.
-6. [ ] **Say how CI works** when the repository also delivers with `rcf-deliver`: set `ci_checks: false` without CI.
-7. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)).
-8. [ ] **Check it.** Start one run: [analysis](analyze.md#run) or [bench batch](bench.md#run-a-batch). Preflight names every problem.
+Its checklists, for the workflows, CI, labels, bindings and the machine, are in [Set up an oracle repository](oracle-repo-setup.md).
 
 ## Update Archon or the pack
 
@@ -146,6 +137,7 @@ Do not run an older Archon binary against the database afterwards: newer version
 
 ## See also
 
+- [Set up an oracle repository](oracle-repo-setup.md)
 - [Project policy](policy.md)
 - [Bench](bench.md) and [VM setup](bench-agent.md)
 - [Analysis](analyze.md)

@@ -203,9 +203,14 @@ def failure(result: dict[str, Any], what: str) -> ValueError:
 
 # ---------------------------------------------------------------- files
 
+def temporary_name(name: str) -> str:
+    """The name write_file uses next to a file called name while it writes it; whatever is there is removed."""
+    return "." + name + ".partial"
+
+
 # Writes to a temporary name next to the file, then renames it: a reader never sees half a file, and a link planted
 # at the file's name is replaced, not followed. noclobber refuses a planted temporary file.
-WRITE_SCRIPT = ('umask 077; t="$(dirname -- "$1")/.$(basename -- "$1").partial"; rm -f -- "$t" || exit 3; '
+WRITE_SCRIPT = ('umask 077; t="$(dirname -- "$1")/' + temporary_name('$(basename -- "$1")') + '"; rm -f -- "$t" || exit 3; '
                 'set -C; cat > "$t" || { rm -f -- "$t"; exit 3; }; mv -f -- "$t" "$1" || { rm -f -- "$t"; exit 3; }')
 
 

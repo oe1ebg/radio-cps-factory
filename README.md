@@ -1,7 +1,7 @@
 # radio-cps-factory
 
 An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
-One delivery run takes one request to a signed branch and a pull request. It never merges and never force-pushes.
+One delivery run takes one request to a signed branch and, by default, a pull request. It never merges and never force-pushes.
 Further workflows work in the oracle repository: they run bench batches at the radios and analyse the vendor material.
 Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
 Gates, written in code, decide; agents only propose.
@@ -22,7 +22,7 @@ flowchart TD
   oracle["rcf-oracle, child run: oracle desk"]
   bench["rcf-bench, in an oracle repository: one approved batch"]
   analyze["rcf-analyze, in an oracle repository: one question"]
-  pr["signed branch and draft pull request"]
+  pr["signed branch, by default with a draft pull request"]
   artifacts["outputs in the run's artifacts"]
   result["result commit: local or draft pull request"]
   owner -->|"adds the label"| issue
@@ -56,13 +56,13 @@ flowchart TD
 | I want to… | Go to |
 | --- | --- |
 | Set up the machine | [Machine setup](docs/setup.md#machine-setup) |
-| Set up an oracle repository | [Oracle repository setup](docs/setup.md#oracle-repository-setup) |
+| Set up an oracle repository | [Set up an oracle repository](docs/oracle-repo-setup.md) |
 | Set up a product repository | [Product repository setup](docs/setup.md#product-repository-setup) |
 | Start work on an issue | [Triage with archon-triage](docs/intake.md#triage-with-archon-triage) |
 | Approve a plan or spec | [Approve the specification](docs/deliver.md#approve-the-specification), [the bench batch](docs/bench.md#rcf-bench-workflow) |
-| Read a run's result | [delivery](docs/deliver.md#read-the-result), [analysis](docs/analyze.md#evidence-and-outputs), [bench job](docs/bench.md#job-state) |
+| Read a run's result | [delivery](docs/deliver.md#read-the-result), [analysis](docs/analyze.md#evidence-and-outputs), [bench batch](docs/bench.md#read-the-result) |
 | Publish analysis results as PRs | [Publication](docs/analyze.md#publication) |
-| Add a bench VM job | [Plan format](docs/bench.md#plan-format): steps with `program`, `version`, `model` and `optional` outputs |
+| Add a bench VM job | [Run a batch](docs/bench.md#run-a-batch); its VM steps name `program`, `version`, `model`, `optional` outputs and `inputs` ([Plan format](docs/bench.md#plan-format)) |
 | Resume a stopped run | [delivery](docs/deliver.md#resume-or-abandon-a-run), [analysis loop](docs/analyze.md#interrupted-loop) |
 | Find a policy key | [Project policy reference](docs/policy.md) |
 
@@ -71,6 +71,7 @@ flowchart TD
 | File | What it answers |
 | --- | --- |
 | [docs/setup.md](docs/setup.md) | How do I set up a machine and a repository, and update them? |
+| [docs/oracle-repo-setup.md](docs/oracle-repo-setup.md) | What do I set up in an oracle repository, for the factory and for CI? |
 | [docs/deliver.md](docs/deliver.md) | How do I run `rcf-deliver`, approve, read and continue a run? |
 | [docs/architecture.md](docs/architecture.md) | How does it work: the gates, the trust boundaries, devices, worktrees? |
 | [docs/policy.md](docs/policy.md) | What does each policy key mean? |

@@ -12,6 +12,7 @@ This page describes its nodes, its gates, its result and its publication.
 - [Nodes](#nodes)
 - [Hypotheses](#hypotheses)
 - [Grading](#grading)
+- [Subjects](#subjects)
 - [Scope](#scope)
 - [Static lane: rea-container over MCP](#static-lane-rea-container-over-mcp)
 - [Compare lane](#compare-lane)
@@ -24,12 +25,14 @@ This page describes its nodes, its gates, its result and its publication.
 - [Publication](#publication)
 - [Evidence and outputs](#evidence-and-outputs)
 - [Check the result commit's signature](#check-the-result-commits-signature)
+- [Decisions](#decisions)
 - [See also](#see-also)
 
-`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for what stays open, and commit the docs, the notes and one data-free test on the run's branch.
+`rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for the open questions that are bench work (kind `capture` or `bench_change`), and commit the docs, the notes and one data-free test on the run's branch.
 
 - Agents propose; the gates decide.
 - With `publication: "local"` (the default) nothing of a run leaves the machine: no push, no PR.
+- The one exception is the [input files](bench.md#inputs) of a bench session that the owner approved: they go to the bench host and the VM.
 - With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
 
 This document is the contract between the pack, the oracle repository's policy and the machine. It names no repository, host, path, radio or oracle content.
@@ -73,7 +76,7 @@ Every oracle repository uses this layout for its vendor material.
 
 ## Run
 
-In an oracle repository whose policy has an `analyze` key, with the data folder variable in `~/.archon/.env`, podman, and the rea-container image pulled by its digest ([Setup](setup.md#oracle-repository-setup), [Machine](#machine)):
+In an oracle repository whose policy has an `analyze` key, with the data folder variable in `~/.archon/.env`, podman, and the rea-container image pulled by its digest ([Oracle repository setup](oracle-repo-setup.md), [Machine](#machine)):
 
 ```sh
 archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-analyze "The question"   # installed
@@ -85,7 +88,7 @@ archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, 
 - The run commits the docs and one data-free test on its branch only when every check passes with them.
 - With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository.
 - What stays open is in the run's artifacts as `open-questions.json`.
-- Without `bench: true` in the policy, that file is the plan for the next session at the radio.
+- Each entry has a kind: `capture` and `bench_change` entries are work for the next session at the radio, `static` and `review` entries are desk work.
 
 ## Nodes
 
@@ -127,17 +130,17 @@ flowchart TD
    - Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
 2. `denials` (always, also on every resume): the agents' read denials as in `rcf-bench` (the delivery denials and `~/.ssh`), and the static lane's MCP configuration (see below).
 3. `intake` (gate): hashes every file of the data folder into `manifest.json` (relative path, sha256, size). A symbolic link that leaves the folder, a broken link and a special file are refused. A link inside the folder is hashed as its target. Agents never fetch anything.
-4. `survey` (agent, read-only): what the repository already knows about the question, hypotheses for the lanes, and the scope: the data files the question applies to ([Scope](#scope)).
+4. `survey` (agent, read-only): what the repository already knows about the question, the canonical subjects ([Subjects](#subjects)), hypotheses for the lanes, and the scope: the data files the question applies to ([Scope](#scope)).
 5. `loops` (at most `max_loops`): each loop
-   - `loop-start`: the loop number, whether a batch of the previous loop waits for its session, the policy's grading rules as text for the lanes, and (first loop) the survey's scope checked against the manifest.
+   - `loop-start`: the loop number, whether a batch of the previous loop waits for its session, the policy's grading rules as text for the lanes, the file of canonical subjects, and (first loop) the survey's scope checked against the manifest.
    - the session of that batch, with rcf-bench's gates: `vm-start`, `dispatch`, `vm-wait`/`vm-check`, `collect`, then `session-end`. See [Sessions](#sessions).
-   - `static` and `compare` (agents, in parallel): typed hypotheses.
-   - `verify` (gate): checks the hypotheses, applies the grading rules, runs the checks on the real files and the coverage check.
-   - `planning` (only with open questions, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans; a plan with no steps stops the planning at once.
+   - `static` and `compare` (agents, in parallel): typed hypotheses and search notes.
+   - `verify` (gate): checks the hypotheses and the search notes, applies the grading rules, runs the checks on the real files and the coverage check.
+   - `planning` (only with an open question that is bench work, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans; a plan with no steps stops the planning at once.
    - `plan-result`: the batch as plain text for the owner, or the end of the loops. A plan with a VM step also ends the loops when the [job signing key](bench.md#job-signing-key) is not set or cannot sign; the run's end reason names the key. A loop whose `static` or `compare` node failed stays open and does not count toward `max_loops` ([Interrupted loop](#interrupted-loop)).
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
 6. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
-7. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test.
+7. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
 8. `result-check` (gate): paths, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
 9. `finish` (always), `publish` (always; it releases the repository's lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
@@ -145,12 +148,13 @@ The run state is the native state document `rcf/analyze/<run id>`; each loop's b
 
 ## Hypotheses
 
-Both lanes return `{hypotheses: [...]}`; each hypothesis is:
+Both lanes return `{hypotheses: [...], notes: [...]}`; each hypothesis is:
 
 ```json
 {"subject": "Channel block", "property": "length", "value": "16", "grade": "C",
  "evidence": [{"file": "captures/read-1.bin", "sha256": "<its hash in the manifest>"}],
- "location": "ChannelReader.Read, offset 0x10"}
+ "location": "ChannelReader.Read, offset 0x10",
+ "observation": {"kind": "capture", "text": "Record one read and compare the block."}}
 ```
 
 - `subject`: one line, 1–80 characters, in the repository's own words.
@@ -159,10 +163,25 @@ Both lanes return `{hypotheses: [...]}`; each hypothesis is:
 - `grade`: `C` (confirmed), `E` (evidence, not confirmed) or `?` (open), as in `rcf-oracle`.
 - `evidence`: at most 10 files of the manifest, each by relative path and the hash the manifest holds, never content. `C` and `E` need at least one.
 - `location`: one line, at most 200 characters: where in the evidence the finding is (tool, symbol or offset; for example a class and method, an address or an offset). Required for `C` and `E` from the static lane; optional for the compare lane; empty counts as missing.
+- `observation`: optional, `{kind, text}`: what could settle an `E` or `?`. `kind` is `static` (another static reading), `capture` (record what the program and the radio exchange), `bench_change` (change one setting and compare before and after) or `review` (a person decides). `text` is one line, at most 300 characters; an empty one counts as none. Any other shape refuses the hypothesis. When the leak filter finds a deny-list term, a path, an e-mail address or raw data in the text, the text is withheld; the kind and the hypothesis stay, and the open question says that the text was withheld.
 
 `verify` refuses a hypothesis with any problem as a whole, and keeps at most `max_hypotheses` valid ones per lane; the problems name hypothesis numbers and rules, never values (`loops/<n>/hypotheses.json`). Then it applies the grading rules ([Grading](#grading)).
 
-It merges the valid ones with those of earlier loops, one entry per subject and property: the strongest grade wins, and two values of the same grade in `commit_grades` that differ are a conflict.
+A search that found nothing is not a value: the lane reports it as grade `?` with an empty value. A `?` never conflicts with the other lane's `C` or `E` and is never a candidate. An absence that the material shows (a reply without a checksum) is a finding with a value, and can conflict like any other.
+
+**Search notes**
+
+- `notes` holds at most 50 `{subject, text}` (one line each, at most 80 and 200 characters): what a lane looked at and ruled out.
+- A note is not a finding. It is never merged, so it is never a candidate and never conflicts.
+- `verify` stores the notes of each loop, and `report.md` lists them for the reviewer.
+- A note that breaks the format or that the leak filter finds something in is left out. `loops/<n>/hypotheses.json` records what was left out (`dropped`: lane, number, rules or reason codes, never text).
+
+**Merge**
+
+- It merges the valid ones with those of earlier loops, one entry per subject (any case, any white space) and property: the strongest grade wins, and two values of the same grade in `commit_grades` that differ in more than white space are a conflict.
+- Case counts in a value.
+- A conflict stays on its entry for the rest of the run, with the lanes and loops that disagreed (`conflict_with`).
+- The entry keeps the winner's observation, also a withheld one, or the other one's when the winner has none.
 
 An entry whose grade is in `commit_grades` and that has no conflict is a **candidate**; everything else is **open**. A candidate is confirmed only when `result-check` passes with the result's change in place.
 
@@ -177,6 +196,10 @@ For example, "app code and a capture" is `{"min_files": 2, "kinds": [["app/**"],
 - `loops/<n>/hypotheses.json` records each downgrade as `{lane, hypothesis, from, to, rules}`: the hypothesis number and the names of the rules it missed (`grading C min_files`, `grading C kinds group 2`), never values.
 - `verify` counts them (`downgraded`).
 - The lanes get the rules as plain text from `loop-start` (`grading`), with the grades the result commits, so a lane has no reason to grade `C` for its finding to be recorded.
+
+## Subjects
+
+The two lanes work in parallel and merge only on the same subject and property, so they get the same names. The survey returns `subjects`: the fields, blocks and commands the question touches. In the first loop, `loop-start` writes `subjects.json`: these names and then the subjects of the survey's hypotheses, each once (any case, any white space), at most 100; invalid entries are left out and named by number (`problems`). Both lanes use a listed subject exactly when one fits, and their own words when none does. The gate matches no synonyms: a wrong merge would commit one lane's value under the other's evidence.
 
 ## Scope
 
@@ -208,7 +231,7 @@ The node declares the file `optional: true`, because Archon checks the path when
 
 ## Verify
 
-Per loop: the data folder must still match the manifest (any change outside the run fails closed), the hypotheses and the grading as above, every check of `checks` on the real files, and the coverage check (logs in `loops/<n>/checks/`). Its output carries counts and states only. It plans a session when open questions remain, `bench` is `true` and the loop is below `max_loops`.
+Per loop: the data folder must still match the manifest (any change outside the run fails closed), the hypotheses and the grading as above, every check of `checks` on the real files, and the coverage check (logs in `loops/<n>/checks/`). Its output carries counts and states only. It plans a session when `bench` is `true`, an open question is bench work (kind `capture` or `bench_change`) and the loop is below `max_loops`. With the bench, these questions are selected before all others, so a `static` or `review` question never takes their place within `max_open_questions`. When no open question is bench work, the loops end and the end reason says so.
 
 ## Interrupted loop
 
@@ -240,21 +263,25 @@ The lock, the approval record (`approval.json`, checked against Archon's `wait_a
 
 Only the outputs of VM steps reach the data folder; bench-host commands leave only their logs.
 
+**Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM: at most 5 files and 20 MiB together, each approved by the owner with its hash, never copied back. `finish` removes the job folder on the bench host; the VM agent removes its own copies, which no gate can check. A data input must be in the run's manifest and still match it. Naming a data file as an input adds its path to the run's local records and the approval text, and its name to the job's `JOB.json` and `SHEET.md`; it adds nothing to notices, issue comments, the PR body or commits.
+
 ## No bench
 
-Without `bench: true`, the loops never plan a session. `settle` writes `open-questions.json`: at most `max_open_questions` entries, each with `subject`, `property`, `unknown` (what is not known) and `observation` (a suggested observation in plain words). This is the session plan for the operator, and the run is useful before a radio is there.
+Without `bench: true`, the loops never plan a session. `settle` writes `open-questions.json`: at most `max_open_questions` entries, each with `subject`, `property`, `unknown` (what is not known), `observation` (a suggested observation in plain words) and its `kind`. The observation is the one a lane proposed. A conflict is always of kind `review`, and the gate's sentence names the lanes and loops that disagree. When no lane proposed an observation, the kind is `review` and the sentence says that a person decides how to settle the point. When the leak filter withheld a proposed text, the kind stays and the sentence says that the text was withheld. The `capture` and `bench_change` entries are the operator's session at the radio; `static` and `review` entries are desk work. The run is useful before a radio is there.
 
-- The open entries are deduplicated (one per subject and property, one per observation text) and ranked, so the same entries always give the same list: subjects the survey's hypotheses name first (the survey reads the question), then conflicts, then grade `E` before `?`, then entries more lanes touched, then the order first seen.
+- The open entries (one per subject and property) are ranked, so the same entries always give the same list: the survey's canonical subjects first (the survey reads the question), then conflicts, then grade `E` before `?`, then entries more lanes touched, then the order first seen.
 - The rest stay in `hypotheses.json` only.
-- `verify` writes the same selection per loop (`loops/<n>/open-questions.json`) for the experiment plan.
+- `verify` writes its selection per loop (`loops/<n>/open-questions.json`) for the experiment plan; with the bench it ranks the bench work first ([Verify](#verify)).
 
 ## Result
 
-`result-write` documents every candidate in `docs_paths` with its grade marker, records each in the notes file, and writes one test in `test_paths` that exercises code on synthetic bytes, without the data folder.
+`result-write` documents every candidate in `docs_paths` with its grade marker, records each in the notes file, and writes one test in `test_paths` that exercises code on synthetic bytes, without the data folder. It states each fact once in the docs, preferably in one table per section or subject with the subject in every row and the marker in the last column.
+
+The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay. It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 5). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate. It runs no coverage check. Logs go to `result/agent-checks/`. The result only informs the agent; `result-check` runs every check again and decides.
 
 **Grade marker.** A committed fact carries its grade in its paragraph, list item or table row: `[C]` or `[E]`, with the brackets, upper case. For example `The channel block is 16 bytes long [C].` or a table row `| Channel block | length | 16 | [C] |`. A line that says something is not known yet carries `[?]`, for example `The checksum algorithm is not known yet [?].`
 
-**Notes file.** `notes_path` holds one line per committed fact with its marker, its subject, its location exactly as the lane gave it, and every evidence file by its relative path in the data folder, for example:
+**Notes file.** The run's notes file is `notes_path`, or its own new file in `notes_dir`. `settle` names it for the result agent, and `result-check` uses that recorded path. It holds one line per committed fact with its marker, its subject, its location exactly as the lane gave it, and every evidence file by its relative path in the data folder, for example:
 
 ```text
 - [C] Channel block / length: 16. Location: ChannelReader.Read, offset 0x10. Evidence: app/v5/main.bin, captures/read-1.bin.
@@ -273,8 +300,8 @@ The evidence files say which build the finding came from.
    - A block that names the subject without the value states no finding (a heading, a status line, a lead-in), and needs no marker.
    - A subject named only in a reference does not count either: the text of a Markdown link with a target (`[text](target)`), or a quoted name after `section` or `§` (`section "Channel record: name field"`).
    - A `[?]` line is accepted for any subject: the gate cannot tell whether it also states a value, so the prompt forbids that and the owner's review checks it.
-3. Notes: the notes file must exist and hold, for every candidate, one line with its marker, its subject, its location (when it has one) and each of its evidence files. Problems name candidate numbers, never values.
-4. The test's source: a test whose added lines name a docs folder (the fixed folders of `docs_paths`, as a string or followed by `/`), the notes path, or a string that ends in `.md` is refused. A test checks code, not the wording of the docs.
+3. Notes: the notes file must exist and hold, for every candidate, one line with its marker, its subject, its location (when it has one) and each of its evidence files. With `notes_dir`, the notes file must be new (added, not modified) and the only change in that folder, at any depth: a changed, deleted or second file there is refused. Problems name candidate numbers and the notes file, never values or other files.
+4. The test's source: a test whose added lines name a docs folder (the fixed folders of `docs_paths`, as a string or followed by `/`), the notes path, the notes folder (as a string or followed by `/`), or a string that ends in `.md` is refused. A test checks code, not the wording of the docs.
 5. The leak filter scans every added line: deny lists, paths and e-mail addresses (as `rcf-deliver`), and raw data (hex dumps, long hex runs, base64, byte lists).
    - The base64 check skips the exact paths of the manifest's files, because the notes must name them and a deep path with mixed-case names looks like base64; base64 anywhere else on the line is still refused.
    - A binary file is refused.
@@ -288,14 +315,16 @@ The evidence files say which build the finding came from.
 What the gate cannot check:
 
 - The marker rule finds a fact by its subject and value. A fact written without the subject's words (a pronoun, a synonym) or with the value in other words (`sixteen` for `16`) is not found, and a heading is not checked. One marker covers its whole block, so a paragraph with two facts of the same grade needs it once.
-- The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; only the `.md` rule applies then.
+- A search that found nothing, written as a value of grade `C` or `E`, is not recognised, and neither is a search note written as a hypothesis. The prompts forbid both; the owner's review checks it.
+- Whether the docs state a value of an open question in other words. The prompt forbids it.
+- The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; then only the notes path or notes folder and the `.md` rule apply.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
 Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes).
 
 A run with nothing confirmed ends `OPEN`, without a commit (`INCOMPLETE` when no loop was verified, see [Interrupted loop](#interrupted-loop)).
 
-A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3), and the leak filter's codes (rule 5).
+A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3, the markers and the candidate lines), `notes` (rule 3, the `notes_dir` rule), and the leak filter's codes (rule 5).
 
 The ended comment on the issue posts them ([intake.md](intake.md)).
 
@@ -339,7 +368,7 @@ With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; 
 
 ## Evidence and outputs
 
-- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `survey.json` (the survey's subjects, for the ranking), `hypotheses.json`, `loops/<n>/` (hypotheses, problems and downgrades, checks, open questions, session records), `candidates.json`, `open-questions.json`, `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md`.
+- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the search notes and how many were left out).
 - Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
 
 ## Check the result commit's signature
@@ -354,10 +383,18 @@ git log --show-signature -1
 
 The e-mail and the public key are those of the automation identity (`FACTORY_SIGNING_CONFIG`: its `email` and `public_key`). `%G?` then shows `G` for the result commit.
 
+## Decisions
+
+The owner decided on 2026-12-07 not to add three points of the design.
+
+- **No export of synthetic fixtures for now.** The product repositories get no test fixtures from an oracle repository through this workflow. When a product repository needs such fixtures, that is a new, separate issue.
+- **No `archon-investigate` or `archon-plan` for the survey and the experiment plan.** The `survey` and `experiment` nodes are bound to this workflow's gates (manifest, grading, scope, the rcf-bench plan format and approval) and to the leak filter. Archon's generic workflows do not know them.
+- **No policy key that narrows the agents' tools.** `rcf-analyze.yaml` fixes each agent node's tools as part of its contract (read-only lanes, MCP only in the static lane). A policy key would make this behaviour depend on the target repository and would weaken the contract tests (`tests/test_rcf_contracts.py`).
+
 ## See also
 
 - [Analyze key](policy.md#analyze-key-analyze)
-- [Setup](setup.md#oracle-repository-setup)
+- [Oracle repository setup](oracle-repo-setup.md)
 - [Bench](bench.md)
 - [Issue intake](intake.md)
 - [How it works](architecture.md#analysis-in-an-oracle-repository)

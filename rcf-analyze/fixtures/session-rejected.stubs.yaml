@@ -8,15 +8,16 @@ denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
+  subjects: []
   summary: The repository documents nothing about the question.
   hypotheses: []
   scope: []
   scope_note: The survey could not tell which files apply.
-loop-start: {loop: 2, session: true, vm_start: false, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true}
+loop-start: {loop: 2, session: true, vm_start: false, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE}
 dispatch: {approved: false, vm: false, job_id: "", steps_run: 0, reason: The owner rejected the batch}
 session-end: {loop: 2, session: REJECTED, analyse: false, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 plan-result: {status: NONE, continue: false, batch: "", reason: The owner rejected the session of loop 1}
-settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The owner rejected the session of loop 1, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The owner rejected the session of loop 1, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the owner rejected the session of loop 1", report: REPORT-FILE}

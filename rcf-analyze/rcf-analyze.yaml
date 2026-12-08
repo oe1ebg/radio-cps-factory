@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles what stays open, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Analysis
   short: Analyze
-  blurb: "One analysis question in an oracle repository: static and compare lanes propose typed hypotheses, the gates check them, a bench session settles what stays open, and a gate commits docs and a data-free test. It stays local, or a gate opens a draft PR when the policy says so."
+  blurb: "One analysis question in an oracle repository: lanes propose typed hypotheses, gates check them, a bench session covers open bench work (capture or bench_change), and a gate commits docs and a data-free test. It stays local, or opens a draft PR if the policy says so."
   phases:
     - label: "Preflight"
       cards:
@@ -79,7 +79,7 @@ display:
     - label: "Plan"
       cards:
         - title: "Experiment plan"
-          text: "An agent plans a bench batch for what stays open; the plan gate checks it, at most four times."
+          text: "An agent plans a batch for the open bench work (capture or bench_change); the plan gate checks it, at most four times."
           icon: document
           kind: agent
           covers:
@@ -315,12 +315,18 @@ nodes:
         scope_note:
           type: string
           maxLength: 500
-      required: [summary, hypotheses, scope, scope_note]
+        subjects:
+          type: array
+          maxItems: 100  # SUBJECTS_MAX in .shared/analyze.py
+          items:
+            type: string
+            maxLength: 80
+      required: [summary, subjects, hypotheses, scope, scope_note]
       additionalProperties: false
 
   # ---------------------------------------------------------------- loops
   # One loop: the session of the batch the previous loop planned (if any), the two lanes, the gate, and a plan for
-  # what stays open. Archon: a wait must end the body, so each loop first runs the batch that the owner answered at
+  # the open bench work. Archon: a wait must end the body, so each loop first runs the batch that the owner answered at
   # the end of the previous loop. The gate ends the loops (plan-result); max_iterations only bounds them.
   - id: loops
     display:
@@ -365,7 +371,9 @@ nodes:
                 type: integer
               scope_all:
                 type: boolean
-            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all]
+              subjects:
+                type: string
+            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all, subjects]
             additionalProperties: false
 
         # Only for an approved batch with a VM step when the bench policy names a VM agent (agents).
@@ -578,9 +586,34 @@ nodes:
                     location:
                       type: string
                       maxLength: 200
+                    observation:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          enum: [static, capture, bench_change, review]
+                        text:
+                          type: string
+                          maxLength: 300
+                      required: [kind, text]
+                      additionalProperties: false
                   required: [subject, property, value, grade, evidence, location]
                   additionalProperties: false
-            required: [hypotheses]
+              notes:
+                type: array
+                maxItems: 50  # NOTES_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    subject:
+                      type: string
+                      maxLength: 80
+                    text:
+                      type: string
+                      maxLength: 200
+                  required: [subject, text]
+                  additionalProperties: false
+            required: [hypotheses, notes]
             additionalProperties: false
 
         - id: compare
@@ -635,9 +668,34 @@ nodes:
                     location:
                       type: string
                       maxLength: 200
+                    observation:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          enum: [static, capture, bench_change, review]
+                        text:
+                          type: string
+                          maxLength: 300
+                      required: [kind, text]
+                      additionalProperties: false
                   required: [subject, property, value, grade, evidence]
                   additionalProperties: false
-            required: [hypotheses]
+              notes:
+                type: array
+                maxItems: 50  # NOTES_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    subject:
+                      type: string
+                      maxLength: 80
+                    text:
+                      type: string
+                      maxLength: 200
+                  required: [subject, text]
+                  additionalProperties: false
+            required: [hypotheses, notes]
             additionalProperties: false
 
         - id: verify
@@ -683,12 +741,12 @@ nodes:
             required: [loop, valid, refused, downgraded, candidates, open, checks_pass, failing, covered, total, plan, questions]
             additionalProperties: false
 
-        # The experiment plan: rcf-bench's plan gate, for what stays open. Problems go back to the agent; the gate
+        # The experiment plan: rcf-bench's plan gate, for the open bench work. Problems go back to the agent; the gate
         # stops after four plans.
         - id: planning
           display:
             label: "Experiment plan"
-            text: "Plans and checks a bench batch for the open questions, at most four times."
+            text: "Plans and checks a bench batch for the open bench work, at most four times."
           depends_on: [verify]
           when: "$verify.output.plan == true"
           loop_group:
@@ -718,15 +776,17 @@ nodes:
                       type: string
                     max_steps:
                       type: integer
+                    bench_kinds:
+                      type: string
                     questions:
                       type: string
-                  required: [plan, round, brief, commands, max_steps, questions]
+                  required: [plan, round, brief, commands, max_steps, bench_kinds, questions]
                   additionalProperties: false
 
               - id: experiment
                 display:
                   label: "Experiment"
-                  text: "An agent writes a bench batch in the rcf-bench plan format for the open questions."
+                  text: "An agent writes a bench batch in the rcf-bench plan format for the open bench work."
                 mutates_checkout: false
                 depends_on: [plan-start]
                 when: "$plan-start.output.plan == true"
@@ -781,6 +841,12 @@ nodes:
                           model:
                             type: string
                             maxLength: 100
+                          inputs:
+                            type: array
+                            maxItems: 5
+                            items:
+                              type: string
+                              maxLength: 300
                         required: [kind]
                         additionalProperties: false
                   required: [summary, steps]
@@ -903,13 +969,15 @@ nodes:
           type: string
         notes_path:
           type: string
-      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path]
+        notes_new:
+          type: boolean
+      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new]
       additionalProperties: false
 
   - id: result-write
     display:
       label: "Result"
-      text: "An agent writes the docs change with grade markers, the notes with locations and evidence files, and one data-free test of code on synthetic bytes."
+      text: "An agent writes the docs with grade markers, the notes and one data-free test on synthetic bytes, and can run the policy's checks."
     depends_on: [settle]
     when: "$settle.output.write == true"
     command: result-write
@@ -919,6 +987,33 @@ nodes:
     allowed_tools: [Read, Grep, Glob, Write, Edit]
     idle_timeout: 900000
     maxBudgetUsd: 6
+    tools:
+      run_check:
+        description: "Run one of the analyze policy's checks by its id on the checkout as it is now, through the gate: without device access, with the data folder variable set. Use it to see whether your test passes. It refuses a change outside docs_paths and test_paths or with a leak finding. Files the check writes that the project does not ignore are removed afterwards. result-check runs every check again and decides."
+        script: run-check
+        input_schema:
+          type: object
+          properties:
+            id:
+              type: string
+              description: "The id of a check in the policy's analyze.checks"
+          required: [id]
+          additionalProperties: false
+        output_schema:
+          type: object
+          properties:
+            id:
+              type: string
+            exit_code:
+              type: integer
+            timed_out:
+              type: boolean
+            tail:
+              type: string
+            log:
+              type: string
+          required: [id, exit_code, timed_out, tail, log]
+        timeout: 7200000
     output_format:
       type: object
       properties:
