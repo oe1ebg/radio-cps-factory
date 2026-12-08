@@ -1,5 +1,16 @@
 # Issue labels
 
+The colour scheme of the issue labels, and the tool that applies it to a repository.
+
+**Contents**
+
+- [The scheme](#the-scheme)
+- [The start labels](#the-start-labels)
+- [The palette file](#the-palette-file)
+- [Run it on a repository](#run-it-on-a-repository)
+- [Change the palette](#change-the-palette)
+- [See also](#see-also)
+
 The labels that Archon and the pack write (`archon-*`, `factory:*`) and the GitHub default labels share one colour scheme. `tools/labels.json` holds it. `tools/rcf_labels.py` applies it to a repository.
 
 ## The scheme
@@ -52,3 +63,9 @@ On a repository that already has Archon labels, run it once to set the palette c
 ## Change the palette
 
 Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every label Archon 0.18 declares and every pack label. A new Archon label or pack label needs an entry.
+
+## See also
+
+- [Issue intake](intake.md)
+- [Setup](setup.md)
+- [Glossary](glossary.md)
