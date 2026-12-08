@@ -86,7 +86,7 @@ Preflight checks:
 - the automation signing identity (a test signature made with its key must verify against its allowed signers)
 - the deny lists
 - device isolation
-- `gh` when the policy publishes PRs
+- `gh` when the policy publishes PRs, and the forge: the run's repository is the one `target_remote` pushes to, and the account of Archon's forge (recorded as `forge_actor`) is the automation account's when `FACTORY_GH_TOKEN` is set ([Forge credentials](#forge-credentials))
 - the oracle path
 - the agents' read denials (see [Read denials](#3-read-denials))
 - at least `min_free_gb` of free disk and at most `max_worktrees` worktrees
@@ -483,14 +483,15 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 
 **An existing PR**
 
-- When the run's branch already has an open PR to the same base (a run that brings that PR up to date), the push updates it and the PR text becomes a comment on it; a PR that is ready goes back to draft before the push, because the push starts its checks again.
+- When the run's branch already has an open PR to the same base (a run that brings that PR up to date), the push updates it and the PR text becomes a comment on it (one per run, marked `<!-- rcf-publish <run id> -->`, so a repeated `publish` updates it); a PR that is ready goes back to draft before the push, because the push starts its checks again.
 - An open PR to another base stops before the push.
 - The PR body says in one sentence that the PR stays a draft until its checks have passed (and, for a stacked PR, until its base is merged).
 
 **Credentials and refusal**
 
-- Push and `gh` calls use the automation account's token when `FACTORY_GH_TOKEN` is set (see [Secrets of the factory](#secrets-of-the-factory)).
-- A refused push or `gh` call fails the step as it does without the token; the gate tries no other credential.
+- Push and `gh` calls use the automation account's token when `FACTORY_GH_TOKEN` is set (see [Secrets of the factory](#secrets-of-the-factory)); the PR itself is read, opened, commented and drafted through [typed forge calls](#forge-credentials).
+- A refused push, `gh` call or forge call fails the step; the gate tries no other credential.
+- With `publication: "pull-request"`, a forge account or repository that does not match stops before the push.
 - Otherwise the run escalates: the notice names the reason, and the run ends (see [Escalation](#escalation)).
 
 #### Ready rule
@@ -519,16 +520,16 @@ The rule returns ready yes or no, reason codes, and the names of the checks that
 - It runs only when `publish` reports a PR to `target_branch` (`ci_due`).
 - It reads the PR every 30 seconds until the rule says ready, a check failed, the PR conflicts or carries `factory:conflict`, or `ci_wait_seconds` have passed (`0` reads once).
 - A PR without checks yet counts as not finished, so the gate keeps waiting.
-- When the rule says ready, it runs `gh pr ready`; otherwise the PR stays a draft, and a PR that is ready goes back to draft.
+- When the rule says ready, it marks the PR ready (`pr.ready`); otherwise the PR stays a draft, and a PR that is ready goes back to draft (`pr.draft`).
 - The node passes in every case: a red CI does not fail the run.
 - It writes `draft` and `ci` (`status` GREEN, RED, PENDING, UNREADABLE or SKIPPED, `failed`, `unfinished`, `reasons`) to `publication.json` and the run state, and sends one notice with the check names, each cut to 40 characters, at most ten.
-- When `gh` cannot change the draft state, the PR keeps its state and `publication.json` records the error.
+- When the forge cannot change the draft state, the PR keeps its state and `publication.json` records the error.
 - The node's timeout covers the longest `ci_wait_seconds` plus the gate margin.
 
 #### Later ready paths
 
 - Preflight, and `tools/rcf_ready.py` on demand, apply the same rule to every open factory draft with base `target_branch`, not only stacked ones: a stacked PR whose parent was merged (GitHub retargets it), and a PR whose checks finished after its run.
-- Preflight records the result in `preflight.json` as `ready_drafts` (`ready`, `waiting` with state and reasons, `errors`); a `gh` failure there leaves the PR a draft and never stops the run.
+- Preflight records the result in `preflight.json` as `ready_drafts` (`ready`, `waiting` with state and reasons, `errors`); a `gh` or forge failure while it applies the rule leaves the PR a draft and never stops the run.
 
 #### CI on drafts
 
@@ -762,7 +763,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 ### Forge credentials
 
 - `FACTORY_GH_TOKEN` holds the token of the automation account.
-- When it is set and not empty, every forge action of the gate uses it and nothing else, through one helper in `.shared/rcf.py` (`forge_execute`): a `gh` call gets `GH_TOKEN=<token>` in its own environment, and `GITHUB_TOKEN`, the enterprise tokens and `SSH_AUTH_SOCK` are removed from it.
+- When it is set and not empty, every `gh` call and every git command to the target's remote uses it and nothing else, through one helper in `.shared/rcf.py` (`forge_execute`): a `gh` call gets `GH_TOKEN=<token>` in its own environment, and `GITHUB_TOKEN`, the enterprise tokens and `SSH_AUTH_SOCK` are removed from it.
 - A git command that talks to the target's remote (`push`, `fetch`, `ls-remote`) runs with every configured credential helper reset for that one command, also the helpers scoped to a host, and one helper that answers from the command's environment.
 - `GIT_SSH_COMMAND=false` makes an SSH remote fail instead of using the machine's key.
 - The token is in no argument, no config file and no file on disk.
@@ -773,6 +774,23 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - Without the variable, `forge_login` is `null` and the note says that the machine's own credential is used, and calls are unchanged.
 - The gate masks the token's value in the output of every command it stores or raises.
 - Out of scope: the oracle repository's clone and fetch (it is another repository with its own source variable).
+
+**Typed forge calls**
+
+- The gate opens, reads by head branch, drafts, marks ready and comments on its own PRs with `archon forge` (`pr.create`, `pr.view`, `pr.draft`, `pr.ready`, `comment.upsert`), through `forge_call` in `.shared/rcf.py`.
+- These calls use the credential of the machine's Archon forge config (`forge.hosts.<host>.token_env` in `~/.archon/config.yaml`), not `GH_TOKEN`.
+- With `FACTORY_GH_TOKEN` set, each gate process reads the forge's account (`actor.self`) before its first typed call and stops when it is not the token's account. Nothing is written then.
+- Without the variable there is no account to compare with: the gate records the forge's account and goes on.
+- The repository is the run's (`ARCHON_RUN_REPOSITORY`, as the engine's `repository()` reads it), or the push remote's outside a run. Before a push that a PR call follows, the two must name the same repository.
+- A typed call that fails, or whose answer cannot be read, fails the step or is recorded as its error. There is no retry and no fallback to `gh`.
+- Text goes through the leak filter before any call that carries it; the request travels in a private temporary file, not in the arguments.
+
+**Calls that stay on `gh`**
+
+- Lists of open PRs (stacking, the ready paths, the refresh, the analysis lock): the typed operations list by one label, return only the newest, or ask a search index.
+- The read of one PR with its checks, mergeable state and labels: `pr.view` has none of them.
+- The branch rules (merge queue): there is no operation.
+- The `factory:conflict` label, the issue calls of [intake](intake.md), `gh auth status`, the token's login and `tools/rcf_labels.py`.
 
 ### The gate's commit
 
@@ -857,7 +875,7 @@ An open PR, draft or ready, on a factory run branch (`archon/task-rcf-deliver-` 
 - a branch that a live run (running, pending, paused or failed) of this clone has checked out. When Archon cannot list its runs, nothing is pushed;
 - a PR with the label `factory:conflict`.
 
-Before the first PR, the gate checks the automation identity as preflight does, with a test signature. An identity that fails is an error, so it never reads as a foreign branch.
+Before the first PR, the gate checks the automation identity as preflight does, with a test signature, and, when it applies, the [forge's account](#forge-credentials), before any label, push or comment. An identity that fails is an error, so it never reads as a foreign branch.
 
 ### Merge, check, push
 
@@ -872,7 +890,7 @@ Before the first PR, the gate checks the automation identity as preflight does, 
 ### When a person must step in
 
 - A conflict or a failed check pushes nothing. A check that times out or cannot run counts as failed.
-- The PR gets the label `factory:conflict` (created when the repository lacks it) and one comment from a fixed template: the conflicting paths, or the ids of the failed checks.
+- The PR gets the label `factory:conflict` (created when the repository lacks it) and one comment from a fixed template: the conflicting paths, or the ids of the failed checks. The comment is marked with the target commit, so a repeated post for that commit updates it.
 - The leak filter checks each name; a flagged one is withheld, never redacted. Check output stays on the machine, in the run's artifacts.
 - Remove the label to hand the PR back to the refresh and to the ready rule. Until then a draft stays a draft.
 - A check that already fails on the target labels every PR that is refreshed.
@@ -882,7 +900,7 @@ Before the first PR, the gate checks the automation identity as preflight does, 
 - The run records `refresh.json`.
 - An error (for example a push that was refused, an identity that fails or a policy whose checks are invalid) fails the run; a label, a skipped PR, the merge queue or a held lock does not.
 - A PR whose checks may not fit into the node's time is left for the next refresh.
-- `FACTORY_GH_TOKEN` is used as everywhere ([Forge credentials](#forge-credentials)).
+- `FACTORY_GH_TOKEN` is used and the forge's account is checked as everywhere ([Forge credentials](#forge-credentials)).
 
 Mark the project's decision log `merge=union` in its `.gitattributes` (for example `SPEC.notes.md merge=union`), so that lines that runs append to it merge without a conflict.
 

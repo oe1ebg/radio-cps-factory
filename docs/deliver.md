@@ -85,7 +85,10 @@ The owner is asked when the specification has questions, decisions, new dependen
 
 ```sh
 archon workflow approve RUN_ID "decision"
+archon workflow reject RUN_ID "what to change"
 ```
+
+The specification review and the path review declare the two decisions `approve` and `reject`, each with what it does.
 
 At most 3 reworks. The full rules are in [the specification step](architecture.md#6-specification). Later in the run the owner may also be asked for [more paths](architecture.md#blocked-implementer) or for the [radio session](architecture.md#physical-radio).
 

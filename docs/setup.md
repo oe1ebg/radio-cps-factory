@@ -66,10 +66,12 @@ flowchart TD
    - A run branch based on an older target can carry changes under `.github/workflows/`, and GitHub refuses that push from a token without the `workflow` scope.
    - The remote must be an HTTPS URL; preflight reports an SSH remote as a problem.
    - Preflight reads the account's login once and records it in `preflight.json` as `forge_login`; it reports a token that gh refuses.
+   - Archon's forge credential (next step) must belong to this account; preflight records the forge's account as `forge_actor` and reports another one as a problem.
 
-7. [ ] **Restart after every change.** After a change to `~/.archon/.env` or to the providers (`archon provider add …`), restart `archon serve` and the wake watcher (`archon workflow wake --watch`), while no run is active. A running server reads that file only when it starts, and approved runs continue in the server.
-8. [ ] **For the bench** (only for `rcf-bench`, bench sessions and remote radio checks): set the [bench machine settings](bench.md#machine-settings-archonenv), make the [job signing key](bench.md#job-signing-key) and [set up the VM](bench-agent.md#set-up-the-vm-once).
-9. [ ] **For analysis** (only for `rcf-analyze`): set the data folder variable and pull the rea-container image by its digest ([Machine](analyze.md#machine)).
+7. [ ] **Configure Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`, which takes its plugin and credential from `forge.hosts.<host>` (`plugin`, `token_env`) in `~/.archon/config.yaml`; with the token above, `token_env: FACTORY_GH_TOKEN`.
+8. [ ] **Restart after every change.** After a change to `~/.archon/.env` or to the providers (`archon provider add …`), restart `archon serve` and the wake watcher (`archon workflow wake --watch`), while no run is active. A running server reads that file only when it starts, and approved runs continue in the server.
+9. [ ] **For the bench** (only for `rcf-bench`, bench sessions and remote radio checks): set the [bench machine settings](bench.md#machine-settings-archonenv), make the [job signing key](bench.md#job-signing-key) and [set up the VM](bench-agent.md#set-up-the-vm-once).
+10. [ ] **For analysis** (only for `rcf-analyze`): set the data folder variable and pull the rea-container image by its digest ([Machine](analyze.md#machine)).
 
 ### The plugin and its entrypoints
 
