@@ -663,7 +663,10 @@ class AnalyzeWorkflowTests(unittest.TestCase):
     def test_agents_have_project_settings_no_network_and_only_the_static_lane_has_mcp(self):
         doc = self.doc()
         agents = {n["id"]: n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n}
-        self.assertEqual(sorted(agents), ["compare", "experiment", "result-write", "static", "survey"])
+        lenses = ["review-" + lens for lens in self.gates().analyze.LENSES]
+        verifiers = ["review-verify-" + str(n) for n in range(1, self.gates().VERIFIERS + 1)]
+        self.assertEqual(sorted(agents), sorted(["compare", "experiment", "result-write", "static", "survey",
+                                                 "review-route", *lenses, *verifiers]))
         for node in agents.values():
             self.assertEqual(node.get("settingSources"), ["project"], node["id"])
             if node["id"] == "result-write":
@@ -703,6 +706,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(by_id["loops"]["loop_group"]["max_iterations"], gates.LOOPS_MAX)
         self.assertEqual(by_id["planning"]["loop_group"]["max_iterations"], gates.PLAN_ROUNDS)
         self.assertEqual(by_id["vm-wait"]["loop_group"]["max_iterations"], gates.VM_WAIT_ITERATIONS)
+        self.assertEqual(by_id["review"]["loop_group"]["max_iterations"], gates.REVIEW_ROUNDS)
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
         # The result agent's tool runs one check, so it allows what result-check allows for all of them.
@@ -717,7 +721,9 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         loops = {n["id"]: n for n in doc["nodes"]}["loops"]
         body = loops["loop_group"]["nodes"]
         waits = [n["id"] for n in nodes(doc["nodes"]) if "wait" in n]
-        self.assertEqual(waits, ["approve"])  # Archon refuses a wait nested below another loop group
+        # Archon refuses a wait nested below another loop group, so the review's owner wait follows its group.
+        self.assertEqual(waits, ["approve", "review-owner"])
+        self.assertIn("review-owner", [n["id"] for n in doc["nodes"]])
         self.assertEqual(body[-1]["id"], "approve")
         self.assertEqual(body[-1]["wait"]["form"], "approval")
         used = {d for n in body for d in n.get("depends_on") or []}
@@ -745,7 +751,47 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(top["publish"]["output_format"]["properties"]["status"]["enum"],
                          ["KEPT_LOCAL", "SKIPPED", "PR_OPEN", "NOT_PUBLISHED"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
-        self.assertEqual(top["result-write"]["when"], "$settle.output.write == true")
+        self.assertEqual(top["review"]["when"], "$settle.output.write == true")
+
+    def test_the_review_gates_pick_the_lenses_and_the_result_gate_reads_the_owners_answer(self):
+        gates = self.gates()
+        analyze = gates.analyze
+        doc = self.doc()
+        top = {n["id"]: n for n in doc["nodes"]}
+        body = {n["id"]: n for n in top["review"]["loop_group"]["nodes"]}
+        self.assertEqual({n["id"].split("-")[0] for n in body.values()}, {"review", "result"})
+        self.assertIn("$review-gate.output.rewrite", top["review"]["loop_group"]["until_bash"])
+        for lens in analyze.LENSES:
+            node = body["review-" + lens]
+            self.assertEqual(node["when"], "$review-lenses.output." + lens + " == true")
+            schema = node["output_format"]["properties"]["findings"]
+            self.assertEqual(schema["maxItems"], analyze.FINDINGS_MAX)
+            item = schema["items"]
+            self.assertEqual(set(item["required"]), analyze.FINDING_KEYS, lens)
+            self.assertEqual(tuple(item["properties"]["kind"]["enum"]), analyze.LENS_KINDS[lens])
+            self.assertEqual(tuple(item["properties"]["severity"]["enum"]), analyze.SEVERITIES)
+            self.assertEqual(item["properties"]["text"]["maxLength"], analyze.FINDING_TEXT_MAX)
+        prompt = (ROOT / "rcf-analyze" / "commands" / "review-lens.md").read_text(encoding="utf-8")
+        self.assertIn(" and ".join("`" + kind + "`" for kind in analyze.NEEDS_HYPOTHESIS) + " always name one", prompt)
+        for lens in analyze.LENSES:
+            self.assertEqual(body["review-" + lens]["with"], {"lens": lens})
+            self.assertIn("### Lens `" + lens + "`", prompt)
+        for n in range(1, gates.VERIFIERS + 1):
+            self.assertEqual(body["review-verify-" + str(n)]["when"], "$review-findings.output.verify == true")
+            self.assertEqual(body["review-verify-" + str(n)]["output_format"]["properties"]["votes"]["maxItems"],
+                             analyze.FINDINGS_MAX * len(analyze.LENSES))
+        for node in ("review-lenses", "review-findings", "review-gate"):
+            self.assertEqual(body[node]["trigger_rule"], "all_done", node)
+        # The gates read these inputs by name, and a dry run does not check them.
+        inputs = lambda node: {name: value["from"] for name, value in body[node]["with"].items()}  # noqa: E731
+        self.assertEqual(inputs("review-lenses"), {"route": "$review-route.output"})
+        self.assertEqual(inputs("review-findings"), {lens: "$review-" + lens + ".output" for lens in analyze.LENSES})
+        self.assertEqual(inputs("review-gate"), {"votes" + str(n): "$review-verify-" + str(n) + ".output"
+                                                 for n in range(1, gates.VERIFIERS + 1)})
+        self.assertEqual(top["review-owner"]["wait"]["form"], "approval")
+        self.assertEqual(top["review-owner"]["when"], "$review-end.output.ask == true")
+        self.assertEqual(top["result-check"]["depends_on"], ["review-end", "review-owner"])
+        self.assertEqual(top["result-check"]["with"]["decision"]["from"], "$review-owner.output")
 
     def test_the_lanes_get_the_grading_and_the_scope_and_the_static_lane_returns_a_location(self):
         """issue #222: the static lane's C and E need a location (verify refuses one without), the survey names the

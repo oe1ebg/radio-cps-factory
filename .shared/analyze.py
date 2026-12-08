@@ -22,6 +22,7 @@ The policy's grading rules (analyze.grading) can ask more of C and E; verify dow
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -883,3 +884,102 @@ def parse_coverage(stdout: str) -> dict[str, int]:
             or any(type(value[k]) is not int for k in value) or not 0 <= value["covered"] <= value["total"]):
         raise ValueError("The coverage check must print {\"covered\": int, \"total\": int} with 0 <= covered <= total")
     return {"covered": value["covered"], "total": value["total"]}
+
+
+# ---------------------------------------------------------------- review of the written result
+
+LENSES = ("evidence", "completeness", "consistency", "code")
+LENS_KINDS = {"evidence": ("overclaim", "unsupported"), "completeness": ("missing",),
+              "consistency": ("contradiction",), "code": ("code",)}
+NEEDS_HYPOTHESIS = ("overclaim", "missing")  # kinds about a hypothesis, so they always name one
+SEVERITIES = ("blocking", "note")
+FINDING_KEYS = {"file", "line", "kind", "hypothesis", "severity", "text"}
+FINDINGS_MAX, FINDING_TEXT_MAX = 30, 300
+HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def hypothesis_ids(merged: list[dict[str, Any]], questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The merged hypotheses with the IDs the review names: H<n> in the order of hypotheses.json, which merge never
+    changes. expected says what the result owes the entry: "fact" (a candidate), "open" (one of the selected open
+    questions) or "none"."""
+    asked = {key_of(q): q for q in questions}
+    records = []
+    for number, entry in enumerate(merged, 1):
+        record = {k: entry[k] for k in ("subject", "property", "value", "grade", "status", "conflict", "location",
+                                        "evidence") if k in entry}
+        question = asked.get(key_of(entry))
+        expected = "fact" if entry["status"] == "candidate" else "open" if question else "none"
+        if expected == "open":
+            record["unknown"] = question["unknown"]
+        records.append({"id": "H" + str(number), **record, "expected": expected})
+    return records
+
+
+def text_lines(content: bytes) -> list[str]:
+    """The lines of a file as an editor numbers them."""
+    lines = content.decode("utf-8", errors="replace").split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
+
+
+def diff_hunks(name: str, old: bytes, new: bytes) -> tuple[str, list[list[int]]]:
+    """The unified diff of one text file and the [first, last] lines of each hunk in the new file. A file with no
+    content left has no lines to name."""
+    diff = list(difflib.unified_diff(text_lines(old), text_lines(new), "a/" + name, "b/" + name, lineterm=""))
+    ranges = []
+    for line in diff:
+        found = HUNK.match(line)
+        if found:
+            first, count = int(found[1]), int(found[2] if found[2] is not None else 1)
+            if count:
+                ranges.append([first, first + count - 1])
+    return "".join(line + "\n" for line in diff), ranges
+
+
+def finding_problems(lens: str, item: Any, anchors: dict[str, list[list[int]]], ids: set[str]) -> list[str]:
+    """The codes of one lens finding the gate refuses: it must name a line of a hunk of the reviewed diff, only
+    hypothesis IDs that exist and a kind of its lens."""
+    if not isinstance(item, dict) or set(item) != FINDING_KEYS or item["severity"] not in SEVERITIES:
+        return ["shape"]
+    codes = []
+    line = item["line"]
+    ranges = anchors.get(item["file"]) if isinstance(item["file"], str) else None
+    if type(line) is not int or not any(first <= line <= last for first, last in ranges or []):
+        codes.append("anchor")
+    if item["kind"] not in LENS_KINDS[lens]:
+        codes.append("kind")
+    if item["hypothesis"] == "":
+        if item["kind"] in NEEDS_HYPOTHESIS:
+            codes.append("needs_hypothesis")
+    elif not isinstance(item["hypothesis"], str) or item["hypothesis"] not in ids:
+        codes.append("hypothesis")
+    if not one_line(item["text"], FINDING_TEXT_MAX):
+        codes.append("text")
+    return codes
+
+
+def check_findings(lens: str, findings: list[Any], anchors: dict[str, list[list[int]]],
+                   ids: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """One lens's findings: the valid ones, and for each refused one its number and codes, never its text."""
+    valid, refused = [], []
+    for number, item in enumerate(findings, 1):
+        codes = ["shape"] if number > FINDINGS_MAX else finding_problems(lens, item, anchors, ids)
+        if codes:
+            refused.append({"lens": lens, "finding": number, "codes": codes})
+        else:
+            valid.append({"lens": lens, **item})
+    return valid, refused
+
+
+def apply_votes(findings: list[dict[str, Any]], voters: list[Any]) -> list[dict[str, Any]]:
+    """The findings with their status: a blocking finding that two or more of the verifiers reject is demoted to a
+    note. Only a voter's first vote on a finding counts, and a missing vote upholds it."""
+    rejections: dict[str, int] = {}
+    for votes in voters:
+        first: dict[str, Any] = {}
+        for vote in votes if isinstance(votes, list) else []:
+            if isinstance(vote, dict) and isinstance(vote.get("id"), str):
+                first.setdefault(vote["id"], vote.get("real"))
+        for finding_id, real in first.items():
+            rejections[finding_id] = rejections.get(finding_id, 0) + (real is False)
+    return [{**f, "status": ("note" if f["severity"] == "note"
+                             else "demoted" if rejections.get(f["id"], 0) >= 2 else "kept")} for f in findings]
