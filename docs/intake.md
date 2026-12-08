@@ -11,7 +11,7 @@ A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` o
 | `rcf-analyze` | `factory:analyze` | `issue` (optional) |
 | `rcf-triage` | `archon-triage` | `issue` (required) |
 
-- `.pack/pack.yaml` declares one recommended label binding per workflow: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.18 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
+- `.pack/pack.yaml` declares one recommended label binding per workflow of this table: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.18 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
 - The binding names the workflow by its YAML name. The entrypoints of `archon-plugin.json` carry the same names, because `archon pack bindings` and `archon validate` refuse a binding for a workflow that no entrypoint lists.
 - The `.shared/intake.py` gate (node `request`, after the read denials and before the first agent) turns the input into the request.
 
@@ -26,6 +26,8 @@ A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` o
 
    The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. It also writes the three run-ended bindings of `rcf-triage`.
 3. Register each written file as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+
+   The command also writes `refresh-after-merge` (an event binding) and `refresh-schedule` (a timer) of `rcf-refresh`. They are not part of the intake: register them only for a repository with `refresh_prs: true` ([Refresh of open PRs](architecture.md#refresh-of-open-prs)).
 4. Run `archon trigger check`.
 
 Without `issue`, the workflows behave as before: the run's message is the request.

@@ -96,6 +96,14 @@
   "everywhere": true
  },
  {
+  "family": "A person must answer",
+  "name": "factory:conflict",
+  "color": "D4A72C",
+  "description": "The factory could not bring this PR up to date; a person must resolve it",
+  "source": "Pack",
+  "everywhere": true
+ },
+ {
   "family": "Blocked",
   "name": "archon-blocked",
   "color": "CF222E",

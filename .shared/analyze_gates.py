@@ -99,6 +99,22 @@ def as_object(value: Any) -> Any:
     return bench_gates.as_object(value)
 
 
+def data_folder(name: str, environ: Any, cwd: Path) -> Path:
+    """The folder that the variable name holds: absolute and outside the checkout at cwd."""
+    value = str(environ.get(name, "")).strip()
+    if not value:
+        raise ValueError(rcf.unset_machine_variable(name, "analyze data_env"))
+    path = Path(value).expanduser()
+    if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
+        raise ValueError(name + " must hold an absolute path without : or ,")
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(name + " does not name a folder")
+    path = path.resolve()
+    if path == cwd or cwd in path.parents or path in cwd.parents:
+        raise ValueError(name + " must name a folder outside the checkout")
+    return path
+
+
 class AnalyzeGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
@@ -213,19 +229,7 @@ class AnalyzeGates:
         """The data folder: named by the policy's data_env, an absolute folder outside the checkout. Problems name the
         variable, never its value."""
         policy = policy or self.policy()
-        name = policy["data_env"]
-        value = str(self.environ.get(name, "")).strip()
-        if not value:
-            raise ValueError(rcf.unset_machine_variable(name, "analyze data_env"))
-        path = Path(value).expanduser()
-        if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
-            raise ValueError(name + " must hold an absolute path without : or ,")
-        if path.is_symlink() or not path.is_dir():
-            raise ValueError(name + " does not name a folder")
-        path = path.resolve()
-        if path == self.cwd or self.cwd in path.parents or path in self.cwd.parents:
-            raise ValueError(name + " must name a folder outside the checkout")
-        return path
+        return data_folder(policy["data_env"], self.environ, self.cwd)
 
     def run_command(self, item: dict[str, Any], label: str, folder: str,
                     context: dict[str, Any] | None = None) -> dict[str, Any]:

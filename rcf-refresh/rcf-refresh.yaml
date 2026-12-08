@@ -1,0 +1,47 @@
+name: rcf-refresh
+description: "Keeps a repository's open factory PRs current: when the target's policy sets refresh_prs, it merges the target into each rcf-deliver or rcf-analyze PR that is behind, with a signed merge commit of the automation identity, runs the repository's checks on the merge and pushes it only when they pass. Never a rebase or a force push, never a branch with a commit of anyone else. A conflict or a failed check pushes nothing and labels the PR factory:conflict. No agent runs."
+mutates_checkout: false
+worktree:
+  enabled: false
+display:
+  label: Refresh
+  short: Refresh
+  blurb: "Merges the target branch into the open factory PRs that are behind it, and pushes only a clean merge whose checks pass."
+  phases:
+    - label: "Refresh"
+      cards:
+        - title: "Refresh open PRs"
+          text: "Merges the target into each factory PR that is behind it, runs the checks and pushes; a conflict or a failed check labels the PR for a person."
+          icon: check
+          kind: gate
+          covers:
+            - refresh
+nodes:
+  - id: refresh
+    display:
+      label: "Refresh"
+      text: "Merges the target into the open factory PRs that are behind it, signs, checks and pushes without force. An error fails the run."
+    script: refresh
+    runtime: bun
+    timeout: 10800000
+    output_format:
+      type: object
+      properties:
+        opted_in:
+          type: boolean
+        locked:
+          type: boolean
+        refreshed:
+          type: integer
+        labelled:
+          type: integer
+        skipped:
+          type: integer
+        queued:
+          type: integer
+        deferred:
+          type: integer
+        errors:
+          type: integer
+      required: [opted_in, locked, refreshed, labelled, skipped, queued, deferred, errors]
+      additionalProperties: false

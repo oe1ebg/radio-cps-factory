@@ -29,9 +29,9 @@ import shutil
 import subprocess
 import sys
 
-# `archon workflow resume` accepts a failed or a paused run, so a failed run is live too.
-LIVE = ("running", "pending", "paused", "failed")
-RUN_LIMIT = 1000
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".shared"))
+import rcf  # noqa: E402
+
 KEEP = "keep (%s)"
 
 
@@ -106,25 +106,11 @@ def run_worktree_paths(repo: Path) -> set[Path]:
 
 
 def live_paths(repo: Path) -> set[Path]:
-    """Working paths of runs that Archon still considers live, for all projects.
-
-    The CLI reports `working_path` and `status` per run and `total` per filter, so this tool does not
-    read Archon's database.
-    """
-    paths = set()
-    for status in LIVE:
-        out = archon(repo, "workflow", "runs", "--all", "--json", "--status", status, "--limit", str(RUN_LIMIT))
-        try:
-            data = json.loads(out)
-            runs, total = data["runs"], data["total"]
-            if not isinstance(runs, list) or not isinstance(total, int) or isinstance(total, bool):
-                raise TypeError
-            paths.update(Path(run["working_path"]).resolve() for run in runs if run.get("working_path"))
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise Unavailable("archon workflow runs gave an answer this tool cannot read")
-        if total != len(runs):
-            raise Unavailable("archon workflow runs gave %d of %d %s runs" % (len(runs), total, status))
-    return paths
+    """Working paths of runs that Archon still considers live, for all projects."""
+    try:
+        return rcf.live_run_paths(repo, ["archon"])  # the one on PATH, as for `isolation list`
+    except ValueError as error:
+        raise Unavailable(str(error))
 
 
 def main() -> int:

@@ -28,7 +28,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import uuid
 from typing import Any, Callable, Iterator, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1383,11 +1382,12 @@ def deny_files(policy: dict[str, Any]) -> list[str]:
     return found
 
 
-def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
+def secrets_for(policy: dict[str, Any], keep_env: str | None = None, cwd: Path | None = None) -> Secrets:
     """What commands the implementer wrote or influences must not reach: the factory's signing identity and
     credentials, the bench job signing key, every deny-list, oracle source and oracle runner variable, the radio port
     variables (except keep_env, the port of the radio that check works with), the bench variables, the folders and files those name, and Archon's environment
-    files. Network access stays. Paths are added unresolved and resolved, because a sandbox matches the real path."""
+    files (of the checkout at cwd, by default the process's folder). Network access stays. Paths are added unresolved
+    and resolved, because a sandbox matches the real path."""
     env = set(SECRET_ENVS) | set(deny_envs(policy)) | {e[key] for e in oracles(policy) for key in ("source_env", "runner_env") if e[key]}
     env |= {r["port_env"] for r in radios(policy)}
     # The bench variables (docs/bench.md): the gates use them; commands never need the bench host's name or paths.
@@ -1397,7 +1397,7 @@ def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
                 if isinstance(policy["bench"].get(key), str)}
     env.discard(keep_env)
     paths: list[str] = []
-    for path in [*signing_paths(), *job_key_paths(), *deny_files(policy), *archon_env_files()]:
+    for path in [*signing_paths(), *job_key_paths(), *deny_files(policy), *archon_env_files(cwd)]:
         for name in (os.path.abspath(path), os.path.realpath(path)):
             if os.path.exists(name) and name not in paths:
                 paths.append(name)
@@ -1406,6 +1406,46 @@ def secrets_for(policy: dict[str, Any], keep_env: str | None = None) -> Secrets:
 
 def archon_home() -> Path:
     return Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+
+
+def archon_command() -> list[str]:
+    configured = os.environ.get("ARCHON_CLI_COMMAND")
+    command = json.loads(configured) if configured else ["archon"]
+    if not isinstance(command, list) or not all(isinstance(x, str) for x in command):
+        raise ValueError("ARCHON_CLI_COMMAND must be a JSON argv array")
+    return command
+
+
+# `archon workflow resume` accepts a failed or a paused run, so a failed run is live too.
+LIVE_RUN_STATUSES = ("running", "pending", "paused", "failed")
+LIVE_RUN_LIMIT = 1000
+
+
+def live_run_paths(cwd: Path, command: list[str] | None = None) -> set[Path]:
+    """Working paths of the runs that Archon still considers live, for all projects. The CLI reports `working_path`
+    per run and `total` per filter, so no gate or tool reads Archon's database. command is the Archon to ask, by
+    default the one that runs this gate. An incomplete answer is an error."""
+    paths: set[Path] = set()
+    command = command or archon_command()
+    for status in LIVE_RUN_STATUSES:
+        try:
+            listed = execute([*command, "workflow", "runs", "--all", "--json", "--status", status, "--limit",
+                              str(LIVE_RUN_LIMIT)], cwd, timeout=120)
+        except OSError as exc:
+            raise ValueError("the archon command did not run: " + type(exc).__name__) from None
+        if listed["exit_code"] != 0:
+            raise ValueError("archon workflow runs failed with exit code " + str(listed["exit_code"]))
+        try:
+            data = json.loads(listed["stdout"])
+            runs, total = data["runs"], data["total"]
+            if not isinstance(runs, list) or type(total) is not int:
+                raise TypeError
+            paths.update(Path(run["working_path"]).resolve() for run in runs if run.get("working_path"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError("archon workflow runs gave an answer that cannot be read") from None
+        if total != len(runs):
+            raise ValueError("archon workflow runs gave %d of %d %s runs" % (len(runs), total, status))
+    return paths
 
 
 def archon_env_files(cwd: Path | None = None) -> list[str]:
@@ -1580,10 +1620,7 @@ NOTICES_KEPT = 50  # keys of sent notices kept in the run state, so a resume doe
 class NativeState:
     """Authoritative run state in Archon's revision-checked state documents (64 KiB each)."""
     def __init__(self, cwd: Path, order_id: str):
-        configured = os.environ.get("ARCHON_CLI_COMMAND")
-        self.command = json.loads(configured) if configured else ["archon"]
-        if not isinstance(self.command, list) or not all(isinstance(x, str) for x in self.command):
-            raise ValueError("ARCHON_CLI_COMMAND must be a JSON argv array")
+        self.command = archon_command()
         self.cwd, self.key = cwd, STATE_PREFIX + order_id
 
     def get(self) -> tuple[int, dict[str, Any]]:
@@ -1758,9 +1795,6 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
     return found
 
 
-REFRESH_STATES = ("BEHIND", "DIRTY")
-
-
 def merge_queue(cwd: Path, branch: str) -> bool | None:
     """Whether a ruleset puts the branch behind a GitHub merge queue (issue #191), or None when the rules cannot be
     read. The queue tests each PR on top of the branch and the PRs ahead of it, so a PR that is only behind needs no
@@ -1774,117 +1808,6 @@ def merge_queue(cwd: Path, branch: str) -> bool | None:
     if not isinstance(rules, list):
         return None
     return any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules)
-
-
-def refresh_open_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True,
-                     skip_branch: str | None = None) -> dict[str, Any]:
-    """Merge the target into each open factory PR that is behind it or conflicts with it (issue #173). The merge is
-    computed without a checkout, with the target's .gitattributes (a decision log marked merge=union merges without a
-    conflict), committed with the automation identity, verified against the allowed signers and pushed without force.
-    A merge that still conflicts is not pushed: its files are returned for the owner. Only an open PR on a factory run
-    branch, not from a fork, with base target_branch is touched. This never raises; errors are returned. skip_branch is
-    the calling run's own branch: that run brings its PR up to date itself, and a merge pushed under it would make its
-    own push fail (it builds on its checkout, not on the pushed merge)."""
-    found: dict[str, Any] = {"candidates": [], "refreshed": [], "conflicts": [], "drafted": [], "draft_errors": [],
-                             "errors": []}
-    listed = forge_execute(["gh", "pr", "list", "--state", "open", "--base", target_branch, "--limit", "100", "--json",
-                      "number,url,headRefName,headRefOid,isCrossRepository,isDraft,mergeStateStatus,mergeable"], cwd,
-                     timeout=120)
-    try:
-        prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
-    except ValueError:
-        prs = None
-    if not isinstance(prs, list):
-        found["errors"].append("Open PRs could not be listed: " + listed["stderr"].strip()[:200])
-        return found
-    prs = [p for p in prs if isinstance(p, dict) and p.get("isCrossRepository") is False
-           and isinstance(p.get("number"), int) and re.fullmatch(r"[A-Za-z0-9._/-]+", str(p.get("headRefName", "")))
-           and ".." not in p["headRefName"] and p["headRefName"].startswith(RUN_BRANCH_PREFIX)
-           and p["headRefName"] != skip_branch
-           and (p.get("mergeStateStatus") in REFRESH_STATES or p.get("mergeable") == "CONFLICTING")]
-    # Behind only, with a merge queue on the target: the queue brings the PR up to date itself, so merging the
-    # target in would only cost a CI run. A conflict still needs the merge. Unknown rules: refresh as before.
-    if any(p.get("mergeStateStatus") == "BEHIND" and p.get("mergeable") != "CONFLICTING" for p in prs):
-        queue = merge_queue(cwd, target_branch)
-        if queue is None:
-            found["errors"].append("The rules of " + target_branch + " could not be read; PRs that are only behind "
-                                   "are refreshed as without a merge queue")
-        elif queue:
-            found["merge_queue"] = True
-            prs = [p for p in prs if p.get("mergeStateStatus") == "DIRTY" or p.get("mergeable") == "CONFLICTING"]
-    if not prs:
-        return found
-    space = "refs/rcf-refresh/" + uuid.uuid4().hex  # the fetched heads; removed again below
-    host, problem = forge_remote_problem(cwd, remote)
-    if problem:
-        found["errors"].append(problem + "; nothing was pushed")
-        return found
-    try:
-        fetched = forge_execute(["git", "fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + target_branch + ":" + space
-                                 + "/target"] + ["+refs/heads/" + p["headRefName"] + ":" + space + "/" + str(p["number"])
-                                                 for p in prs], cwd, timeout=300, host=host)
-        if fetched["exit_code"] != 0:
-            found["errors"].append("Fetching the PR branches failed: " + fetched["stderr"].strip()[:200])
-            return found
-        target = git(cwd, "rev-parse", space + "/target")
-        for pr in prs:
-            url, head = str(pr.get("url")), git(cwd, "rev-parse", space + "/" + str(pr["number"]))
-            if head != pr.get("headRefOid"):
-                found["errors"].append("PR #" + str(pr["number"]) + " changed while it was checked; left as it is")
-                continue
-            if execute(["git", "merge-base", "--is-ancestor", target, head], cwd)["exit_code"] == 0:
-                continue  # GitHub's state was older than the branch
-            found["candidates"].append(url)
-            # The branch is the first parent, as in the gate's own merge, so own_files computes the same tree again.
-            merged = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--name-only",
-                              "--no-messages", "-z", head, target], cwd)
-            tree, *conflicted = merged["stdout"].split("\0")
-            if merged["exit_code"] == 1:
-                found["conflicts"].append({"pr": url, "files": sorted(x for x in conflicted if x)})
-                continue
-            if merged["exit_code"] != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
-                found["errors"].append("PR #" + str(pr["number"]) + ": git merge-tree failed")
-                continue
-            if not apply:
-                continue
-            try:
-                identity = read_identity(os.environ["FACTORY_SIGNING_CONFIG"])
-                key = str(Path(identity["private_key"]).expanduser().resolve())
-                allowed = str(Path(identity["allowed_signers"]).expanduser().resolve())
-                who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
-            except (OSError, ValueError, KeyError, TypeError):
-                found["errors"].append("The automation identity cannot be read; nothing was pushed")
-                return found
-            made = execute(["git", *who, "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c",
-                            "user.signingkey=" + key, "commit-tree", "-S", "-p", head, "-p", target, "-m",
-                            "chore: merge " + target_branch + " into the candidate", tree], cwd)
-            commit = made["stdout"].strip()
-            if made["exit_code"] != 0 or execute(["git", "-c", "gpg.ssh.allowedSignersFile=" + allowed, "verify-commit",
-                                                  commit], cwd)["exit_code"] != 0:
-                found["errors"].append("PR #" + str(pr["number"]) + ": the merge commit could not be signed and verified")
-                continue
-            if pr.get("isDraft") is False:
-                # A push starts the checks again, so a ready PR goes back to draft first; pr_ready marks it ready
-                # again once they pass (issue #203). A failure here is recorded and never blocks the merge.
-                undone = forge_execute(["gh", "pr", "ready", url, "--undo"], cwd, timeout=120)
-                if undone["exit_code"] == 0:
-                    found["drafted"].append(url)
-                else:
-                    found["draft_errors"].append("PR #" + str(pr["number"]) + " could not be put back to draft: "
-                                                 + undone["stderr"].strip()[:200])
-            pushed = forge_execute(["git", "push", "--quiet", remote, commit + ":refs/heads/" + pr["headRefName"]], cwd,
-                                   timeout=300, host=host)
-            if pushed["exit_code"] != 0:
-                found["errors"].append("PR #" + str(pr["number"]) + ": push failed: " + pushed["stderr"].strip()[:200])
-                continue
-            found["refreshed"].append(url)
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        found["errors"].append("Refreshing open PRs failed: " + str(exc)[:200])
-    finally:
-        listed_refs = execute(["git", "for-each-ref", "--format=%(refname)", space], cwd)
-        for ref in listed_refs["stdout"].split():
-            execute(["git", "update-ref", "-d", ref], cwd)
-    return found
 
 
 # ---------------------------------------------------------------- gates
@@ -2132,8 +2055,6 @@ class Gates:
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
         ready_drafts: dict[str, Any] | None = None
-        refreshed_prs: dict[str, Any] | None = None
-        signing = False
         try:
             policy, source = self.target_policy()
         except (OSError, ValueError) as exc:
@@ -2144,7 +2065,6 @@ class Gates:
         try:
             identity = self.identity()
             self.prove_signing()
-            signing = True
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             problems.append("Signing identity: " + str(exc))
         if policy:
@@ -2174,13 +2094,6 @@ class Gates:
                 if forge_execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
                 else:
-                    if policy.get("refresh_prs") and signing:
-                        # Open factory PRs that the target left behind get the target merged in (issue #173). First,
-                        # so that a PR it pushes to is judged on its new head.
-                        # Never the run's own branch: an adopted run continues that PR and pushes to it itself.
-                        refreshed_prs = refresh_open_prs(self.cwd, policy.get("target_remote", "origin"),
-                                                         policy.get("target_branch", "main"),
-                                                         skip_branch=git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD"))
                     # A draft that passes the ready rule (issue #203) leaves draft state: a stacked PR whose parent
                     # was merged since the last run (issue #169), or a PR whose checks finished after its run.
                     ready_drafts = ready_green_prs(self.cwd, policy.get("target_branch", "main"),
@@ -2207,7 +2120,8 @@ class Gates:
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "ready_drafts": ready_drafts,
-            "refreshed_prs": refreshed_prs, "forge_login": forge_login,
+            "refreshed_prs": None,  # preflight merges into no PR; rcf-refresh does (issue #290)
+            "forge_login": forge_login,
             "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for every forge action"
                            if forge_token() else "FACTORY_GH_TOKEN is not set; the machine's own credential is used"),
             "checked_at": now()}
@@ -3330,7 +3244,7 @@ class Gates:
         if execute(["git", "merge-base", "--is-ancestor", target, "HEAD"], self.cwd)["exit_code"] == 0:
             return {"status": "CURRENT", "target_ref": ref, "target_sha": target}
         # The target's .gitattributes decide how files merge (for example a decision log marked merge=union), also on
-        # a branch cut before the project added them. own_files and refresh_open_prs merge the same way.
+        # a branch cut before the project added them. own_files and refresh.py merge the same way.
         merged = execute(["git", "--attr-source=" + target, "-c", "rerere.enabled=true", "merge", "--no-ff", "--no-commit",
                           target], self.cwd)
         if merged["exit_code"] != 0 and not self.merging():
@@ -4997,9 +4911,9 @@ class Gates:
                       "to `" + target_branch + "`: GitHub changes its base when the branch of #" + number + " is deleted; "
                       "otherwise change the base by hand. After a squash or rebase merge this PR still lists the commits "
                       "of #" + number + ", and its diff holds only its own changes once `" + target_branch + "` is "
-                      "merged into it. Merge it into this branch by hand or with a run adopted onto this PR; "
-                      "`tools/rcf_refresh.py --apply` (or preflight with `refresh_prs`) does it only while GitHub "
-                      "shows this PR behind or conflicting, and pushes no merge that still conflicts."]
+                      "merged into it. `rcf-refresh` (with `refresh_prs`) or `tools/rcf_refresh.py --apply` merges it once "
+                      "the base of this PR is `" + target_branch + "`, and pushes nothing that conflicts or fails a "
+                      "check. You can also merge it by hand or with a run adopted onto this PR."]
         until = ("its checks have passed" if self.policy().get("ci_checks", True)
                  else "it has no conflict with `" + target_branch + "`")
         if base != target_branch:
@@ -5448,6 +5362,9 @@ def main() -> int:
         elif action.startswith("triage_"):
             import triage  # the rcf-triage workflow (docs/intake.md); loaded only for its actions
             result = triage.run_action(action, data)
+        elif action.startswith("refresh_"):
+            import refresh  # the rcf-refresh workflow (docs/architecture.md); loaded only for its actions
+            result = refresh.run_action(action, data)
         elif action.startswith("analyze_"):
             import analyze_gates  # the rcf-analyze workflow (docs/analyze.md); loaded only for its actions
             result = analyze_gates.run_action(action, data)

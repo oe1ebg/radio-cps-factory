@@ -268,7 +268,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 4)
         self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 4)
         self.assertEqual(text.count("issue: { event: subject.number }"), 4)
-        self.assertEqual(text.count("overlap: queue"), 7)
+        self.assertEqual(text.count("overlap: queue"), 8)  # and the after-merge binding of rcf-refresh
+        self.assertIn("rcf-refresh", manifest)
         self.assertNotIn("label.actor", text)  # the operator adds the logins with --labellers
 
     def test_the_request_node_is_on_a_card(self):

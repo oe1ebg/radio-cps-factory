@@ -19,7 +19,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze and rcf-triage (the workflow names)
+archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze, rcf-triage and rcf-refresh (the workflow names)
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
@@ -27,7 +27,8 @@ archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench
 .shared/bench_gates.py  every gate of rcf-bench
 .shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
 .shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
-.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one
+.shared/refresh.py      the gate of rcf-refresh: keeps open factory PRs current with a signed merge of the target
+.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; a merge or a timer starts rcf-refresh
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
@@ -35,11 +36,12 @@ rcf-oracle/             entrypoint "rcf-oracle": oracle desk (child run, one per
 rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work in an oracle repository
 rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
 rcf-triage/             entrypoint "rcf-triage": routes an issue with the label archon-triage to one of the three workflows above, or to the owner
+rcf-refresh/            entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it (docs/architecture.md)
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
-tools/rcf_refresh.py    merge the target into one project's open factory PRs that it left behind
+tools/rcf_refresh.py    merge the target into one project's open factory PRs, with rcf-refresh's rules
 tools/rcf_labels.py     create or recolour the shared issue label palette in one repository (docs/labels.md)
 tests/                  gate, filter, contract and tool tests
 ```
