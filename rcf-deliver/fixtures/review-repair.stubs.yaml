@@ -1,0 +1,57 @@
+# The code review keeps a blocking finding: the three verifiers run, the verdict is not ready, and nothing is
+# published (a dry run runs the loop once, so the run ends in the escalation). `publish` and `ci` have no stub.
+fixture:
+  expect: cancelled
+  reached: [qa, qa-run, review-start, review-route, review-lenses, review-seams, review-code, review-findings, review-verify-1, review-verify-2, review-verify-3, review-gate, verdict, radio-plan, finish, result, escalated-stop]
+  resolved-text-contains:
+    review-code: DIFF-FILE
+    review-verify-1: FINDINGS-FILE
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
+baseline: {status: PASS, failing: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field.}
+checkpoint: {qa: true, failing: []}
+qa-prepare: {commit: COMMIT-ID, executables: [python3]}
+qa:
+  status: PASS
+  tests:
+    - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
+  defects: []
+qa-run: {status: PASS}
+review-start: {review: true, reason: first review, round: 1, commit: COMMIT-ID, continuation: false, diff: DIFF-FILE, delta: "none: first review", index: INDEX-FILE, prior: "none: first review", context: CONTEXT-FILE, seams: false, code: true, tests: false, errors: false, docs: false, ux: false}
+review-route: {seams: true, code: true, tests: false, errors: false, docs: false, ux: false, reason: a new field}
+review-lenses: {seams: true, code: true, tests: false, errors: false, docs: false, ux: false, reason: a new field}
+review-seams: {findings: [], resolved: []}
+review-code:
+  findings:
+    - {file: src/channel.txt, line: 1, severity: blocking, requirement: REQ-1, text: The tone is lost on save., prior: ""}
+  resolved: []
+review-findings: {verify: true, blocking: 1, notes: 0, refused: 0, findings: FINDINGS-FILE}
+review-verify-1: {votes: [{id: R1, real: true, belongs: true, reason: confirmed}]}
+review-verify-2: {votes: [{id: R1, real: true, belongs: true, reason: confirmed}]}
+review-verify-3: {votes: [{id: R1, real: false, belongs: true, reason: not reached}]}
+review-gate: {kept: 1, demoted: 0, notes: 0, refused: 0, resolved: 0, carried: 0, reason: one kept finding}
+verdict: {ready: false, stop: false, reason: the code review kept 1 blocking finding}
+radio-plan: {ready: false, reason: no radio requirement, session: ""}
+finish: {}
+result: {ready: false, status: ESCALATED, detail: not ready}
+request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

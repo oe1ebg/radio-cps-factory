@@ -69,6 +69,17 @@ SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round,
 PATH_APPROVALS = 2
 BLOCKED_QUESTIONS = 2  # questions per run to the owner about a blocked implementer that needs no path; then it stops
 ANSWER_REFUSALS = 3  # owner texts per run that the gate refuses (too long, leak filter) before the run stops
+# The code review of a validated round (issue #308). max_review_rounds (policy) bounds the repair rounds it starts.
+REVIEW_LENSES = ("seams", "code", "tests", "errors", "docs", "ux")
+REVIEW_VERIFIERS = 3
+REVIEW_ASKS = 2  # questions per run to the owner about findings kept at the review limit; then it stops
+REVIEW_LENS_FINDINGS = 30
+REVIEW_TEXT_MAX = 300
+REVIEW_BRIEF_FINDINGS = 20  # kept findings in a brief and in the owner's question
+REVIEW_PR_NOTES = 60  # review notes in a PR body, which GitHub limits to 65536 characters
+# The most iterations the build loop can use; the gates enforce each part: max_rounds (<= 8), max_qa_retries (<= 4),
+# sync rounds, path approvals, blocked questions, refused answers, max_review_rounds (<= 4) and review questions.
+ROUND_ITERATIONS = 8 + 4 + SYNC_ROUNDS + 2 + BLOCKED_QUESTIONS + ANSWER_REFUSALS + 4 + REVIEW_ASKS
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Files that change together (issue #186): the recent commits read, the largest commit that still counts (a wider one
@@ -103,7 +114,7 @@ TRAILER_VALUE_MAX = 200
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
     "safety_requirements", "approve_safety_changes", "qa_allowed_executables", "generate", "qa_setup", "deny_list_env",
-    "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries",
+    "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries", "max_review_rounds",
     "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
@@ -583,6 +594,95 @@ def tail(text: str, limit: int = 4000) -> str:
     return text if len(text) <= limit else "…" + text[-limit:]
 
 
+def own_change_tree(cwd: Path, target: str, since: str) -> str:
+    """The tree to diff HEAD against so that only the run's own work after `since` shows: `since` merged with what
+    HEAD already has of the target, without a checkout. A diff from `since` itself would also show the target's changes
+    that rounds merged."""
+    merged = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--no-messages",
+                      git(cwd, "merge-base", target, "HEAD"), since], cwd)
+    tree = (merged["stdout"].splitlines() or [""])[0]
+    if merged["exit_code"] not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+        raise ValueError("The change since " + since[:12] + " cannot be computed: git merge-tree --write-tree failed "
+                         "(it needs git 2.40 or newer)")
+    return tree
+
+
+def diff_ranges(cwd: Path, tree: str, commit: str) -> tuple[str, dict[str, list[list[int]]]]:
+    """The patch from tree to commit and, for each file that has lines at the commit, the [first, last] line numbers
+    of its hunks there, context lines included. A binary file, a deletion and a path that git quotes have none."""
+    diff = execute(["git", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                    "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", tree, commit], cwd)
+    if diff["exit_code"] != 0:
+        raise ValueError("git diff failed: " + diff["stderr"].strip()[:500])
+    ranges: dict[str, list[list[int]]] = {}
+    path, header = None, False
+    for line in diff["stdout"].split("\n"):
+        if line.startswith("diff --git "):
+            path, header = None, True
+        elif header and line.startswith("+++ b/"):
+            path = line[len("+++ b/"):].removesuffix("\t")
+        elif line.startswith("@@ "):
+            header = False
+            hunk = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+            first, length = int(hunk[1]), int(hunk[2] or 1)
+            if path and length:
+                ranges.setdefault(path, []).append([first, first + length - 1])
+    return diff["stdout"], ranges
+
+
+def review_finding_problems(item: Any, anchors: dict[str, list[list[int]]], requirements: set[str],
+                            prior: set[str]) -> list[str]:
+    """Reason codes why the gate refuses a lens's finding; empty for a valid one."""
+    if (not isinstance(item, dict) or set(item) != {"file", "line", "severity", "requirement", "text", "prior"}
+            or item["severity"] not in ("blocking", "note")
+            or not all(isinstance(item[k], str) for k in ("file", "requirement", "text", "prior"))):
+        return ["shape"]
+    line, text = item["line"], item["text"]
+    codes = []
+    if type(line) is not int or not any(first <= line <= last for first, last in anchors.get(item["file"], [])):
+        codes.append("anchor")
+    if item["requirement"] and item["requirement"] not in requirements:
+        codes.append("requirement")
+    if item["prior"] and item["prior"] not in prior:
+        codes.append("prior")
+    if not text.strip() or len(text.splitlines()) != 1 or len(text) > REVIEW_TEXT_MAX:
+        codes.append("text")
+    return codes
+
+
+def apply_review_votes(findings: list[dict[str, Any]], voters: list[Any]) -> list[dict[str, Any]]:
+    """Each finding with its status. A blocking finding stays kept unless at least two verifiers disprove it, or say
+    that it was there before the change. A verifier's first vote per finding counts; a missing vote upholds."""
+    votes: list[dict[str, Any]] = []
+    for report in voters:
+        listed = report.get("votes") if isinstance(report, dict) else None
+        first: dict[str, Any] = {}
+        for vote in listed if isinstance(listed, list) else []:
+            if isinstance(vote, dict):
+                first.setdefault(str(vote.get("id")), vote)
+        votes.append(first)
+
+    def status(finding: dict[str, Any]) -> str:
+        if finding["severity"] != "blocking":
+            return "note"
+        cast = [v[finding["id"]] for v in votes if finding["id"] in v]
+        for key, outcome in (("real", "disproved"), ("belongs", "pre_existing")):
+            if sum(v.get(key) is False for v in cast) >= 2:
+                return outcome
+        return "kept"
+    return [{**f, "status": status(f)} for f in findings]
+
+
+def kept_findings(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The blocking findings that are open after a review: its findings.json."""
+    return [*record["carried"], *(f for f in record["findings"] if f.get("status") == "kept")]
+
+
+def review_line(finding: dict[str, Any]) -> str:
+    return (finding["id"] + " " + finding["file"] + ":" + str(finding["line"]) + " [" + finding["lens"] + "] "
+            + finding["text"] + (" (" + finding["requirement"] + ")" if finding["requirement"] else ""))
+
+
 def qa_archive_skip(directory: str, names: list[str]) -> set[str]:
     """copytree ignore function: keep QA's sources, leave build output, symlinks and large files behind."""
     skipped = set()
@@ -805,6 +905,8 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Policy max_rounds must be 1..8")
     if type(policy.get("max_qa_retries", 2)) is not int or not 0 <= policy.get("max_qa_retries", 2) <= 4:
         raise ValueError("Policy max_qa_retries must be 0..4")
+    if type(policy.get("max_review_rounds", 2)) is not int or not 0 <= policy.get("max_review_rounds", 2) <= 4:
+        raise ValueError("Policy max_review_rounds must be 0..4")
     for key, default, top in (("approve_over_requirements", APPROVE_OVER_REQUIREMENTS, 20),
                               ("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS, 200)):
         if type(policy.get(key, default)) is not int or not 0 <= policy.get(key, default) <= top:
@@ -3012,10 +3114,10 @@ class Gates:
         answer = (opened.get("answer") if reopened else state.get("path_answer")) or {}
         limit, retries = self.policy().get("max_rounds", 4), state.get("qa_retries", 0)
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
-        if not reopened and not last.get("target_moved") and not approval and (
+        if not reopened and not last.get("target_moved") and not approval and not last.get("review_repair") and (
                 last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
                 or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0)
-                - state.get("path_rounds", 0) >= limit):
+                - state.get("path_rounds", 0) - state.get("review_rounds", 0) >= limit):
             return {"allowed": False, "round": number, "implement": False, "reason": "Round limit exhausted",
                     "model": state.get("model")}
         # Edits that a failed attempt at this round left in the checkout. They are an implementer's work, never the
@@ -3050,12 +3152,13 @@ class Gates:
                  # qa_failures comes last: the brief is cut at its size limit, and the output tails matter least.
                  "previous": {k: last.get(k) for k in ("reason", "failing_checks", "failing_tests", "uncovered",
                               "reverted", "outside_scope", "leaks", "qa_defects", "qa_problems", "implementer_notes",
-                              "qa_failures")} if last else None}
+                              "review_findings", "qa_failures")} if last else None}
         if approval:
             # The owner approved extra paths. Files a round already changed: validate the same work again (the
             # implementer only resolves merge conflicts). Paths a blocked implementer needed: it works now. Either way
             # the round does not use up max_rounds.
-            implement = approval == "blocked" or bool(merge.get("conflicts")) or merge.get("status") == "REJECTED"
+            implement = (approval in ("blocked", "review") or bool(merge.get("conflicts"))
+                         or merge.get("status") == "REJECTED")
             counter = "path_rounds"
             if answer.get("paths"):
                 brief["paths_approved"] = answer["paths"]
@@ -3066,6 +3169,9 @@ class Gates:
             implement = (bool(merge.get("conflicts")) or merge.get("status") == "REJECTED"
                          or bool(last.get("outside_scope")))
             counter = "sync_rounds"
+        elif last.get("review_repair"):
+            # The code review kept blocking findings: max_review_rounds bounds these rounds, in the verdict.
+            implement, counter = True, "review_rounds"
         else:
             # Only QA's own tests were wrong: run QA again, not the implementer. A target merged without conflicts
             # changes nothing for the implementer either (issue #171); QA tests the new commit. The exception: the
@@ -3087,9 +3193,9 @@ class Gates:
 
     def decide_paths(self, decision: Any) -> dict[str, Any] | None:
         """The owner's answer to the question of the previous round: paths outside the approved scope, or a blocked
-        implementer, or both. Approval adds the paths to the approved specification (its digest in the run state
-        changes with it) and opens a round that does not count against max_rounds. For a blocked implementer, the
-        approval text goes to the next round's brief, after the leak filter; a text that is too long or that the
+        implementer, or both, or review findings kept at the review limit. Approval adds the paths to the approved specification (its digest in the run state
+        changes with it) and opens a round that does not count against max_rounds. For a blocked implementer or the
+        review limit, the approval text goes to the next round's brief, after the leak filter; a text that is too long or that the
         filter withholds is refused and the owner is asked again, as is an approval without text of a question that
         needs no paths. Anything else ends the run here. None when no
         question is open."""
@@ -3103,7 +3209,7 @@ class Gates:
             except ValueError:
                 decision = None
         approved = isinstance(decision, dict) and decision.get("decision") == "approve"
-        text = str(decision.get("text") or "").strip() if approved and pending["kind"] == "blocked" else ""
+        text = str(decision.get("text") or "").strip() if approved and pending["kind"] in ("blocked", "review") else ""
         problem = ""
         if approved and pending["kind"] == "blocked" and not pending["paths"] and not text:
             # A question without paths: a plain retry repeats the same question (issue #162), so it needs an answer.
@@ -3130,6 +3236,8 @@ class Gates:
             what = ", ".join(pending["paths"][:10])
             if problem:
                 reason = "The owner's text was refused " + str(ANSWER_REFUSALS) + " times: " + problem
+            elif pending["kind"] == "review":
+                reason = "The owner did not approve another round for the kept code review findings"
             elif what:
                 reason = "The owner did not approve the paths outside affected_paths: " + what
             else:
@@ -4384,6 +4492,198 @@ class Gates:
             raise ValueError(result["reason"])
         return {k: result[k] for k in ("round", "status", "reason")}
 
+    # -- code review (issue #308): gates decide the scope, the lenses and what a finding is worth
+    def validated(self, point: dict[str, Any], qa: dict[str, Any] | None) -> bool:
+        """Whether the checkpoint and QA passed at HEAD. Every project check and oracle check must have run at this
+        checkpoint. A checkpoint that ran none (the implementer was blocked or the commit was rejected) cannot make a
+        candidate ready, whatever QA's file says: policy validation requires at least one check, so an empty record is
+        never "nothing to check"."""
+        ran = {c["id"] for c in point["checks"]}
+        return (all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy())])
+                and all(c["exit_code"] == 0 for c in point["checks"]) and not point["leaks"] and not point["markers"]
+                and point["fixtures_unchanged"] and qa is not None and qa["status"] == "PASS"
+                and qa["commit"] == self.head() and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
+
+    def round_record(self, number: int, name: str) -> Any:
+        """A round's record in the artifacts, or None when the round wrote none."""
+        path = self.artifacts / "rounds" / str(number) / name
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def review_start(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Decide whether this round's commit needs a review and write what the reviewers read: the run's own diff,
+        never a PR, and on a later review the correction since the reviewed commit."""
+        revision, state = self.state.get()
+        number = state.get("round", 0)
+        point = self.read("rounds/" + str(number) + "/checkpoint.json")
+        if not self.validated(point, self.round_record(number, "qa.json")):
+            return {"review": False, "reason": "The round is not validated"}
+        review, head = state.get("review") or {}, self.head()
+        last = review.get("last")
+        if last and last["commit"] == head:
+            return {"review": False, "reason": "Reviewed at this commit in round " + str(last["round"])}
+        target = self.target()[1]
+        patch, ranges = diff_ranges(self.cwd, own_change_tree(self.cwd, target, self.context()["base_sha"]), head)
+
+        def passed(findings: str | None, reason: str) -> dict[str, Any]:
+            report = (last or {}).get("report")
+            state["review"] = {**review, "open": None, "last": {"round": number, "commit": head, "kept": 0,
+                                                                "report": report, "findings": findings}}
+            self.put_state(revision, state)
+            return {"review": False, "reason": reason}
+
+        if not patch:
+            return passed(None, "No change of the run's own to review")
+        folder = "rounds/" + str(number) + "/review/"
+        files = {name: {"full": spans} for name, spans in ranges.items()}
+        cursor = prior = delta = None
+        if last:
+            cursor, prior = last["commit"], last.get("findings")
+            if execute(["git", "merge-base", "--is-ancestor", cursor, head], self.cwd)["exit_code"] != 0:
+                raise ValueError("The reviewed commit " + cursor[:12] + " is not an ancestor of the candidate")
+            delta, correction = diff_ranges(self.cwd, own_change_tree(self.cwd, target, cursor), head)
+            if not delta and not last["kept"]:
+                return passed(prior, "Nothing changed since the reviewed commit")
+            for name, spans in correction.items():
+                files.setdefault(name, {})["delta"] = spans
+        index = self.save(folder + "diff.json", {"schema_version": 1, "commit": head, "cursor": cursor, "files": files})
+        (self.artifacts / folder / "diff.patch").write_text(patch, encoding="utf-8")
+        if cursor:
+            (self.artifacts / folder / "delta.patch").write_text(delta, encoding="utf-8")
+        # The implementer's reports since the reviewed commit: a declined finding is explained there, also when the
+        # round that declined it did not pass.
+        reports = [(self.round_record(n, "checkpoint.json") or {}).get("report") or {}
+                   for n in range(last["round"] + 1 if last else 1, number + 1)]
+        context = self.save(folder + "context.json", {
+            "summaries": [r["summary"] for r in reports if r.get("summary")],
+            "notes": [n for r in reports for n in r.get("notes") or []], "prior_findings": prior})
+        forced = sorted({"code", *(f["lens"] for f in kept_findings(self.read(prior)))} if prior else {"code"})
+        state["review"] = {**review, "open": {"round": number, "commit": head, "cursor": cursor, "prior": prior,
+                                              "forced": forced}}
+        self.put_state(revision, state)
+        none = "none: first review"
+        return {"review": True, "round": number, "commit": head, "continuation": bool(cursor),
+                "diff": str(self.artifacts / folder / "diff.patch"),
+                "delta": str(self.artifacts / folder / "delta.patch") if cursor else none,
+                "index": str(index), "prior": str(self.artifacts / prior) if prior else none, "context": str(context),
+                **{lens: lens in forced for lens in REVIEW_LENSES},
+                "reason": "Review of the correction since " + cursor[:12] if cursor else "Review of the run's change"}
+
+    def open_review(self, key: str) -> tuple[int, dict[str, Any], dict[str, Any]]:
+        """The state and the review of this round that is under way, with the step before this one done."""
+        revision, state = self.state.get()
+        current = (state.get("review") or {}).get("open") or {}
+        if current.get("commit") != self.head() or current.get("round") != state.get("round") or key not in current:
+            raise ValueError("No code review of this round at this commit reached this step")
+        return revision, state, current
+
+    def review_lenses(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The lenses of this review: those the gate forces and those the route agent picks."""
+        revision, state, current = self.open_review("forced")
+        route = data["route"]
+        current["lenses"] = [lens for lens in REVIEW_LENSES if lens in current["forced"] or route[lens] is True]
+        current.pop("findings", None)
+        self.put_state(revision, state)
+        return {**{lens: lens in current["lenses"] for lens in REVIEW_LENSES},
+                "reason": str(route["reason"])[:REVIEW_TEXT_MAX]}
+
+    def review_findings(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Collect the lenses' findings. A finding must name a line of the reviewed diff: a new one on a later review a
+        line of the correction. A refused finding is recorded by reason codes, never its text."""
+        revision, state, current = self.open_review("lenses")
+        number, review = current["round"], state["review"]
+        folder = "rounds/" + str(number) + "/review/"
+        files = self.read(folder + "diff.json")["files"]
+        full = {name: spans["full"] for name, spans in files.items() if "full" in spans}
+        new = {name: spans["delta"] for name, spans in files.items() if "delta" in spans} if current["cursor"] else full
+        earlier = {f["id"]: f for f in kept_findings(self.read(current["prior"]))} if current["prior"] else {}
+        requirements = {r["id"] for r in self.approved()["requirements"]}
+        findings, refused, answers = [], [], []
+        serial = review.get("next", 1)
+        for lens in current["lenses"]:
+            report = data.get(lens)
+            if not (isinstance(report, dict) and isinstance(report.get("findings"), list)
+                    and isinstance(report.get("resolved"), list)):
+                raise ValueError("The " + lens + " lens gave no findings; resume the run to repeat the review")
+            # The code lens checks every earlier finding, the others their own.
+            own = {key for key, f in earlier.items() if lens in ("code", f["lens"])}
+            for position, item in enumerate(report["findings"], 1):
+                again = isinstance(item, dict) and bool(item.get("prior"))
+                codes = (["shape"] if position > REVIEW_LENS_FINDINGS else
+                         review_finding_problems(item, full if again else new, requirements, own))
+                if codes:
+                    refused.append({"lens": lens, "finding": position, "codes": codes})
+                    continue
+                findings.append({"id": "R" + str(serial), "lens": lens, **item,
+                                 "status": "note" if item["severity"] == "note" else "open"})
+                serial += 1
+            answers += [{"id": x["id"], "lens": lens, "reason": str(x.get("reason") or "")[:REVIEW_TEXT_MAX]}
+                        for x in report["resolved"] if isinstance(x, dict) and x.get("id") in own]
+        raised = {f["prior"] for f in findings}
+        resolved = [x for x in answers if x["id"] not in raised]
+        closed = raised | {x["id"] for x in resolved}
+        path = self.save(folder + "findings.json", {
+            "schema_version": 1, "round": number, "commit": current["commit"], "findings": findings,
+            "refused": refused, "resolved": resolved, "carried": [f for key, f in earlier.items() if key not in closed]})
+        current["findings"] = folder + "findings.json"
+        review["next"] = serial
+        self.put_state(revision, state)
+        blocking = sum(f["severity"] == "blocking" for f in findings)
+        return {"verify": blocking > 0, "blocking": blocking, "notes": len(findings) - blocking,
+                "refused": len(refused), "findings": str(path)}
+
+    def review_gate(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Apply the verifiers' votes and finish the review of this commit. Archon skips this node when a route, lens
+        or verifier node failed."""
+        revision, state, current = self.open_review("findings")
+        number, review = current["round"], state["review"]
+        folder = "rounds/" + str(number) + "/review/"
+        record = self.read(current["findings"])
+        record["findings"] = apply_review_votes(
+            record["findings"], [data.get("votes" + str(n)) for n in range(1, REVIEW_VERIFIERS + 1)])
+        self.save(current["findings"], record)
+        kept = kept_findings(record)
+        count = {status: sum(f["status"] == status for f in record["findings"])
+                 for status in ("disproved", "pre_existing", "note")}
+        lines = ["# Code review of round " + str(number), "", "Commit: " + current["commit"],
+                 "Correction since: " + (current["cursor"] or "none: first review"),
+                 "Lenses: " + ", ".join(current["lenses"])]
+        for title, items in (("Kept", [f for f in record["findings"] if f["status"] == "kept"]),
+                             ("Still open from earlier reviews", record["carried"]),
+                             ("Disproved", [f for f in record["findings"] if f["status"] == "disproved"]),
+                             ("Pre-existing", [f for f in record["findings"] if f["status"] == "pre_existing"]),
+                             ("Notes", [f for f in record["findings"] if f["status"] == "note"])):
+            lines += ["", "## " + title, "", *(["- " + review_line(f) for f in items] or ["none"])]
+        lines += ["", "## Resolved", "",
+                  *(["- " + x["id"] + " [" + x["lens"] + "] " + x["reason"] for x in record["resolved"]] or ["none"]),
+                  "", "## Refused by the gate", "",
+                  *(["- " + x["lens"] + " finding " + str(x["finding"]) + ": " + ", ".join(x["codes"])
+                     for x in record["refused"]] or ["none"])]
+        report = self.artifacts / folder / "report.md"
+        report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        review.update(open=None, rounds=sorted({*review.get("rounds", []), number}),
+                      last={"round": number, "commit": current["commit"], "kept": len(kept), "report": str(report),
+                            "findings": current["findings"]})
+        self.put_state(revision, state)
+        return {"kept": len(kept), "demoted": count["disproved"] + count["pre_existing"], "notes": count["note"],
+                "refused": len(record["refused"]), "resolved": len(record["resolved"]),
+                "carried": len(record["carried"]),
+                "reason": "The review keeps " + str(len(kept)) + " blocking findings"}
+
+    def review_request(self, state: dict[str, Any], kept: list[dict[str, Any]], report: str) -> dict[str, Any]:
+        """The owner's question when blocking findings are kept at the review limit. The wait shows it; nothing posts
+        it."""
+        more = len(kept) - REVIEW_BRIEF_FINDINGS
+        text = ("The code review keeps " + str(len(kept)) + " blocking findings at " + self.head()[:12] + " after "
+                + str(state.get("review_rounds", 0)) + " review rounds.\n\n"
+                + "\n".join("- " + review_line(f) for f in kept[:REVIEW_BRIEF_FINDINGS])
+                + ("\n- and " + str(more) + " more" if more > 0 else "")
+                + "\n\nReport: " + report
+                + "\n\nApprove, with or without text, for one more round that repairs them; your text goes to the "
+                "implementer. Reject to stop the run. Nothing is published while blocking findings are kept. Approval "
+                "does not authorize merging.")
+        return {"paths": [], "kind": "review", "review": text,
+                "reason": "Needs the owner's decision about " + str(len(kept)) + " kept code review findings"}
+
     def verdict(self, data: dict[str, Any]) -> dict[str, Any]:
         revision, state = self.state.get()
         number = state.get("round", 0)
@@ -4409,14 +4709,14 @@ class Gates:
         radio_needed = bool(self.approved().get("radio_checks"))
         # Rounds validate the candidate against the project and the oracle. Radio requirements stay pending: the
         # radio session with the operator comes after the rounds, once.
-        # Every project check and oracle check must have run at this checkpoint. A checkpoint that ran none (the
-        # implementer was blocked or the commit was rejected) cannot make a candidate ready, whatever QA's file says:
-        # policy validation requires at least one check, so an empty record is never "nothing to check".
-        ran = {c["id"] for c in point["checks"]}
-        checked = all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy())])
-        ready = (checked and not failing and not point["leaks"] and not point["markers"] and point["fixtures_unchanged"]
-                 and qa is not None and qa["status"] == "PASS" and qa["commit"] == self.head()
-                 and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
+        validated = self.validated(point, qa)
+        review = (state.get("review") or {}).get("last") or {}
+        if validated and review.get("commit") != self.head():
+            raise ValueError("The candidate at " + self.head()[:12] + " has no finished code review")
+        # Findings the last review kept stay open, also through rounds that do not pass, until a review closes them.
+        kept = kept_findings(self.read(review["findings"])) if review.get("kept") else []
+        review_kept = validated and bool(kept)
+        ready = validated and not review_kept
         # Evidence binds to the candidate as merged with the target. A target that advanced during the round (for
         # example a stacked parent PR that was merged) needs a sync round: merge it and validate again.
         target = self.target()[1] if ready else None
@@ -4466,15 +4766,22 @@ class Gates:
             exhausted = number - retries - syncs - state.get("path_rounds", 0) >= self.policy().get("max_rounds", 4)
         if moved:
             exhausted = syncs >= SYNC_ROUNDS
+        if review_kept:
+            exhausted = False  # max_review_rounds bounds these rounds, not max_rounds
+        review_limit = review_kept and state.get("review_rounds", 0) >= self.policy().get("max_review_rounds", 2)
         untested = [str(p)[len("no test for "):].split(";")[0] for p in (qa or {}).get("problems", [])
                     if str(p).startswith("no test for ")]
         only_untested = qa_retry and not qa["stray"] and len(untested) == len(qa["problems"])
         ask = self.path_request(state, outside, point, unsigned, drift) if not ready and not blocked else None
+        if review_limit and state.get("review_asks", 0) < REVIEW_ASKS:
+            ask = self.review_request(state, kept, review["report"])
+            state["review_asks"] = state.get("review_asks", 0) + 1
         if ask:
             # The owner decides about the extra paths at the next wait; the work stays. Nothing else stops this round.
             exhausted = repeated = blocked_again = False
         stop = (ready or blocked or repeated or exhausted or (bool(outside) and not ask) or blocked_again or unchanged
-                or bool(unsigned))
+                or bool(unsigned) or (review_limit and not ask))
+        review_repair = review_kept and not stop and not ask
         reason = (("Validated: " + validated_by(self.policy()) + " passed at " + self.head()[:12]
                    + ("; the radio session comes next" if radio_needed else "")) if ready else
                   "QA is blocked: " + str(qa.get("blocked_reason")) if blocked else
@@ -4488,11 +4795,15 @@ class Gates:
                   UNCHANGED + ". The requirements already pass there. Change the request, or close the order" if unchanged else
                   "The implementer was blocked twice and changed nothing: " + why if blocked_again else
                   "The implementer was blocked and changed nothing: " + why + ". The next round gets this reason" if blocked_now and not exhausted else
+                  ("The code review still keeps " + str(len(kept)) + " blocking findings after "
+                   + str(state.get("review_rounds", 0)) + " review rounds") if review_limit else
                   "No progress since the previous round" + (": " + REJECTED[0].lower() + REJECTED[1:] + " again, for the same reason"
                                                             if rejected else "")
                   + (". The leak filter withheld the same files again: " + withheld_text(point["leaks"]) if point["leaks"] else "")
                   + (". The gate reverted the same files again: " + ", ".join(point["reverted"][:10]) if point["reverted"] else "")
                   if repeated else
+                  ("The code review kept " + str(len(kept)) + " blocking findings at " + self.head()[:12]
+                   + "; the next round repairs them") if review_repair else
                   ("The target kept advancing after " + str(syncs) + " sync rounds; start a new run from this branch"
                    if exhausted else
                    # Files outside the scope: the round is not validated, and the implementer must act (issue #175).
@@ -4520,12 +4831,16 @@ class Gates:
                   "reverted": point["reverted"], "leaks": point["leaks"],
                   "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": drift, "blocked": blocked_now,
                   "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected,
-                  "ask": bool(ask), "ask_paths": ask["paths"] if ask else []}
+                  "ask": bool(ask), "ask_paths": ask["paths"] if ask else [], "review_repair": review_repair,
+                  "review": {"kept": len(kept), "report": review.get("report")},
+                  "review_findings": [{k: f[k] for k in ("id", "lens", "file", "line", "requirement", "text")}
+                                      for f in kept[:REVIEW_BRIEF_FINDINGS]]}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
                                            "reverted", "fixtures_unchanged", "qa_retry", "target_moved", "outside_scope",
-                                           "blocked", "commit_rejected")}
+                                           "blocked", "commit_rejected", "review_repair", "review",
+                                           "review_findings")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["qa_failures"] = result["qa_failures"]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": ends(c["digest"], 40)} for c in failing]
@@ -4545,7 +4860,9 @@ class Gates:
         self.notice("verdict-" + str(number) + "-" + result["commit"][:12] + "-" + status, "Round " + str(number) + ": " + (
             "candidate ready" + ("; the radio session comes next" if result["radio_pending"] else "") if ready else
             "stopped without a ready candidate" if stop else
+            "kept code review findings need the owner's decision" if ask and ask["kind"] == "review" else
             "paths outside the specification need the owner's approval" if ask else
+            "the code review kept " + str(len(kept)) + " blocking findings" if review_repair else
             "validated, but the target advanced; the next round merges it" if moved else
             "repair needed (" + str(len(failing)) + " failing checks, " + str(len(result["failing_tests"]))
             + " failing QA tests)"), stage="round", round=number, status=status)
@@ -4911,6 +5228,7 @@ class Gates:
                "commit `" + context["base_sha"][:12] + "`, pass at `" + verdict["commit"][:12] + "`."] if repaired else []),
             "**Independent QA:** " + str(len(qa["tests"])) + (" test" if len(qa["tests"]) == 1 else " tests")
             + " written from the specification, all passed.",
+            *self.review_summary(),
             *(["**Oracle checks:** " + ", ".join(c["id"] for c in point["checks"] if c["oracle"]) + " passed"]
               if any(c["oracle"] for c in point["checks"]) else []),
             *(["**Oracle fixtures:** " + ("unchanged" if point["fixtures_unchanged"] else "CHANGED")] if fixture_globs(self.policy()) else []),
@@ -4953,6 +5271,35 @@ class Gates:
         lines += ["", "radio-cps-factory run `" + self.order_id + "`. Commits are signed by the automation identity; "
                   "the signature is not an approval. Merging is the owner's decision."]
         return "\n".join(lines) + "\n"
+
+    def review_summary(self) -> list[str]:
+        """The PR body's lines about the code review. Each finding line passes the outbound leak filter on its own and
+        is left out whole when it does not; publish scans the whole body again."""
+        review = self.state.get()[1].get("review") or {}
+        if not review.get("last"):
+            return []
+        records = [self.read("rounds/" + str(n) + "/review/findings.json") for n in review.get("rounds", [])]
+        others = [f for r in records for f in r["findings"] if f["status"] in ("note", "disproved", "pre_existing")]
+        notes = sum(f["status"] == "note" for f in others)
+        shown, withheld, codes = [], 0, set()
+        for finding in others:
+            line = finding["status"] + ": " + review_line(finding)
+            leaks = leakguard.scan_outbound({"note": line}, self.terms(), self.allow(), self.literals())
+            if leaks:
+                withheld += 1
+                codes.update(code for leak in leaks for code in leak["reasons"])
+            else:
+                shown.append(line)
+        more = len(shown) - REVIEW_PR_NOTES
+        return ["**Code review:** " + str(len(records)) + (" review" if len(records) == 1 else " reviews")
+                + ", the last at `" + review["last"]["commit"][:12] + "`: no blocking finding kept; "
+                + str(len(others) - notes) + " demoted, " + str(notes) + " notes, "
+                + str(sum(len(r["refused"]) for r in records)) + " findings refused by the gate.",
+                *(["", "**Review notes:**", "", "```text", *shown[:REVIEW_PR_NOTES], "```"] if shown else []),
+                *([str(more) + " more review notes are in the run's artifacts."] if more > 0 else []),
+                *([str(withheld) + " review notes withheld by the outbound leak filter (" + ", ".join(sorted(codes))
+                   + ")."] if withheld else []),
+                *([""] if shown or withheld else [])]
 
     # -- stacking (ported from Factory v1)
     def stack_parent(self, policy: dict[str, Any], from_issue: bool = False) -> dict[str, Any]:
@@ -5050,6 +5397,7 @@ class Gates:
             + (["Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])]
                if verdict.get("failing_radio") else [])
             + (["Requirements not verified: " + (uncovered or "none")] if uncovered or not kept_out else [])
+            + (["Review: " + report] if (report := ((state.get("review") or {}).get("last") or {}).get("report")) else [])
             + ["Evidence: " + str(self.artifacts / "rounds")])
         if not ready:
             self.notice("escalated", "Escalated: no ready candidate after round " + str(verdict.get("round", state.get("round", 0)))
@@ -5345,7 +5693,8 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 
 ACTIONS = ("preflight", "init", "denials", "baseline", "request", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
-           "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
+           "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa",
+           "review_start", "review_lenses", "review_findings", "review_gate", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
 
 
 def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:

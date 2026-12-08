@@ -1,5 +1,5 @@
 name: rcf-deliver
-description: "Deliver one change to a radio CPS project: oracle questions through the leak-filtered oracle desk, a specification traced to the project spec, one implementer with a sandboxed shell (opus for radio-safety code), signed commits, project and oracle checks, independent QA, then the policy's fixed radio checks on the physical radio only after all of that passed, then a signed branch and a PR. Agents never access a device. Never merges, never force-pushes."
+description: "Deliver one change to a radio CPS project: oracle questions through the leak-filtered oracle desk, a specification traced to the project spec, one implementer with a sandboxed shell (opus for radio-safety code), signed commits, project and oracle checks, independent QA, a code review by read-only agents, then the policy's fixed radio checks on the physical radio only after all of that passed, then a signed branch and a PR. Agents never access a device. Never merges, never force-pushes."
 provider: claude
 worktree:
   enabled: true
@@ -44,7 +44,7 @@ sandbox:
 display:
   label: Deliver one change
   short: Deliver
-  blurb: "One request to a signed branch and a draft PR: oracle answers, an approved specification, gated build rounds with independent QA, the radio checks with the operator, then publish. Never merges."
+  blurb: "One request to a signed branch and a draft PR: oracle answers, an approved specification, gated build rounds with independent QA and code review, the radio checks with the operator, then publish. Never merges."
   phases:
     - label: "Preflight"
       cards:
@@ -126,6 +126,25 @@ display:
           kind: agent
           covers:
             - rounds.qa
+        - title: "Code review"
+          text: "Read-only agents review the change; verifiers judge each blocking finding."
+          icon: search
+          kind: agent
+          covers:
+            - rounds.review-start
+            - rounds.review-route
+            - rounds.review-lenses
+            - rounds.review-seams
+            - rounds.review-code
+            - rounds.review-tests
+            - rounds.review-errors
+            - rounds.review-docs
+            - rounds.review-ux
+            - rounds.review-findings
+            - rounds.review-verify-1
+            - rounds.review-verify-2
+            - rounds.review-verify-3
+            - rounds.review-gate
         - title: "Verdict"
           text: "Runs the QA tests and decides READY, another round or a stop."
           icon: check
@@ -134,7 +153,7 @@ display:
             - rounds.qa-run
             - rounds.verdict
         - title: "Path review"
-          text: "The owner approves paths outside the specification's scope."
+          text: "The owner approves paths outside the specification's scope, answers a blocked implementer, or decides about kept review findings at the review limit."
           icon: person
           kind: owner
           covers:
@@ -720,7 +739,7 @@ nodes:
     depends_on: [spec-result]
     when: "$spec-result.output.status == 'PASS'"
     loop_group:
-      max_iterations: 21  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2) + path approvals (2) + blocked questions (2) + refused answers (3); the gates enforce all six
+      max_iterations: 27  # max_rounds (<= 8) + max_qa_retries (<= 4) + sync rounds (2) + path approvals (2) + blocked questions (2) + refused answers (3) + max_review_rounds (<= 4) + review questions (2); the gates enforce all eight
       on_exhausted: complete
       fresh_context: true
       until_bash: "stop=$verdict.output.stop; test \"$stop\" = \"true\""
@@ -1124,12 +1143,672 @@ nodes:
             required: [status]
             additionalProperties: true
 
+        # The code review of a validated round (issue #308): a route agent picks lenses, the lenses report findings,
+        # three verifiers judge the blocking ones. The gates compute the scope (the run's own diff, never a PR) and
+        # decide. Every reviewer only reads: no shell, no network, no tool that reaches a forge.
+        # A failed reviewer skips every node after it (none_failed_min_one_success), so only that node fails: a gate
+        # that failed too would stop Archon's own resume after a provider limit.
+        - id: review-start
+          display:
+            label: "Review start"
+            text: "Decides whether the commit needs a review and writes the run's own diff for the reviewers."
+          mutates_checkout: false
+          depends_on: [qa-run]
+          script: review-start
+          runtime: bun
+          timeout: 300000
+          output_format:
+            type: object
+            properties:
+              review:
+                type: boolean
+              reason:
+                type: string
+              round:
+                type: integer
+              commit:
+                type: string
+              continuation:
+                type: boolean
+              diff:
+                type: string
+              delta:
+                type: string
+              index:
+                type: string
+              prior:
+                type: string
+              context:
+                type: string
+              seams:
+                type: boolean
+              code:
+                type: boolean
+              tests:
+                type: boolean
+              errors:
+                type: boolean
+              docs:
+                type: boolean
+              ux:
+                type: boolean
+            required: [review, reason]
+            additionalProperties: false
+
+        - id: review-route
+          display:
+            label: "Review route"
+            text: "A small agent picks the lenses this change needs."
+          mutates_checkout: false
+          depends_on: [review-start]
+          when: "$review-start.output.review == true"
+          command: review-route
+          model: haiku
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 300000
+          maxBudgetUsd: 0.5
+          output_format:
+            type: object
+            properties:
+              seams:
+                type: boolean
+              code:
+                type: boolean
+              tests:
+                type: boolean
+              errors:
+                type: boolean
+              docs:
+                type: boolean
+              ux:
+                type: boolean
+              reason:
+                type: string
+                pattern: "\\S"
+                maxLength: 300
+            required: [seams, code, tests, errors, docs, ux, reason]
+            additionalProperties: false
+
+        - id: review-lenses
+          display:
+            label: "Lens gate"
+            text: "Adds the lenses the gate requires to the route agent's choice."
+          mutates_checkout: false
+          depends_on: [review-start, review-route]
+          trigger_rule: none_failed_min_one_success
+          when: "$review-start.output.review == true"
+          script: review-lenses
+          runtime: bun
+          timeout: 60000
+          with:
+            route:
+              from: $review-route.output
+              if_skipped: ""
+          output_format:
+            type: object
+            properties:
+              seams:
+                type: boolean
+              code:
+                type: boolean
+              tests:
+                type: boolean
+              errors:
+                type: boolean
+              docs:
+                type: boolean
+              ux:
+                type: boolean
+              reason:
+                type: string
+            required: [seams, code, tests, errors, docs, ux, reason]
+            additionalProperties: false
+
+        - id: review-seams
+          display:
+            label: "Review: Seams"
+            text: "Reads the change for types, contracts and boundaries."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.seams == true"
+          command: review-lens
+          model: sonnet
+          with:
+            lens: seams
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    requirement:
+                      type: string
+                    text:
+                      type: string
+                      maxLength: 300
+                    prior:
+                      type: string
+                  required: [file, line, severity, requirement, text, prior]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-code
+          display:
+            label: "Review: Code"
+            text: "Reads the change for correctness and fit with the project."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.code == true"
+          command: review-lens
+          model: opus
+          with:
+            lens: code
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 6
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    requirement:
+                      type: string
+                    text:
+                      type: string
+                      maxLength: 300
+                    prior:
+                      type: string
+                  required: [file, line, severity, requirement, text, prior]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-tests
+          display:
+            label: "Review: Tests"
+            text: "Reads the change for regression protection."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.tests == true"
+          command: review-lens
+          model: sonnet
+          with:
+            lens: tests
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    requirement:
+                      type: string
+                    text:
+                      type: string
+                      maxLength: 300
+                    prior:
+                      type: string
+                  required: [file, line, severity, requirement, text, prior]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-errors
+          display:
+            label: "Review: Errors"
+            text: "Reads the change for swallowed failures and fallbacks."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.errors == true"
+          command: review-lens
+          model: sonnet
+          with:
+            lens: errors
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    requirement:
+                      type: string
+                    text:
+                      type: string
+                      maxLength: 300
+                    prior:
+                      type: string
+                  required: [file, line, severity, requirement, text, prior]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-docs
+          display:
+            label: "Review: Docs"
+            text: "Reads the change for stale or missing documentation."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.docs == true"
+          command: review-lens
+          model: sonnet
+          with:
+            lens: docs
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    requirement:
+                      type: string
+                    text:
+                      type: string
+                      maxLength: 300
+                    prior:
+                      type: string
+                  required: [file, line, severity, requirement, text, prior]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-ux
+          display:
+            label: "Review: UX"
+            text: "Reads the change for what the user of the change meets."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.ux == true"
+          command: review-lens
+          model: opus
+          with:
+            lens: ux
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 6
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    requirement:
+                      type: string
+                    text:
+                      type: string
+                      maxLength: 300
+                    prior:
+                      type: string
+                  required: [file, line, severity, requirement, text, prior]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-findings
+          display:
+            label: "Finding gate"
+            text: "Keeps the findings that name a line of the reviewed diff."
+          mutates_checkout: false
+          depends_on: [review-start, review-lenses, review-seams, review-code, review-tests, review-errors, review-docs, review-ux]
+          trigger_rule: none_failed_min_one_success
+          when: "$review-start.output.review == true"
+          script: review-findings
+          runtime: bun
+          timeout: 60000
+          with:
+            seams:
+              from: $review-seams.output
+              if_skipped: ""
+            code:
+              from: $review-code.output
+              if_skipped: ""
+            tests:
+              from: $review-tests.output
+              if_skipped: ""
+            errors:
+              from: $review-errors.output
+              if_skipped: ""
+            docs:
+              from: $review-docs.output
+              if_skipped: ""
+            ux:
+              from: $review-ux.output
+              if_skipped: ""
+          output_format:
+            type: object
+            properties:
+              verify:
+                type: boolean
+              blocking:
+                type: integer
+              notes:
+                type: integer
+              refused:
+                type: integer
+              findings:
+                type: string
+            required: [verify, blocking, notes, refused, findings]
+            additionalProperties: false
+
+        - id: review-verify-1
+          display:
+            label: "Verifier 1"
+            text: "Tries to show each blocking finding wrong, independently of the other verifiers."
+          mutates_checkout: false
+          depends_on: [review-findings]
+          when: "$review-findings.output.verify == true"
+          command: review-verify
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 5
+          output_format:
+            type: object
+            properties:
+              votes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    real:
+                      type: boolean
+                    belongs:
+                      type: boolean
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, real, belongs, reason]
+                  additionalProperties: false
+            required: [votes]
+            additionalProperties: false
+
+        - id: review-verify-2
+          display:
+            label: "Verifier 2"
+            text: "Tries to show each blocking finding wrong, independently of the other verifiers."
+          mutates_checkout: false
+          depends_on: [review-findings]
+          when: "$review-findings.output.verify == true"
+          command: review-verify
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 5
+          output_format:
+            type: object
+            properties:
+              votes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    real:
+                      type: boolean
+                    belongs:
+                      type: boolean
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, real, belongs, reason]
+                  additionalProperties: false
+            required: [votes]
+            additionalProperties: false
+
+        - id: review-verify-3
+          display:
+            label: "Verifier 3"
+            text: "Tries to show each blocking finding wrong, independently of the other verifiers."
+          mutates_checkout: false
+          depends_on: [review-findings]
+          when: "$review-findings.output.verify == true"
+          command: review-verify
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 5
+          output_format:
+            type: object
+            properties:
+              votes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    real:
+                      type: boolean
+                    belongs:
+                      type: boolean
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, real, belongs, reason]
+                  additionalProperties: false
+            required: [votes]
+            additionalProperties: false
+
+        - id: review-gate
+          display:
+            label: "Review gate"
+            text: "Applies the verifiers' votes and records which blocking findings are kept."
+          mutates_checkout: false
+          depends_on: [review-start, review-findings, review-verify-1, review-verify-2, review-verify-3]
+          trigger_rule: none_failed_min_one_success
+          when: "$review-start.output.review == true"
+          script: review-gate
+          runtime: bun
+          timeout: 60000
+          with:
+            votes1:
+              from: $review-verify-1.output
+              if_skipped: ""
+            votes2:
+              from: $review-verify-2.output
+              if_skipped: ""
+            votes3:
+              from: $review-verify-3.output
+              if_skipped: ""
+          output_format:
+            type: object
+            properties:
+              kept:
+                type: integer
+              demoted:
+                type: integer
+              notes:
+                type: integer
+              refused:
+                type: integer
+              resolved:
+                type: integer
+              carried:
+                type: integer
+              reason:
+                type: string
+            required: [kept, demoted, notes, refused, resolved, carried, reason]
+            additionalProperties: false
+
         - id: verdict
           display:
             label: "Verdict"
             text: "Decides READY, another round or a stop, from evidence bound to the commit."
           mutates_checkout: false
-          depends_on: [start, checkpoint, qa-run]
+          depends_on: [start, checkpoint, qa-run, review-start, review-gate]
           trigger_rule: none_failed_min_one_success
           script: verdict
           runtime: bun
@@ -1153,7 +1832,7 @@ nodes:
             additionalProperties: true
 
         # The owner's question: files outside the approved affected_paths (changed by a round that otherwise passed,
-        # or needed by a blocked implementer), or any other blocked round. Approval continues the run; approval text
+        # or needed by a blocked implementer), any other blocked round, or review findings kept at the review limit. Approval continues the run; approval text
         # goes to the next round's brief. A refused text asks again (start returns reask, checkpoint is skipped).
         # Archon: the wait must end the body; the next round's start reads the answer.
         - id: issue-path-ask
@@ -1183,7 +1862,7 @@ nodes:
         - id: path-review
           display:
             label: "Path review"
-            text: "The owner approves paths outside the specification's scope."
+            text: "The owner approves paths outside the specification's scope, answers a blocked implementer, or decides about kept review findings."
           depends_on: [verdict, issue-path-ask]
           when: "$verdict.output.ask == true"
           wait:

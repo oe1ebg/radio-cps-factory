@@ -61,7 +61,7 @@ What leaves the machine at the end of a run. In delivery, the policy key `public
 
 ## Round
 
-One pass of the delivery loop: implement, checkpoint, QA and verdict. See [architecture](architecture.md#7-rounds).
+One pass of the delivery loop: implement, checkpoint, QA, code review and verdict. See [architecture](architecture.md#7-rounds).
 
 ## Run
 

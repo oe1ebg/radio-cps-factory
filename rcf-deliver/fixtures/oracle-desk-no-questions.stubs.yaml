@@ -36,6 +36,7 @@ qa:
     - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
   defects: []
 qa-run: {status: PASS}
+review-start: {review: false, reason: Reviewed at this commit in round 1}
 verdict: {ready: true, stop: true, reason: ready}
 radio-plan: {ready: false, reason: no radio requirement, session: ""}
 finish: {}

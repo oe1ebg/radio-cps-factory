@@ -104,6 +104,27 @@ def policy(**overrides):
     return {k: v for k, v in base.items() if v is not DROP}
 
 
+def run_review(gates, findings=None, resolved=None, votes=(), route=()):
+    """The review nodes of one round as the workflow runs them, with the agents' outputs given: findings and resolved
+    by lens, one list of votes per verifier."""
+    start = gates.review_start({})
+    if not start["review"]:
+        return start, None
+    chosen = gates.review_lenses({"route": {**{lens: lens in route for lens in rcf.REVIEW_LENSES}, "reason": "r"}})
+    gates.review_findings({lens: {"findings": (findings or {}).get(lens, []), "resolved": (resolved or {}).get(lens, [])}
+                           for lens in rcf.REVIEW_LENSES if chosen[lens]})
+    return start, gates.review_gate({"votes%d" % n: {"votes": v} for n, v in enumerate(votes, 1)})
+
+
+class ReviewedGates(rcf.Gates):
+    """Gates whose rounds pass a review without findings before the verdict, for the tests about everything else."""
+    def verdict(self, data):
+        start = data.get("start") or {}
+        if start.get("allowed", True) and not start.get("reask"):
+            run_review(self)
+        return super().verdict(data)
+
+
 class Repo(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="rcf-test-")
@@ -148,7 +169,7 @@ class Repo(unittest.TestCase):
         self.git("remote", "add", "origin", str(origin))
         self.git("push", "-q", "origin", "main")
         self.git("switch", "-q", "-c", "rcf-deliver-1")
-        self.gates = rcf.Gates(self.repo, root / "artifacts", "run1", MemoryState())
+        self.gates = ReviewedGates(self.repo, root / "artifacts", "run1", MemoryState())
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
@@ -4245,6 +4266,231 @@ class AlwaysAffectedTests(Repo):
         verdict = self.gates.verdict({"start": start})
         self.assertEqual((verdict["ready"], verdict["ask"]), (False, True))
         self.assertIn("docs/version.txt", self.gates.read("rounds/1/verdict.json")["ask_paths"])
+
+def finding(line=2, severity="blocking", **fields):
+    return {"file": "src/channels.py", "line": line, "severity": severity, "requirement": "", "prior": "",
+            "text": "The width is not checked.", **fields}
+
+
+def votes(real=True, belongs=True, voters=3, rid="R1"):
+    return [[{"id": rid, "real": real, "belongs": belongs, "reason": "r"}]] * voters
+
+
+class ReviewTests(Repo):
+    """Issue #308: a validated round gets a code review of the run's own diff before the verdict can say READY."""
+    implement = RoundTests.implement
+    qa_report = RoundTests.qa_report
+    TAIL = "".join("A%d = %d\n" % (i, i) for i in range(20))
+
+    def setUp(self):
+        super().setUp()
+        self.gates = rcf.Gates(self.repo, self.gates.artifacts, "run1", self.gates.state)  # no automatic review
+
+    def begin(self, **overrides):
+        self.start(**overrides)
+        self.assertEqual(self.gates.approve({"check": self.spec()})["status"], "PASS")
+
+    def build(self, text=None, decision=None):
+        """A round up to the QA gate. Without text the implementer changes nothing."""
+        start = self.gates.round_start({"decision": decision} if decision else {})
+        if text:
+            self.write("src/channels.py", text)
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "notes": ["a note"]}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        return start
+
+    def judge(self, start, **outputs):
+        """The review nodes, then the verdict."""
+        reviewed, gate = run_review(self.gates, **outputs)
+        return reviewed, gate, self.gates.verdict({"start": start})
+
+    WIDE = "def width():\n    return 8\n"
+    WIDE_AGAIN = "def width():\n    # checked\n    return 8\n"
+
+    def findings_of(self, number):
+        return self.gates.read("rounds/%d/review/findings.json" % number)
+
+    def test_a_review_without_a_blocking_finding_is_ready_and_its_notes_reach_the_pr_body(self):
+        self.begin()
+        start = self.build(self.WIDE)
+        _, gate, verdict = self.judge(start, findings={"code": [
+            finding(severity="note", text="The name could say the unit."),
+            finding(severity="note", text="SecretVendorTool reads this too.")]})
+        self.assertEqual((gate["kept"], gate["notes"]), (0, 2))
+        self.assertTrue(verdict["ready"], verdict)
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
+        self.assertIn("note: R1 src/channels.py:2 [code] The name could say the unit.", body)
+        self.assertNotIn("SecretVendorTool", body)
+        self.assertIn("1 review notes withheld by the outbound leak filter (deny_term)", body)
+        self.assertEqual(self.gates.publish({})["status"], "PUSHED")
+
+    def test_a_kept_blocker_starts_a_repair_round_and_the_next_review_gets_the_prior_findings(self):
+        self.begin(max_rounds=1)
+        start = self.build(self.WIDE)
+        _, _, verdict = self.judge(start, findings={"errors": [finding(requirement="REQ-1")]}, route=("errors",),
+                                   votes=votes())
+        self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, False), verdict)
+        again = self.gates.round_start({})
+        self.assertEqual((again["allowed"], again["implement"]), (True, True), again)
+        previous = json.loads(again["brief"])["previous"]
+        self.assertEqual([(f["id"], f["file"], f["line"]) for f in previous["review_findings"]],
+                         [("R1", "src/channels.py", 2)])
+        self.assertEqual(self.gates.state.value["review_rounds"], 1)
+        self.write("src/channels.py", self.WIDE_AGAIN)
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "notes": ["R1: fixed"]}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        reviewed, gate, verdict = self.judge(again, resolved={"errors": [{"id": "R1", "reason": "checked now"}]})
+        self.assertEqual((reviewed["continuation"], reviewed["code"], reviewed["errors"], reviewed["docs"]),
+                         (True, True, True, False))
+        self.assertEqual(conforms("review-start", reviewed), [])
+        self.assertEqual(Path(reviewed["prior"]), self.gates.artifacts / "rounds/1/review/findings.json")
+        self.assertIn("R1: fixed", Path(reviewed["context"]).read_text(encoding="utf-8"))
+        self.assertEqual((gate["kept"], gate["resolved"]), (0, 1))
+        self.assertTrue(verdict["ready"], verdict)
+
+    def test_an_unanswered_finding_stays_kept_and_the_code_lens_can_close_any(self):
+        self.begin()
+        self.judge(self.build(self.WIDE), findings={"errors": [finding()]}, route=("errors",))
+        _, gate, verdict = self.judge(self.build(self.WIDE_AGAIN))
+        self.assertEqual((gate["kept"], gate["carried"], verdict["ready"]), (1, 1, False))
+        _, gate, verdict = self.judge(self.build(self.WIDE + "# done\n"),
+                                      resolved={"code": [{"id": "R1", "reason": "checked now"}]})
+        self.assertEqual((gate["kept"], verdict["ready"]), (0, True), verdict)
+
+    def test_a_demoted_blocker_costs_no_round_and_appears_as_a_note(self):
+        upheld = [{"id": "R3", "real": False, "belongs": False, "reason": "r"}]
+        self.begin()
+        start = self.build(self.WIDE)
+        _, gate, verdict = self.judge(start, findings={"code": [finding(), finding(text="Old."), finding(text="One.")]},
+                                      votes=[votes(real=False)[0] + votes(belongs=False, rid="R2")[0] + upheld,
+                                             votes(real=False)[0] + votes(belongs=False, rid="R2")[0],
+                                             votes()[0]])
+        self.assertEqual([f["status"] for f in self.findings_of(1)["findings"]], ["disproved", "pre_existing", "kept"])
+        self.assertEqual((gate["kept"], gate["demoted"], verdict["ready"]), (1, 2, False))
+        _, _, verdict = self.judge(self.build(self.WIDE_AGAIN), resolved={"code": [{"id": "R3", "reason": "r"}]})
+        self.assertTrue(verdict["ready"], verdict)
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
+        self.assertIn("disproved: R1 ", body)
+        self.assertIn("pre_existing: R2 ", body)
+
+    def test_a_round_that_changes_nothing_is_not_reviewed_again_and_stops(self):
+        self.begin()
+        self.judge(self.build(self.WIDE), findings={"code": [finding()]})
+        reviewed, _, verdict = self.judge(self.build())
+        self.assertFalse(reviewed["review"])
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, True), verdict)
+
+    def test_a_kept_finding_stays_in_the_brief_through_a_round_that_does_not_pass(self):
+        self.begin()
+        self.judge(self.build(self.WIDE), findings={"code": [finding()]})
+        start = self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return 0\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertFalse(self.gates.verdict({"start": start})["stop"])
+        previous = json.loads(self.gates.round_start({})["brief"])["previous"]
+        self.assertEqual([f["id"] for f in previous["review_findings"]], ["R1"])
+
+    def test_at_the_review_limit_the_run_waits_and_a_reject_publishes_nothing(self):
+        self.begin(max_review_rounds=0)
+        _, _, verdict = self.judge(self.build(self.WIDE), findings={"code": [finding()]})
+        self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True), verdict)
+        self.assertIn("R1 src/channels.py:2 [code] The width is not checked.", verdict["paths_review"])
+        self.assertEqual(self.gates.state.value["pending_paths"]["kind"], "review")
+        stopped = self.gates.round_start({"decision": {"decision": "reject"}})
+        self.assertFalse(stopped["allowed"])
+        self.assertTrue(self.gates.verdict({"start": stopped})["stop"])
+        self.assertFalse(self.gates.result({})["ready"])
+        with self.assertRaisesRegex(ValueError, "No ready verdict"):
+            self.gates.publish({})
+
+    def test_the_owner_can_approve_repair_rounds_only_a_few_times(self):
+        self.begin(max_review_rounds=0, max_rounds=1)
+        _, _, verdict = self.judge(self.build(self.WIDE), findings={"code": [finding()]})
+        self.assertTrue(verdict["ask"], verdict)
+        approve = {"decision": "approve", "text": "Check it in width()."}
+        start = self.build(self.WIDE_AGAIN, decision=approve)
+        brief = json.loads(start["brief"])
+        self.assertEqual((start["implement"], brief["owner_answer"]), (True, "Check it in width()."))
+        self.assertEqual([f["id"] for f in brief["previous"]["review_findings"]], ["R1"])
+        self.assertEqual(self.gates.state.value["path_rounds"], 1)
+        _, _, verdict = self.judge(start)
+        self.assertTrue(verdict["ask"], verdict)
+        start = self.build(self.WIDE + "# again\n", decision={"decision": "approve"})  # no text is needed
+        self.assertTrue(start["implement"], start)
+        _, _, verdict = self.judge(start)
+        self.assertEqual((verdict["ask"], verdict["stop"], verdict["ready"]), (False, True, False), verdict)
+
+    def test_a_finding_without_a_line_of_the_diff_is_refused(self):
+        self.begin()
+        start = self.build(self.WIDE)
+        missing = {k: v for k, v in finding().items() if k != "line"}
+        bad = [finding(file="src/gate.py"), finding(line=40), missing, finding(requirement="REQ-9"),
+               finding(prior="R7"), finding(text="Two\nlines.")]
+        _, gate, verdict = self.judge(start, findings={"code": bad})
+        self.assertEqual([x["codes"] for x in self.findings_of(1)["refused"]],
+                         [["anchor"], ["anchor"], ["shape"], ["requirement"], ["prior"], ["text"]])
+        self.assertEqual((gate["refused"], gate["kept"], verdict["ready"]), (6, 0, True))
+        report = (self.gates.artifacts / "rounds/1/review/report.md").read_text(encoding="utf-8")
+        self.assertNotIn("Two", report)
+
+    def test_a_later_review_takes_new_findings_only_in_the_correction(self):
+        self.begin()
+        first = self.WIDE + self.TAIL
+        self.judge(self.build(first), findings={"code": [finding(line=22)]})
+        start = self.build(first.replace("A0 = 0", "A0 = 100"))
+        _, gate, _ = self.judge(start, findings={"code": [finding(line=22, text="New."),
+                                                          finding(line=22, prior="R1")]})
+        record = self.findings_of(2)
+        self.assertEqual([x["codes"] for x in record["refused"]], [["anchor"]])
+        self.assertEqual([(f["prior"], f["status"]) for f in record["findings"]], [("R1", "kept")])
+        self.assertEqual((gate["kept"], gate["carried"]), (1, 0))
+
+    def test_the_reviewed_diff_is_the_runs_own_change_also_after_the_target_was_merged(self):
+        self.begin()
+        self.judge(self.build(self.WIDE), findings={"code": [finding()]})
+        self.git("switch", "-q", "main")
+        self.write("src/other.py", "OTHER = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "target moved")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.build(self.WIDE_AGAIN)
+        self.assertTrue((self.repo / "src/other.py").exists())  # merged into the candidate
+        reviewed = self.gates.review_start({})
+        for patch_file in (reviewed["diff"], reviewed["delta"]):
+            text = Path(patch_file).read_text(encoding="utf-8")
+            self.assertIn("src/channels.py", text)
+            self.assertNotIn("src/other.py", text)
+
+    def test_the_review_fails_closed(self):
+        self.begin()
+        start = self.build(self.WIDE)
+        with self.assertRaisesRegex(ValueError, "no finished code review"):
+            self.gates.verdict({"start": start})
+        self.gates.review_start({})
+        with self.assertRaisesRegex(ValueError, "reached this step"):
+            self.gates.review_gate({})
+        self.gates.review_lenses({"route": {**{lens: False for lens in rcf.REVIEW_LENSES}, "reason": "r"}})
+        with self.assertRaisesRegex(ValueError, "code lens gave no findings"):
+            self.gates.review_findings({"code": ""})
+        with self.assertRaisesRegex(ValueError, "no finished code review"):
+            self.gates.verdict({"start": start})
+
+    def test_the_review_posts_and_pushes_nothing(self):
+        self.begin()
+        self.build(self.WIDE)
+        ran, execute = [], rcf.execute
+
+        def record(argv, *args, **kwargs):
+            ran.append(argv)
+            return execute(argv, *args, **kwargs)
+        with patch.object(rcf, "execute", record):
+            run_review(self.gates, findings={"code": [finding()]})
+        self.assertTrue(ran)
+        self.assertEqual([a for a in ran if a[0] == "gh" or "push" in a], [])
+
 
 if __name__ == "__main__":
     unittest.main()

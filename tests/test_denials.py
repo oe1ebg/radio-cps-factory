@@ -222,7 +222,9 @@ class UserSettingsTests(T.Repo):
                 self.assertEqual(rcf.unprojected_agent_nodes(changed), [node])
         user = text.replace("settingSources: [project]", "settingSources: [project, user]")
         self.assertEqual(rcf.unprojected_agent_nodes(user),
-                         ["oracle-questions", "specification", "implement", "implement-opus", "qa"])
+                         ["oracle-questions", "specification", "implement", "implement-opus", "qa", "review-route",
+                          *("review-" + lens for lens in rcf.REVIEW_LENSES),
+                          "review-verify-1", "review-verify-2", "review-verify-3"])
         with self.assertRaisesRegex(ValueError, "no agent node"):
             rcf.unprojected_agent_nodes("nodes:\n  - id: a\n    script: a\n")
 
@@ -236,7 +238,8 @@ class UserSettingsTests(T.Repo):
             found = self.problems()
         self.assertEqual(len(found), 1, found)
         self.assertTrue(found[0].startswith("Agent nodes oracle-questions, specification, implement, implement-opus, "
-                                            "qa do not set settingSources: [project]"), found)
+                                            "qa, review-route, "), found)
+        self.assertIn("do not set settingSources: [project]", found[0])
         shutil.rmtree(pack / "rcf-deliver")
         with patch.dict(os.environ, {"PACK_DIR": str(pack)}):
             self.assertTrue(self.problems()[0].startswith("Cannot check which Claude settings the agents load"))

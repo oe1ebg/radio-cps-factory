@@ -43,6 +43,7 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | `always_affected` | Globs (at most 20) of files that change with almost every order, such as a version file or a generated manifest. The specification gate adds them to every specification's `affected_paths`, so changing them needs no path review. They do not count toward `approve_over_affected_paths`. The spec review shows them on their own line, and the PR body lists them. The policy check refuses a glob that overlaps `protected_paths` or `safety_paths`. |
 | `max_rounds` | 1–8, default 4. |
 | `max_qa_retries` | 0–4, default 2. QA-only retries (QA left requirements untested, the candidate is unchanged). They do not use up `max_rounds`. |
+| `max_review_rounds` | 0–4, default 2. Rounds that blocking findings of the code review start. They do not use up `max_rounds`. At the limit the owner decides. |
 | `approve_over_requirements`, `approve_over_affected_paths` | Default 15 and 40 (0–20 and 0–200). Raised from 8 and 15 after 16 of 25 specifications went to the owner for size alone (#82). A specification with more requirements, or with more entries in `affected_paths`, needs the owner's approval; the review states the size. |
 | `publication` | `pull-request` (default), `push` or `none`. |
 | `seed_sources` | Registered Archon projects this project may seed from (run inputs `seed` and `seed_paths`): a full key (`owner/name`), or the name alone when exactly one registered project has it, so that the tracked policy need not name the owner. Empty or missing: no seed. |

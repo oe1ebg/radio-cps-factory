@@ -136,6 +136,7 @@ class MergeRoundScopeTests(Rounds):
         self.gates.checkpoint(DONE)
         self.gates.qa_prepare({})
         self.gates.qa({"report": self.qa_report()})
+        T.run_review(self.gates)  # the review merges trees too; this test is about the verdict's scope check
         execute = rcf.execute
 
         def old_git(argv, *args, **kwargs):

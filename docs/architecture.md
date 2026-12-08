@@ -33,7 +33,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 Archon's Console draws the pack from the `display:` words in each workflow: the phases and cards of a run, and a label and a line per node. The engine never reads them.
 
 - The nodes that must not change the checkout declare `mutates_checkout: false`.
-- These are the read-only agents `oracle-questions` and `specification`, and the gate nodes `questions`, `answers`, `spec-decide`, `spec-check`, `spec-result`, `verdict`, `result` and `radio-plan`.
+- These are the read-only agents `oracle-questions`, `specification` and the reviewers of the [code review](#code-review), and the gate nodes `questions`, `answers`, `spec-decide`, `spec-check`, `spec-result`, `review-start`, `review-lenses`, `review-findings`, `review-gate`, `verdict`, `result` and `radio-plan`.
 - Archon compares the checkout's git-visible state before and after each of these nodes, and fails the node, naming the changed paths.
 - Writes to the run's artifacts and inside `.git` (`git fetch`, `git merge-tree`) do not count.
 
@@ -59,10 +59,11 @@ flowchart TD
     start["start gate: merge the target"] --> implement["implement, implement-opus (agents)"]
     implement --> checkpoint["checkpoint gate: revert, generate, scan, commit, checks"]
     checkpoint --> qa["qa (agent), qa-run (gate)"]
-    qa --> verdict["verdict gate"]
+    qa --> review_code["code review: route, lenses, verifiers (agents), review gates"]
+    review_code --> verdict["verdict gate"]
   end
   verdict -->|"repair or sync"| start
-  verdict -->|"more paths or a question"| path["path-review: the owner decides"]
+  verdict -->|"more paths, a question or kept review findings"| path["path-review: the owner decides"]
   path --> start
   path -->|"reject"| finish
   verdict -->|"ready"| radio["radio-plan (gate), radio-session (operator), radio (gate): only for radio checks"]
@@ -230,7 +231,7 @@ Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, wit
 
 ### 7. Rounds
 
-At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-only retries and two sync rounds.
+At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-only retries, two sync rounds, at most `max_review_rounds` rounds that the [code review](#code-review) starts and the rounds the owner approves.
 
 #### Merge the target
 
@@ -322,10 +323,47 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 - Before it returns, QA calls its `qa_check` tool with its test list: the gate applies the same rules without running a test and returns the problems it would report and the requirements with `verification: test` that no valid test covers, counting earlier passing tests.
 - The QA gate still decides.
 
+#### Code review
+
+A round whose checks and QA passed gets a code review before the verdict. The rules are in `rcf.py` (`review_start`, `review_lenses`, `review_findings`, `review_gate`).
+
+**What is reviewed**
+
+- The run's own change: the diff from the run's base to the candidate commit, without the target's changes that rounds merged in. The base is merged with what the candidate has of the target (`git merge-tree`), and the candidate is compared with that tree. The scope is never a PR, and no agent chooses it.
+- A later review gets the previous findings and the correction since the reviewed commit.
+- A commit that was already reviewed is not reviewed again. Its result stands, for example in a QA retry or a round that changed nothing.
+- Without a change of its own, or with no change since the reviewed commit and no open finding, the review passes without agents.
+
+**Reviewers**
+
+- A route agent picks the lenses `seams`, `code`, `tests`, `errors`, `docs` and `ux`. The gate adds `code` every time, and on a later review each lens with an open finding.
+- The approved specification is the contract of the review.
+- Reviewers only read: their tools are Read, Grep and Glob, with the project settings only ([Read denials of the agents](#read-denials-of-the-agents)). They have no shell, no network and no tool that reaches a forge, and Archon fails a node that changes the checkout. So the review posts nothing, and a lens judges from the source without running code.
+
+**Findings**
+
+- A finding names a file and a line in a hunk of the reviewed diff. On a later review a new finding must lie in the correction; one that raises an open finding again may lie anywhere in the diff. A finding about missing code names the changed line where it belongs.
+- The gate refuses a finding without such a line, with an unknown requirement or earlier finding, or with a text that is not one line of at most 300 characters. A refused finding does not block and is not published. The report names its lens, number and reason codes, never its text.
+- Three independent verifiers judge each blocking finding. It is `disproved` when two say it is not real, `pre_existing` when two say it was there before the change, else `kept`. A verifier without a vote upholds it.
+- A kept finding stays open until its lens or the `code` lens resolves it. A lens that raises it again replaces it; the new finding closes it when it is only a note or the verifiers demote it.
+- `rounds/<n>/review/` holds the diff, `findings.json` and `report.md`.
+
+**Kept findings**
+
+- The verdict is not ready, and the next round's brief names them (`review_findings`, at most 20). The implementer fixes each one or says in its notes why it is wrong.
+- These rounds count against `max_review_rounds` (default 2), not against `max_rounds`.
+- A round that changes nothing gets no new review and stops the run for no progress.
+- At the limit the owner is asked (`path-review`). Approval, with or without text, opens one more round that repairs them; the text goes through the same leak filter and limits as an answer to a [blocked implementer](#blocked-implementer). A rejection stops the run. There are at most two such questions per run; after that the run stops. A run with kept findings never publishes.
+
+**A review that does not finish**
+
+- A failed route, lens or verifier node fails the round like every [failed node](#failed-node): Archon skips the gates after it, and a resume repeats the round.
+- The verdict refuses a validated round without a finished review of its commit.
+
 #### Verdict
 
-- The verdict is ready, repair, or stop (blocked, no progress or round limit).
-- Ready needs every policy and oracle check to pass at the candidate commit, those that failed on the base commit included.
+- The verdict is ready, repair, or stop (blocked, no progress, round limit or review limit).
+- Ready needs every policy and oracle check to pass at the candidate commit, those that failed on the base commit included, and a [code review](#code-review) of that commit without a kept blocking finding.
 - No progress means: the same commit, the same failing checks (by id and exit code: at the same commit their output differs only by noise such as build-cache lines) and the same QA coverage as the previous round, and the checkpoint withheld or reverted nothing that the previous round did not already lose.
 - A file that the leak filter withholds for the first time gets another round, so the implementer sees its reason codes.
 
@@ -401,6 +439,7 @@ Every merge of the target (the round's merge, this recomputation and the PR refr
 
 - A question without needed paths is asked at most twice per run (`BLOCKED_QUESTIONS`); after that, and for needed paths that cannot be approved (protected paths, safety paths of an order without them, a third path request), a blocked round goes to a second round as before, and a second blocked round in a row stops the run.
 - An answered round does not count against `max_rounds`.
+- The same wait asks about kept findings at the [review limit](#code-review).
 
 #### Stack parent gone
 
@@ -480,6 +519,7 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 - The policy key [`publication`](policy.md#project-policy-archonradio-cps-factoryjson) chooses what follows the scan: `pull-request` (default) does that; `push` pushes the branch and opens no PR; `none` pushes nothing and keeps the branch local.
 - `publish` always leaves the PR a draft and never marks one ready.
 - The PR body names the checks that failed on the base commit and pass at the candidate (`Repaired baseline checks`).
+- It summarizes the [code review](#code-review) and lists its notes and demoted findings (at most 60). Each line passes the outbound leak filter on its own; a line that does not is left out and counted with its reason codes.
 
 **An existing PR**
 
@@ -937,7 +977,7 @@ The table, with the `bench` and `analyze` keys, is in [Project policy reference]
 | Engine: DAG, loops, waits, child runs, state, artifacts, sandbox, subagents | Used directly | |
 | `archon-implement` | Not used | It commits, installs dependencies and runs without a sandbox, and none of that can be switched off by input. v2's implementer adds the device sandbox, protected paths and the opus rule. |
 | `archon-validate` | Not used | An agent discovers its checks. v2 runs the policy's checks deterministically, without device access. |
-| `archon-review-block` | Not used today | It could be composed before publication. With an empty scope and no open PR for the branch, it reviews the uncommitted changes and the commits ahead of the merge-base, and posts nothing. With a PR as scope it posts its report as a PR comment, which would bypass the outbound leak filter. |
+| `archon-review` | Not used | No scope value pins a local diff: an empty scope or a branch takes the branch's open PR, and its publish node posts there from inside the child, past the outbound leak filter. `rcf-deliver` keeps the pattern (route, lenses, verifiers) in its own read-only nodes ([Code review](#code-review)). |
 | `archon-pr` | Not used | An agent node chooses the PR base and writes the title and body. That would bypass the outbound leak filter and the base the gate decides. |
 | `archon-deliver` | Not used | It opens a draft PR before its review. v2 publishes only after its gates pass. |
 | `archon-worktree-cleanup`, `isolation cleanup --merged` | Used after merges | |

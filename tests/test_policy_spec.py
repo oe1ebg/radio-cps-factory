@@ -37,7 +37,8 @@ class PolicyTypeTests(unittest.TestCase):
     def test_integers_must_be_integers(self):
         for key, values in (("min_free_gb", ("lots", "20", -1, 1.5, True, None)),
                             ("max_worktrees", ("many", -1, 2.0, True)),
-                            ("max_rounds", ("4", True, 2.0)), ("max_qa_retries", ("2", True, False))):
+                            ("max_rounds", ("4", True, 2.0)), ("max_qa_retries", ("2", True, False)),
+                            ("max_review_rounds", ("2", True, -1, 5))):
             for value in values:
                 self.refused(key, **{key: value})
 
@@ -391,7 +392,7 @@ class StackParentMergedTests(T.Repo):
 
     def next_action(self):
         """The next gate action is a new process: only the run state and the artifacts carry over."""
-        self.gates = rcf.Gates(self.repo, self.gates.artifacts, "run1", self.gates.state)
+        self.gates = T.ReviewedGates(self.repo, self.gates.artifacts, "run1", self.gates.state)
 
     def a_confirmed_merge_outlasts_a_failed_read(self, delete):
         self.begin()
