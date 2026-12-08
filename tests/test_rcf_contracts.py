@@ -190,12 +190,13 @@ def nodes(items):
         yield from nodes((node.get("loop_group") or {}).get("nodes", []))
 
 
-APPROVAL_FIELDS = {"decision", "text"}  # what Archon's approval form answers with (an approval wait has no output_format)
+# What Archon's wait forms answer with (such a wait has no output_format).
+FORM_FIELDS = {"approval": {"decision", "text"}, "select": {"decision", "text", "value"}}
 
 
 def declared_fields(doc):
     return {n["id"]: set(((n.get("output_format") or {}).get("properties") or {}).keys())
-            | (APPROVAL_FIELDS if (n.get("wait") or {}).get("form") == "approval" else set()) for n in nodes(doc["nodes"])}
+            | FORM_FIELDS.get((n.get("wait") or {}).get("form"), set()) for n in nodes(doc["nodes"])}
 
 
 def references(declared, text):
@@ -873,6 +874,18 @@ class LayoutTests(unittest.TestCase):
         document = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))["document"]
         self.assertTrue(document.endswith(".md") and not document.startswith(("/", "..")), document)
         self.assertTrue((ROOT / document).is_file(), document)
+
+
+class WaitFormTests(unittest.TestCase):
+    """Issue #201: the specification and path reviews declare their decisions; the other waits stay approvals."""
+
+    def test_the_two_reviews_offer_approve_and_reject_and_say_what_each_does(self):
+        waits = {n["id"]: n["wait"] for path in workflows() for n in nodes(load(path)["nodes"]) if n.get("wait", {}).get("form")}
+        for name in ("spec-review", "path-review"):
+            wait = waits.pop(name)
+            self.assertEqual((wait["form"], [o["id"] for o in wait["options"]]), ("select", ["approve", "reject"]), name)
+            self.assertTrue(all(o["label"] and o["does"] for o in wait["options"]), name)
+        self.assertEqual({w["form"] for w in waits.values()}, {"approval"})
 
 
 class SandboxTests(unittest.TestCase):
