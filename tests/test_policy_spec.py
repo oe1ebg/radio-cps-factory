@@ -363,6 +363,7 @@ class StackParentMergedTests(T.Repo):
             with self.subTest(state), self.forge(self.merged(head, merge_commit, state=state, mergeCommit=None)):
                 self.assertEqual(self.gates.target()[0], "refs/remotes/origin/" + self.PARENT)
                 self.assertEqual(len(self.viewed()), 1)
+                self.assertEqual(self.viewed()[0][3], "https://example.invalid/pull/7")  # a number names no repository
         self.on_origin("branch", "-D", self.PARENT)
         with self.forge(self.merged(head, merge_commit, state="CLOSED", mergeCommit=None)):
             with self.assertRaisesRegex(ValueError, "its commits are not in main"):

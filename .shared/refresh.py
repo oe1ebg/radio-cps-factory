@@ -373,7 +373,7 @@ class Refresh:
         if added["exit_code"] != 0:
             # The repository may not have the label yet. No --force: an existing label keeps its colour.
             rcf.forge_execute(["gh", "label", "create", rcf.CONFLICT_LABEL, "--color", LABEL_COLOR, "--description",
-                               LABEL_DESCRIPTION], self.cwd, timeout=120)
+                               LABEL_DESCRIPTION, *rcf.gh_repo(self.cwd, self.remote)], self.cwd, timeout=120)
             added = rcf.forge_execute(add, self.cwd, timeout=120)
         if added["exit_code"] != 0:
             raise ValueError("the label " + rcf.CONFLICT_LABEL + " could not be added: " + added["stderr"].strip()[:200])

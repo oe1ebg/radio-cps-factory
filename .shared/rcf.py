@@ -1478,7 +1478,8 @@ def resolve_remote(cwd: Path, url: str, web: bool = False) -> dict[str, Any]:
 def forge_repository(cwd: Path, remote: str) -> dict[str, str]:
     """The repository of this run's forge calls, read as the engine's repository() reads it (ARCHON_RUN_REPOSITORY).
     It must be the repository the remote pushes to: a PR call must not name another one than the branch went to.
-    Outside a run, and for a run without a repository, it is the remote's."""
+    Outside a run, and for a run without a repository, it is the remote's. Unlike the engine, which then reports no
+    repository, a run URL that no plugin claims raises."""
     key = ("repository", str(cwd), remote)
     if key not in FORGE_MEMO:
         got = execute(["git", "remote", "get-url", "--push", remote], cwd)

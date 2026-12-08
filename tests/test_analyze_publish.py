@@ -256,7 +256,9 @@ class OneAnalysisTests(PublishCase):
         self.assertFalse(result["ready"])
         self.assertIn(analyze_gates.OPEN_PR.format(12), result["problems"])
         self.assertEqual(self.lock.value, {})  # not taken
-        self.assertEqual(self.gh_calls[0][:4], ["gh", "pr", "list", "--state"])
+        listed = self.gh_calls[0]
+        self.assertEqual(listed[:4], ["gh", "pr", "list", "--state"])
+        self.assertEqual(listed[listed.index("--repo") + 1], "example.invalid/owner/project")
 
     def test_other_open_prs_do_not_stop_it(self):
         self.listed = json.dumps([{"number": 3, "headRefName": "feature/x"}])

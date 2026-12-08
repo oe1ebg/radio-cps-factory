@@ -5243,7 +5243,8 @@ class StackTests(Repo):
 
     def test_stacks_on_an_open_pr_of_this_workflow(self):
         parent, sha = self.published(1700000000001)
-        result, _ = self.stack([self.pr(7, parent)])
+        result, calls = self.stack([self.pr(7, parent)])
+        self.assertEqual(calls[0][calls[0].index("--repo") + 1], "example.invalid/owner/project")
         self.assertEqual(result, {"status": "STACKED", "number": 7, "url": "https://example.invalid/pull/7", "branch": parent,
                                   "ref": "refs/remotes/origin/" + parent, "sha": sha})
         self.assertEqual(self.git("rev-parse", "HEAD"), sha)
