@@ -53,7 +53,7 @@ flowchart TD
    python3 tools/rcf_release.py --dev                   # runs as rcf-deliver, from this checkout
    ```
 
-   `archon plugin add` reads public repositories only. Use one of the two, not both.
+   `archon plugin add` reads public repositories only. For a private repository, link the checkout, or install a signed tag with `python3 tools/rcf_release.py v1.0.0`. Use one of the two, not both.
 
 4. [ ] **Make an automation signing identity,** separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
 5. [ ] **Write the machine settings.** In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable, each oracle source variable and each oracle runner variable your project policies name.
@@ -75,18 +75,14 @@ flowchart TD
 
 The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 
-| Use | Install | Run |
-| --- | --- | --- |
-| Published release | `archon plugin add oe1ebg/radio-cps-factory@v1.0.0` (public repository only) | `archon workflow run oe1ebg/radio-cps-factory:rcf-deliver "…"` |
-| Development, or a private repository | `python3 tools/rcf_release.py --dev`, or `python3 tools/rcf_release.py v1.0.0` for a signed tag | `archon workflow run rcf-deliver "…"` |
+An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver`; a linked checkout or a signed tag runs as `rcf-deliver` ([Machine setup](#machine-setup), step 3).
 
-- Use one of the two on a machine, not both.
 - A run freezes the pack it starts with, so an install or update affects only new runs.
 - The pack does not include Archon's bundled workflows, so it works installed as well as linked.
 
 ### Where machine settings go
 
-- Machine settings go in `~/.archon/.env`: `FACTORY_SIGNING_CONFIG` (the automation identity, see [Machine setup](#machine-setup)), `FACTORY_GH_TOKEN` (optional, the automation account's token), each deny list variable the policies name, and each oracle source and oracle runner variable.
+- Machine settings go in `~/.archon/.env` (steps 5 and 6 of [Machine setup](#machine-setup)).
 - Agents and the commands the gate runs cannot read that file.
 - For a repository reference, the oracle desk keeps one clone per oracle under `~/.archon/radio-cps-factory/oracles/`, fetches it before each run and checks out the reference detached.
 - That clone is outside every project repository and is reused, so it leaves nothing behind.

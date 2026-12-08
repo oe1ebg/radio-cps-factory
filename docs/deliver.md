@@ -136,11 +136,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" 
 ```
 
 - `reuse_spec` needs `target_ref`.
-- At init, before any agent starts, the gate checks that the earlier run belongs to this project and that its `approved-spec.json` matches the approved digest in its run state.
-- It then runs the specification gate on it again with the current policy and spec file.
-- The run stops with the reason if any check fails, or if the current gate gives a reason for owner approval that the earlier approval did not cover.
-- The baseline gate also stops the run, after it ran the checks, when a check named in the issue fails on the base commit and the earlier approval did not show it.
-- In these cases, start the run without `reuse_spec`.
+- When init or the baseline refuses the reuse (see below), start the run without `reuse_spec`.
 - A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands.
 - The run's `00-specification.md` says so.
 

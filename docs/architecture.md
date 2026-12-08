@@ -73,16 +73,6 @@ flowchart TD
   result -->|"not ready"| escalated["escalated-stop: notice, run cancelled, nothing pushed"]
 ```
 
-In short:
-
-1. **Preflight**: Archon version, project policy, signing identity, deny lists, device isolation, oracle sources, disk space and worktree count.
-2. **Baseline**: the project's checks and every oracle's checks run on the untouched base commit. A check that already fails stops the run before an agent starts, unless the issue names it as one the run repairs. A pass is stored per project and reused for the same commit, policy and oracle fixtures.
-3. **Oracle desk**: protocol questions go to one read-only child run per oracle. Only answers that pass a deterministic leak filter come back.
-4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked for decisions, new dependencies, radio-safety changes, large orders and named failing baseline checks.
-5. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
-6. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
-7. **Publication**: by default a push without force and a draft pull request, after a leak check of the PR text (the policy key `publication` can choose a push only, or nothing). For a PR to the target branch, a checks gate then waits for the project's checks of the published commit, and marks the PR ready only when they all passed, the PR has no conflict and its base is the target branch. Otherwise it stays a draft.
-
 The steps in detail follow.
 
 ### 1. Preflight
@@ -131,7 +121,16 @@ Node `denials`.
 
 **The rules**
 
-The gate writes `.claude/settings.json` into the checkout with permission deny rules: `Read` for the pinned oracle clones (`~/.archon/radio-cps-factory/oracles/`), each oracle source that is a local directory, the signing folder and identity file, the bench job signing key (`FACTORY_BENCH_JOB_KEY`), each deny-list file and Archon's environment files (`~/.archon/.env` and its copies `.env.*`, and the repository's `.archon/.env`), each path as given and resolved; `Edit` for the settings file and its `.gitignore`.
+The gate writes `.claude/settings.json` into the checkout with permission deny rules: `Edit` for the settings file and its `.gitignore`, and `Read` for each of these:
+
+- the pinned oracle clones (`~/.archon/radio-cps-factory/oracles/`);
+- each oracle source that is a local directory;
+- the signing folder and identity file;
+- the bench job signing key (`FACTORY_BENCH_JOB_KEY`);
+- each deny-list file;
+- Archon's environment files (`~/.archon/.env` and its copies `.env.*`, and the repository's `.archon/.env`).
+
+Each path is written as given and resolved.
 
 **Kept out of git and artifacts**
 
