@@ -9,7 +9,8 @@ Plan format (what the plan agent writes, and what plan_problems checks):
       "steps": [
         {"kind": "command", "id": "<bench command id>", "params": {"<name>": "<value>"}, "phase": "before"},
         {"kind": "vm", "text": "<what the VM agent does>", "outputs": ["<file name>", ...], "optional": ["<file name>"],
-         "agent": "<agent id>", "program": "<vendor program>", "version": "<its version>", "model": "<radio model>"},
+         "agent": "<agent id>", "program": "<vendor program>", "version": "<its version>", "model": "<radio model>",
+         "inputs": ["<relative path of a file the step needs>"]},
         {"kind": "command", "id": "<bench command id>", "params": {}, "phase": "after"}
       ]
     }
@@ -24,6 +25,8 @@ Plan format (what the plan agent writes, and what plan_problems checks):
   only in some cases; they are not expected, and a step with outputs has at least one that is not optional.
   "program" is required: the vendor program the step drives, with its "version" and the radio "model", or "none" for a
   step that drives no vendor program (a build, a script, a command), then without version and model. "agent" is an id from the policy's agents; it may be left out when the policy has one agent. All VM steps of a plan name the same agent. A plan without a VM step is bench-host work only: no job goes to the VM agent.
+  "inputs" are the files the step needs, each a path relative to the run's data folder (rcf-analyze) or to the
+  repository. dispatch copies each to in/<last part of the path> in the job folder.
 """
 from __future__ import annotations
 
@@ -33,6 +36,8 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+
+import remote
 
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 COMMAND_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -69,7 +74,15 @@ PATTERN_MAX = 200
 PARAMS_MAX = 10
 VALUE_MAX = 200
 STEP_TEXT_MAX = 4000
-VM_STEP_KEYS = ("kind", "text", "outputs", "optional", "agent", "program", "version", "model")
+VM_STEP_KEYS = ("kind", "text", "outputs", "optional", "agent", "program", "version", "model", "inputs")
+# The input files of VM steps (docs/bench.md, "Inputs").
+IN_FOLDER = "in"  # in the job folder; the gate's alone when the plan has inputs
+INPUTS_MAX = 5  # different input paths of one plan
+INPUT_PATH_MAX = 300
+INPUT_MAX_BYTES = 10 * 1024 ** 2  # one file: the transfer holds it in memory
+INPUTS_MAX_BYTES = 20 * 1024 ** 2  # all files of one plan
+INPUT_COPY_SECONDS = 300  # one SSH transfer: each input is written once and read back once
+WINDOWS_DEVICES = frozenset(["CON", "PRN", "AUX", "NUL"] + [port + str(n) for port in ("COM", "LPT") for n in range(1, 10)])
 PROGRAM_NONE = "none"  # a VM step that drives no vendor program
 FACT_MAX = 100  # program, version and model of a VM step
 SUMMARY_MAX = 2000
@@ -282,6 +295,61 @@ def optional_problems(optional: Any, outputs: list[Any], label: str) -> list[str
     return problems
 
 
+def input_name(path: str) -> str:
+    """The name of an input in in/: the last part of its path."""
+    return path.rsplit("/", 1)[-1]
+
+
+def input_path_ok(path: Any) -> bool:
+    """A relative path that stays inside its root, on one line."""
+    return (isinstance(path, str) and 0 < len(path) <= INPUT_PATH_MAX and path.isprintable() and "\\" not in path
+            and not any(part in ("", ".", "..") for part in path.split("/")))
+
+
+def input_problems(inputs: Any, label: str) -> list[str]:
+    """The inputs of one VM step. A message names a path only when the path rule holds for it."""
+    if not isinstance(inputs, list):
+        return [label + ": inputs must be a list of paths"]
+    problems = []
+    seen: set[str] = set()
+    for k, path in enumerate(inputs, 1):
+        if not input_path_ok(path):
+            problems.append(label + ": input " + str(k) + " must be a relative path of 1.." + str(INPUT_PATH_MAX)
+                            + " printable characters with / between its parts, without \\, empty, . or .. parts")
+            continue
+        name = input_name(path)
+        if path in seen:
+            problems.append(label + ": input " + path + " is named twice")
+        elif not valid_output_name(name) or name.endswith(".") or name.split(".")[0].upper() in WINDOWS_DEVICES:
+            problems.append(label + ": input " + path + ": the file name must be 1..100 characters of A-Z, a-z, 0-9, . _ -"
+                            ", not ending in . and not a Windows device name")
+        seen.add(path)
+    return problems
+
+
+def inputs_of(plan: dict[str, Any]) -> list[str]:
+    """The different acceptable input paths of a plan's VM steps, in the order they are first named."""
+    return list(dict.fromkeys(path for step in plan["steps"] if isinstance(step, dict) and step.get("kind") == "vm"
+                              and isinstance(step.get("inputs"), list) for path in step["inputs"] if input_path_ok(path)))
+
+
+def input_set_problems(paths: list[str]) -> list[str]:
+    """The inputs of all VM steps together: how many files, and one name in in/ for each."""
+    problems = []
+    if len(paths) > INPUTS_MAX:
+        problems.append("The plan names " + str(len(paths)) + " input files; at most " + str(INPUTS_MAX))
+    names: dict[str, str] = {}
+    for path in paths:
+        other = names.setdefault(input_name(path).lower(), path)  # the share and Windows ignore case
+        if other != path:
+            problems.append("Inputs " + other + " and " + path + " would have the same name in in/")
+    for name, path in names.items():
+        other = names.get(remote.temporary_name(name).lower())
+        if other:
+            problems.append("The copy of input " + path + " to in/ would remove input " + other)
+    return problems
+
+
 def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
     """Every problem of a batch plan against the bench policy (docs/bench.md, rcf-bench step 3). Empty: the plan
     passes. Messages name step numbers, command ids and param names, never param values."""
@@ -342,6 +410,8 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
             if not isinstance(text, str) or not text.strip() or len(text) > STEP_TEXT_MAX or "\0" in text:
                 problems.append(label + ": text must be non-empty text of at most " + str(STEP_TEXT_MAX) + " characters")
             problems += program_problems(step, label)
+            if "inputs" in step:
+                problems += input_problems(step["inputs"], label)
             outputs = step.get("outputs", [])
             if not isinstance(outputs, list):
                 problems.append(label + ": outputs must be a list of file names")
@@ -357,6 +427,7 @@ def plan_problems(plan: Any, bench: dict[str, Any]) -> list[str]:
                 problems += optional_problems(step["optional"], outputs, label)
         else:
             problems.append(label + ": kind must be command or vm")
+    problems += input_set_problems(inputs_of(plan))
     if len(used) > 1:
         problems.append("The VM steps name several agents (" + ", ".join(sorted(used)) + "); one batch is one job for "
                         "one agent. Use one agent for every VM step")
@@ -374,13 +445,15 @@ def plan_agent(plan: dict[str, Any], bench: dict[str, Any]) -> str | None:
 
 
 def job_step(n: int, step: dict[str, Any]) -> dict[str, Any]:
-    """A VM step of a checked plan as JOB.json holds it: version and model only with a program, optional only when it
-    names an output."""
+    """A VM step of a checked plan as JOB.json holds it: version and model only with a program, optional and inputs
+    only when they name a file. An input is named as in in/, never by its path."""
     entry: dict[str, Any] = {"n": n, "text": step["text"], "outputs": list(step.get("outputs", [])),
                              "program": step["program"]}
     entry.update({field: step[field] for field in ("version", "model") if field in step})
     if step.get("optional"):
         entry["optional"] = list(step["optional"])
+    if step.get("inputs"):
+        entry["inputs"] = [input_name(path) for path in step["inputs"]]
     return entry
 
 
@@ -389,9 +462,11 @@ def iso(moment: datetime) -> str:
 
 
 def job_document(run_id: str, n: int, plan: dict[str, Any], approved_by: str, now: datetime,
-                 wait_seconds: int, agent: str | None = None) -> dict[str, Any]:
+                 wait_seconds: int, agent: str | None = None,
+                 inputs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """JOB.json of the n-th job of a run. Only the VM steps go to the VM agent; command steps stay with the gate.
     agent is the id of the VM agent the job is for (plan_agent); None: the job names none.
+    inputs are the plan gate's records of the input files; their names, hashes and sizes are under the signature.
     The plan must have passed plan_problems."""
     if agent is not None and (not isinstance(agent, str) or not AGENT_ID.fullmatch(agent)):
         raise ValueError("The agent must be an agent id")
@@ -414,6 +489,8 @@ def job_document(run_id: str, n: int, plan: dict[str, Any], approved_by: str, no
            "deadline_at": iso(now + timedelta(seconds=wait_seconds))}
     if agent is not None:
         job["agent"] = agent
+    if inputs:
+        job["inputs"] = [{key: record[key] for key in ("name", "sha256", "bytes")} for record in inputs]
     return job
 
 
@@ -438,6 +515,16 @@ def sheet_text(job: dict[str, Any]) -> str:
               "Copy what a step needs (for example src) to " + work_folder(job["job_id"]) + " (robocopy /MIR; an exit code "
               "below 8 is success), run the step there, and copy its outputs into out/. Remove "
               + work_folder(job["job_id"]) + " at the end, also after a failure.", ""]
+    if job.get("inputs"):
+        local = WORK_ROOT + "\\signed\\<your id>\\" + job["job_id"] + "\\" + IN_FOLDER
+        lines += ["## Inputs", "",
+                  "Before the first step, copy each file below from in/ in the job folder to " + local + ". Check the "
+                  "SHA-256 and the size of each copy. From then on use only these copies, also where a step says "
+                  "in/<name>; when a program changes one, work on a further copy in your work folder. A missing file or "
+                  "a mismatch: write FAILED and name the input. Never write in in/. Remove " + local + " at the end, also "
+                  "after a failure.", ""]
+        lines += ["- " + item["name"] + ": sha256 " + item["sha256"] + ", " + str(item["bytes"]) + " bytes"
+                  for item in job["inputs"]] + [""]
     lines += ["## Steps", ""]
     for step in job["steps"]:
         lines.append(str(step["n"]) + ". " + step["text"].strip())
@@ -448,6 +535,8 @@ def sheet_text(job: dict[str, Any]) -> str:
             lines.append("   Program: " + step["program"] + ", version " + step["version"] + ", radio model "
                          + step["model"] + ". Use this program and version. If the installed version is another one, "
                          "do not go on: write FAILED and name both versions.")
+        if step.get("inputs"):
+            lines.append("   Inputs in in/: " + ", ".join(step["inputs"]))
         if step["outputs"]:
             lines.append("   Outputs in out/: " + ", ".join(step["outputs"]))
         if step.get("optional"):

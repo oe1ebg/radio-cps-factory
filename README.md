@@ -125,7 +125,7 @@ archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"       
 archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
 ```
 
-The run commits the docs and one data-free test on its branch only when every check passes with them. With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository. What stays open is in the run's artifacts as `open-questions.json`. Without `bench: true` in the policy, that file is the plan for the next session at the radio.
+The run commits the docs and one data-free test on its branch only when every check passes with them. With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository. What stays open is in the run's artifacts as `open-questions.json`. Each entry has a kind: `capture` and `bench_change` entries are work for the next session at the radio, `static` and `review` entries are desk work.
 
 ### Start a run from an issue label
 

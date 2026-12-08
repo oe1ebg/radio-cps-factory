@@ -19,7 +19,7 @@ This repository holds one Archon workflow pack (Archon 0.18): a delivery process
 
 - Gates decide; agents propose. Never let a stage pass on an agent's claim alone. Bind evidence to the approved specification and the exact commit, and fail closed.
 - Never add a step that merges a PR, rebases, force-pushes, rewrites history or uses a human signing key. Commits and merge commits use the automation identity. Publishing happens only after the gates pass, never with force, never to the target branch.
-- Nothing from an oracle leaves the machine unfiltered. The leak filter withholds; it never redacts. Its findings carry reason codes, never the matched text.
+- Nothing from an oracle leaves the machine unfiltered. One exception: the input files of VM steps that the owner approved with a bench batch go to the bench host and the VM ([docs/bench.md](docs/bench.md#inputs)). The leak filter withholds; it never redacts. Its findings carry reason codes, never the matched text.
 - Commands the gates run never get device access unless the project policy allows it.
 - Do not create worktrees in a gate. Anything a run creates, the run removes, including after a failure.
 - Keep authoritative state in native `archon state` documents and reports in run artifacts. Do not add a second database or scheduler.
@@ -30,10 +30,10 @@ This repository holds one Archon workflow pack (Archon 0.18): a delivery process
 
 ## Before you commit
 
-`tools/ci.sh` runs all of these checks, the same way CI does (`.github/workflows/ci.yml`, on macOS and Ubuntu, and in the merge queue). It needs `python3`, `bun`, `git` and `archon` on `PATH`. The steps it runs:
+`tools/ci.sh` runs all of these checks, the same way CI does (`.github/workflows/ci.yml`, on macOS and Ubuntu; the merge queue runs Ubuntu only, macOS runs on the PR and after the merge). It needs `python3`, `bun`, `git` and `archon` on `PATH`. The steps it runs:
 
 ```sh
-python3 -m unittest discover -s tests
+python3 tools/run_tests.py   # the tests of `python3 -m unittest discover -s tests`, one worker per CPU
 # Every workflow: each folder <name> with <name>/<name>.yaml. With this checkout linked (tools/rcf_release.py --dev):
 for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && archon validate workflows "$w"; done
 # Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml) of every workflow. Run them on a copy of the pack, not behind the --dev link.

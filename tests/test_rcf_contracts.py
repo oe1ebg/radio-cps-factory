@@ -560,6 +560,8 @@ class BenchWorkflowTests(unittest.TestCase):
             step = node["output_format"]["properties"]["steps"]["items"]["properties"]
             for field in ("program", "version", "model"):
                 self.assertEqual(step[field]["maxLength"], bench.FACT_MAX, (workflow, field))
+            self.assertEqual((step["inputs"]["maxItems"], step["inputs"]["items"]["maxLength"]),
+                             (bench.INPUTS_MAX, bench.INPUT_PATH_MAX), workflow)
 
     def test_the_denials_run_first_and_again_on_every_resume(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
@@ -662,10 +664,12 @@ class AnalyzeWorkflowTests(unittest.TestCase):
             self.assertEqual(node.get("settingSources"), ["project"], node["id"])
             if node["id"] == "result-write":
                 self.assertEqual(node.get("allowed_tools"), ["Read", "Grep", "Glob", "Write", "Edit"])
+                self.assertEqual({k: v["script"] for k, v in node["tools"].items()}, {"run_check": "run-check"})
             else:
                 self.assertEqual(node.get("allowed_tools"), ["Read", "Grep", "Glob"], node["id"])
                 self.assertIs(node.get("mutates_checkout"), False, node["id"])
         self.assertEqual([n["id"] for n in nodes(doc["nodes"]) if "mcp" in n], ["static"])
+        self.assertEqual([n["id"] for n in nodes(doc["nodes"]) if "tools" in n], ["result-write"])
         self.assertEqual(agents["static"]["mcp"]["path"], self.gates().MCP_FILE)
         self.assertEqual(doc["sandbox"]["network"]["allowedDomains"], [])
         self.assertFalse(doc["sandbox"]["allowUnsandboxedCommands"])
@@ -691,6 +695,9 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(by_id["vm-wait"]["loop_group"]["max_iterations"], gates.VM_WAIT_ITERATIONS)
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
+        # The result agent's tool runs one check, so it allows what result-check allows for all of them.
+        self.assertEqual(by_id["result-write"]["tools"]["run_check"]["timeout"],
+                         gates.NODE_TIMEOUT_SECONDS["result-check"] * 1000)
         self.assertEqual(sorted("analyze_" + n.replace("-", "_") for n in
                                 [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts") if p.stem != "issue-comment"]), sorted(gates.ACTIONS))
 
@@ -745,6 +752,29 @@ class AnalyzeWorkflowTests(unittest.TestCase):
             text = (ROOT / "rcf-analyze" / "commands" / (lane + ".md")).read_text(encoding="utf-8")
             self.assertIn("$loop-start.output.grading", text, lane)
             self.assertIn("$loop-start.output.scope", text, lane)
+        analyze = self.gates().analyze
+        self.assertIn("subjects", by_id["survey"]["output_format"]["required"])
+        self.assertIn("subjects", by_id["loop-start"]["output_format"]["required"])
+        self.assertEqual(by_id["survey"]["output_format"]["properties"]["subjects"]["maxItems"], analyze.SUBJECTS_MAX)
+        for lane in ("static", "compare"):
+            text = (ROOT / "rcf-analyze" / "commands" / (lane + ".md")).read_text(encoding="utf-8")
+            self.assertIn("$loop-start.output.subjects", text, lane)
+            # The prompt explains each kind of observation, so it names them itself: the same set as the gate's.
+            explained = text.split("`kind` is ", 1)[1].split("\n", 1)[0]
+            self.assertEqual(set(re.findall(r"`(\w+)` \(", explained)), set(analyze.OBSERVATION_KINDS), lane)
+            self.assertIn("notes", by_id[lane]["output_format"]["required"])
+            self.assertEqual(by_id[lane]["output_format"]["properties"]["notes"]["maxItems"], analyze.NOTES_MAX)
+            observation = item(lane)["properties"]["observation"]["properties"]
+            self.assertNotIn("observation", item(lane)["required"])
+            self.assertEqual(observation["text"]["maxLength"], analyze.OBSERVATION_MAX)
+            self.assertEqual(tuple(observation["kind"]["enum"]), analyze.OBSERVATION_KINDS)
+            self.assertEqual(set(item(lane)["properties"]["observation"]["required"]), {"kind", "text"}, lane)
+            note = by_id[lane]["output_format"]["properties"]["notes"]["items"]
+            self.assertEqual(set(note["required"]), analyze.NOTE_KEYS, lane)
+            self.assertEqual((note["properties"]["subject"]["maxLength"], note["properties"]["text"]["maxLength"]),
+                             (analyze.SUBJECT_MAX, analyze.NOTE_MAX), lane)
+        self.assertEqual(by_id["survey"]["output_format"]["properties"]["subjects"]["items"]["maxLength"],
+                         analyze.SUBJECT_MAX)
         writer = (ROOT / "rcf-analyze" / "commands" / "result-write.md").read_text(encoding="utf-8")
         for words in ("$settle.output.notes_path", "$settle.output.notes_new", "`[C]`", "`[E]`", "synthetic bytes"):
             self.assertIn(words, writer)
