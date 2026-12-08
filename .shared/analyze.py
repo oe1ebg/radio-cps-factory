@@ -521,16 +521,14 @@ def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C
         own = item.get("sources") or [{k: item[k] for k in ("lane", "loop", "grade") if k in item}]
         sources = earlier.get("sources", []) + own
         parties = earlier.get("conflict_with", []) + item.get("conflict_with", [])
-        conflict = bool(earlier.get("conflict") or item.get("conflict"))
         if (earlier and earlier["grade"] == item["grade"] and item["grade"] in grades
                 and earlier["value"].split() != item["value"].split()):
-            conflict = True
             parties += [{k: s[k] for k in ("lane", "loop") if k in s}
                         for s in sources if s.get("grade") == item["grade"]]
         wins = not earlier or RANK[item["grade"]] >= RANK[earlier["grade"]]
         winner, other = (item, earlier) if wins else (earlier, item)
         entry = {k: v for k, v in winner.items() if k not in ("lane", "loop")}
-        entry.update(sources=sources, conflict=conflict)
+        entry.update(sources=sources, conflict=bool(parties))
         proposal = other.get("observation")
         if proposal and "observation" not in entry:
             entry["observation"] = proposal
