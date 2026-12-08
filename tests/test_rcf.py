@@ -19,6 +19,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
+
 SHARED = Path(__file__).resolve().parents[1] / ".shared"
 sys.path.insert(0, str(SHARED))
 spec = importlib.util.spec_from_file_location("rcf", SHARED / "rcf.py")
@@ -129,6 +132,9 @@ class Repo(unittest.TestCase):
         env = patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(signing), "RCF_TEST_DENY": str(deny)})
         env.start()
         self.addCleanup(env.stop)
+        for ambient in ("ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN"):
+            os.environ.pop(ambient, None)  # a test that wants one sets it; env.stop puts the machine's back
+        rcf.FORGE_MEMO.clear()
         self.write("SPEC.md", "# Spec\n\nR1 Read channels. R10 Never write without a backup.\n")
         self.write(".gitignore", "__pycache__/\n")  # build output stays out, as in a real project (Linux Python writes it here)
         self.write("src/__init__.py", "")
@@ -1708,20 +1714,12 @@ class RoundTests(Repo):
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
         _, main_sha = self.gates.target()
-        opened, real = [], rcf.execute
-
-        def fake(argv, *args, **kwargs):
-            if argv[0] == "gh":
-                if argv[1:3] == ["pr", "list"]:
-                    return {"argv": argv, "exit_code": 0, "stdout": "[]", "stderr": "", "timed_out": False}
-                opened.append(argv)
-                return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
-            return real(argv, *args, **kwargs)
+        forge = F.Forge(rcf.execute)
         with patch.object(self.gates, "target", return_value=("refs/heads/never-pushed", main_sha)), \
-                patch.object(rcf, "execute", fake):
+                patch.object(rcf, "execute", forge):
             published = self.gates.publish({})
         self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
-        self.assertEqual(opened[0][opened[0].index("--base") + 1], "main")
+        self.assertEqual(forge.of("pr.create")[0]["base"], "main")
 
     def start_on(self, ref, publish_earlier=False, cut_from_main=False, **overrides):
         pol = policy(publication="pull-request", **overrides)
@@ -1740,23 +1738,13 @@ class RoundTests(Repo):
                "identity_public": self.gates.identity()}
         return self.gates.init({"preflight": pre, "target_ref": ref})
 
-    def publish_with_fake_gh(self, listed="[]", listed_exit=0, ready_exit=0):
-        self.gh_calls, real = [], rcf.execute
-
-        def fake(argv, *args, **kwargs):
-            if argv[0] == "gh":
-                self.gh_calls.append(argv)
-                if argv[1:3] == ["pr", "list"]:
-                    return {"argv": argv, "exit_code": listed_exit, "stdout": listed, "stderr": "", "timed_out": False}
-                if argv[1:3] == ["pr", "ready"] and ready_exit:
-                    return {"argv": argv, "exit_code": ready_exit, "stdout": "", "stderr": "no permission", "timed_out": False}
-                return {"argv": argv, "exit_code": 0, "stdout": "https://example.invalid/pull/1\n", "stderr": "", "timed_out": False}
-            return real(argv, *args, **kwargs)
-        with patch.object(rcf, "execute", fake):
+    def publish_with_fake_forge(self, view=None, fail=(), **forge):
+        rcf.FORGE_MEMO.clear()  # every publish is its own gate process
+        self.forge = F.Forge(rcf.execute, view=view, fail=fail, **forge)
+        with patch.object(rcf, "execute", self.forge):
             published = self.gates.publish({})
-        opened = [a for a in self.gh_calls if a[1:3] == ["pr", "create"]]
-        return published, opened[0][opened[0].index("--base") + 1] if opened else None, \
-            (self.gates.artifacts / "pr-body.md").read_text()
+        opened = self.forge.of("pr.create")
+        return published, opened[0]["base"] if opened else None, (self.gates.artifacts / "pr-body.md").read_text()
 
     def continue_open_pr(self):
         """A run on the branch of the earlier run's open PR, for example to bring it up to date."""
@@ -1768,64 +1756,98 @@ class RoundTests(Repo):
 
     def test_a_run_on_an_open_prs_branch_updates_that_pr(self):
         branch = self.continue_open_pr()
-        listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
-                              "isCrossRepository": False}])
-        published, created_base, body = self.publish_with_fake_gh(listed=listed)
-        self.assertEqual((published["status"], published["pr_url"], created_base), ("PR_UPDATED", "https://example.invalid/pull/52", None))
-        comment = [a for a in self.gh_calls if a[1:3] == ["pr", "comment"]]
-        self.assertEqual(comment[0][3], "52")
+        published, created_base, body = self.publish_with_fake_forge(view=F.open_pr(52))
+        self.assertEqual((published["status"], published["pr_url"], created_base), ("PR_UPDATED", F.pr_url(52), None))
+        self.assertEqual(self.forge.of("pr.view"), [{"selector": {
+            "kind": "head", "repo": F.REPO, "headRepo": F.REPO, "head": branch, "state": "open"}}])
+        comment, = self.forge.of("comment.upsert")
+        self.assertEqual((comment["ref"], comment["marker"]), ({"repo": F.REPO, "number": 52}, "<!-- rcf-publish run1 -->"))
+        self.assertEqual(comment["body"], "<!-- rcf-publish run1 -->\n\n" + body)
         self.assertIn(branch, self.remote_refs())  # pushed, without force
         self.assertEqual(json.loads((self.gates.artifacts / "publication.json").read_text())["status"], "PR_UPDATED")
 
-    def readied(self):
-        return [a[3:] for a in self.gh_calls if a[1:3] == ["pr", "ready"]]
+    def drafted(self):
+        return [(op, request["ref"]["number"]) for op, request in self.forge.writes() if op in ("pr.ready", "pr.draft")]
 
     def test_a_pr_to_the_target_branch_opens_as_a_draft_and_stays_one(self):
         """Issues #119, #203: publish never marks a PR ready; the ci gate does, when the checks have passed."""
-        self.continue_open_pr()
-        published, base, body = self.publish_with_fake_gh()
-        created = [a for a in self.gh_calls if a[1:3] == ["pr", "create"]][0]
-        self.assertIn("--draft", created)
-        self.assertEqual(self.readied(), [])
-        self.assertEqual((published["status"], base, published["draft"], published["ci_due"]), ("PR_OPEN", "main", True, True))
+        branch = self.continue_open_pr()
+        published, base, body = self.publish_with_fake_forge()
+        created, = self.forge.of("pr.create")
+        self.assertEqual(created, {"repo": F.REPO, "headRepo": F.REPO, "head": branch, "headRevision": self.gates.head(),
+                                   "base": "main", "title": self.gates.approved()["commit_message"], "body": body,
+                                   "draft": True})
+        self.assertEqual(self.drafted(), [])
+        self.assertEqual((published["status"], published["pr_url"], published["draft"], published["ci_due"]),
+                         ("PR_OPEN", F.pr_url(1), True, True))
         self.assertIn("This PR stays a draft until its checks have passed.", body)
         self.assertTrue(self.gates.state.get()[1]["publication"]["draft"])
+
+    def test_another_account_or_repository_stops_before_the_push(self):
+        """Issue #201: the typed calls must act as the automation account, on the repository the branch goes to."""
+        branch = self.continue_open_pr()
+        other = {"ARCHON_RUN_REPOSITORY": json.dumps({"repo": {"host": "example.invalid", "path": "someone/else"}})}
+        for env, login, message in ((other, F.LOGIN, "run's repository is example.invalid/someone/else"),
+                                    ({"FACTORY_GH_TOKEN": "tok-invented"}, "owner", "acts as owner")):
+            with self.subTest(message), patch.dict(os.environ, env), \
+                    patch.object(rcf, "token_login", return_value=F.LOGIN), \
+                    patch.object(rcf, "forge_remote_problem", return_value=(None, None)), \
+                    self.assertRaisesRegex(ValueError, "nothing was pushed.*" + message):
+                self.publish_with_fake_forge(login=login)
+            self.assertNotIn(branch, self.remote_refs())
+            self.assertEqual(self.forge.writes(), [])
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": ""}):  # without the token there is no account to compare with
+            self.assertEqual(self.publish_with_fake_forge(login="owner")[0]["status"], "PR_OPEN")
+
+    def test_the_leak_filter_refuses_before_any_forge_call(self):
+        self.continue_open_pr()
+        with patch.object(self.gates, "pr_body", return_value="uses SecretVendorTool"), \
+                self.assertRaisesRegex(ValueError, "leak filter"):
+            self.publish_with_fake_forge()
+        self.assertEqual(self.forge.calls, [])
+
+    def test_a_pr_that_cannot_be_opened_or_commented_fails_after_the_push(self):
+        branch = self.continue_open_pr()
+        for view, fail, message, ops in ((None, "pr.create", "opening the PR failed", ["pr.create"]),
+                                         (F.open_pr(52), "comment.upsert", "commenting on PR #52 failed",
+                                          ["comment.upsert"])):
+            with self.subTest(fail), self.assertRaisesRegex(ValueError, "Pushed, but " + message + ".*forbidden"):
+                self.publish_with_fake_forge(view=view, fail={fail})
+            self.assertEqual([op for op, _ in self.forge.writes()], ops)  # one try, no second way
+            self.assertEqual(json.loads((self.gates.artifacts / "publication.json").read_text())["status"], "PUSHED")
+        self.assertIn(branch, self.remote_refs())
 
     def test_a_pr_to_a_stack_parent_branch_stays_a_draft_and_has_no_checks_gate(self):
         self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
         self.gates.approve({"check": self.spec()})
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
-        published, base, body = self.publish_with_fake_gh()
-        self.assertIn("--draft", [a for a in self.gh_calls if a[1:3] == ["pr", "create"]][0])
-        self.assertEqual(self.readied(), [])
+        published, base, body = self.publish_with_fake_forge()
+        self.assertTrue(self.forge.of("pr.create")[0]["draft"])
+        self.assertEqual(self.drafted(), [])
         self.assertEqual((base, published["draft"], published["ci_due"]), ("archon/task-earlier", True, False))
         self.assertIn("This PR stays a draft until its checks have passed and its base `archon/task-earlier` is merged.", body)
 
     def test_the_body_without_ci_checks_names_the_conflict_rule(self):
         self.continue_open_pr()
         with patch.object(self.gates, "policy", return_value={**self.gates.policy(), "ci_checks": False}):
-            _, _, body = self.publish_with_fake_gh()
+            _, _, body = self.publish_with_fake_forge()
         self.assertIn("This PR stays a draft until it has no conflict with `main`.", body)
 
-    def test_a_ready_pr_that_gh_cannot_put_back_to_draft_is_pushed_and_says_why(self):
+    def test_a_ready_pr_that_cannot_go_back_to_draft_is_pushed_and_says_why(self):
         self.continue_open_pr()
-        listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
-                              "isCrossRepository": False, "isDraft": False}])
-        published, _, _ = self.publish_with_fake_gh(listed=listed, ready_exit=1)
-        self.assertEqual((published["status"], published["draft"], published["draft_error"], published["ci_due"]),
-                         ("PR_UPDATED", False, "no permission", True))
+        published, _, _ = self.publish_with_fake_forge(view=F.open_pr(52, draft=False), fail={"pr.draft"})
+        self.assertEqual((published["status"], published["draft"], published["ci_due"]), ("PR_UPDATED", False, True))
+        self.assertIn("forbidden", published["draft_error"])
         saved = json.loads((self.gates.artifacts / "publication.json").read_text())
-        self.assertEqual((saved["draft"], saved["draft_error"]), (False, "no permission"))
+        self.assertEqual((saved["draft"], saved["draft_error"]), (False, published["draft_error"]))
 
     def test_an_updated_pr_ends_as_a_draft_and_a_ready_one_goes_back_before_the_push(self):
         branch = self.continue_open_pr()
-        for is_draft, expected in ((True, []), (False, [["https://example.invalid/pull/52", "--undo"]])):
+        for is_draft, expected in ((True, []), (False, [("pr.draft", 52)])):
             with self.subTest(is_draft=is_draft):
-                listed = json.dumps([{"number": 52, "url": "https://example.invalid/pull/52", "baseRefName": "main",
-                                      "isCrossRepository": False, "isDraft": is_draft}])
-                published, _, _ = self.publish_with_fake_gh(listed=listed)
-                self.assertEqual((published["status"], published["draft"], self.readied()), ("PR_UPDATED", True, expected))
+                published, _, _ = self.publish_with_fake_forge(view=F.open_pr(52, draft=is_draft))
+                self.assertEqual((published["status"], published["draft"], self.drafted()), ("PR_UPDATED", True, expected))
                 self.assertEqual(published["ci_due"], True)
         self.assertIn(branch, self.remote_refs())
 
@@ -1833,43 +1855,33 @@ class RoundTests(Repo):
         """A push starts the checks again. When the PR is ready, the undo comes before the push."""
         self.continue_open_pr()
         order, real = [], rcf.execute
+        forge = F.Forge(real, view=F.open_pr(52, draft=False))
 
         def fake(argv, *args, **kwargs):
-            order.append(argv[:3])
-            if argv[0] == "gh":
-                out = json.dumps([{"number": 52, "url": "u", "baseRefName": "main", "isCrossRepository": False,
-                                   "isDraft": False}]) if argv[1:3] == ["pr", "list"] else ""
-                return {"argv": argv, "exit_code": 0, "stdout": out, "stderr": "", "timed_out": False}
-            return real(argv, *args, **kwargs)
+            order.append("pr.draft" if "pr.draft" in argv else " ".join(argv[:2]) if "push" not in argv else "push")
+            return forge(argv, *args, **kwargs)
         with patch.object(rcf, "execute", fake):
             self.gates.publish({})
-        self.assertLess(order.index(["gh", "pr", "ready"]), order.index(["git", "push", "origin"]))
+        self.assertLess(order.index("pr.draft"), order.index("push"))
 
     def test_an_updated_ready_pr_to_a_stack_parent_branch_goes_back_to_draft(self):
         self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
         self.gates.approve({"check": self.spec()})
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
-        listed = json.dumps([{"number": 7, "url": "https://example.invalid/pull/7", "baseRefName": "archon/task-earlier",
-                              "isCrossRepository": False, "isDraft": False}])
-        published, _, _ = self.publish_with_fake_gh(listed=listed)
+        published, _, _ = self.publish_with_fake_forge(view=F.open_pr(7, base="archon/task-earlier", draft=False))
         self.assertEqual((published["status"], published["draft"]), ("PR_UPDATED", True))
-        self.assertEqual(self.readied(), [["https://example.invalid/pull/7", "--undo"]])
+        self.assertEqual(self.drafted(), [("pr.draft", 7)])
 
-    def test_an_open_pr_to_another_base_or_an_unreadable_pr_list_stops_before_the_push(self):
+    def test_an_open_pr_to_another_base_or_an_unreadable_pr_stops_before_the_push(self):
         branch = self.continue_open_pr()
-        other = json.dumps([{"number": 9, "url": "u", "baseRefName": "release", "isCrossRepository": False}])
-        for listed, code, message in ((other, 0, "goes to release, not to main"), ("[]", 1, "could not be listed"),
-                                      ("not json", 0, "could not be listed")):
-            with self.subTest(message), self.assertRaisesRegex(ValueError, message + ".*nothing was pushed"):
-                self.publish_with_fake_gh(listed=listed, listed_exit=code)
+        for view, fail, message in ((F.open_pr(9, base="release"), (), "goes to release, not to main.*nothing was pushed"),
+                                    (None, {"pr.view"}, "nothing was pushed.*forbidden"),
+                                    ({"title": "no pr"}, (), "could not be read; nothing was pushed")):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.publish_with_fake_forge(view=view, fail=fail)
             self.assertNotIn(branch, self.remote_refs())
-            self.assertFalse([a for a in self.gh_calls if a[1:3] in (["pr", "create"], ["pr", "comment"])])
-
-    def test_a_fork_pr_with_the_same_branch_name_is_not_ours(self):
-        self.continue_open_pr()
-        fork = json.dumps([{"number": 3, "url": "u", "baseRefName": "main", "isCrossRepository": True}])
-        self.assertEqual(self.publish_with_fake_gh(listed=fork)[0]["status"], "PR_OPEN")
+            self.assertEqual(self.forge.writes(), [])
 
     def test_local_only_target_ref_is_planned_at_the_start_and_named_in_the_pr(self):
         """Issue #11: continuing from an unpublished run's branch."""
@@ -1881,7 +1893,7 @@ class RoundTests(Repo):
         self.gates.approve({"check": check, "decision": {"decision": "approve"}})
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
-        published, base, body = self.publish_with_fake_gh()
+        published, base, body = self.publish_with_fake_forge()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
         self.assertIn("**Earlier work included:** 1 commits of the unpublished branch `archon/task-earlier`", body)
 
@@ -1898,7 +1910,7 @@ class RoundTests(Repo):
         self.assertEqual(subprocess.run(["git", "merge-base", "--is-ancestor", main, "HEAD"], cwd=self.repo).returncode, 0)
         self.assertEqual(self.git("show", "HEAD:src/gate.py"), "ALLOWED = ['owner']")  # main's version, kept
         self.assertEqual(self.git("show", "HEAD:src/earlier.py"), "X = 1")  # and the carried work
-        published, base, _ = self.publish_with_fake_gh()
+        published, base, _ = self.publish_with_fake_forge()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
 
     def test_run_that_only_carries_an_earlier_runs_commits_is_a_candidate(self):
@@ -1912,7 +1924,7 @@ class RoundTests(Repo):
         self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
         verdict = self.gates.verdict({"start": start})
         self.assertTrue(verdict["ready"], verdict)
-        self.assertEqual(self.publish_with_fake_gh()[0]["status"], "PR_OPEN")
+        self.assertEqual(self.publish_with_fake_forge()[0]["status"], "PR_OPEN")
 
     def test_published_target_ref_is_the_pr_base(self):
         context = self.start_on("refs/heads/archon/task-earlier", publish_earlier=True)
@@ -1920,7 +1932,7 @@ class RoundTests(Repo):
         self.gates.approve({"check": self.spec()})
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
-        _, base, body = self.publish_with_fake_gh()
+        _, base, body = self.publish_with_fake_forge()
         self.assertEqual(base, "archon/task-earlier")
         self.assertNotIn("Earlier work included", body)
 
@@ -1947,32 +1959,24 @@ class RoundTests(Repo):
         self.git("push", "-q", "origin", "archon/task-adopted")
         pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
                "identity_public": self.gates.identity()}
-        real, self.gh_calls = rcf.execute, []
-
-        def fake(argv, *args, **kwargs):
-            if argv[0] == "gh":
-                self.gh_calls.append(argv)
-                return {"argv": argv, "exit_code": 0, "stdout": json.dumps(prs), "stderr": "", "timed_out": False}
-            return real(argv, *args, **kwargs)
-        with patch.object(rcf, "execute", fake):
+        self.forge = F.Forge(rcf.execute, view=prs)
+        with patch.object(rcf, "execute", self.forge):
             return self.gates.init({"preflight": pre, "target_ref": "refs/remotes/origin/main"})
 
     def test_target_ref_that_drops_the_commits_of_the_runs_own_pr_is_refused(self):
         head = None
         with self.assertRaisesRegex(ValueError, "open PR #12.*would be dropped"):
-            head = self.start_adopted_on_main([{"number": 12, "url": "u", "baseRefName": "main",
-                                                "isCrossRepository": False, "isDraft": True}])
+            head = self.start_adopted_on_main(F.open_pr(12))
         self.assertIsNone(head)
         self.assertTrue((self.repo / "src/pr.py").exists())  # nothing was reset
-        self.assertEqual(self.gh_calls[0][:6], ["gh", "pr", "list", "--state", "open", "--head"])
-        self.assertEqual(self.gh_calls[0][6], "archon/task-adopted")
+        self.assertEqual(self.forge.of("pr.view")[0]["selector"]["head"], "archon/task-adopted")
 
     def test_target_ref_on_an_unpublished_branch_asks_no_forge(self):
-        self.start_on("refs/heads/main", cut_from_main=True)  # gh is not faked: a call would fail the init
+        self.start_on("refs/heads/main", cut_from_main=True)  # nothing is faked: a forge call would fail the init
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-now")
 
     def test_target_ref_on_a_branch_without_an_open_pr_still_moves_the_checkout(self):
-        context = self.start_adopted_on_main([])
+        context = self.start_adopted_on_main(None)
         self.assertEqual(context["base_sha"], self.git("rev-parse", "origin/main"))
         self.assertFalse((self.repo / "src/pr.py").exists())
 
@@ -3753,7 +3757,7 @@ class NoticeTests(Repo):
                 "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                 "sys.exit(int(os.environ.get('RCF_NOTICE_EXIT', '0')))\n")
     implement, qa_report, round = RoundTests.implement, RoundTests.qa_report, RoundTests.round
-    publish_with_fake_gh = RoundTests.publish_with_fake_gh
+    publish_with_fake_forge = RoundTests.publish_with_fake_forge
     advance_target, validated_then_target_moves = RoundTests.advance_target, RoundTests.validated_then_target_moves
 
     def setUp(self):
@@ -3783,7 +3787,7 @@ class NoticeTests(Repo):
         self.round(width=8, expected=9)
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
-        published, _, _ = self.publish_with_fake_gh()
+        published, _, _ = self.publish_with_fake_forge()
         self.assertEqual(published["status"], "PR_OPEN")
         self.gates.spec_result({})  # a resumed node sends nothing again
         self.assertEqual(self.notices(), [
@@ -4974,10 +4978,12 @@ class PreflightTests(Repo):
                     if argv[0] != "gh":
                         return real(argv, *args, **kwargs)
                     calls.append(argv)
-                    out, code = {"list": (listed, 0), "view": (json.dumps(seen), 0), "ready": ("", ready_exit)}.get(argv[2], ("", 0))
+                    out, code = {"list": (listed, 0), "view": (json.dumps(seen), 0)}.get(argv[2], ("", 0))
                     return {"argv": argv, "exit_code": code, "stdout": out, "stderr": "denied" if code else "",
                             "timed_out": False}
-                with patch.object(rcf, "execute", fake):
+                rcf.FORGE_MEMO.clear()
+                forge = F.Forge(fake, fail={"pr.ready"} if ready_exit else ())
+                with patch.object(rcf, "execute", forge):
                     result = self.preflight(publication="pull-request")
                 self.assertTrue(result["ready"], result["problems"])
                 self.assertEqual(result["ready_drafts"]["ready"], ready)
@@ -5134,7 +5140,8 @@ class PreflightTests(Repo):
                 calls.append(argv)
                 return {"argv": argv, "exit_code": exit_code, "stdout": "", "stderr": "", "timed_out": False}
             return real(argv, *args, **kwargs)
-        with patch.object(rcf, "execute", fake):
+        self.forge = F.Forge(fake)
+        with patch.object(rcf, "execute", self.forge):
             try:
                 self.preflight(**overrides)
                 found = []
@@ -5150,6 +5157,35 @@ class PreflightTests(Repo):
         self.assertEqual((found, calls[0], calls[1][:3], len(calls)), ([], ["gh", "auth", "status"], ["gh", "pr", "list"], 2))
         self.assertEqual(self.with_gh(1, publication="push"), ([], []))
         self.assertEqual(self.with_gh(1, publication="none"), ([], []))
+
+    def test_the_account_of_the_typed_calls_is_recorded_and_must_be_the_tokens(self):
+        """Issue #201. Without the token the account is recorded and nothing stops."""
+        draft = {"number": 5, "url": F.pr_url(5), "isDraft": True, "isCrossRepository": False,
+                 "headRefName": "archon/task-rcf-deliver-5", "baseRefName": "main"}
+        real = rcf.execute
+
+        def gh(argv, *args, **kwargs):
+            if argv[0] != "gh":
+                return real(argv, *args, **kwargs)
+            out = F.LOGIN if argv[1] == "api" else json.dumps([draft]) if argv[1:3] == ["pr", "list"] else ""
+            return {"argv": argv, "exit_code": 0, "stdout": out, "stderr": "", "timed_out": False}
+        for token, login, ready in (("tok-invented", F.LOGIN, True), ("", "owner", True), ("tok-invented", "owner", False)):
+            with self.subTest(token=token, login=login):
+                rcf.FORGE_MEMO.clear()
+                forge = F.Forge(gh, login=login)
+                with patch.dict(os.environ, {"FACTORY_GH_TOKEN": token}), patch.object(rcf, "execute", forge), \
+                        patch.object(rcf, "forge_remote_problem", return_value=(None, None)):
+                    try:
+                        self.preflight(publication="pull-request")
+                    except ValueError:
+                        pass
+                saved = json.loads((self.gates.artifacts / "preflight.json").read_text())
+                self.assertEqual(saved["ready"], ready, saved["problems"])
+                self.assertEqual(saved["forge_actor"], login if ready else None)
+                if not ready:
+                    self.assertEqual(len(saved["problems"]), 1, saved["problems"])
+                    self.assertIn("acts as owner", saved["problems"][0])
+                    self.assertEqual((saved["ready_drafts"], forge.writes()), (None, []))
 
     def test_required_tools(self):
         self.assertEqual(self.problems(required_tools=["git", "rcf-no-such-tool"]), ["Required tool missing: rcf-no-such-tool"])

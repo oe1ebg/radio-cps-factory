@@ -12,8 +12,9 @@ the same on demand, for example right after a merge.
 A PR is marked ready only when it is an open draft, not from a fork, its head is a factory run branch, its base is
 the policy's target_branch, it does not carry the label factory:conflict, GitHub shows no conflict, and every check of its head commit has finished without
 failure (at least one check exists; the policy key ci_checks: false skips this last point). Every other draft stays
-a draft, and the tool says why. The tool runs `gh` in the project's checkout and merges nothing. If FACTORY_GH_TOKEN is set in the environment, every gh call uses that token and
-no other credential. It exits with 1 when gh failed.
+a draft, and the tool says why. The tool reads PRs with `gh` in the project's checkout, marks them ready with
+`archon forge pr.ready`, and merges nothing. If FACTORY_GH_TOKEN is set in the environment, every gh call uses that
+token, and Archon's forge credential must belong to the same account. It exits with 1 when gh or the forge failed.
 """
 from __future__ import annotations
 

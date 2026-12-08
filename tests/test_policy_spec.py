@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+import forgefake as F  # noqa: E402
 import test_rcf as T
 from analyze import ANALYZE_KEYS  # test_rcf puts .shared on sys.path
 from bench import BENCH_KEYS
@@ -142,7 +143,7 @@ class ParentGoneTests(T.Repo):
     """Issue #75: the branch a run builds on is deleted on the remote. Merged: the run continues on the target
     branch. Not merged: the run stops and names the branch."""
     implement, qa_report, round = T.RoundTests.implement, T.RoundTests.qa_report, T.RoundTests.round
-    start_on, publish_with_fake_gh = T.RoundTests.start_on, T.RoundTests.publish_with_fake_gh
+    start_on, publish_with_fake_forge = T.RoundTests.start_on, T.RoundTests.publish_with_fake_forge
     PARENT = "archon/task-earlier"
 
     def on_origin(self, *args):
@@ -170,9 +171,9 @@ class ParentGoneTests(T.Repo):
         self.on_origin("branch", "-D", self.PARENT)
         before = self.on_origin("for-each-ref")
         with self.assertRaisesRegex(ValueError, "archon/task-earlier that this run builds on is no longer on origin"):
-            self.publish_with_fake_gh()
+            self.publish_with_fake_forge()
         self.assertEqual(self.on_origin("for-each-ref"), before)
-        self.assertEqual([c for c in self.gh_calls if c[1:3] == ["pr", "create"]], [])
+        self.assertEqual(self.forge.of("pr.create"), [])
 
     def test_a_pruned_local_ref_does_not_hide_an_unmerged_parent(self):
         self.begin("refs/remotes/origin/" + self.PARENT)
@@ -187,7 +188,7 @@ class ParentGoneTests(T.Repo):
         self.on_origin("branch", "-D", self.PARENT)
         self.assertEqual(self.gates.target()[0], "refs/remotes/origin/main")
         self.assertTrue(self.round()[2]["ready"])
-        published, base, body = self.publish_with_fake_gh()
+        published, base, body = self.publish_with_fake_forge()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
         self.assertNotIn("Stacked on", body)
         self.assertEqual(self.git("log", "--format=%s", published["target_sha"] + "..HEAD").splitlines(),
@@ -199,7 +200,7 @@ class ParentGoneTests(T.Repo):
         self.merge_parent()
         self.assertEqual(self.gates.target()[0], "refs/remotes/origin/main")
         self.assertTrue(self.round()[2]["ready"])
-        published, base, body = self.publish_with_fake_gh()
+        published, base, body = self.publish_with_fake_forge()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
         self.assertNotIn("Stacked on", body)
 
@@ -207,7 +208,7 @@ class ParentGoneTests(T.Repo):
         self.begin("refs/heads/" + self.PARENT)
         self.assertTrue(self.round()[2]["ready"])
         self.merge_parent()
-        published, base, _ = self.publish_with_fake_gh()
+        published, base, _ = self.publish_with_fake_forge()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
 
     def test_an_open_parent_with_its_own_commits_stays_the_base(self):
@@ -221,7 +222,7 @@ class ParentGoneTests(T.Repo):
         self.on_origin("branch", "-D", self.PARENT)
         before = self.on_origin("for-each-ref")
         with self.assertRaisesRegex(ValueError, "archon/task-earlier that this run builds on is no longer on origin"):
-            self.publish_with_fake_gh()
+            self.publish_with_fake_forge()
         self.assertEqual(self.on_origin("for-each-ref"), before)
 
     def test_merged_and_deleted_local_target_ref_publishes_to_the_target_branch(self):
@@ -229,7 +230,7 @@ class ParentGoneTests(T.Repo):
         self.assertTrue(self.round()[2]["ready"])
         self.merge_parent()
         self.on_origin("branch", "-D", self.PARENT)
-        published, base, _ = self.publish_with_fake_gh()
+        published, base, _ = self.publish_with_fake_forge()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
 
 
@@ -272,11 +273,10 @@ class StackParentMergedTests(T.Repo):
                 out = json.dumps(list(listed))
             elif argv[1:3] == ["pr", "view"]:
                 out, code = (json.dumps(view), 0) if isinstance(view, dict) else (view, 0) if view else ("", 1)
-            elif argv[1:3] == ["pr", "create"]:
-                out = "https://example.invalid/pull/9\n"
             return {"argv": argv, "exit_code": code, "stdout": out, "stderr": "" if code == 0 else "no pull requests found",
                     "timed_out": False}
-        with patch.object(rcf, "execute", fake):
+        rcf.FORGE_MEMO.clear()
+        with patch.object(rcf, "execute", F.Forge(fake)):
             yield
 
     def viewed(self):

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
 import test_rcf as T  # noqa: E402
 import refresh  # noqa: E402
 
@@ -400,7 +401,8 @@ class RefreshTests(RefreshRepo):
         before = self.remote_head()
         gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", T.MemoryState())
         cli = [T.PY, "-c", "print('Archon CLI v0.18.0')"]
-        with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
+        with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), \
+                patch.object(rcf, "execute", F.Forge(rcf.execute)):
             gates.preflight({})
         self.assertEqual([a for a in self.gh("pr", "list") if "--draft" not in a], [])
         self.assertEqual([a for a in self.calls if a[0] == "git" and "push" in a], [])

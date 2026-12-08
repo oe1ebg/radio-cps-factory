@@ -273,18 +273,56 @@ elif args[:2] not in (["pr", "ready"], ["pr", "edit"], ["pr", "comment"]) or (ho
 """
 
 
+# The `archon` on PATH: the typed forge calls, logged beside gh's, and a list of live runs that is empty.
+ARCHON_STUB = r"""
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["GH_STUB_HOME"])
+args = sys.argv[1:]
+if args[:1] != ["forge"]:
+    print(json.dumps({"runs": [], "total": 0}))
+    sys.exit(0)
+op = args[1]
+request = json.loads(Path(args[args.index("--data-file") + 1]).read_text())
+repo = {"host": "example.invalid", "path": "owner/project"}
+value = {}
+if op == "resolve":
+    value = {"kind": "resolved", "repo": repo}
+    if request.get("web"):
+        value["subject"] = {"kind": "pr", "number": int(request["remote"].rsplit("/", 1)[1])}
+elif op == "actor.self":
+    value = {"actor": {"login": "automation-account"}}
+else:
+    with open(home / "gh.log", "a") as log:
+        log.write("forge %s %d\n" % (op, request["ref"]["number"]))
+    if (home / "refuse").exists():
+        print(json.dumps({"ok": False, "error": {"kind": "forbidden", "message": "refused"}}))
+        sys.exit(1)
+print(json.dumps({"ok": True, "result": {"op": op, "value": value}}))
+"""
+
+
+def stub_env(root):
+    """The environment of a tool that finds the gh and archon stubs, and nothing of this machine's forge setup."""
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    for name, code in (("gh", GH_STUB), ("archon", ARCHON_STUB)):
+        (bin_dir / name).write_text("#!" + sys.executable + "\n" + code)
+        (bin_dir / name).chmod(0o755)
+    env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(root)}
+    for name in ("ARCHON_CLI_COMMAND", "ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN"):
+        env.pop(name, None)
+    return env
+
+
 class ReadyTests(unittest.TestCase):
-    """Issue #169. The gh command is a stub on PATH: it lists PRs from a file and logs every call."""
+    """Issue #169. gh and archon are stubs on PATH: gh lists PRs from a file; both log what they are asked."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="rcf-ready-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        gh = bin_dir / "gh"
-        gh.write_text("#!" + sys.executable + "\n" + GH_STUB)
-        gh.chmod(0o755)
+        self.env = stub_env(self.root)
         self.project = self.root / "project"
         (self.project / ".archon").mkdir(parents=True)
         self.policy({"publication": "pull-request", "target_branch": "trunk"})
@@ -301,7 +339,6 @@ class ReadyTests(unittest.TestCase):
         views["4"]["statusCheckRollup"] = [{**ok, "status": "IN_PROGRESS", "conclusion": ""}]  # checks still running
         views["5"]["statusCheckRollup"] = [{**ok, "conclusion": "FAILURE"}]
         (self.root / "views.json").write_text(json.dumps(views))
-        self.env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(self.root)}
 
     def policy(self, value):
         (self.project / ".archon" / "radio-cps-factory.json").write_text(json.dumps(value))
@@ -317,10 +354,10 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(self.ready().stdout, "would mark ready: https://example.invalid/pull/2\n"
                          "stays a draft: https://example.invalid/pull/4 (pending: checks-pending; unit)\n"
                          "stays a draft: https://example.invalid/pull/5 (red: checks-failed; unit)\n")
-        self.assertFalse([c for c in self.calls() if c.startswith("pr ready")])
+        self.assertFalse([c for c in self.calls() if c.startswith("forge ")])
         self.assertIn("--base trunk", self.calls()[0])
         self.assertTrue(self.ready("--apply").stdout.startswith("ready: https://example.invalid/pull/2\n"))
-        self.assertEqual([c for c in self.calls() if c.startswith("pr ready")], ["pr ready https://example.invalid/pull/2"])
+        self.assertEqual([c for c in self.calls() if c.startswith("forge ")], ["forge pr.ready 2"])
 
     def test_a_project_without_ci_marks_its_drafts_ready_without_looking_at_checks(self):
         self.policy({"publication": "pull-request", "target_branch": "trunk", "ci_checks": False})
@@ -332,7 +369,7 @@ class ReadyTests(unittest.TestCase):
         failed = self.ready("--apply", check=False)
         self.assertEqual(failed.returncode, 1)
         self.assertNotIn("ready: ", failed.stdout.replace("stays a draft", ""))
-        self.assertIn("PR #2 could not be marked ready: refused", failed.stderr)
+        self.assertIn("PR #2 could not be marked ready: forge pr.ready failed: forbidden: refused", failed.stderr)
         (self.root / "gh.log").unlink()
         self.policy({"publication": "push"})
         self.assertIn("nothing to do", self.ready("--apply").stdout)
@@ -346,11 +383,7 @@ class RefreshTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="rcf-refresh-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        gh = bin_dir / "gh"
-        gh.write_text("#!" + sys.executable + "\n" + GH_STUB)
-        gh.chmod(0o755)
+        env = stub_env(self.root)
         self.origin, self.project = self.root / "origin.git", self.root / "project"
         run("git", "init", "-q", "--bare", "-b", "main", str(self.origin))
         run("git", "clone", "-q", str(self.origin), str(self.project))
@@ -380,17 +413,11 @@ class RefreshTests(unittest.TestCase):
         (self.root / "prs.json").write_text(json.dumps([{
             "number": 9, "url": "https://example.invalid/pull/9", "headRefName": "archon/task-rcf-deliver-9",
             "headRefOid": self.head, "isCrossRepository": False}]))
-        archon = bin_dir / "archon"  # no run is live
-        archon.write_text("#!" + sys.executable + "\nprint('{\"runs\": [], \"total\": 0}')\n")
-        archon.chmod(0o755)
         (self.root / "allowed").write_text("auto@localhost " + key.with_suffix(".pub").read_text())
         identity = self.root / "identity.json"
         identity.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
                                         "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(self.root / "allowed")}))
-        self.env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(self.root),
-                    "FACTORY_SIGNING_CONFIG": str(identity), "ARCHON_HOME": str(self.root / "archon-home")}
-        for name in ("ARCHON_CLI_COMMAND", "FACTORY_GH_TOKEN"):
-            self.env.pop(name, None)
+        self.env = {**env, "FACTORY_SIGNING_CONFIG": str(identity), "ARCHON_HOME": str(self.root / "archon-home")}
 
     def git(self, *args):
         return run("git", *args, cwd=self.project).stdout.strip()

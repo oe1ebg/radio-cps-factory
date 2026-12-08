@@ -1924,12 +1924,11 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
         found["candidates"].append(url)
         if not apply:
             continue
-        marked = forge_execute(["gh", "pr", "ready", url], cwd, timeout=120)
-        if marked["exit_code"] == 0:
+        try:
+            set_pr_draft(cwd, pr_ref_from_url(cwd, url), False)
             found["ready"].append(url)
-        else:
-            found["errors"].append("PR #" + str(pr.get("number")) + " could not be marked ready: "
-                                   + marked["stderr"].strip()[:200])
+        except ValueError as exc:
+            found["errors"].append("PR #" + str(pr.get("number")) + " could not be marked ready: " + str(exc)[:200])
     return found
 
 
@@ -2214,6 +2213,7 @@ class Gates:
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
         ready_drafts: dict[str, Any] | None = None
+        forge_actor = None
         try:
             policy, source = self.target_policy()
         except (OSError, ValueError) as exc:
@@ -2252,11 +2252,18 @@ class Gates:
             if policy.get("publication", "pull-request") == "pull-request":
                 if forge_execute(["gh", "auth", "status"], self.cwd)["exit_code"] != 0:
                     problems.append("gh is not logged in; publication pull-request needs it")
-                else:
-                    # A draft that passes the ready rule (issue #203) leaves draft state: a stacked PR whose parent
-                    # was merged since the last run (issue #169), or a PR whose checks finished after its run.
-                    ready_drafts = ready_green_prs(self.cwd, policy.get("target_branch", "main"),
-                                                   require_checks=policy.get("ci_checks", True))
+                # An unreadable token login is reported by forge_account() below, once.
+                elif not forge_token() or token_login(self.cwd) is not None:
+                    try:
+                        repo = forge_repository(self.cwd, policy.get("target_remote", "origin"))
+                        forge_actor = check_forge_actor(self.cwd, repo)
+                    except ValueError as exc:
+                        problems.append("Forge: " + str(exc))
+                    else:
+                        # A draft that passes the ready rule (issue #203) leaves draft state: a stacked PR whose parent
+                        # was merged since the last run (issue #169), or a PR whose checks finished after its run.
+                        ready_drafts = ready_green_prs(self.cwd, policy.get("target_branch", "main"),
+                                                       require_checks=policy.get("ci_checks", True))
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
                     problems.append("Required tool missing: " + tool)
@@ -2279,8 +2286,9 @@ class Gates:
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "ready_drafts": ready_drafts,
-            "forge_login": forge_login,
-            "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for every forge action"
+            "forge_login": forge_login, "forge_actor": forge_actor,
+            "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for gh and git; typed forge "
+                           "calls must act as the same account"
                            if forge_token() else "FACTORY_GH_TOKEN is not set; the machine's own credential is used"),
             "checked_at": now()}
         self.save("preflight.json", result)
@@ -4832,7 +4840,8 @@ class Gates:
                 x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + "); nothing was pushed")
         (self.artifacts / "pr-body.md").write_text(body, encoding="utf-8")
         # A run that continues an open PR's branch (for example to bring it up to date) updates that PR.
-        existing = self.open_pr(branch) if mode == "pull-request" else None
+        # open_pr() also proves the repository and the account of the forge calls, before anything is pushed.
+        existing = self.open_pr(branch, remote) if mode == "pull-request" else None
         if existing and existing.get("baseRefName") != base:
             raise ValueError("An open PR for " + branch + " goes to " + str(existing.get("baseRefName")) + ", not to "
                              + base + "; nothing was pushed")
@@ -4853,22 +4862,27 @@ class Gates:
             result["status"] = "PUSHED"
         if existing:
             result["pr_url"] = existing.get("url")
-            note = forge_execute(["gh", "pr", "comment", str(existing["number"]), "--body-file",
-                            str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
-            if note["exit_code"] != 0:
+            marker = "<!-- rcf-publish " + self.order_id + " -->"  # one comment per run, also when publish runs again
+            try:
+                forge_call(self.cwd, existing["ref"]["repo"], "comment.upsert",
+                           {"ref": existing["ref"], "marker": marker, "body": marker + "\n\n" + body})
+            except ValueError as exc:
                 self.save("publication.json", result)
                 raise ValueError("Pushed, but commenting on PR #" + str(existing["number"]) + " failed: "
-                                 + note["stderr"][:300])
+                                 + str(exc)[:300]) from None
             result["status"] = "PR_UPDATED"
             result.setdefault("draft", existing.get("isDraft") is not False)
         elif mode == "pull-request":
             # Every PR opens as a draft and stays one here. The ci gate marks it ready (issue #203).
-            pr = forge_execute(["gh", "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
-                          "--body-file", str(self.artifacts / "pr-body.md")], self.cwd, timeout=120)
-            if pr["exit_code"] != 0:
+            try:
+                repo = forge_repository(self.cwd, remote)
+                opened = forge_call(self.cwd, repo, "pr.create", {"repo": repo, "headRepo": repo, "head": branch,
+                                    "headRevision": self.head(), "base": base, "title": title, "body": body,
+                                    "draft": True})
+                result.update(status="PR_OPEN", pr_url=opened["pr"]["url"], draft=True)
+            except ValueError as exc:
                 self.save("publication.json", result)
-                raise ValueError("Pushed, but opening the PR failed: " + pr["stderr"][:300])
-            result.update(status="PR_OPEN", pr_url=pr["stdout"].strip().splitlines()[-1], draft=True)
+                raise ValueError("Pushed, but opening the PR failed: " + str(exc)[:300]) from None
         # The ci gate runs only for a PR the operator could merge: its base is the target branch.
         result["ci_due"] = (result["status"] in ("PR_OPEN", "PR_UPDATED")
                             and base == policy.get("target_branch", "main"))
@@ -4881,12 +4895,13 @@ class Gates:
         return result
 
     def set_draft(self, result: dict[str, Any], existing: dict[str, Any]) -> None:
-        """Put a ready PR back to draft. When gh cannot, the PR keeps its state and publication.json records the
-        error; the ci gate tries again when its checks have not passed."""
-        undone = forge_execute(["gh", "pr", "ready", str(existing["url"]), "--undo"], self.cwd, timeout=120)
-        result["draft"] = undone["exit_code"] == 0
-        if undone["exit_code"] != 0:
-            result["draft_error"] = undone["stderr"][:300]
+        """Put a ready PR back to draft. When the forge cannot, the PR keeps its state and publication.json records
+        the error; the ci gate tries again when its checks have not passed."""
+        try:
+            set_pr_draft(self.cwd, existing["ref"], True)
+            result["draft"] = True
+        except ValueError as exc:
+            result.update(draft=False, draft_error=str(exc)[:300])
 
     def ci(self, data: dict[str, Any]) -> dict[str, Any]:
         """Wait for the project's checks of the published commit, then mark the PR ready only when pr_ready says so
@@ -4920,20 +4935,14 @@ class Gates:
         draft = saved.get("draft")
         if current is not None and isinstance(url, str) and verdict["state"] != "SKIPPED":
             is_draft = current.get("isDraft")
-            if verdict["ready"] and is_draft is not False:
-                changed_state = forge_execute(["gh", "pr", "ready", url], self.cwd, timeout=120)
-            elif not verdict["ready"] and is_draft is False:
-                changed_state = forge_execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
-            else:
-                changed_state = None
             saved.pop("draft_error", None)
-            if changed_state is None:
-                draft = is_draft is not False
-            elif changed_state["exit_code"] == 0:
-                draft = not verdict["ready"]
-            else:
-                draft = is_draft is not False  # unchanged
-                saved["draft_error"] = changed_state["stderr"][:300]
+            draft = is_draft is not False
+            if (verdict["ready"] and draft) or (not verdict["ready"] and is_draft is False):
+                try:
+                    set_pr_draft(self.cwd, pr_ref_from_url(self.cwd, url), not verdict["ready"])
+                    draft = not verdict["ready"]
+                except ValueError as exc:
+                    saved["draft_error"] = str(exc)[:300]  # unchanged
         def names(items: list[str]) -> list[str]:
             return ["".join(c for c in n if c.isprintable())[:CI_NAME_LENGTH] for n in items[:CI_NAMES_SHOWN]]
         ci = {"status": verdict["state"], "failed": names(verdict["failed"]), "unfinished": names(verdict["unfinished"]),
@@ -4994,25 +5003,28 @@ class Gates:
         branch = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
         if not self.on_remote(policy.get("target_remote", "origin"), branch):
             return  # never published: no PR can depend on these commits
-        own = self.open_pr(branch)
+        own = self.open_pr(branch, policy.get("target_remote", "origin"))
         if own:
             raise ValueError("This run's branch has open PR #" + str(own.get("number")) + ", and target_ref does not "
                              "contain its commits: they would be dropped and the push to the PR could not succeed. Start "
                              "the run without target_ref to continue that PR, or start a fresh run (not adopted) to build "
                              "on target_ref")
 
-    def open_pr(self, branch: str) -> dict[str, Any] | None:
-        """The open PR whose head is this branch, if any. Fails closed when the PR list cannot be read."""
-        listed = forge_execute(["gh", "pr", "list", "--state", "open", "--head", branch, "--json", "number,url,baseRefName,"
-                          "isCrossRepository,isDraft"], self.cwd, timeout=120)
+    def open_pr(self, branch: str, remote: str) -> dict[str, Any] | None:
+        """The open PR whose head is this branch of the repository, if any; a fork's branch is another head. Fails
+        closed when the forge cannot be asked."""
         try:
-            prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
-        except ValueError:
-            prs = None
-        if not isinstance(prs, list):
-            raise ValueError("Open PRs could not be listed; nothing was pushed")
-        own = [p for p in prs if isinstance(p, dict) and not p.get("isCrossRepository")]
-        return own[0] if own else None
+            repo = forge_repository(self.cwd, remote)
+            found = forge_call(self.cwd, repo, "pr.view", {"selector": {
+                "kind": "head", "repo": repo, "headRepo": repo, "head": branch, "state": "open"}})
+            if found is None:
+                return None
+            pr = found["pr"]
+            return {"number": pr["number"], "url": pr["url"], "baseRefName": pr["base"], "isDraft": pr["is_draft"],
+                    "ref": {"repo": repo, "number": pr["number"]}}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("The open PR of " + branch + " could not be read; nothing was pushed: "
+                             + str(exc)[:300]) from None
 
     def on_remote(self, remote: str, branch: str) -> bool:
         listed = forge_execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)

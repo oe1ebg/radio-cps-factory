@@ -1,5 +1,6 @@
 """Issue #206: with FACTORY_GH_TOKEN set, every forge action of the gate (gh, and git against the target's remote)
-uses the automation account's token and no other credential. The token is a secret for every command the implementer
+uses the automation account's token and no other credential. Typed forge calls (issue #201) use the credential of
+Archon's config, and must act as the token's account. The token is a secret for every command the implementer
 influences and appears in no stored text. Tokens here are invented; gh is faked, git and the remotes are real."""
 import json
 import os
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
 import test_rcf as T  # noqa: E402
 import refresh  # noqa: E402
 
@@ -19,7 +21,7 @@ rcf = T.rcf
 TOKEN = "tok-invented-0123456789-forge"
 OTHER = "tok-invented-other-credential"
 GIT_ENV = {"RCF_FORGE_TOKEN": TOKEN, "GIT_SSH_COMMAND": "false"}
-URL = "https://example.invalid/pull/1"
+URL = F.pr_url(1)
 
 
 def answer(argv, out="", code=0, err=""):
@@ -204,9 +206,7 @@ class PublishTests(T.Repo):
         self.assertTrue(verdict["ready"], verdict)
 
     def gh(self, argv):
-        if argv[1:3] == ["pr", "list"]:
-            return answer(argv, "[]")
-        return answer(argv, URL + "\n")
+        return answer(argv, F.LOGIN + "\n" if argv[1] == "api" else "[]")
 
     def assert_forge_call(self, argv, kwargs):
         if argv[0] == "gh":
@@ -228,16 +228,19 @@ class PublishTests(T.Repo):
     def test_publish_uses_the_token_for_push_and_every_gh_call_and_stores_nothing_of_it(self):
         self.ready_run(publication="pull-request")
         recorder = Recorder(self.gh)
+        forge = F.Forge(recorder)
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN, "GITHUB_TOKEN": OTHER}), \
                 patch.object(rcf, "forge_remote_problem", return_value=("github.com", None)), \
-                patch.object(rcf, "execute", recorder):
+                patch.object(rcf, "execute", forge):
             published = self.gates.publish({})
         self.assertEqual(published["status"], "PR_OPEN")
         pushes = recorder.of("git", "push")
         self.assertEqual(len(pushes), 1)
         self.assertIn("refs/heads/" + self.git("rev-parse", "--abbrev-ref", "HEAD"), pushes[0][0][-1])
         calls = recorder.of("gh") + recorder.git_network()
-        self.assertGreaterEqual(len(recorder.of("gh")), 2)  # pr list, pr create
+        self.assertEqual(len(recorder.of("gh", "api", "user")), 1)  # the account the typed calls must act as
+        self.assertEqual([op for op, _ in forge.writes()], ["pr.create"])
+        self.assertNotIn(TOKEN, json.dumps(forge.calls))
         for argv, kwargs in calls:
             self.assert_forge_call(argv, kwargs)
         self.assertIn("refs/heads/rcf-deliver-1", self.git("ls-remote", "origin"))  # the prefixed push worked
@@ -276,7 +279,7 @@ class PublishTests(T.Repo):
         self.ready_run(publication="pull-request")
         recorder = Recorder(self.gh)
         with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "FACTORY_GH_TOKEN"}, clear=True), \
-                patch.object(rcf, "execute", recorder):
+                patch.object(rcf, "execute", F.Forge(recorder)):
             self.assertEqual(self.gates.publish({})["status"], "PR_OPEN")
         for argv, kwargs in recorder.of("gh") + recorder.git_network():
             self.assertNotIn("env", kwargs)
@@ -291,16 +294,16 @@ class PublishTests(T.Repo):
                                                                     "conclusion": "SUCCESS"}], "labels": []}
 
         def gh(argv):
-            return answer(argv, json.dumps(view) if argv[1:3] == ["pr", "view"] else "[]" if argv[1:3] == ["pr", "list"]
-                          else URL + "\n")
+            return answer(argv, json.dumps(view) if argv[1:3] == ["pr", "view"] else F.LOGIN + "\n")
         recorder = Recorder(gh)
+        forge = F.Forge(recorder)
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), \
                 patch.object(rcf, "forge_remote_problem", return_value=("github.com", None)), \
-                patch.object(rcf, "execute", recorder):
+                patch.object(rcf, "execute", forge):
             self.gates.publish({})
             recorder.calls.clear()
             self.gates.ci({})
-        self.assertTrue(recorder.of("gh", "view") and recorder.of("gh", "ready"))
+        self.assertTrue(recorder.of("gh", "view") and forge.of("pr.ready"))
         for argv, kwargs in recorder.of("gh"):
             self.assert_forge_call(argv, kwargs)
 
@@ -315,14 +318,15 @@ class ReadyAndRefreshTests(T.Repo):
                 "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
 
         def gh(argv):
-            return answer(argv, json.dumps([draft]) if argv[2] == "list" else json.dumps(view) if argv[2] == "view" else "")
+            return answer(argv, F.LOGIN if argv[1] == "api" else json.dumps([draft]) if argv[2] == "list"
+                          else json.dumps(view))
         recorder = Recorder(gh)
-        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), patch.object(rcf, "execute", recorder):
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), patch.object(rcf, "execute", F.Forge(recorder)):
             found = rcf.ready_green_prs(self.repo, "main")
             read = rcf.read_pr(self.repo, "5")
         self.assertEqual(found["ready"], [URL])
         self.assertEqual(read[0]["number"], 5)
-        self.assertEqual(len(recorder.of("gh")), 4)  # list, view, ready, view
+        self.assertEqual(len(recorder.of("gh")), 4)  # list, view, api user (before the typed ready), view
         for argv, kwargs in recorder.of("gh"):
             self.assertEqual(kwargs["env"], {"GH_TOKEN": TOKEN}, argv)
 
@@ -389,7 +393,8 @@ class PreflightTests(T.Repo):
         self.git("push", "-q", "origin", "HEAD:main")
         cli = [T.PY, "-c", "print('Archon CLI v0.18.0')"]
         recorder = Recorder(gh)
-        with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), patch.object(rcf, "execute", recorder):
+        with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), \
+                patch.object(rcf, "execute", F.Forge(recorder)):
             try:
                 result = self.gates.preflight({})
             except ValueError:
