@@ -4961,8 +4961,9 @@ class Gates:
                       "to `" + target_branch + "`: GitHub changes its base when the branch of #" + number + " is deleted; "
                       "otherwise change the base by hand. After a squash or rebase merge this PR still lists the commits "
                       "of #" + number + ", and its diff holds only its own changes once `" + target_branch + "` is "
-                      "merged into it: `tools/rcf_refresh.py --apply` (or preflight with `refresh_prs`) merges it, and "
-                      "a conflict that it reports is resolved on this branch, by hand or by a run adopted onto this PR."]
+                      "merged into it. Merge it into this branch by hand or with a run adopted onto this PR; "
+                      "`tools/rcf_refresh.py --apply` (or preflight with `refresh_prs`) does it only while GitHub "
+                      "shows this PR behind or conflicting, and pushes no merge that still conflicts."]
         until = ("its checks have passed" if self.policy().get("ci_checks", True)
                  else "it has no conflict with `" + target_branch + "`")
         if base != target_branch:
