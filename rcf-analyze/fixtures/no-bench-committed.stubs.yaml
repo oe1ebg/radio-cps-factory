@@ -2,7 +2,7 @@
 # No session node and no planning node has a stub: a dry run fails when it reaches one.
 fixture:
   expect: completed
-  reached: [preflight, denials, intake, survey, lock, loop-start, session-end, static, compare, verify, plan-result, settle, result-write, result-check, finish, publish, result]
+  reached: [preflight, denials, intake, survey, lock, loop-start, session-end, static, compare, verify, plan-result, settle, review-start, result-write, review-diff, review-route, review-lenses, review-evidence, review-completeness, review-code, review-findings, review-gate, review-end, result-check, finish, publish, result]
   resolved-text-contains:
     static: MANIFEST-FILE
     result-write: CANDIDATES-FILE
@@ -38,6 +38,16 @@ settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, quest
 result-write:
   summary: Documented the header length; the test builds a header in memory.
   files: [docs/header.md, tests/test_header.py]
+review-start: {round: 1, brief: "none: this is the first write", hypotheses: HYPOTHESIS-IDS-FILE, prior: "none: this is the first review", consistency: false, code: false}
+review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: true}
+review-route: {consistency: false, reason: The change adds a docs file only}
+review-lenses: {evidence: true, completeness: true, consistency: false, code: true, reason: Routed}
+review-evidence: {findings: [], resolved: []}
+review-completeness: {findings: [], resolved: []}
+review-code: {findings: [], resolved: []}
+review-findings: {verify: false, blocking: 0, notes: 0, refused: 0, findings: FINDINGS-FILE}
+review-gate: {rewrite: false, ask: false, kept: 0, demoted: 0, notes: 0, resolved: 0, carried: 0, reason: Reviewed}
+review-end: {ask: false, attention: "", kept: 0, reason: Reviewed}
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
 finish: {}
 publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch}

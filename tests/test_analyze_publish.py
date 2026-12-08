@@ -173,6 +173,7 @@ class PublishCase(base.AnalyzeCase):
         self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
         self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
         self.write("tests/test_header.py", base.TEST_SOURCE)
+        self.reviewed()
         checked = self.gates.analyze_result_check({})
         self.assertEqual(checked["status"], "COMMITTED", checked["reason"])
         self.gates.analyze_finish({})
@@ -419,6 +420,7 @@ class PublishTests(PublishCase):
         self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
         self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
         self.write("tests/test_header.py", base.TEST_SOURCE)
+        self.reviewed()
         self.gates.analyze_result_check({})
         self.gates.analyze_finish({})
         self.assertEqual(self.publish()["status"], "PR_OPEN")
@@ -430,6 +432,36 @@ class PublishTests(PublishCase):
         self.assertNotIn(base.LOCATION, body)  # no finding text, no notes
         self.assertNotIn("#", body.splitlines()[-1])  # no issue: no closing line
 
+    def reviewed_result(self, *rounds):
+        self.settled()
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
+        self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
+        self.write("tests/test_header.py", base.TEST_SOURCE)
+        for findings in rounds:
+            self.reviewed({"evidence": findings})
+        checked = self.gates.analyze_result_check({"decision": {"decision": "approve", "text": ""}})
+        self.assertEqual(checked["status"], "COMMITTED", checked["reason"])
+        self.gates.analyze_finish({})
+        self.assertEqual(self.publish()["status"], "PR_OPEN")
+        return (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8")
+
+    def test_a_review_note_the_leak_filter_finds_is_left_out_whole(self):
+        notes = [base.finding(severity="note", text="Fixes #7 would read better."),
+                 base.finding(severity="note", text="Compare /home/someone/x.")]
+        body = self.reviewed_result(notes)
+        self.assertIn("```text\nR1 docs/header.md:3 overclaim (H1): Fixes #7 would read better.\n```", body)
+        self.assertIn("1 review notes withheld by the outbound leak filter (path)", body)
+        record = self.artifact("publication.json")
+        self.assertEqual(record["review_withheld"], [{"reasons": ["path"]}])
+        for text in (body, json.dumps(record)):
+            self.assertNotIn("someone", text)
+            self.assertNotIn("Compare", text)
+
+    def test_the_body_lists_the_findings_the_owner_accepted(self):
+        body = self.reviewed_result([base.finding()], [base.finding(prior="R1")])
+        self.assertIn("| Review | rounds: 2, kept: 1, notes: 0 |", body)
+        self.assertIn("**Review findings the owner accepted:**\n\n```text\nR2 docs/header.md:3", body)
+
     def test_fixes_only_for_a_complete_result_from_an_issue(self):
         self.committed()
         cases = (({"issue": 7, "source": "issue"}, 0, "Fixes #7"), ({"issue": 7, "source": "issue"}, 1, "Refs #7"),
@@ -439,7 +471,7 @@ class PublishTests(PublishCase):
                 state = json.loads(json.dumps(self.state.value))
                 state["request"] = request
                 state["settled"]["open"] = open_count
-                _, body = self.gates.pr_text(state)
+                _, body, _ = self.gates.pr_text(state)
                 tail = body.rstrip("\n").splitlines()[-1]
                 if last:
                     self.assertEqual(tail, last)
@@ -490,6 +522,7 @@ class PublishTests(PublishCase):
         self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
         self.write("docs/notes.md", "# Notes\n\n" + base.notes_line())
         self.write("tests/test_header.py", base.TEST_SOURCE)
+        self.reviewed()
         self.gates.analyze_result_check({})
         self.gates.analyze_finish({})
         published = self.refused("leak filter")
@@ -740,6 +773,7 @@ class TopicLockTests(PublishCase):
         self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
         self.write(notes, "# Notes\n\n" + base.notes_line())
         self.write("tests/test_header.py", base.TEST_SOURCE)
+        self.reviewed()
         checked = self.gates.analyze_result_check({})
         self.assertEqual(checked["status"], "COMMITTED", checked["reason"])
         self.gates.analyze_finish({})

@@ -238,7 +238,7 @@ A run that started from an issue (`source` is `issue`) posts fixed comments on t
 | Event | When | Workflow nodes |
 | --- | --- | --- |
 | `started` | after the request node passed; in `rcf-deliver`, after the baseline too | `issue-start` (all three) |
-| `waiting` | before each owner approval wait | `issue-spec-ask`, `issue-path-ask`, `issue-radio-ask` (deliver); `issue-ask` (bench, analyze) |
+| `waiting` | before each owner approval wait | `issue-spec-ask`, `issue-path-ask`, `issue-radio-ask` (deliver); `issue-ask` (bench, analyze); `review-ask` (analyze) |
 | `ended` | after `result`, before the node that stops; `publish` does not wait for it | `issue-end` (all three); `issue-spec-stopped` (deliver, a specification that did not pass) |
 | `triaged` | after the route gate of `rcf-triage` | `issue-triaged` (triage only; see Triage with archon-triage) |
 
@@ -261,7 +261,7 @@ ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <
 `<STATUS>` and the codes after it come from the `result` gate of the run. Each must be in the gate's own allow-list, which the comment gate checks again when it writes the comment; anything else is dropped. A status outside the list drops the whole `, result ...` part, and the comment reads `ended: <status>.`
 
 - `rcf-analyze`: `<STATUS>` is `PREFLIGHT`, `COMMITTED`, `OPEN`, `UNCONFIRMED`, `REFUSED`, `INCOMPLETE` or `LOCKED` (`analyze_gates.END_STATUSES`).
-  - For `REFUSED` the reasons are the codes of the result check's rules (`empty`, `scope`, `test`, `facts`, `notes`, `generated`, `new_id`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`).
+  - For `REFUSED` the reasons are the codes of the result check's rules (`review`, `empty`, `scope`, `test`, `facts`, `notes`, `generated`, `new_id`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`).
   - For `UNCONFIRMED` they are the failing check ids: ids of the checkout policy's `analyze.checks`, and `coverage`.
   - A failed commit leaves `UNCONFIRMED` without a reason.
   - For `OPEN`, `open questions <n>` gives the number of open questions.
