@@ -60,7 +60,7 @@ flowchart TD
 6. [ ] **Add the token of the automation account** (optional).
 
    - `FACTORY_GH_TOKEN=<token of the automation account>`.
-   - Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. Typed forge calls use the credential of Archon's forge config (next step), and the two accounts are not compared.
+   - Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. Typed forge calls use the credential of Archon's forge (next step), and the two accounts are not compared.
    - With it, every push, fetch and `gh` call of the gate uses this token and no other credential.
    - The pack is tested with a classic token with the scopes `repo` and `workflow`; the account needs write access to the project.
    - A run branch based on an older target can carry changes under `.github/workflows/`, and GitHub refuses that push from a token without the `workflow` scope.
@@ -68,7 +68,21 @@ flowchart TD
    - Preflight reads the account's login once and records it in `preflight.json` as `forge_login`; it reports a token that gh refuses.
    - Archon's forge credential (next step) must belong to this account; preflight records the forge's account as `forge_actor` and reports another one as a problem.
 
-7. [ ] **Configure Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`, which takes its plugin and credential from `forge.hosts.<host>` (`plugin`, `token_env`) in `~/.archon/config.yaml`; with the token above, `token_env: FACTORY_GH_TOKEN`.
+7. [ ] **Set up Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`.
+
+   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.18.0`. Without it, preflight fails.
+   - With the token above, name it in `~/.archon/config.yaml`:
+
+     ```yaml
+     forge:
+       hosts:
+         github.com:
+           plugin: github
+           token_env: FACTORY_GH_TOKEN
+     ```
+
+   - Without that token, leave out this entry: the plugin then finds a credential itself, for example the login of `gh`.
+   - Check it: `archon forge check --data '{"operations":["actor.self","pr.create"],"host":"github.com"}'`. The answer names the credential's source as `credentialSource`.
 8. [ ] **Restart after every change.** After a change to `~/.archon/.env` or to the providers (`archon provider add …`), restart `archon serve` and the wake watcher (`archon workflow wake --watch`), while no run is active. A running server reads that file only when it starts, and approved runs continue in the server.
 9. [ ] **For the bench** (only for `rcf-bench`, bench sessions and remote radio checks): set the [bench machine settings](bench.md#machine-settings-archonenv), make the [job signing key](bench.md#job-signing-key) and [set up the VM](bench-agent.md#set-up-the-vm-once).
 10. [ ] **For analysis** (only for `rcf-analyze`): set the data folder variable and pull the rea-container image by its digest ([Machine](analyze.md#machine)).
@@ -129,7 +143,7 @@ archon hold lift                              # starts what the hold kept, in ar
 - `reuse_spec` can therefore only reuse a run that ended inside that window, and the run evidence on this machine lasts as long.
 - To keep more, set `retention.days` in the Archon config (`false` turns retention off); `archon workflow cleanup --retention` lists what the next pass would free.
 
-A pack that opens PRs through `archon forge` needs Archon's forge config for every project with `publication: "pull-request"` ([Machine setup](#machine-setup), step 7). Set it before you update such a machine.
+A pack that opens PRs through `archon forge` needs the forge plugin and, with `FACTORY_GH_TOKEN`, Archon's forge config for every project with `publication: "pull-request"` ([Machine setup](#machine-setup), step 7). Set it before you update such a machine.
 
 Do not run an older Archon binary against the database afterwards: newer versions write record fields that older ones refuse.
 

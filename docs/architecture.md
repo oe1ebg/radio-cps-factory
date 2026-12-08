@@ -772,14 +772,14 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - A refused call fails as it does without the token; there is no retry with another credential.
 - The remote must be an HTTPS URL; with the token set, preflight, `publish` and the refresh report any other remote as a problem and push nothing.
 - Preflight reads the token's login once (`gh api user`), records only the login as `forge_login` in `preflight.json`, and reports a failing call as a problem.
-- Without the variable, `forge_login` is `null`, `gh` and git use the machine's own credential, and [typed forge calls](#forge-credentials) use the credential of Archon's forge config; the two accounts are not compared. The note says so.
+- Without the variable, `forge_login` is `null`, `gh` and git use the machine's own credential, and [typed forge calls](#forge-credentials) use the credential of Archon's forge; the two accounts are not compared. The note says so.
 - The gate masks the token's value in the output of every command it stores or raises.
 - Out of scope: the oracle repository's clone and fetch (it is another repository with its own source variable).
 
 **Typed forge calls**
 
 - The gate opens, reads by head branch, drafts, marks ready and comments on its own PRs with `archon forge` (`pr.create`, `pr.view`, `pr.draft`, `pr.ready`, `comment.upsert`), through `forge_call` in `.shared/rcf.py`.
-- These calls use the credential of the machine's Archon forge config (`forge.hosts.<host>.token_env` in `~/.archon/config.yaml`), not `GH_TOKEN`.
+- These calls use the credential of the machine's Archon forge config (`forge.hosts.<host>.token_env` in `~/.archon/config.yaml`), not `GH_TOKEN`. Without a `token_env` there, the forge plugin finds a credential itself ([setup](setup.md#machine-setup), step 7).
 - With `FACTORY_GH_TOKEN` set, each gate process reads the forge's account (`actor.self`) before its first typed call and stops when it is not the token's account. Nothing is written then.
 - Without the variable there is no account to compare with: the gate records the forge's account and goes on.
 - The repository is the run's (`ARCHON_RUN_REPOSITORY`, as the engine's `repository()` reads it), or the push remote's outside a run; the two must name the same repository.
