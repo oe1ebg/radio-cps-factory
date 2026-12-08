@@ -248,3 +248,11 @@ git log --show-signature -1
 ```
 
 The e-mail and the public key are those of the automation identity (`FACTORY_SIGNING_CONFIG`: its `email` and `public_key`). `%G?` then shows `G` for the result commit.
+
+## Decisions
+
+The owner decided on 2026-12-07 not to add three points of the design.
+
+- **No export of synthetic fixtures for now.** The product repositories get no test fixtures from an oracle repository through this workflow. When a product repository needs such fixtures, that is a new, separate issue.
+- **No `archon-investigate` or `archon-plan` for the survey and the experiment plan.** The `survey` and `experiment` nodes are bound to this workflow's gates (manifest, grading, scope, the rcf-bench plan format and approval) and to the leak filter. Archon's generic workflows do not know them.
+- **No policy key that narrows the agents' tools.** `rcf-analyze.yaml` fixes each agent node's tools as part of its contract: `survey`, `static`, `compare` and `experiment` have `Read`, `Grep` and `Glob`, only `static` has MCP tools, and `result-write` also has `Write` and `Edit`. A policy key would make this behaviour depend on the target repository and would weaken the contract tests (`tests/test_rcf_contracts.py`).
