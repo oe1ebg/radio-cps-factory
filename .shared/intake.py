@@ -3,7 +3,8 @@
 Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
 state, its label, its size and that it holds text, and that neither body nor title changed since the label was added.
 The label is the workflow's own factory:* label, or archon-triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
-job (label.actor.login). For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError with a reason code and a fixed sentence, never text of the issue.
+job (label.actor.login). For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError
+with a reason code and a fixed sentence, never text of the issue.
 """
 from __future__ import annotations
 
