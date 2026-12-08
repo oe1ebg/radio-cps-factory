@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_rcf as T  # noqa: E402
+import refresh  # noqa: E402
 
 rcf = T.rcf
 TOKEN = "tok-invented-0123456789-forge"
@@ -39,6 +40,13 @@ class Recorder:
 
     def git_network(self):
         return [(a, k) for a, k in self.calls if a[0] == "git" and any(w in a for w in ("push", "fetch", "ls-remote"))]
+
+
+class RefreshRecorder(Recorder):
+    """The Recorder over the rcf module that the refresh uses."""
+    def __init__(self, gh):
+        super().__init__(gh)
+        self.real = refresh.rcf.execute
 
 
 class SecretTests(T.Repo):
@@ -280,7 +288,7 @@ class PublishTests(T.Repo):
         view = {"number": 1, "url": URL, "headRefName": "archon/task-rcf-deliver-1", "headRefOid": self.git("rev-parse", "HEAD"),
                 "baseRefName": "main", "isDraft": True, "isCrossRepository": False, "mergeable": "MERGEABLE",
                 "mergeStateStatus": "DRAFT", "statusCheckRollup": [{"name": "unit", "status": "COMPLETED",
-                                                                    "conclusion": "SUCCESS"}]}
+                                                                    "conclusion": "SUCCESS"}], "labels": []}
 
         def gh(argv):
             return answer(argv, json.dumps(view) if argv[1:3] == ["pr", "view"] else "[]" if argv[1:3] == ["pr", "list"]
@@ -303,7 +311,7 @@ class ReadyAndRefreshTests(T.Repo):
     def test_ready_and_pr_reads_use_the_token(self):
         draft = {"number": 5, "url": URL, "isDraft": True, "isCrossRepository": False, "headRefName": self.BRANCH,
                  "baseRefName": "main"}
-        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT",
+        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "labels": [],
                 "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
 
         def gh(argv):
@@ -319,6 +327,10 @@ class ReadyAndRefreshTests(T.Repo):
             self.assertEqual(kwargs["env"], {"GH_TOKEN": TOKEN}, argv)
 
     def prepare_refresh(self):
+        """A result branch the automation identity signed, behind a target that moved."""
+        env = patch.dict(os.environ, {"ARCHON_HOME": str(self.root / "archon-home")})
+        env.start()
+        self.addCleanup(env.stop)
         self.git("switch", "-q", "main")
         self.write("docs/notes.md", "a\n")
         self.git("add", "-A")
@@ -326,7 +338,8 @@ class ReadyAndRefreshTests(T.Repo):
         self.git("push", "-q", "origin", "main")
         self.git("switch", "-q", "-c", self.BRANCH)
         self.write("docs/notes.md", "a\nbranch line\n")
-        self.git("commit", "-qam", "branch note")
+        self.git("-c", "user.name=Automation", "-c", "user.email=auto@localhost", "-c", "gpg.format=ssh", "-c",
+                 "user.signingkey=" + str(self.keys / "automation"), "commit", "-q", "-S", "-am", "branch note")
         self.git("push", "-q", "origin", self.BRANCH)
         self.git("switch", "-q", "main")
         other = self.root / "other"
@@ -339,18 +352,19 @@ class ReadyAndRefreshTests(T.Repo):
         head = subprocess.run(["git", "rev-parse", "refs/heads/" + self.BRANCH], cwd=self.root / "origin.git", check=True,
                               capture_output=True, text=True).stdout.strip()
         return head, [{"number": 7, "url": URL, "headRefName": self.BRANCH, "headRefOid": head, "isCrossRepository": False,
-                       "isDraft": False, "mergeStateStatus": "DIRTY", "mergeable": "CONFLICTING"}]
+                       "isDraft": False, "labels": []}]
 
     def test_refresh_fetches_and_pushes_with_the_token_and_asks_no_other_helper(self):
         before, prs = self.prepare_refresh()
-        recorder = Recorder(lambda argv: answer(argv, json.dumps(prs)))
+        recorder = RefreshRecorder(lambda argv: answer(argv, "[]" if argv[1] == "api" else json.dumps(prs)))
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), \
-                patch.object(rcf, "forge_remote_problem", return_value=("github.com", None)), \
-                patch.object(rcf, "execute", recorder):
-            found = rcf.refresh_open_prs(self.repo, "origin", "main")
+                patch.object(refresh.rcf, "forge_remote_problem", return_value=("github.com", None)), \
+                patch.object(refresh.rcf, "live_run_paths", return_value=set()), \
+                patch.object(refresh.rcf, "execute", recorder):
+            found = refresh.refresh_prs(self.repo)
         self.assertEqual((found["refreshed"], found["errors"]), ([URL], []))
         self.assertEqual(len(recorder.of("git", "push")), 1)
-        self.assertEqual(len(recorder.of("git", "fetch")), 1)
+        self.assertEqual(len(recorder.of("git", "fetch")), 2)  # the target, then the PR branches
         for argv, kwargs in recorder.of("gh") + recorder.git_network():
             self.assertEqual(kwargs["env"], {"GH_TOKEN": TOKEN} if argv[0] == "gh" else GIT_ENV, argv)
             self.assertNotIn(TOKEN, " ".join(argv))
@@ -360,9 +374,9 @@ class ReadyAndRefreshTests(T.Repo):
 
     def test_refresh_with_the_token_pushes_nothing_to_a_remote_that_is_not_https(self):
         before, prs = self.prepare_refresh()
-        recorder = Recorder(lambda argv: answer(argv, json.dumps(prs)))
-        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), patch.object(rcf, "execute", recorder):
-            found = rcf.refresh_open_prs(self.repo, "origin", "main")
+        recorder = RefreshRecorder(lambda argv: answer(argv, json.dumps(prs)))
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), patch.object(refresh.rcf, "execute", recorder):
+            found = refresh.refresh_prs(self.repo)
         self.assertEqual(found["refreshed"], [])
         self.assertTrue(any("is not an HTTPS URL" in e for e in found["errors"]), found)
         self.assertEqual(recorder.git_network(), [])

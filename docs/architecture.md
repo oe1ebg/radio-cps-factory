@@ -15,6 +15,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 - [Analysis in an oracle repository](#analysis-in-an-oracle-repository)
 - [Devices](#devices)
 - [No leftover worktrees](#no-leftover-worktrees)
+- [Refresh of open PRs](#refresh-of-open-prs)
 - [Layout](#layout)
 - [Project policy: `.archon/radio-cps-factory.json`](#project-policy-archonradio-cps-factoryjson)
 - [Reuse of Archon's bundled workflows](#reuse-of-archons-bundled-workflows)
@@ -430,7 +431,7 @@ Every merge of the target (the round's merge, this recomputation and the PR refr
 - It goes to the parent branch and is stacked: its description says to merge the parent first.
 - GitHub moves it to the target branch when the parent branch is deleted; when the branch is kept, the owner changes its base.
 - Its diff holds only the run's changes once the target is merged into it: the owner merges it into the PR's branch, by hand or with a run adopted onto the PR.
-- `tools/rcf_refresh.py --apply`, or preflight with `refresh_prs` (see [`tools/rcf_refresh.py`](#toolsrcf_refreshpy)), does it only for a PR that GitHub shows as behind or conflicting, which a PR without a conflict often is not, and pushes no merge that still conflicts.
+- The [refresh](#refresh-of-open-prs) (`rcf-refresh`, or `tools/rcf_refresh.py --apply`) does it too once the PR's base is the target branch, and pushes nothing that conflicts or fails a check.
 
 #### Sync round
 
@@ -501,6 +502,7 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 **All of these must hold**
 
 - Its base is `target_branch`, its head is a factory run branch and it is not from a fork.
+- It does not carry the label `factory:conflict`, which the [refresh](#refresh-of-open-prs) sets and a person removes. A green head can still fail its checks once merged with the target.
 - Its head commit is the commit the caller expects: the commit `publish` pushed, or, for the later paths, the head that the same `gh pr view` call shows.
 - GitHub shows no conflict with the base: `mergeable` is `MERGEABLE` and `mergeStateStatus` is not `DIRTY`; `UNKNOWN` means "not yet", never "yes".
 - Every check of the head commit has finished, none failed, was cancelled, timed out or needs action (success, skipped and neutral pass), and at least one check exists.
@@ -515,7 +517,7 @@ The rule returns ready yes or no, reason codes, and the names of the checks that
 
 - Node `ci`, after `publish`.
 - It runs only when `publish` reports a PR to `target_branch` (`ci_due`).
-- It reads the PR every 30 seconds until the rule says ready, a check failed, the PR conflicts, or `ci_wait_seconds` have passed (`0` reads once).
+- It reads the PR every 30 seconds until the rule says ready, a check failed, the PR conflicts or carries `factory:conflict`, or `ci_wait_seconds` have passed (`0` reads once).
 - A PR without checks yet counts as not finished, so the gate keeps waiting.
 - When the rule says ready, it runs `gh pr ready`; otherwise the PR stays a draft, and a PR that is ready goes back to draft.
 - The node passes in every case: a red CI does not fail the run.
@@ -527,7 +529,6 @@ The rule returns ready yes or no, reason codes, and the names of the checks that
 
 - Preflight, and `tools/rcf_ready.py` on demand, apply the same rule to every open factory draft with base `target_branch`, not only stacked ones: a stacked PR whose parent was merged (GitHub retargets it), and a PR whose checks finished after its run.
 - Preflight records the result in `preflight.json` as `ready_drafts` (`ready`, `waiting` with state and reasons, `errors`); a `gh` failure there leaves the PR a draft and never stops the run.
-- Preflight refreshes first (when `refresh_prs` is true), so a PR it pushed to is judged on its new head.
 
 #### CI on drafts
 
@@ -811,18 +812,6 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 - A cancelled run skips `finish`. Abandon it with `archon workflow abandon <run>`, which removes its worktree and keeps its branch.
 - Preflight refuses to start above `max_worktrees` or below `min_free_gb`.
 
-### `tools/rcf_refresh.py`
-
-- `tools/rcf_refresh.py <project>` lists the project's open factory PRs (factory run branch, not from a fork, base `target_branch`) that GitHub shows as behind or conflicting, and what merging the target would do.
-- It reads `FACTORY_GH_TOKEN` from the environment like `FACTORY_SIGNING_CONFIG` and follows the same rule as the gate.
-- With `--apply` it merges the target into each one without a checkout, with the target's `.gitattributes`, signs the merge commit with the automation identity (`FACTORY_SIGNING_CONFIG`), verifies it and pushes without force.
-- A merge that still conflicts is not pushed; the tool names its files.
-- Before it pushes to a PR that is ready, it puts that PR back to draft, because the push starts its checks again; the ready rule marks it ready when they pass.
-- A failure to change the draft state is recorded (`draft_errors`) and never blocks the push.
-- Preflight does the same when the policy sets `refresh_prs: true`, except for the run's own branch (an adopted run continues its PR and pushes to it itself), and records it in `preflight.json` as `refreshed_prs`; a failure there never stops the run.
-- The refresh runs neither QA nor the project's commit hooks: the PR's check summary names the validated commit, and the project's CI checks the merge commit.
-- Mark the project's decision log `merge=union` in its `.gitattributes` (for example `SPEC.notes.md merge=union`), so that lines that runs append to it merge without a conflict.
-
 ### `tools/rcf_ready.py`
 
 - `tools/rcf_ready.py <project>` lists the project's open factory draft PRs with base `target_branch` that pass the ready rule (see [Publish](#10-publish)), and says why each other draft stays a draft; with `--apply` it marks the green ones ready.
@@ -845,12 +834,70 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 - A run's local branch stays, so a later run can continue from it; `archon complete <branch>` removes the worktree and the local branch and keeps the remote branch.
 - No code deletes the `rcf/orders/*` state documents; remove one with `archon state delete <name>`.
 
+## Refresh of open PRs
+
+A result PR of `rcf-deliver` or `rcf-analyze` falls behind its target as soon as another PR merges.
+`rcf-refresh` (one gate, no agent; `.shared/refresh.py`) merges the target into it.
+This is the only step that merges a target into another PR: preflight never does.
+A project opts in with the policy key `refresh_prs: true` on its target branch.
+
+### Trigger
+
+- `.pack/pack.yaml` recommends two bindings. Register one or both (`archon pack bindings radio-cps-factory --repo … --only refresh-after-merge,refresh-schedule`).
+- `refresh-after-merge` starts when a PR of the repository merges; it needs webhooks or `wake`.
+- `refresh-schedule` starts every 30 minutes and works on every install.
+- Both share the resource `refresh`, so Archon runs one of their refreshes per repository at a time.
+- A project that set `refresh_prs: true` while preflight did the refresh must register a binding: until then nothing refreshes its PRs.
+
+### Which PRs
+
+An open PR, draft or ready, on a factory run branch (`archon/task-rcf-deliver-` or `archon/task-rcf-analyze-`), not from a fork, with base `target_branch`, whose head does not contain the target (git ancestry, not GitHub's state). The refresh leaves alone:
+
+- a branch with a commit of its own (not in the target) that lacks a good signature of the automation key. A commit by hand, also a hand-made merge, hands the branch to its author;
+- a branch that a live run (running, pending, paused or failed) of this clone has checked out. When Archon cannot list its runs, nothing is pushed;
+- a PR with the label `factory:conflict`.
+
+Before the first PR, the gate checks the automation identity as preflight does, with a test signature. An identity that fails is an error, so it never reads as a foreign branch.
+
+### Merge, check, push
+
+- The merge is computed without a checkout, with the target's `.gitattributes`, committed with the automation identity (`FACTORY_SIGNING_CONFIG`) and verified.
+- The checks come from the policy at the target commit that is merged in: `checks` for a delivery PR; `analyze.checks` and `analyze.coverage`, with the data folder variable, for an analysis PR.
+- Oracle checks, `generate`, QA and radio commands do not run, and neither do commit hooks.
+- The checks run on the merge commit in a temporary shared clone outside every project, with the device isolation and without the factory's secrets ([Devices](#devices)); the clone is removed.
+- Only a clean merge whose checks all pass is pushed, never with force. Before the push, the gate checks again that the branch has not moved or been deleted and that no run took it.
+- A ready delivery PR goes back to draft first, because the push starts its checks again; the [ready rule](#ready-rule) marks it ready when they pass. A failure to change the draft state is recorded (`draft_errors`) and never blocks the push. A ready analysis PR stays ready: no rule of the pack could mark it ready again.
+- With a GitHub merge queue on `target_branch`, a PR whose merge is clean is left to the queue. The factory never enqueues or merges a PR.
+
+### When a person must step in
+
+- A conflict or a failed check pushes nothing. A check that times out or cannot run counts as failed.
+- The PR gets the label `factory:conflict` (created when the repository lacks it) and one comment from a fixed template: the conflicting paths, or the ids of the failed checks.
+- The leak filter checks each name; a flagged one is withheld, never redacted. Check output stays on the machine, in the run's artifacts.
+- Remove the label to hand the PR back to the refresh and to the ready rule. Until then a draft stays a draft.
+- A check that already fails on the target labels every PR that is refreshed.
+
+### Result
+
+- The run records `refresh.json`.
+- An error (for example a push that was refused, an identity that fails or a policy whose checks are invalid) fails the run; a label, a skipped PR, the merge queue or a held lock does not.
+- A PR whose checks may not fit into the node's time is left for the next refresh.
+- `FACTORY_GH_TOKEN` is used as everywhere ([Forge credentials](#forge-credentials)).
+
+Mark the project's decision log `merge=union` in its `.gitattributes` (for example `SPEC.notes.md merge=union`), so that lines that runs append to it merge without a conflict.
+
+### `tools/rcf_refresh.py`
+
+- `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check.
+- It reads `FACTORY_SIGNING_CONFIG`, `FACTORY_GH_TOKEN`, every deny-list variable the policy names (`deny_list_env`, also an oracle's own) and, for analysis PRs, the data folder variable from the shell's environment, not from `~/.archon/.env`. Without the deny-list variables, the comment on a PR names no file or check.
+- Give it the checkout that the project's runs start from. The live-run skip sees only that clone's worktrees, and its lock is per clone: a second refresh on the same clone does nothing, one on another clone runs beside it.
+
 ## Layout
 
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze and rcf-triage (the workflow names)
+archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze, rcf-triage and rcf-refresh (the workflow names)
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
@@ -858,7 +905,8 @@ archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench
 .shared/bench_gates.py  every gate of rcf-bench
 .shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
 .shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
-.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one
+.shared/refresh.py      the gate of rcf-refresh: keeps open factory PRs current with a signed merge of the target
+.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; a merge or a timer starts rcf-refresh
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
@@ -866,11 +914,12 @@ rcf-oracle/             entrypoint "rcf-oracle": oracle desk (child run, one per
 rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work in an oracle repository
 rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
 rcf-triage/             entrypoint "rcf-triage": routes an issue with the label archon-triage to one of the three workflows above, or to the owner
+rcf-refresh/            entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work
 tools/rcf_ready.py      mark one project's draft PRs ready when their checks passed and they have no conflict
-tools/rcf_refresh.py    merge the target into one project's open factory PRs that it left behind
+tools/rcf_refresh.py    merge the target into one project's open factory PRs, with rcf-refresh's rules
 tools/rcf_labels.py     create or recolour the shared issue label palette in one repository (docs/labels.md)
 tests/                  gate, filter, contract and tool tests
 ```

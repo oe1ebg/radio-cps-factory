@@ -1,0 +1,5 @@
+# The one gate node runs and its counts are the node's output.
+fixture:
+  expect: completed
+  reached: [refresh]
+refresh: {opted_in: true, locked: false, refreshed: 1, labelled: 0, skipped: 0, queued: 0, deferred: 0, errors: 0}

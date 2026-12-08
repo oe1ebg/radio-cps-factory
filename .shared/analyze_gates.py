@@ -82,6 +82,16 @@ ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_i
            "analyze_run_check", "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
 
 
+def coverage_counts(result: dict[str, Any]) -> dict[str, int] | None:
+    """The {covered, total} of a coverage command's result, or None when it failed or printed something else."""
+    if result["exit_code"] != 0:
+        return None
+    try:
+        return analyze.parse_coverage(result["stdout"])
+    except ValueError:
+        return None
+
+
 class ContextState:
     """A read-only stand-in for rcf.Gates' state: the commit, check and leak helpers of rcf.Gates read only the
     context (the policy and the automation identity)."""
@@ -97,6 +107,22 @@ class ContextState:
 
 def as_object(value: Any) -> Any:
     return bench_gates.as_object(value)
+
+
+def data_folder(name: str, environ: Any, cwd: Path) -> Path:
+    """The folder that the variable name holds: absolute and outside the checkout at cwd."""
+    value = str(environ.get(name, "")).strip()
+    if not value:
+        raise ValueError(rcf.unset_machine_variable(name, "analyze data_env"))
+    path = Path(value).expanduser()
+    if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
+        raise ValueError(name + " must hold an absolute path without : or ,")
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(name + " does not name a folder")
+    path = path.resolve()
+    if path == cwd or cwd in path.parents or path in cwd.parents:
+        raise ValueError(name + " must name a folder outside the checkout")
+    return path
 
 
 class AnalyzeGates:
@@ -213,19 +239,7 @@ class AnalyzeGates:
         """The data folder: named by the policy's data_env, an absolute folder outside the checkout. Problems name the
         variable, never its value."""
         policy = policy or self.policy()
-        name = policy["data_env"]
-        value = str(self.environ.get(name, "")).strip()
-        if not value:
-            raise ValueError(rcf.unset_machine_variable(name, "analyze data_env"))
-        path = Path(value).expanduser()
-        if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
-            raise ValueError(name + " must hold an absolute path without : or ,")
-        if path.is_symlink() or not path.is_dir():
-            raise ValueError(name + " does not name a folder")
-        path = path.resolve()
-        if path == self.cwd or self.cwd in path.parents or path in self.cwd.parents:
-            raise ValueError(name + " must name a folder outside the checkout")
-        return path
+        return data_folder(policy["data_env"], self.environ, self.cwd)
 
     def run_command(self, item: dict[str, Any], label: str, folder: str,
                     context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -255,13 +269,7 @@ class AnalyzeGates:
     def coverage(self, folder: str, context: dict[str, Any] | None = None) -> dict[str, int] | None:
         """The coverage check's {covered, total}, or None when it failed or printed something else."""
         context = context if context is not None else self.context()
-        found = self.run_command(context["analyze"]["coverage"], "coverage", folder, context)
-        if found["exit_code"] != 0:
-            return None
-        try:
-            return analyze.parse_coverage(found["stdout"])
-        except ValueError:
-            return None
+        return coverage_counts(self.run_command(context["analyze"]["coverage"], "coverage", folder, context))
 
     # -- the bench session of one loop: rcf-bench's gates with this run's settings
     def native_bench_state(self, number: int) -> Any:
