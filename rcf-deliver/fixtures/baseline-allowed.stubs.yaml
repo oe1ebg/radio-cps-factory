@@ -1,0 +1,29 @@
+# The issue names a check that fails on the base commit (issue #285): the baseline lets it through, the run comments on
+# the issue and the specification review waits for the owner. Nothing after the specification review has a stub.
+fixture:
+  expect: paused
+  inputs: {issue: "7"}
+  reached: [request, baseline, issue-start, issue-spec-ask]
+  resolved-text-contains:
+    spec-review: REVIEW-TEXT
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
+request: {request: "# Update a dependency\n\nBaseline failing: unit", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+baseline: {status: ALLOWED, failing: [unit], allowed_failing: [unit]}
+issue-start: {posted: true, reason: ""}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Update a dependency
+  commit_message: "fix: update a dependency"
+  summary: The failing check passes again.
+  requirements:
+    - {id: REQ-1, spec_refs: [new], statement: The unit check passes., acceptance: [The check exits 0.], verification: "check:unit"}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-check: {status: READY, approval_required: true, owner: true, review: REVIEW-TEXT}
+issue-spec-ask: {posted: true, reason: ""}

@@ -1020,6 +1020,26 @@ class ReuseSpecTests(Repo):
         self.assertIsNone(self.second_gates.state.value.get("approved_spec_digest"))
         self.assertFalse((self.second_gates.artifacts / "approved-spec.json").exists())
 
+    def named_failing_run(self, approved_ids):
+        """An earlier approved specification, and a continuation whose base fails the named check unit."""
+        self.earlier_run(extra={"baseline_failing_allowed": approved_ids} if approved_ids else None)
+        self.write("tests/test_base_fails.py", "import unittest\n\n\nclass F(unittest.TestCase):\n"
+                   "    def test_fail(self):\n        self.fail('x')\n")
+        self.git("add", "-A")
+        self.second()
+        self.second_gates.baselines = MemoryState()
+        self.second_gates.update(intake={"issue": 7, "baseline_allowed": ["unit"]})
+
+    def test_a_reused_approval_that_showed_the_failing_check_covers_it(self):
+        self.named_failing_run(["unit"])
+        self.assertEqual(self.second_gates.baseline({})["status"], "ALLOWED")
+
+    def test_a_reused_approval_never_covers_a_failing_check_it_did_not_show(self):
+        self.named_failing_run(None)
+        with self.assertRaisesRegex(ValueError, "reuse_spec run1 was not approved .*unit"):
+            self.second_gates.baseline({})
+        self.assertNotIn("baseline", self.second_gates.state.value)
+
     def test_reuse_keeps_the_specification_trailers(self):
         """Issue #187: the trailers are part of the approved specification."""
         rule = [{"key": "Kit-Port", "pattern": "not-needed: .+"}]

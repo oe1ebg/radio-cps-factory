@@ -5,7 +5,8 @@ hypotheses and the manifest are in analyze.py. A bench session runs the gates of
 one instance per analysis loop: its own state document, its own artifacts folder, the approve node inside the loop
 and a job number per loop. The run state is the native Archon state document rcf/analyze/<run id>; evidence (the
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
-policy's default publication "local" nothing of an analysis run leaves the machine. With "pull-request" the publish gate
+policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
+session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight, and
 publish takes a released lock back). Node outputs and notices carry states and counts, never radio, vendor or
@@ -57,10 +58,11 @@ REA_SERVER = "rea"
 PODMAN_SECONDS = 60
 SESSION_FOLDER = "bench-"  # outputs of a session go to <data folder>/bench-<job id>/
 DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # raw data in an added line
+LANE_TEXT_CODES = leakguard.DIFF_CODES + DATA_CODES  # what a lane's observation and search notes must be free of
 # The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
 # codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
 END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
-PROBLEM_CODES = ("empty", "scope", "test", "facts", "generated", "new_id")
+PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes", "generated", "new_id")
 REFUSED_CODES = PROBLEM_CODES + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name") + DATA_CODES
 PROBLEMS_MAX = 50
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
@@ -77,7 +79,7 @@ TARGET_MOVED = "the target moved; the result stays local"
 ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
            "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
            "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
-           "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
+           "analyze_run_check", "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
 
 
 class ContextState:
@@ -244,10 +246,10 @@ class AnalyzeGates:
         log.parent.mkdir(parents=True, exist_ok=True)
         rcf.write_command_log(log, result["argv"], result["stdout"], result["stderr"])
         return {"id": label, "exit_code": result["exit_code"], "timed_out": result["timed_out"], "stdout": result["stdout"],
-                "log": str(log)}
+                "stderr": result["stderr"], "log": str(log)}
 
     def run_checks(self, folder: str) -> list[dict[str, Any]]:
-        return [{k: v for k, v in self.run_command(c, c["id"], folder).items() if k != "stdout"}
+        return [{k: v for k, v in self.run_command(c, c["id"], folder).items() if k not in ("stdout", "stderr")}
                 for c in self.policy()["checks"]]
 
     def coverage(self, folder: str, context: dict[str, Any] | None = None) -> dict[str, int] | None:
@@ -275,7 +277,8 @@ class AnalyzeGates:
         gates = bench_gates.BenchGates(cwd=self.cwd, artifacts=self.artifacts / "loops" / str(number) / "bench",
                                        run_id=self.run_id, state=state, archon=self.archon, clock=self.clock,
                                        environ=self.environ, live=self.live, approve_node=APPROVE_NODE,
-                                       job_number=number, embedded=True)
+                                       job_number=number, embedded=True,
+                                       data=lambda: (self.data_dir(), self.read("manifest.json")))
         if create:
             revision, value = state.get()
             if not value.get("context"):
@@ -283,7 +286,8 @@ class AnalyzeGates:
                 if not isinstance(policy, dict):
                     raise ValueError("The policy's analyze key does not use the bench")
                 value.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
-                                      "policy_digest": rcf.sha(policy), "created_at": rcf.now()}, stage="PLAN")
+                                      "policy_digest": rcf.sha(policy), "commit": gates.run_commit(),
+                                      "created_at": rcf.now()}, stage="PLAN")
                 state.put(revision, value)
         return gates
 
@@ -612,6 +616,7 @@ class AnalyzeGates:
                  "reason": ("A batch of loop " + str(number - 1) + " waits for its session" if session
                             else "Loop " + str(number) + " analyses the data folder"),
                  "grading": analyze.grading_text(policy), "scope": str(self.artifacts / "scope.json"),
+                 "subjects": str(self.artifacts / "subjects.json"),
                  "scope_files": scope["files"], "scope_all": scope["all"]}
         loops[str(number)] = {"start": start}
         state.update(loop=number, loop_open=number, loops=loops, stage="LOOP")
@@ -620,22 +625,19 @@ class AnalyzeGates:
 
     def survey_scope(self, survey: Any) -> dict[str, Any]:
         """The data files the question applies to (scope.json), checked against the manifest once, in the first loop;
-        and the survey's subjects (survey.json), which rank the open questions. Later loops read what the first one
-        wrote."""
+        and the survey's subjects: the canonical names for the lanes (subjects.json), which also rank the open
+        questions. Later loops read what the first one wrote; scope.json is written last."""
         if (self.artifacts / "scope.json").is_file():
             return self.read("scope.json")
         survey = as_object(survey)
         scope = analyze.scope_of(survey, analyze.manifest_index(self.read("manifest.json")))
-        subjects = []
-        if isinstance(survey, dict) and isinstance(survey.get("hypotheses"), list):
-            subjects = sorted({analyze.subject_key(h["subject"]) for h in survey["hypotheses"]
-                               if isinstance(h, dict) and isinstance(h.get("subject"), str) and h["subject"].strip()})
-        self.save("survey.json", {"schema_version": 1, "subjects": subjects})
+        subjects, problems = analyze.canonical_subjects(survey)
+        self.save("subjects.json", {"schema_version": 1, "subjects": subjects, "problems": problems})
         self.save("scope.json", scope)
         return scope
 
     def named_subjects(self) -> set[str]:
-        return set(self.read("survey.json", {"subjects": []}).get("subjects") or [])
+        return set(map(analyze.subject_key, self.read("subjects.json", {"subjects": []}).get("subjects") or []))
 
     def analyze_vm_start(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.session_bench()[1].bench_vm_start(data)
@@ -741,11 +743,13 @@ class AnalyzeGates:
 
     def analyze_verify(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of each loop. Checks both lanes' hypotheses against the format and the manifest (a hypothesis with
-        a problem is refused as a whole; the static lane's C and E need a location), downgrades those that miss the
+        a problem is refused as a whole; the static lane's C and E need a location), leaves out the text of an
+        observation and the whole search note that the leak filter finds something in, downgrades those that miss the
         policy's grading rules, merges them with the earlier loops', runs the policy's checks on the real files and
         the coverage check. A hypothesis of a grade in commit_grades without a conflict is a candidate; it is
         confirmed only when result-check passes with the result's change in place. Everything else is open; at most
-        max_open_questions of it become open questions."""
+        max_open_questions of it become open questions. With the bench, bench work (analyze.BENCH_KINDS) is selected
+        first, and a session is planned only when the selection holds some."""
         number, state, entry = self.loop_state()
         if entry.get("verified"):
             return entry["verified"]
@@ -756,22 +760,38 @@ class AnalyzeGates:
         found: list[dict[str, Any]] = []
         problems: list[str] = []
         downgrades: list[dict[str, Any]] = []
+        notes: list[dict[str, Any]] = []
+        dropped: list[dict[str, Any]] = []
+        gates = self.gates()
+        terms, literals = gates.terms(), gates.literals()
+
+        def scan(text: str) -> list[str]:
+            return leakguard.scan_text(text, terms, LANE_TEXT_CODES, literals=literals)
+
         for lane in LANES:
-            valid, refused, lowered = analyze.lane_results(as_object(data.get(lane)), files, limit,
-                                                           need_location=lane == "static",
-                                                           grading=policy.get("grading"), matches=rcf.matches)
+            output = as_object(data.get(lane))
+            valid, refused, lowered, withheld = analyze.lane_results(output, files, limit,
+                                                                     need_location=lane == "static",
+                                                                     grading=policy.get("grading"),
+                                                                     matches=rcf.matches, scan=scan)
+            noted, left_out = analyze.lane_notes(output, scan)
             found += [{**h, "lane": lane, "loop": number} for h in valid]
             problems += [lane + " " + p for p in refused]
             downgrades += [{"lane": lane, **d} for d in lowered]
+            notes += [{"lane": lane, "loop": number, **note} for note in noted]
+            dropped += [{"lane": lane, **d} for d in withheld + left_out]
         merged = analyze.merge(self.read("hypotheses.json", []) + found, analyze.commit_grades(policy))
         folder = "loops/" + str(number)
         checks = self.run_checks(folder + "/checks")
         coverage = self.coverage(folder + "/checks")
         failing = [c["id"] for c in checks if c["exit_code"] != 0]
         candidates = [h for h in merged if h["status"] == "candidate"]
-        questions = analyze.open_questions(merged, analyze.setting(policy, "max_open_questions"), self.named_subjects())
-        plan = bool(questions) and analyze.bench_on(policy) and number < analyze.setting(policy, "max_loops")
-        self.save(folder + "/hypotheses.json", {"valid": found, "problems": problems, "downgrades": downgrades})
+        bench_kinds = analyze.BENCH_KINDS if analyze.bench_on(policy) else ()
+        questions = analyze.open_questions(merged, analyze.setting(policy, "max_open_questions"), self.named_subjects(),
+                                           bench_kinds)
+        plan = any(q["kind"] in bench_kinds for q in questions) and number < analyze.setting(policy, "max_loops")
+        self.save(folder + "/hypotheses.json", {"valid": found, "problems": problems, "downgrades": downgrades,
+                                                "notes": notes, "dropped": dropped})
         self.save(folder + "/checks.json", {"checks": checks, "coverage": coverage})
         self.save(folder + "/open-questions.json", {"schema_version": 1, "loop": number, "questions": questions})
         self.save("hypotheses.json", merged)
@@ -796,7 +816,7 @@ class AnalyzeGates:
         policy = gates.policy()
         commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy["commands"]]
         return {**started, "commands": json.dumps(commands, ensure_ascii=False),
-                "max_steps": bench.setting(policy, "max_steps"),
+                "max_steps": bench.setting(policy, "max_steps"), "bench_kinds": ", ".join(analyze.BENCH_KINDS),
                 "questions": str(self.artifacts / "loops" / str(number) / "open-questions.json")}
 
     def analyze_plan_check(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -830,8 +850,11 @@ class AnalyzeGates:
             result = {"status": "NONE", "continue": False, "batch": "", "reason": str(ended or "The loop analysed nothing")}
         elif not verified.get("plan"):
             reason = ("Nothing is open" if not verified.get("open") else
-                      "The policy does not use the bench; the open questions are the session plan"
+                      "The policy does not use the bench; open-questions.json holds what stays open"
                       if not analyze.bench_on(policy) else
+                      "No open question is bench work (" + " or ".join(analyze.BENCH_KINDS) + ")"
+                      if not any(q["kind"] in analyze.BENCH_KINDS
+                                 for q in self.read("loops/" + str(number) + "/open-questions.json")["questions"]) else
                       "The loop limit (max_loops " + str(analyze.setting(policy, "max_loops")) + ") is reached")
             ended = ended or reason
             result = {"status": "NONE", "continue": False, "batch": "", "reason": reason}
@@ -870,8 +893,9 @@ class AnalyzeGates:
     # -- after the loops
     def analyze_settle(self, data: dict[str, Any]) -> dict[str, Any]:
         """What the loops leave: the candidates for the result, and open-questions.json for what stays open (subject,
-        property, what is unknown, an observation that could settle it): at most max_open_questions, deduplicated and
-        ranked (analyze.open_questions); the rest stay in hypotheses.json. Without the bench this is the session plan."""
+        property, what is unknown, an observation that could settle it and its kind): at most max_open_questions,
+        ranked (analyze.open_questions); the rest stay in hypotheses.json. Its capture and bench_change entries are work
+        for a session at the radio; static and review entries are desk work."""
         state = self.get()[1]
         if state.get("settled"):
             return state["settled"]
@@ -886,17 +910,44 @@ class AnalyzeGates:
             self.save("fresh-base.json", fresh)
             self.update(fresh_base=fresh)
         reason = str(state.get("ended") or "The loops ended")
+        notes_file = analyze.notes_file(policy, self.question_key(), self.run_id)
         result = {"write": bool(candidates), "candidates": len(candidates), "open": len(questions),
                   "hypotheses": str(self.artifacts / "candidates.json"),
                   "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
                   "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
-                  "notes_path": policy["notes_path"],
+                  "notes_path": notes_file, "notes_new": "notes_dir" in policy,
                   "generated_paths": json.dumps(policy.get("generated_paths") or []),
                   "new_id": policy.get("new_id", "").replace("{issue}", self.question_key())}
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
         return result
+
+    def analyze_run_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Run one of the policy's analyze checks for the result agent, on the checkout as it is now, as verify and
+        result-check run it. Only while the result is written, and never a change with a file outside docs_paths and
+        test_paths or with a leak finding. The result only informs the agent: result-check applies further rules, runs
+        every check again and decides."""
+        state = self.get()[1]
+        if not (state.get("settled") or {}).get("write") or state.get("result_check"):
+            raise ValueError("run_check works only while the result is written")
+        context = self.context()
+        checks = {c["id"]: c for c in context["analyze"]["checks"]}
+        check_id = str(data.get("id") or "")
+        if check_id not in checks:
+            raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's analyze checks are "
+                             + ", ".join(checks))
+        _, _, problem_codes, leaks = self.result_changes(self.gates(context), state["settled"]["notes_path"])
+        refused = sorted((problem_codes & {"scope"}) | {r for f in leaks for r in f["reasons"]})
+        if refused:
+            raise ValueError("run_check runs no change outside docs_paths and test_paths or with a leak finding; fix it "
+                             "first: " + ", ".join(refused))
+        folder = "result/agent-checks"
+        number = len(list((self.artifacts / folder).glob(check_id + "-*.log"))) + 1
+        result = self.run_command(checks[check_id], check_id + "-" + str(number), folder, context)
+        return {"id": check_id, "exit_code": -1 if result["timed_out"] else result["exit_code"],
+                "timed_out": result["timed_out"], "tail": rcf.tail(result["stdout"] + "\n" + result["stderr"], 4000),
+                "log": result["log"]}
 
     def question_key(self) -> str:
         saved = self.read("request.json", {})
@@ -966,11 +1017,12 @@ class AnalyzeGates:
         key = self.question_key()
         return sum(not analyze.valid_new_id(template, key, item_id) for item_id in new)
 
-    def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
+    def result_changes(self, gates: rcf.Gates, own: str) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
         """The files the result agent changed, the problems of its change (scope, generated files, item IDs, test,
-        grade markers and notes), their PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
-        and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
-        a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
+        grade markers, notes and notes_dir), their PROBLEM_CODES, and the leak findings: the deny lists, paths and
+        e-mail addresses (rcf-deliver's diff filter) and raw data in any added line, and in a test also any name of the
+        data folder (the test must run without it). A test that names a docs path or a Markdown file is refused: it
+        must check code on synthetic bytes, not the docs' wording. own is the notes file settle named."""
         policy = self.policy()
         names = rcf.changed(self.cwd)
         problems = []
@@ -1019,7 +1071,8 @@ class AnalyzeGates:
                 codes.update(leakguard.scan_text(leakguard.mask_literals(line, evidence), [], ("base64",)))
             if name in tests and analyze.names_data_file(added, data_paths, data_files):
                 codes.add("data_name")
-            if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy["notes_path"]):
+            if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy.get("notes_path", ""),
+                                                    policy.get("notes_dir", "")):
                 docs_readers += 1
             elif name not in tests and rcf.matches(name, policy["docs_paths"]):
                 # The marker rule reads whole Markdown blocks, so it needs the file, not only its added lines.
@@ -1033,14 +1086,24 @@ class AnalyzeGates:
                             "synthetic bytes, never the docs")
             problem_codes.add("test")
         if names:
-            notes_file = self.cwd / policy["notes_path"]
+            if "notes_dir" in policy:
+                # names holds deletions and both ends of a move; a problem never names another file.
+                folder = policy["notes_dir"]
+                others = sum(n.startswith(folder + "/") and n != own for n in names)
+                if not any(n == own and is_new for n, _, is_new in changes):
+                    problems.append("The notes file " + own + " is not new; a result adds its own notes file")
+                    problem_codes.add("notes")
+                if others:
+                    problems.append(str(others) + " other files changed in notes_dir " + folder
+                                    + "; a result adds only its own notes file")
+                    problem_codes.add("notes")
+            path = self.cwd / own
             try:
-                notes = (notes_file.read_text(encoding="utf-8")
-                         if notes_file.is_file() and not notes_file.is_symlink() else None)
+                notes = path.read_text(encoding="utf-8") if path.is_file() and not path.is_symlink() else None
             except (OSError, UnicodeError):
                 notes = None
             candidates = self.read("candidates.json", {"candidates": []})["candidates"]
-            facts = analyze.fact_problems(candidates, added_docs, notes, policy["notes_path"])
+            facts = analyze.fact_problems(candidates, added_docs, notes, own)
             problems += facts
             if facts:
                 problem_codes.add("facts")
@@ -1058,8 +1121,9 @@ class AnalyzeGates:
     def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of the result: only paths in docs_paths and test_paths, no generated file, no new item ID outside
         new_id, at least one test and no test that reads the docs, a grade marker on every docs line that records a
-        finding, every finding with its location and evidence files in the notes file, nothing the leak filter finds, and every check and the coverage check pass
-        with the change in place. Then one commit with the
+        finding, every finding with its location and evidence files in the notes file (with notes_dir a new file, the
+        only change in that folder), nothing the leak filter finds, and every check and the coverage check pass with
+        the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
         the run's artifacts) and nothing is confirmed."""
         state = self.get()[1]
@@ -1069,7 +1133,7 @@ class AnalyzeGates:
         settled = state.get("settled") or {}
         gates = self.gates(context)
         gates.clear_sandbox_leftovers()
-        names, problems, problem_codes, leaks = self.result_changes(gates)
+        names, problems, problem_codes, leaks = self.result_changes(gates, settled["notes_path"])
         status, commit, failing, coverage, codes = "REFUSED", "", [], None, []
         if problems or leaks:
             codes = sorted(c for c in problem_codes | {r for f in leaks for r in f["reasons"]} if c in REFUSED_CODES)
@@ -1302,6 +1366,13 @@ class AnalyzeGates:
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url,
                 "reason": "A draft PR to " + target_branch + " is open"}
 
+    def search_notes(self, state: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+        """The search notes of every verified loop, in loop order, and how many records say that notes were left out."""
+        loops = [self.read("loops/" + number + "/hypotheses.json", {})
+                 for number in sorted(state.get("loops") or {}, key=int)]
+        return ([note for loop in loops for note in loop.get("notes", [])],
+                sum("note" in d or d.get("item") == "notes" for loop in loops for d in loop.get("dropped", [])))
+
     def analyze_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The run's result from the run state: ok for a commit, for open questions only (nothing confirmed, after at
         least one verified loop), and for a change that the checks did not confirm. A run whose loops ended before
@@ -1348,6 +1419,15 @@ class AnalyzeGates:
                  "- Commit: " + (checked.get("commit") or "none")
                  + (" (draft PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
                     else " (local branch; nothing was pushed)"), ""]
+        notes, left_out = self.search_notes(state)
+        if left_out:
+            lines[-1:-1] = ["- Search notes left out: " + str(left_out) + " (loops/<n>/hypotheses.json, dropped)"]
+        if notes:
+            lines[-1:-1] = ["- Search notes: " + str(len(notes)) + " (listed below)"]
+            lines += ["## Search notes", "",
+                      "What the lanes looked at and ruled out. These are not findings.", ""]
+            lines += ["- " + n["lane"] + ", loop " + str(n["loop"]) + ": " + n["subject"] + ": " + n["text"]
+                      for n in notes] + [""]
         self.save("report.md", "\n".join(lines))
         if context:
             self.update(result={"ok": ok, "status": status})

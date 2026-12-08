@@ -1,5 +1,5 @@
-"""Analysis rules: the analyze policy, the hypothesis format, the data folder manifest and the open questions
-(docs/analyze.md).
+"""Analysis rules: the analyze policy, the hypothesis format, the search notes, the canonical subjects, the data folder
+manifest and the open questions (docs/analyze.md).
 
 Pure functions on dicts and local folders. The gates of rcf-analyze are in analyze_gates.py.
 
@@ -10,7 +10,11 @@ Hypothesis format (what the static and the compare lane return, and what lane_hy
      "value": "<short, exact>",
      "grade": "C" | "E" | "?",
      "evidence": [{"file": "<path relative to the data folder>", "sha256": "<its hash in the manifest>"}],
-     "location": "<optional: where in the evidence, one line: tool, symbol or offset>"}
+     "location": "<optional: where in the evidence, one line: tool, symbol or offset>",
+     "observation": {"kind": "<one of OBSERVATION_KINDS>", "text": "<one line>"}}  (optional: what could settle it)
+
+Beside its hypotheses a lane returns notes: [{"subject", "text"}], what it looked at and ruled out (lane_notes). A note
+is not a finding: it is never merged.
 
 Evidence names files of the manifest by relative path and hash, never their content. C (confirmed) and E (evidence,
 not confirmed) need at least one evidence file; ? (open) may have none. The static lane's C and E need a location.
@@ -24,15 +28,15 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any
+from typing import Any, Callable
 
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The rea-container image, pinned by digest. A tag alone can change under the same name.
 REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9](?:[a-z0-9._/-]{0,198}[a-z0-9])?"
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
-                "max_loops", "grading", "commit_grades", "notes_path", "max_open_questions", "publication",
-                "generated_paths", "new_id"}
+                "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
+                "max_open_questions", "publication", "generated_paths", "new_id"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
@@ -51,7 +55,11 @@ PROPERTIES = ("offset", "length", "size", "type", "encoding", "enum_values", "ra
               "condition", "meaning", "bit", "count", "order", "checksum", "alignment")
 GRADES = ("C", "E", "?")
 HYPOTHESIS_KEYS = {"subject", "property", "value", "grade", "evidence"}
-OPTIONAL_KEYS = {"location"}
+OPTIONAL_KEYS = {"location", "observation"}
+OBSERVATION_KINDS = ("static", "capture", "bench_change", "review")
+BENCH_KINDS = ("capture", "bench_change")  # the observations a bench session can make
+NOTE_KEYS = {"subject", "text"}
+OBSERVATION_MAX, NOTES_MAX, NOTE_MAX, SUBJECTS_MAX = 300, 50, 200, 100
 SUBJECT_MAX, VALUE_MAX, EVIDENCE_MAX, EVIDENCE_PATH_MAX, LOCATION_MAX = 80, 200, 10, 1000, 200
 # Grading rules (analyze.grading): per grade C and E, {min_files, kinds}. A downgrade goes one step: C to E, E to ?.
 GRADED = ("C", "E")
@@ -140,6 +148,25 @@ def validate_notes_path(value: Any, docs_paths: list[str], matches: Any) -> None
         raise ValueError("Policy analyze notes_path must not be " + value)
 
 
+def validate_notes_dir(value: Any, docs_paths: list[str], matches: Any) -> None:
+    if (not isinstance(value, str) or len(value) > NOTES_PATH_MAX or {"", ".", ".."} & set(value.split("/"))
+            or "\\" in value or GLOB_CHARS.search(value) or CONTROL.search(value)):
+        raise ValueError("Policy analyze notes_dir must be one folder inside the repository, no glob, no trailing /, "
+                         "at most " + str(NOTES_PATH_MAX) + " characters")
+    # One file name of each key form (question_key): the result's scope rule must accept the notes file.
+    if not all(matches(notes_file({"notes_dir": value}, key, "00000000"), docs_paths) for key in (question_key(1, ""), question_key(0, ""))):
+        raise ValueError("Policy analyze notes_dir must be a folder whose files are inside docs_paths")
+    if value.split("/")[0] in {path.split("/")[0] for path in NEVER_IN_RESULT}:
+        raise ValueError("Policy analyze notes_dir must not be " + value)
+
+
+def notes_file(analyze: dict[str, Any], key: str, run_id: str) -> str:
+    """The notes file of one run: notes_path, or the run's own new file in notes_dir."""
+    if "notes_dir" in analyze:
+        return analyze["notes_dir"] + "/" + key + "-" + run_id[:8] + ".md"
+    return analyze["notes_path"]
+
+
 def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = None, safe_argv: Any = None,
                      plain_relative: Any = None) -> None:
     """The analyze key of a policy (the whole policy is given: bench: true needs its bench key). Raises ValueError
@@ -184,14 +211,24 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         hit = [path for path in NEVER_IN_RESULT if matches(path, analyze[key])]
         if hit:
             raise ValueError("Policy analyze " + key + " must not cover " + ", ".join(hit))
-    validate_notes_path(analyze.get("notes_path"), analyze["docs_paths"], matches)
+    if ("notes_path" in analyze) == ("notes_dir" in analyze):
+        raise ValueError("Policy analyze must set exactly one of notes_path and notes_dir")
+    if "notes_dir" in analyze:
+        validate_notes_dir(analyze["notes_dir"], analyze["docs_paths"], matches)
+    else:
+        validate_notes_path(analyze["notes_path"], analyze["docs_paths"], matches)
     if "generated_paths" in analyze and analyze["generated_paths"] != []:
         validate_globs(analyze["generated_paths"], "generated_paths")
         # Such an entry matches no path, and the rule would be off without a word.
         if not all(plain_relative(g) for g in analyze["generated_paths"]):
             raise ValueError("Policy analyze generated_paths must have no empty or . segment; for a folder write "
                              "<folder>/**")
-        if matches(analyze["notes_path"], analyze["generated_paths"]):
+        if "notes_dir" in analyze:
+            # One file name of each key form, as validate_notes_dir checks against docs_paths.
+            if any(matches(notes_file(analyze, key, "00000000"), analyze["generated_paths"])
+                   for key in (question_key(1, ""), question_key(0, ""))):
+                raise ValueError("Policy analyze generated_paths must not cover the files of notes_dir")
+        elif matches(analyze["notes_path"], analyze["generated_paths"]):
             raise ValueError("Policy analyze generated_paths must not cover notes_path")
     if "new_id" in analyze and (not isinstance(analyze["new_id"], str) or not NEW_ID.fullmatch(analyze["new_id"])):
         raise ValueError("Policy analyze new_id must be <letters><optional - _ .>{issue}<optional - _>{suffix}, "
@@ -350,6 +387,12 @@ def hypothesis_problems(item: Any, files: dict[str, str], need_location: bool = 
         problems.append("location must be one line of at most " + str(LOCATION_MAX) + " characters")
     elif need_location and item.get("grade") in GRADED and blank:
         problems.append("location is required for grade C and E from the static lane")
+    if "observation" in item:
+        proposed = item["observation"]
+        if not (isinstance(proposed, dict) and set(proposed) == {"kind", "text"}
+                and proposed["kind"] in OBSERVATION_KINDS and one_line(proposed["text"], OBSERVATION_MAX, empty=True)):
+            problems.append("observation must be {kind, text}: kind one of " + ", ".join(OBSERVATION_KINDS)
+                            + "; text one line of at most " + str(OBSERVATION_MAX) + " characters")
     if not one_line(item.get("subject"), SUBJECT_MAX):
         problems.append("subject must be one line of 1.." + str(SUBJECT_MAX) + " characters")
     if item.get("property") not in PROPERTIES:
@@ -385,19 +428,22 @@ def lane_hypotheses(output: Any, files: dict[str, str], limit: int,
                     need_location: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
     """The valid hypotheses of one lane's output {hypotheses: [...]}, at most limit, and the problems of the rest. A
     hypothesis with a problem is left out as a whole; the problem names its number."""
-    valid, problems, _ = lane_results(output, files, limit, need_location)
+    valid, problems, _, _ = lane_results(output, files, limit, need_location)
     return valid, problems
 
 
 def lane_results(output: Any, files: dict[str, str], limit: int, need_location: bool = False,
-                 grading: dict[str, Any] | None = None,
-                 matches: Any = None) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+                 grading: dict[str, Any] | None = None, matches: Any = None,
+                 scan: Callable[[str], list[str]] | None = None
+                 ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """lane_hypotheses, then the grading rules on each valid hypothesis: the valid ones (downgraded where a rule is
-    not met), the problems, and one record per downgrade {hypothesis, from, to, rules} (numbers and rule names, never
-    values)."""
+    not met), the problems, one record per downgrade {hypothesis, from, to, rules}, and one per observation that scan
+    (the leak filter: reason codes for a text) found something in {hypothesis, item, codes}. Such an observation keeps
+    its kind (a closed list) and loses its text; its hypothesis stays. The records hold numbers, rule names and codes,
+    never values."""
     if not isinstance(output, dict) or not isinstance(output.get("hypotheses"), list):
-        return [], ["the output is not {hypotheses: [...]}"], []
-    valid, problems, downgrades = [], [], []
+        return [], ["the output is not {hypotheses: [...]}"], [], []
+    valid, problems, downgrades, dropped = [], [], [], []
     for n, item in enumerate(output["hypotheses"], 1):
         found = hypothesis_problems(item, files, need_location)
         if found:
@@ -408,12 +454,45 @@ def lane_results(output: Any, files: dict[str, str], limit: int, need_location: 
             kept = {k: item[k] for k in sorted(HYPOTHESIS_KEYS)}
             if str(item.get("location", "")).strip():
                 kept["location"] = item["location"].strip()
+            proposed = item.get("observation")
+            if proposed and proposed["text"].strip():
+                codes = scan(proposed["text"]) if scan else []
+                if codes:
+                    dropped.append({"hypothesis": n, "item": "observation", "codes": codes})
+                    kept["observation"] = {"kind": proposed["kind"]}
+                else:
+                    kept["observation"] = {"kind": proposed["kind"], "text": proposed["text"].strip()}
             if grading:
                 kept, missed = apply_grading(kept, grading, matches)
                 if missed:
                     downgrades.append({"hypothesis": n, "from": item["grade"], "to": kept["grade"], "rules": missed})
             valid.append(kept)
-    return valid, problems, downgrades
+    return valid, problems, downgrades, dropped
+
+
+def lane_notes(output: Any, scan: Callable[[str], list[str]] | None = None
+               ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """The search notes of one lane's output {notes: [{subject, text}]}, at most NOTES_MAX, and one record per note
+    left out: {note, rules} for the format, {note, codes} for what scan found. A missing notes key is no notes."""
+    raw = output.get("notes", []) if isinstance(output, dict) else []
+    if not isinstance(raw, list):
+        return [], [{"item": "notes", "rules": ["notes must be a list"]}]
+    notes: list[dict[str, str]] = []
+    dropped: list[dict[str, Any]] = []
+    for n, note in enumerate(raw, 1):
+        if not (isinstance(note, dict) and set(note) == NOTE_KEYS and one_line(note["subject"], SUBJECT_MAX)
+                and one_line(note["text"], NOTE_MAX)):
+            dropped.append({"note": n, "rules": ["a note is {subject, text}, one line each, of at most "
+                                                 + str(SUBJECT_MAX) + " and " + str(NOTE_MAX) + " characters"]})
+            continue
+        codes = sorted({c for key in NOTE_KEYS for c in scan(note[key])}) if scan else []
+        if codes:
+            dropped.append({"note": n, "codes": codes})
+        elif len(notes) >= NOTES_MAX:
+            dropped.append({"note": n, "rules": ["more than " + str(NOTES_MAX) + " notes"]})
+        else:
+            notes.append({"subject": note["subject"].strip(), "text": note["text"].strip()})
+    return notes, dropped
 
 
 # ---------------------------------------------------------------- grading rules
@@ -467,8 +546,13 @@ def grading_text(analyze: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def subject_key(subject: str) -> str:
+    """A subject as it compares: any case, any run of white space."""
+    return " ".join(subject.split()).casefold()
+
+
 def key_of(item: dict[str, Any]) -> tuple[str, str]:
-    return (" ".join(item["subject"].split()).casefold(), item["property"])
+    return (subject_key(item["subject"]), item["property"])
 
 
 RANK = {"C": 2, "E": 1, "?": 0}
@@ -476,24 +560,32 @@ RANK = {"C": 2, "E": 1, "?": 0}
 
 def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C",)) -> list[dict[str, Any]]:
     """One entry per (subject, property), in the order first seen. The strongest grade wins; on equal grades the later
-    one wins. Two values of the same committable grade (grades: C, or C and E) that differ are a conflict: the entry
-    is open. Every entry gets its status: candidate (its grade is in grades, no conflict) or open."""
+    one wins. The entry keeps the winner's observation, also a withheld one, or the other one's when the winner has
+    none. Two values of the same committable grade (grades: C, or C and E) that differ in more than white space are a
+    conflict (case counts: a protocol's R and r are different bytes): the entry is open, and conflict_with names the
+    lanes and loops that reported that grade. An item is a lane's hypothesis (with lane and loop) or an entry of an
+    earlier merge, whose sources and conflict stay. Every entry gets its status: candidate (its grade is in grades, no
+    conflict) or open."""
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for item in items:
         key = key_of(item)
-        earlier = merged.get(key)
-        conflict = bool(earlier and earlier.get("conflict"))
+        earlier = merged.get(key) or {}
+        own = item.get("sources") or [{k: item[k] for k in ("lane", "loop", "grade") if k in item}]
+        sources = earlier.get("sources", []) + own
+        parties = earlier.get("conflict_with", []) + item.get("conflict_with", [])
         if (earlier and earlier["grade"] == item["grade"] and item["grade"] in grades
-                and earlier["value"].strip() != item["value"].strip()):
-            conflict = True
-        if earlier is None or RANK[item["grade"]] >= RANK[earlier["grade"]]:
-            entry = dict(item)
-        else:
-            entry = dict(earlier)
-        sources = list((earlier or {}).get("sources", [])) + [{k: item[k] for k in ("lane", "loop") if k in item}]
-        entry.pop("lane", None)
-        entry.pop("loop", None)
-        entry.update(sources=sources, conflict=conflict)
+                and earlier["value"].split() != item["value"].split()):
+            parties += [{k: s[k] for k in ("lane", "loop") if k in s}
+                        for s in sources if s.get("grade") == item["grade"]]
+        wins = not earlier or RANK[item["grade"]] >= RANK[earlier["grade"]]
+        winner, other = (item, earlier) if wins else (earlier, item)
+        entry = {k: v for k, v in winner.items() if k not in ("lane", "loop")}
+        entry.update(sources=sources, conflict=bool(parties))
+        proposal = other.get("observation")
+        if proposal and "observation" not in entry:
+            entry["observation"] = proposal
+        if parties:
+            entry["conflict_with"] = [p for n, p in enumerate(parties) if p not in parties[:n]]
         merged[key] = entry
     for entry in merged.values():
         entry["status"] = "candidate" if entry["grade"] in grades and not entry["conflict"] else "open"
@@ -501,46 +593,70 @@ def merge(items: list[dict[str, Any]], grades: list[str] | tuple[str, ...] = ("C
 
 
 def open_question(entry: dict[str, Any]) -> dict[str, str]:
-    """What stays unknown about one open entry, and an observation that could settle it, in plain words."""
+    """What stays unknown about one open entry, and the observation that could settle it with its kind. A conflict is
+    for a review: the gate names the lanes that disagree. Otherwise the observation is the one a lane proposed, with
+    the gate's sentence in place of a withheld text; without one, a person decides how to settle the point."""
     subject, prop = entry["subject"], entry["property"].replace("_", " ")
+    point = "the " + prop + " of " + subject
     if entry.get("conflict"):
         unknown = "The analysis found different values for the " + prop + "."
-    elif entry["grade"] == "E":
-        unknown = "The " + prop + " is estimated as " + entry["value"].strip() + ", but no check confirmed it."
+        parties = ["the " + p["lane"] + " lane (loop " + str(p["loop"]) + ")" for p in entry["conflict_with"]]
+        who = " and ".join(filter(None, [", ".join(parties[:-1]), parties[-1]]))
+        kind, text = "review", "Compare the evidence of " + who + " for " + point + ", and decide which value holds."
     else:
-        unknown = "The " + prop + " is not known."
-    observation = ("In the vendor software, change only " + subject + ", save the radio's data before and after the "
-                   "change, and compare both files for the " + prop + ".")
-    return {"subject": subject, "property": entry["property"], "unknown": unknown, "observation": observation}
+        unknown = ("The " + prop + " is estimated as " + entry["value"].strip() + ", but no check confirmed it."
+                   if entry["grade"] == "E" else "The " + prop + " is not known.")
+        proposed = entry.get("observation")
+        if proposed is None:
+            kind, text = "review", "No lane proposed an observation. A person decides how to settle " + point + "."
+        else:
+            kind = proposed["kind"]
+            text = proposed.get("text") or ("The leak filter withheld the text of the observation a lane proposed to "
+                                            "settle " + point + ".")
+    return {"subject": subject, "property": entry["property"], "unknown": unknown, "kind": kind, "observation": text}
 
 
 def open_questions(entries: list[dict[str, Any]], limit: int | None = None,
-                   named: set[str] | frozenset[str] = frozenset()) -> list[dict[str, str]]:
-    """The open questions of the open entries, at most limit (None: all). Deduplicated: one per subject and property,
-    and one per observation text. Ranked, so the same entries give the same list: subjects that named (the survey's
-    subjects, normalized as key_of does) holds first, then conflicts, then the stronger grade, then the entries more
-    lanes touched, then the order first seen."""
+                   named: set[str] | frozenset[str] = frozenset(), first: tuple[str, ...] = ()) -> list[dict[str, str]]:
+    """The open questions of the open entries (one per entry, so one per subject and property), at most limit (None:
+    all). Ranked, so the same entries give the same list: the kinds in first before all others, then subjects that
+    named (the survey's subjects, normalized as key_of does) holds, then conflicts, then the stronger grade, then the
+    entries more lanes touched, then the order first seen."""
     ranked = []
     for n, entry in enumerate(e for e in entries if e.get("status") == "open"):
-        key = key_of(entry)
-        lanes = {s.get("lane") for s in entry.get("sources") or [] if isinstance(s, dict)}
-        ranked.append(((0 if key[0] in named else 1, 0 if entry.get("conflict") else 1, -RANK[entry["grade"]],
-                        -len(lanes), n), key, entry))
-    ranked.sort(key=lambda r: r[0])
-    questions, keys, observations = [], set(), set()
-    for _, key, entry in ranked:
         question = open_question(entry)
-        seen = " ".join(question["observation"].split()).casefold()
-        if key in keys or seen in observations:
-            continue
-        keys.add(key)
-        observations.add(seen)
-        questions.append(question)
-    return questions if limit is None else questions[:limit]
+        lanes = {s.get("lane") for s in entry.get("sources") or [] if isinstance(s, dict)}
+        ranked.append(((question["kind"] not in first, key_of(entry)[0] not in named, not entry.get("conflict"),
+                        -RANK[entry["grade"]], -len(lanes), n), question))
+    ranked.sort(key=lambda r: r[0])
+    return [question for _, question in ranked][:limit]
 
 
-def subject_key(subject: str) -> str:
-    return " ".join(subject.split()).casefold()
+# ---------------------------------------------------------------- canonical subjects
+
+def canonical_subjects(survey: Any) -> tuple[list[str], list[str]]:
+    """The names both lanes use, from the survey's subjects and then its hypotheses' subjects: each in its first
+    spelling, once per subject_key, at most SUBJECTS_MAX. The problems name entry numbers and rules, never names."""
+    if not isinstance(survey, dict):
+        return [], []
+    problems: list[str] = []
+    listed = survey.get("subjects", [])
+    if not isinstance(listed, list):
+        problems.append("subjects must be a list")
+        listed = []
+    hypotheses = survey.get("hypotheses")
+    named = [("subject " + str(n), name) for n, name in enumerate(listed, 1)]
+    named += [("hypothesis " + str(n) + " subject", h.get("subject") if isinstance(h, dict) else None)
+              for n, h in enumerate(hypotheses if isinstance(hypotheses, list) else [], 1)]
+    found: dict[str, str] = {}
+    for label, name in named:
+        if not one_line(name, SUBJECT_MAX):
+            problems.append(label + " must be one line of 1.." + str(SUBJECT_MAX) + " characters")
+        else:
+            found.setdefault(subject_key(name), name.strip())
+    if len(found) > SUBJECTS_MAX:
+        problems.append("more than " + str(SUBJECTS_MAX) + " subjects")
+    return list(found.values())[:SUBJECTS_MAX], problems
 
 
 # ---------------------------------------------------------------- scope of the question
@@ -628,7 +744,7 @@ def fact_blocks(old: str, new: str) -> list[list[str]]:
 
 
 def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, list[list[str]]], notes: str | None,
-                  notes_path: str) -> list[str]:
+                  notes_name: str) -> list[str]:
     """What the result's docs miss. Every added docs block (fact_blocks) that records a finding carries the
     candidate's grade marker ([C] or [E]) anywhere in the block, or [?] on the line that names the subject when
     that line says it is not known yet. A block records a finding when it names the candidate's subject outside a
@@ -663,7 +779,7 @@ def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, list[l
         problems.append(name + ": " + str(count) + " added paragraphs name a finding without its grade marker")
     lines = (notes or "").splitlines()
     if notes is None:
-        problems.append("The notes file (notes_path " + notes_path + ") does not exist")
+        problems.append("The notes file " + notes_name + " does not exist")
     for n, candidate in enumerate(candidates, 1):
         pattern, marker = patterns[n - 1]
         needed = [candidate.get("location") or ""] + [e["file"] for e in candidate["evidence"]]
@@ -688,15 +804,18 @@ def docs_heads(globs: list[str]) -> list[str]:
     return sorted(set(heads))
 
 
-def reads_docs(source: str, docs_paths: list[str], notes_path: str) -> bool:
+def reads_docs(source: str, docs_paths: list[str], notes_path: str = "", notes_dir: str = "") -> bool:
     """A static look at a test's source: does it name a docs path or a Markdown file? It finds a docs folder named
-    as a string or followed by /, the notes path, and a string that ends in .md. It cannot see a path built at run
-    time from pieces, or a docs file read by code outside the test."""
-    for head in docs_heads(docs_paths):
-        first = re.escape(head.split("/")[0])
-        if re.search(r"(?<![\w.-])" + re.escape(head) + r"/", source) or re.search(r"[\"']" + first + r"[\"'/]", source):
+    as a string or followed by /, the notes path, the notes folder, and a string that ends in .md. It cannot see a
+    path built at run time from pieces, or a docs file read by code outside the test."""
+    # (folder followed by /, folder as a string): never a bare word, a folder name such as "notes" is also one.
+    folders = [(head, head.split("/")[0]) for head in docs_heads(docs_paths)]
+    if notes_dir:
+        folders.append((notes_dir, notes_dir))
+    for path, quoted in folders:
+        if re.search(r"(?<![\w.-])" + re.escape(path) + r"/|[\"']" + re.escape(quoted) + r"[\"'/]", source):
             return True
-    return notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
+    return bool(notes_path) and notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
 
 
 # ---------------------------------------------------------------- new item IDs

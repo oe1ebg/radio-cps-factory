@@ -1,7 +1,9 @@
 # CI for the factory pack: the checks of AGENTS.md "Before you commit", through tools/ci.sh.
-# Runs on pull requests, pushes to main and the merge queue. The repository is public, so both
-# operating systems run on every event. Fork pull requests get a read-only token and no secrets;
-# never add pull_request_target here.
+# Runs on pull requests, pushes to main and the merge queue. Both operating systems run on pull
+# requests and pushes. The merge queue runs Ubuntu only: macOS already passed on the pull request,
+# and the push to main runs it again on the merged result. Its required check "checks (macos-15)"
+# still reports there, from a stub on Ubuntu that runs no step.
+# Fork pull requests get a read-only token and no secrets; never add pull_request_target here.
 name: ci
 
 on:
@@ -26,8 +28,11 @@ env:
 jobs:
   checks:
     name: checks (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # In the merge queue, the macOS entry is a stub on Ubuntu: every step below is skipped.
+    runs-on: ${{ (github.event_name == 'merge_group' && matrix.os == 'macos-15') && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 60
+    env:
+      STUB: ${{ github.event_name == 'merge_group' && matrix.os == 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
@@ -43,11 +48,17 @@ jobs:
             bun_asset: bun-linux-x64
             bun_sha256: 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
     steps:
+      - name: macOS is not run in the merge queue (it passed on the pull request)
+        if: env.STUB == 'true'
+        run: echo "macOS ran on the pull request and runs again on the push to main."
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.STUB != 'true'
         with:
           persist-credentials: false
 
       - name: Install bun and archon (pinned, checksum checked)
+        if: env.STUB != 'true'
         env:
           ARCHON_ASSET: ${{ matrix.archon_asset }}
           ARCHON_SHA256: ${{ matrix.archon_sha256 }}
@@ -67,7 +78,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: Install bubblewrap (Linux sandbox tests)
-        if: runner.os == 'Linux'
+        if: env.STUB != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap
@@ -75,12 +86,15 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Sandbox works (sandbox-exec or bwrap), so its tests run instead of skipping
+        if: env.STUB != 'true'
         run: python3 -c "import sys; sys.path.insert(0, '.shared'); import rcf; rcf.isolation_prefix(False); print('sandbox ok')"
 
       - name: Add the Archon claude provider (no credentials; validation and dry runs only)
+        if: env.STUB != 'true'
         run: archon provider add claude
 
       - name: Versions
+        if: env.STUB != 'true'
         run: |
           python3 --version
           bun --version
@@ -88,4 +102,5 @@ jobs:
           git --version
 
       - name: Checks
+        if: env.STUB != 'true'
         run: tools/ci.sh

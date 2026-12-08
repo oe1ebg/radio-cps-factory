@@ -1,5 +1,5 @@
 name: rcf-bench
-description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, verify and copy the outputs into the run's artifacts, and an agent analyses them read-only. Nothing of the run leaves the machine."
+description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, verify and copy the outputs into the run's artifacts, and an agent analyses them read-only. Nothing of the run leaves the machine, except the input files the owner approved with the batch, which go to the bench host and the VM."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Bench batch
   short: Bench
-  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs verified into the run's artifacts and analysed. Nothing leaves the machine."
+  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs verified into the run's artifacts and analysed. Only approved input files leave the machine, to the bench host and the VM."
   phases:
     - label: "Preflight"
       cards:
@@ -302,6 +302,12 @@ nodes:
                     model:
                       type: string
                       maxLength: 100
+                    inputs:
+                      type: array
+                      maxItems: 5
+                      items:
+                        type: string
+                        maxLength: 300
                   required: [kind]
                   additionalProperties: false
             required: [summary, steps]

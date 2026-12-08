@@ -1,8 +1,10 @@
-"""Policy validation, a stack parent that is gone, the outbound scan at the specification gate, and qa_setup."""
+"""Policy validation, a stack parent that is gone or squash-merged, the outbound scan at the specification gate, and qa_setup."""
+import contextlib
 import json
 from pathlib import Path
 import subprocess
 import unittest
+from unittest.mock import patch
 
 import test_rcf as T
 
@@ -211,6 +213,232 @@ class ParentGoneTests(T.Repo):
         self.on_origin("branch", "-D", self.PARENT)
         published, base, _ = self.publish_with_fake_gh()
         self.assertEqual((published["status"], base), ("PR_OPEN", "main"))
+
+
+class StackParentMergedTests(T.Repo):
+    """Issue #281: a stacked run's parent PR merged by squash or rebase puts new commits on main. The forge's record of
+    the parent PR decides; an unknown or unmatched answer falls back to the commit check and never counts as merged."""
+    implement, qa_report, round = T.RoundTests.implement, T.RoundTests.qa_report, T.RoundTests.round
+    PARENT, RUN, MAIN = "archon/task-rcf-deliver-1700000000001", "archon/task-rcf-deliver-1700000000009", "refs/remotes/origin/main"
+    on_origin = ParentGoneTests.on_origin
+
+    def begin(self):
+        pol = policy(publication="pull-request", stack=True)
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", self.PARENT)
+        self.write("src/earlier.py", "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: parent one")
+        self.git("push", "-q", "origin", self.PARENT)
+        self.git("switch", "-q", "-c", self.RUN, "main")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        with self.forge(None, listed=[T.StackTests.pr(7, self.PARENT)]):
+            context = self.gates.init({"preflight": pre})
+        self.assertEqual(context["stack_parent"]["status"], "STACKED")
+        self.gates.approve({"check": self.spec()})
+
+    @contextlib.contextmanager
+    def forge(self, view, listed=()):
+        """A fake gh: pr view answers view (a dict as JSON, a string as it is, None as a failed call)."""
+        self.gh_calls, real = [], rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] != "gh":
+                return real(argv, *args, **kwargs)
+            self.gh_calls.append(argv)
+            out, code = "", 0
+            if argv[1:3] == ["pr", "list"]:
+                out = json.dumps(list(listed))
+            elif argv[1:3] == ["pr", "view"]:
+                out, code = (json.dumps(view), 0) if isinstance(view, dict) else (view, 0) if view else ("", 1)
+            elif argv[1:3] == ["pr", "create"]:
+                out = "https://example.invalid/pull/9\n"
+            return {"argv": argv, "exit_code": code, "stdout": out, "stderr": "" if code == 0 else "no pull requests found",
+                    "timed_out": False}
+        with patch.object(rcf, "execute", fake):
+            yield
+
+    def viewed(self):
+        return [c for c in self.gh_calls if c[1:3] == ["pr", "view"]]
+
+    def merged(self, head, merge_commit, **over):
+        return {"number": 7, "state": "MERGED", "baseRefName": "main", "headRefName": self.PARENT, "headRefOid": head,
+                "mergeCommit": {"oid": merge_commit}, **over}
+
+    def add_parent_commit(self):
+        """The parent gets a commit (unsigned) after the run started; the run merges it in a sync round."""
+        self.git("switch", "-q", self.PARENT)
+        self.write("src/later.py", "Y = 2\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: parent two")
+        self.git("push", "-q", "origin", self.PARENT)
+        self.git("switch", "-q", self.RUN)
+        return self.git("rev-parse", self.PARENT)
+
+    def land(self, method, delete):
+        """Merge the parent PR on the remote by squash or rebase: new commits on main, none of the parent's."""
+        self.git("fetch", "-q", "origin")
+        main, commits = self.git("rev-parse", "origin/main"), self.git("rev-list", "--reverse", "origin/main.." + self.PARENT).split()
+        if method == "squash":
+            tree = self.git("merge-tree", "--write-tree", main, self.PARENT)
+            main = self.git("commit-tree", tree, "-p", main, "-m", "parent (squash)")
+        else:
+            for commit in commits:
+                tree = self.git("merge-tree", "--write-tree", "--merge-base=" + commit + "^", main, commit)
+                main = self.git("commit-tree", tree, "-p", main, "-m", "rebased " + commit[:7])
+        self.git("push", "-q", "origin", main + ":refs/heads/main")
+        self.assertFalse(set(commits) & set(self.git("rev-list", main).split()))
+        if delete:
+            self.on_origin("branch", "-D", self.PARENT)
+        return main
+
+    def continues_after(self, method, delete):
+        self.begin()
+        with self.forge(None):
+            self.assertEqual(self.gates.target()[0], "refs/remotes/origin/" + self.PARENT)
+        head = self.add_parent_commit()
+        with self.forge(None):
+            self.round()
+        merge_commit = self.land(method, delete)
+        with self.forge(self.merged(head, merge_commit)):
+            self.assertEqual(self.gates.target(), (self.MAIN, merge_commit))
+            self.assertTrue(self.round()[2]["ready"])
+            target = self.gates.target()[1]
+            self.assertEqual(self.git("diff", "--name-only", target + "...HEAD").splitlines(), ["src/channels.py"])
+            self.assertEqual(self.gates.own_files(target), ["src/channels.py"])
+            self.assertEqual(self.gates.unverified(target), [])  # "parent two" is unsigned and not the run's
+            self.assertEqual(self.gates.ahead(target), 1)
+            published = self.gates.publish({})
+        self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
+        self.assertNotIn("Stacked on", (self.gates.artifacts / "pr-body.md").read_text())
+        # The maintainer's ruling: no replay, so the PR still lists the parent's original commits.
+        self.assertEqual(sorted(self.git("log", "--no-merges", "--format=%s", target + "..HEAD").splitlines()),
+                         ["feat(channels): widen the field", "feat: parent one", "feat: parent two"])
+
+    def test_squash_merged_parent_that_is_kept_continues_on_the_target_branch(self):
+        self.continues_after("squash", delete=False)
+
+    def test_squash_merged_and_deleted_parent_continues_on_the_target_branch(self):
+        self.continues_after("squash", delete=True)
+
+    def test_rebase_merged_and_deleted_parent_continues_on_the_target_branch(self):
+        self.continues_after("rebase", delete=True)
+
+    def test_merge_commit_parent_continues_without_asking_the_forge(self):
+        self.begin()
+        self.git("push", "-q", "origin", self.PARENT + ":main")
+        with self.forge(None):
+            self.assertEqual(self.gates.target()[0], self.MAIN)
+            self.on_origin("branch", "-D", self.PARENT)
+            self.assertEqual(self.gates.target()[0], self.MAIN)
+            self.assertTrue(self.round()[2]["ready"])
+        self.assertEqual(self.viewed(), [])
+
+    def test_open_or_closed_parent_stops_as_today(self):
+        self.begin()
+        head = self.git("rev-parse", self.PARENT)
+        merge_commit = self.land("squash", delete=False)
+        for state in ("OPEN", "CLOSED"):
+            with self.subTest(state), self.forge(self.merged(head, merge_commit, state=state, mergeCommit=None)):
+                self.assertEqual(self.gates.target()[0], "refs/remotes/origin/" + self.PARENT)
+                self.assertEqual(len(self.viewed()), 1)
+        self.on_origin("branch", "-D", self.PARENT)
+        with self.forge(self.merged(head, merge_commit, state="CLOSED", mergeCommit=None)):
+            with self.assertRaisesRegex(ValueError, "its commits are not in main"):
+                self.gates.round_start({})
+        self.assertIsNone(self.gates.parent_head)
+
+    def test_an_unreadable_or_unmatched_forge_answer_falls_back_to_the_commit_check(self):
+        self.begin()
+        head, before = self.git("rev-parse", self.PARENT), self.git("rev-parse", "origin/main")
+        merge_commit = self.land("squash", delete=True)
+        cases = {"failed call": None, "not JSON": "not json", "not an object": "[]",
+                 "another PR": self.merged(head, merge_commit, number=8),
+                 "another base": self.merged(head, merge_commit, baseRefName="release"),
+                 "another head branch": self.merged(head, merge_commit, headRefName="archon/task-other"),
+                 "a head without the run's base": self.merged(before, merge_commit),
+                 "a head that is not a commit id": self.merged("HEAD", merge_commit),
+                 "a merge commit not in main": self.merged(head, head),
+                 "no merge commit": self.merged(head, merge_commit, mergeCommit=None)}
+        for name, view in cases.items():
+            with self.subTest(name), self.forge(view):
+                with self.assertRaisesRegex(ValueError, "its commits are not in main"):
+                    self.gates.target()
+                self.assertIsNone(self.gates.parent_head)
+        with self.forge(self.merged(head, merge_commit)):  # the same repository, with a matching answer
+            self.assertEqual(self.gates.target()[0], self.MAIN)
+
+    def next_action(self):
+        """The next gate action is a new process: only the run state and the artifacts carry over."""
+        self.gates = rcf.Gates(self.repo, self.gates.artifacts, "run1", self.gates.state)
+
+    def a_confirmed_merge_outlasts_a_failed_read(self, delete):
+        self.begin()
+        head = self.add_parent_commit()
+        with self.forge(None):
+            self.round()
+        merge_commit = self.land("squash", delete)
+        self.next_action()
+        with self.forge(self.merged(head, merge_commit)):
+            start = self.gates.round_start({})  # the forge answers once, here; the target is merged in
+        self.implement()
+        self.next_action()
+        with self.forge(None):
+            point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        if point["qa"]:
+            for action in (lambda: self.gates.qa_prepare({}), lambda: self.gates.qa({"report": self.qa_report()})):
+                self.next_action()
+                with self.forge(None):
+                    action()
+        self.next_action()
+        with self.forge(None):
+            verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ready"], verdict)
+        self.next_action()
+        with self.forge(None):
+            published = self.gates.publish({})
+        self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
+
+    def test_a_confirmed_merge_of_a_kept_parent_outlasts_a_failed_forge_read(self):
+        self.a_confirmed_merge_outlasts_a_failed_read(delete=False)
+
+    def test_a_confirmed_merge_of_a_deleted_parent_outlasts_a_failed_forge_read(self):
+        self.a_confirmed_merge_outlasts_a_failed_read(delete=True)
+
+    def test_a_kept_parent_with_a_commit_after_the_merged_head_stays_the_base(self):
+        self.begin()
+        head = self.git("rev-parse", self.PARENT)
+        merge_commit = self.land("squash", delete=False)
+        self.add_parent_commit()  # pushed to the kept branch after the PR was merged at head
+        with self.forge(self.merged(head, merge_commit)):
+            self.assertEqual(self.gates.target()[0], "refs/remotes/origin/" + self.PARENT)
+        self.assertIsNone(self.gates.parent_head)
+
+    def test_own_files_leave_out_a_merged_parent_before_the_target_is_merged_in(self):
+        self.begin()
+        head = self.add_parent_commit()
+        with self.forge(None):
+            self.round()
+        merge_commit = self.land("squash", delete=True)
+        with self.forge(self.merged(head, merge_commit)):
+            target = self.gates.target()[1]
+            self.assertNotIn(target, self.git("rev-list", "HEAD").split())
+            self.assertEqual(self.gates.own_files(target), ["src/channels.py"])
+
+    def test_a_target_ref_run_never_asks_the_forge(self):
+        T.RoundTests.start_on(self, "refs/remotes/origin/archon/task-earlier", publish_earlier=True)
+        self.gates.approve({"check": self.spec()})
+        tree = self.git("rev-parse", "archon/task-earlier^{tree}")
+        squash = self.git("commit-tree", tree, "-p", self.git("rev-parse", "origin/main"), "-m", "squash")
+        self.git("push", "-q", "origin", squash + ":refs/heads/main")
+        self.on_origin("branch", "-D", "archon/task-earlier")
+        with self.forge(self.merged(self.git("rev-parse", "archon/task-earlier"), squash)):
+            with self.assertRaisesRegex(ValueError, "its commits are not in main"):
+                self.gates.target()
+        self.assertEqual(self.viewed(), [])
 
 
 class SpecificationOutboundTests(T.Repo):
