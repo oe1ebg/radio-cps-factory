@@ -1137,7 +1137,6 @@ nodes:
           display:
             label: "Review diff"
             text: "Writes the diff of the result, the lines a finding may name and the hash that the result gate compares."
-          mutates_checkout: false
           depends_on: [result-write]
           script: review-diff
           runtime: bun

@@ -774,6 +774,12 @@ class AnalyzeWorkflowTests(unittest.TestCase):
             self.assertEqual(body["review-verify-" + str(n)]["when"], "$review-findings.output.verify == true")
         for node in ("review-lenses", "review-findings", "review-gate"):
             self.assertEqual(body[node]["trigger_rule"], "all_done", node)
+        # The gates read these inputs by name, and a dry run does not check them.
+        inputs = lambda node: {name: value["from"] for name, value in body[node]["with"].items()}  # noqa: E731
+        self.assertEqual(inputs("review-lenses"), {"route": "$review-route.output"})
+        self.assertEqual(inputs("review-findings"), {lens: "$review-" + lens + ".output" for lens in analyze.LENSES})
+        self.assertEqual(inputs("review-gate"), {"votes" + str(n): "$review-verify-" + str(n) + ".output"
+                                                 for n in range(1, gates.VERIFIERS + 1)})
         self.assertEqual(top["review-owner"]["wait"]["form"], "approval")
         self.assertEqual(top["review-owner"]["when"], "$review-end.output.ask == true")
         self.assertEqual(top["result-check"]["depends_on"], ["review-end", "review-owner"])
