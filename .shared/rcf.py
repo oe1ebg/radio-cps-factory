@@ -427,18 +427,9 @@ def trailer_rules(policy: dict[str, Any]) -> dict[str, str | None]:
 
 
 def changed(cwd: Path) -> list[str]:
-    """Tracked changes against HEAD plus untracked files, as repository-relative paths."""
-    out = execute(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd)["stdout"]
-    names, entries = [], out.split("\0")
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-        if len(entry) > 3:
-            names.append(entry[3:])
-            if entry[0] in "RC":
-                i += 1
-        i += 1
-    return sorted(set(names))
+    """Tracked changes against HEAD plus untracked files, as repository-relative paths. A move lists both paths."""
+    out = execute(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], cwd)["stdout"]
+    return sorted({entry[3:] for entry in out.split("\0") if len(entry) > 3})
 
 
 # Path globs, as in gitignore: `*` and `?` stay within one path segment, `[...]` is one character of a segment,

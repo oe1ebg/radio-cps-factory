@@ -62,7 +62,7 @@ LANE_TEXT_CODES = leakguard.DIFF_CODES + DATA_CODES  # what a lane's observation
 # The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
 # codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
 END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
-PROBLEM_CODES = ("empty", "scope", "test", "facts")
+PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes")
 REFUSED_CODES = PROBLEM_CODES + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name") + DATA_CODES
 PROBLEMS_MAX = 50
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
@@ -910,11 +910,13 @@ class AnalyzeGates:
             self.save("fresh-base.json", fresh)
             self.update(fresh_base=fresh)
         reason = str(state.get("ended") or "The loops ended")
+        request = self.read("request.json", {"request": "", "issue": 0})
+        notes_file = analyze.notes_file(policy, analyze.question_key(request["issue"], request["request"]), self.run_id)
         result = {"write": bool(candidates), "candidates": len(candidates), "open": len(questions),
                   "hypotheses": str(self.artifacts / "candidates.json"),
                   "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
                   "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
-                  "notes_path": policy["notes_path"]}
+                  "notes_path": notes_file, "notes_new": "notes_dir" in policy}
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
@@ -934,7 +936,7 @@ class AnalyzeGates:
         if check_id not in checks:
             raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's analyze checks are "
                              + ", ".join(checks))
-        _, _, problem_codes, leaks = self.result_changes(self.gates(context))
+        _, _, problem_codes, leaks = self.result_changes(self.gates(context), state["settled"]["notes_path"])
         refused = sorted((problem_codes & {"scope"}) | {r for f in leaks for r in f["reasons"]})
         if refused:
             raise ValueError("run_check runs no change outside docs_paths and test_paths or with a leak finding; fix it "
@@ -987,11 +989,12 @@ class AnalyzeGates:
             return fresh.get("coverage_before") or {}
         return (state.get("context") or {}).get("coverage_before") or {}
 
-    def result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
-        """The files the result agent changed, the problems of its change (scope, test, grade markers and notes), their
-        PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses (rcf-deliver's diff filter)
-        and raw data in any added line, and in a test also any name of the data folder (the test must run without it). A test that names
-        a docs path or a Markdown file is refused: it must check code on synthetic bytes, not the docs' wording."""
+    def result_changes(self, gates: rcf.Gates, own: str) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
+        """The files the result agent changed, the problems of its change (scope, test, grade markers, notes and
+        notes_dir), their PROBLEM_CODES, and the leak findings: the deny lists, paths and e-mail addresses
+        (rcf-deliver's diff filter) and raw data in any added line, and in a test also any name of the data folder (the
+        test must run without it). A test that names a docs path or a Markdown file is refused: it must check code on
+        synthetic bytes, not the docs' wording. own is the notes file settle named."""
         policy = self.policy()
         names = rcf.changed(self.cwd)
         problems = []
@@ -1031,7 +1034,8 @@ class AnalyzeGates:
                 codes.update(leakguard.scan_text(leakguard.mask_literals(line, evidence), [], ("base64",)))
             if name in tests and analyze.names_data_file(added, data_paths, data_files):
                 codes.add("data_name")
-            if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy["notes_path"]):
+            if name in tests and analyze.reads_docs(added, policy["docs_paths"], policy.get("notes_path", ""),
+                                                    policy.get("notes_dir", "")):
                 docs_readers += 1
             elif name not in tests and rcf.matches(name, policy["docs_paths"]):
                 # The marker rule reads whole Markdown blocks, so it needs the file, not only its added lines.
@@ -1045,14 +1049,24 @@ class AnalyzeGates:
                             "synthetic bytes, never the docs")
             problem_codes.add("test")
         if names:
-            notes_file = self.cwd / policy["notes_path"]
+            if "notes_dir" in policy:
+                # names holds deletions and both ends of a move; a problem never names another file.
+                folder = policy["notes_dir"]
+                others = sum(n.startswith(folder + "/") and n != own for n in names)
+                if not any(n == own and is_new for n, _, is_new in changes):
+                    problems.append("The notes file " + own + " is not new; a result adds its own notes file")
+                    problem_codes.add("notes")
+                if others:
+                    problems.append(str(others) + " other files changed in notes_dir " + folder
+                                    + "; a result adds only its own notes file")
+                    problem_codes.add("notes")
+            path = self.cwd / own
             try:
-                notes = (notes_file.read_text(encoding="utf-8")
-                         if notes_file.is_file() and not notes_file.is_symlink() else None)
+                notes = path.read_text(encoding="utf-8") if path.is_file() and not path.is_symlink() else None
             except (OSError, UnicodeError):
                 notes = None
             candidates = self.read("candidates.json", {"candidates": []})["candidates"]
-            facts = analyze.fact_problems(candidates, added_docs, notes, policy["notes_path"])
+            facts = analyze.fact_problems(candidates, added_docs, notes, own)
             problems += facts
             if facts:
                 problem_codes.add("facts")
@@ -1070,8 +1084,8 @@ class AnalyzeGates:
     def analyze_result_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """The gate of the result: only paths in docs_paths and test_paths, at least one test and no test that reads
         the docs, a grade marker on every docs line that records a finding, every finding with its location and
-        evidence files in the notes file, nothing the leak filter finds, and every check and the coverage check pass
-        with the change in place. Then one commit with the
+        evidence files in the notes file (with notes_dir a new file, the only change in that folder), nothing the leak
+        filter finds, and every check and the coverage check pass with the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
         the run's artifacts) and nothing is confirmed."""
         state = self.get()[1]
@@ -1081,7 +1095,7 @@ class AnalyzeGates:
         settled = state.get("settled") or {}
         gates = self.gates(context)
         gates.clear_sandbox_leftovers()
-        names, problems, problem_codes, leaks = self.result_changes(gates)
+        names, problems, problem_codes, leaks = self.result_changes(gates, settled["notes_path"])
         status, commit, failing, coverage, codes = "REFUSED", "", [], None, []
         if problems or leaks:
             codes = sorted(c for c in problem_codes | {r for f in leaks for r in f["reasons"]} if c in REFUSED_CODES)

@@ -35,7 +35,8 @@ ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9](?:[a-z0-9._/-]{0,198}[a-z0-9])?"
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
-                "max_loops", "grading", "commit_grades", "notes_path", "max_open_questions", "publication"}
+                "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
+                "max_open_questions", "publication"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
@@ -138,6 +139,31 @@ def validate_notes_path(value: Any, docs_paths: list[str], matches: Any) -> None
         raise ValueError("Policy analyze notes_path must not be " + value)
 
 
+def validate_notes_dir(value: Any, docs_paths: list[str], matches: Any) -> None:
+    if (not isinstance(value, str) or len(value) > NOTES_PATH_MAX or {"", ".", ".."} & set(value.split("/"))
+            or "\\" in value or GLOB_CHARS.search(value) or CONTROL.search(value)):
+        raise ValueError("Policy analyze notes_dir must be one folder inside the repository, no glob, no trailing /, "
+                         "at most " + str(NOTES_PATH_MAX) + " characters")
+    # One file name of each key form (question_key): the result's scope rule must accept the notes file.
+    if not all(matches(notes_file({"notes_dir": value}, key, "00000000"), docs_paths) for key in (question_key(1, ""), question_key(0, ""))):
+        raise ValueError("Policy analyze notes_dir must be a folder whose files are inside docs_paths")
+    if value.split("/")[0] in {path.split("/")[0] for path in NEVER_IN_RESULT}:
+        raise ValueError("Policy analyze notes_dir must not be " + value)
+
+
+def question_key(issue: int, request: str) -> str:
+    """What names the question of a run: its issue number, or for a run from a message q and the first 8 hex digits of
+    the message's SHA-256."""
+    return str(issue) if issue > 0 else "q" + hashlib.sha256(request.encode("utf-8")).hexdigest()[:8]
+
+
+def notes_file(analyze: dict[str, Any], key: str, run_id: str) -> str:
+    """The notes file of one run: notes_path, or the run's own new file in notes_dir."""
+    if "notes_dir" in analyze:
+        return analyze["notes_dir"] + "/" + key + "-" + run_id[:8] + ".md"
+    return analyze["notes_path"]
+
+
 def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = None, safe_argv: Any = None) -> None:
     """The analyze key of a policy (the whole policy is given: bench: true needs its bench key). Raises ValueError
     with the first problem. matches, validate_commands and safe_argv are rcf.py's (given by the caller, so this
@@ -180,7 +206,12 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         hit = [path for path in NEVER_IN_RESULT if matches(path, analyze[key])]
         if hit:
             raise ValueError("Policy analyze " + key + " must not cover " + ", ".join(hit))
-    validate_notes_path(analyze.get("notes_path"), analyze["docs_paths"], matches)
+    if ("notes_path" in analyze) == ("notes_dir" in analyze):
+        raise ValueError("Policy analyze must set exactly one of notes_path and notes_dir")
+    if "notes_dir" in analyze:
+        validate_notes_dir(analyze["notes_dir"], analyze["docs_paths"], matches)
+    else:
+        validate_notes_path(analyze["notes_path"], analyze["docs_paths"], matches)
     if "grading" in analyze:
         validate_grading(analyze["grading"])
     if "commit_grades" in analyze and (not isinstance(analyze["commit_grades"], list)
@@ -692,7 +723,7 @@ def fact_blocks(old: str, new: str) -> list[list[str]]:
 
 
 def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, list[list[str]]], notes: str | None,
-                  notes_path: str) -> list[str]:
+                  notes_name: str) -> list[str]:
     """What the result's docs miss. Every added docs block (fact_blocks) that records a finding carries the
     candidate's grade marker ([C] or [E]) anywhere in the block, or [?] on the line that names the subject when
     that line says it is not known yet. A block records a finding when it names the candidate's subject outside a
@@ -727,7 +758,7 @@ def fact_problems(candidates: list[dict[str, Any]], added_docs: dict[str, list[l
         problems.append(name + ": " + str(count) + " added paragraphs name a finding without its grade marker")
     lines = (notes or "").splitlines()
     if notes is None:
-        problems.append("The notes file (notes_path " + notes_path + ") does not exist")
+        problems.append("The notes file " + notes_name + " does not exist")
     for n, candidate in enumerate(candidates, 1):
         pattern, marker = patterns[n - 1]
         needed = [candidate.get("location") or ""] + [e["file"] for e in candidate["evidence"]]
@@ -752,15 +783,18 @@ def docs_heads(globs: list[str]) -> list[str]:
     return sorted(set(heads))
 
 
-def reads_docs(source: str, docs_paths: list[str], notes_path: str) -> bool:
+def reads_docs(source: str, docs_paths: list[str], notes_path: str = "", notes_dir: str = "") -> bool:
     """A static look at a test's source: does it name a docs path or a Markdown file? It finds a docs folder named
-    as a string or followed by /, the notes path, and a string that ends in .md. It cannot see a path built at run
-    time from pieces, or a docs file read by code outside the test."""
-    for head in docs_heads(docs_paths):
-        first = re.escape(head.split("/")[0])
-        if re.search(r"(?<![\w.-])" + re.escape(head) + r"/", source) or re.search(r"[\"']" + first + r"[\"'/]", source):
+    as a string or followed by /, the notes path, the notes folder, and a string that ends in .md. It cannot see a
+    path built at run time from pieces, or a docs file read by code outside the test."""
+    # (folder followed by /, folder as a string): never a bare word, a folder name such as "notes" is also one.
+    folders = [(head, head.split("/")[0]) for head in docs_heads(docs_paths)]
+    if notes_dir:
+        folders.append((notes_dir, notes_dir))
+    for path, quoted in folders:
+        if re.search(r"(?<![\w.-])" + re.escape(path) + r"/|[\"']" + re.escape(quoted) + r"[\"'/]", source):
             return True
-    return notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
+    return bool(notes_path) and notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
 
 
 # ---------------------------------------------------------------- coverage
