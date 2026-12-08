@@ -79,8 +79,8 @@ LOCK_TRIES = 5  # compare-and-set tries on the topic document, which runs of oth
 FETCH_SECONDS = 300
 PR_LIST_LIMIT = "200"
 OPEN_PR = "An analysis result PR is open (#{}); merge or close it before the next run"
-PR_LIST_FAILED = ("The open PRs could not be listed with gh; with publication pull-request an open result PR stops the "
-                  "run (one analysis at a time per repository)")
+PR_LIST_FAILED = ("The open PRs could not be listed with gh; with publication pull-request an open result PR can stop "
+                  "the run, so it does not go on without the list")
 LOCK_HELD = "Another analysis run of this repository is active"
 TARGET_MOVED = "the target moved; the result stays local"
 TOPIC_HELD = "Another analysis run of this repository holds an overlapping scope or the same question"
