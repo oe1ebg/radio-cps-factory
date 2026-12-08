@@ -307,7 +307,7 @@ class AnalyzeGates:
         policy: dict[str, Any] = {}
         try:
             loaded = json.loads((self.cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
-            analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+            analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
             whole, policy = loaded, loaded["analyze"]
         except (OSError, ValueError) as exc:
             problems.append("Analyze policy: " + str(exc))
@@ -1368,7 +1368,7 @@ def end_codes(status: str, cwd: Path | None) -> set[str]:
         if cwd is None:
             raise ValueError("No checkout")
         loaded = json.loads((cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
-        analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+        analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
         return {c["id"] for c in loaded["analyze"]["checks"]} | {"coverage"}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"coverage"}

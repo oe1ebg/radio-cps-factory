@@ -140,13 +140,15 @@ def validate_notes_path(value: Any, docs_paths: list[str], matches: Any) -> None
         raise ValueError("Policy analyze notes_path must not be " + value)
 
 
-def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = None, safe_argv: Any = None) -> None:
+def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = None, safe_argv: Any = None,
+                     plain_relative: Any = None) -> None:
     """The analyze key of a policy (the whole policy is given: bench: true needs its bench key). Raises ValueError
-    with the first problem. matches, validate_commands and safe_argv are rcf.py's (given by the caller, so this
-    module does not import rcf.py)."""
-    if matches is None or validate_commands is None or safe_argv is None:
+    with the first problem. matches, validate_commands, safe_argv and plain_relative are rcf.py's (given by the caller,
+    so this module does not import rcf.py)."""
+    if matches is None or validate_commands is None or safe_argv is None or plain_relative is None:
         import rcf  # noqa: PLC0415 - only when called without the helpers
         matches, validate_commands, safe_argv = rcf.matches, rcf.validate_commands, rcf.safe_argv
+        plain_relative = rcf.plain_relative
     if not isinstance(policy, dict) or "analyze" not in policy:
         raise ValueError("The policy has no analyze key")
     analyze = policy["analyze"]
@@ -185,6 +187,10 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
     validate_notes_path(analyze.get("notes_path"), analyze["docs_paths"], matches)
     if "generated_paths" in analyze and analyze["generated_paths"] != []:
         validate_globs(analyze["generated_paths"], "generated_paths")
+        # Such an entry matches no path, and the rule would be off without a word.
+        if not all(plain_relative(g) for g in analyze["generated_paths"]):
+            raise ValueError("Policy analyze generated_paths must have no empty or . segment; for a folder write "
+                             "<folder>/**")
         if matches(analyze["notes_path"], analyze["generated_paths"]):
             raise ValueError("Policy analyze generated_paths must not cover notes_path")
     if "new_id" in analyze and (not isinstance(analyze["new_id"], str) or not NEW_ID.fullmatch(analyze["new_id"])):

@@ -166,7 +166,7 @@ class PolicyTests(unittest.TestCase):
     def check(self, policy):
         if isinstance(policy.get("analyze"), dict):
             policy = {**policy, "analyze": {k: v for k, v in policy["analyze"].items() if v is not None}}
-        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
 
     def test_a_good_policy_passes_with_and_without_the_bench(self):
         self.check(whole_policy())
@@ -204,6 +204,9 @@ class PolicyTests(unittest.TestCase):
             "generated_paths empty text": whole_policy(generated_paths=""),
             "generated_paths absolute": whole_policy(generated_paths=["/docs/INDEX.md"]),
             "generated_paths leaves": whole_policy(generated_paths=["../INDEX.md"]),
+            "generated_paths folder with a slash": whole_policy(generated_paths=["docs/index/"]),
+            "generated_paths dot segment": whole_policy(generated_paths=["./docs/index/**"]),
+            "generated_paths empty segment": whole_policy(generated_paths=["docs//index/all.md"]),
             "generated_paths covers the notes": whole_policy(generated_paths=["docs/*.md"]),
             "new_id without suffix": whole_policy(new_id="U-{issue}"),
             "new_id without issue": whole_policy(new_id="U-{suffix}"),
@@ -1346,9 +1349,10 @@ class ResultTests(AnalyzeCase):
         self.assertEqual((final["ok"], final["status"], final["codes"]), (True, "UNCONFIRMED", "decode"))
 
     def with_item_rules(self):
-        """A checkout whose policy names a generated file and an ID scheme, with one counted item, for issue 12."""
+        """A checkout whose policy names a generated file and an ID scheme, with two counted items, for issue 12."""
         self.write_policy(generated_paths=["docs/index.md", "docs/lists/**"], new_id="U-{issue}{suffix}")
         self.write("docs/items.md", "# Items\n\n## U7 Tone\n")
+        self.write("docs/items/U6-squelch.md", "Squelch\n")  # the ID is only in the file name
         self.git("add", "-A")
         self.git("commit", "-qm", "items")
         self.gates.save("request.json", {"request": "Read the header.", "issue": 12, "source": "issue"})
@@ -1389,6 +1393,7 @@ class ResultTests(AnalyzeCase):
         self.write_result()
         self.write("docs/items.md", "# Items\n\n## U7 Tone, revised\n\n## U-12a Header\n")
         self.write("docs/items/U-12b-header.md", "## U-12b Header\n")
+        self.write("docs/items/U6-squelch.md", "Squelch, revised\n")
         result = self.gates.analyze_result_check({})
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
 

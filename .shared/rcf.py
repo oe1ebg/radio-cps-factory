@@ -660,7 +660,7 @@ def validate_policy(policy: Any) -> dict[str, Any]:
             bench.validate_bench(policy["bench"])  # docs/bench.md
         if "analyze" in policy:
             import analyze  # docs/analyze.md; loaded only for a policy with that key
-            analyze.validate_analyze(policy, matches, validate_commands, safe_argv)
+            analyze.validate_analyze(policy, matches, validate_commands, safe_argv, plain_relative)
         validate_node_timeouts(policy)
     except (TypeError, KeyError, AttributeError) as exc:
         # A value of a shape no rule above names. Refuse it as a policy problem; never let it end preflight unreported.
