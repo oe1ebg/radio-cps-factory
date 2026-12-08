@@ -971,7 +971,11 @@ nodes:
           type: string
         notes_new:
           type: boolean
-      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new]
+        generated_paths:
+          type: string
+        new_id:
+          type: string
+      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new, generated_paths, new_id]
       additionalProperties: false
 
   - id: result-write
@@ -1031,7 +1035,7 @@ nodes:
   - id: result-check
     display:
       label: "Result gate"
-      text: "Checks paths, grade markers, the notes, the test's source and the leak filter, runs the checks and the coverage with the change, and commits locally."
+      text: "Checks paths, item IDs, grade markers, notes, the test and the leak filter, runs checks and coverage with the change, and commits locally."
     depends_on: [result-write]
     script: result-check
     runtime: bun

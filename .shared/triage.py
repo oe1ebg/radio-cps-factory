@@ -70,7 +70,7 @@ def allowed_routes(policy: Any) -> list[str]:
     found = []
     tests = (("deliver", lambda: rcf.validate_policy(copy.deepcopy(policy))),
              ("bench", lambda: bench.validate_bench(copy.deepcopy(policy["bench"]))),
-             ("analyze", lambda: analyze.validate_analyze(copy.deepcopy(policy), rcf.matches, rcf.validate_commands, rcf.safe_argv)))
+             ("analyze", lambda: analyze.validate_analyze(copy.deepcopy(policy), rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)))
     for route, test in tests:
         if route != "deliver" and route not in policy:
             continue

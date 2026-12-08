@@ -2,6 +2,7 @@
 fixture:
   expect: completed
   reached: [settle, result-write, result-check, finish, publish, result]
+  resolved-text-contains: {result-write: "U-7{suffix}"}
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
@@ -22,7 +23,7 @@ compare:
   hypotheses: []
 verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
 plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
-settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '["docs/INDEX.md"]', new_id: "U-7{suffix}"}
 result-write:
   summary: Documented the header length.
   files: [docs/header.md, tests/test_header.py]

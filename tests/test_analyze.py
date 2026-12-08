@@ -166,7 +166,7 @@ class PolicyTests(unittest.TestCase):
     def check(self, policy):
         if isinstance(policy.get("analyze"), dict):
             policy = {**policy, "analyze": {k: v for k, v in policy["analyze"].items() if v is not None}}
-        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
 
     def test_a_good_policy_passes_with_and_without_the_bench(self):
         self.check(whole_policy())
@@ -174,6 +174,9 @@ class PolicyTests(unittest.TestCase):
         self.check(whole_policy(grading=GRADING, commit_grades=["C", "E"], max_open_questions=0))
         self.check(whole_policy(grading={"E": {"kinds": [["captures/**"]]}}, commit_grades=["C"], max_open_questions=20))
         self.check(whole_policy(notes_path=None, notes_dir="docs/notes"))
+        self.check(whole_policy(generated_paths=["docs/INDEX.md", "docs/**/index.md"], new_id="U-{issue}{suffix}"))
+        self.check(whole_policy(generated_paths=[]))
+        self.check(whole_policy(notes_path=None, notes_dir="docs/notes", generated_paths=["docs/INDEX.md"]))
         rcf.validate_policy({**DELIVERY, "analyze": analyze_policy()})  # a delivery policy may hold the key
 
     def test_every_rule_refuses(self):
@@ -199,6 +202,23 @@ class PolicyTests(unittest.TestCase):
             "max_loops": whole_policy(max_loops=6),
             "max_loops type": whole_policy(max_loops="2"),
             "no docs_paths": whole_policy(docs_paths=[]),
+            "generated_paths not a list": whole_policy(generated_paths="docs/INDEX.md"),
+            "generated_paths empty text": whole_policy(generated_paths=""),
+            "generated_paths absolute": whole_policy(generated_paths=["/docs/INDEX.md"]),
+            "generated_paths leaves": whole_policy(generated_paths=["../INDEX.md"]),
+            "generated_paths folder with a slash": whole_policy(generated_paths=["docs/index/"]),
+            "generated_paths dot segment": whole_policy(generated_paths=["./docs/index/**"]),
+            "generated_paths empty segment": whole_policy(generated_paths=["docs//index/all.md"]),
+            "generated_paths covers the notes": whole_policy(generated_paths=["docs/*.md"]),
+            "generated_paths covers the notes folder": whole_policy(notes_path=None, notes_dir="docs/notes",
+                                                                    generated_paths=["docs/notes/*.md"]),
+            "new_id without suffix": whole_policy(new_id="U-{issue}"),
+            "new_id without issue": whole_policy(new_id="U-{suffix}"),
+            "new_id without letters": whole_policy(new_id="{issue}{suffix}"),
+            "new_id with a counter": whole_policy(new_id="U{n}"),
+            "new_id two separators": whole_policy(new_id="U--{issue}{suffix}"),
+            "new_id dot before the suffix": whole_policy(new_id="U-{issue}.{suffix}"),
+            "new_id not a string": whole_policy(new_id=["U-{issue}{suffix}"]),
             "absolute docs path": whole_policy(docs_paths=["/docs/**"]),
             "up docs path": whole_policy(docs_paths=["../docs/**"]),
             "test path over the policy": whole_policy(test_paths=["**"]),
@@ -722,6 +742,48 @@ class ResultRuleTests(unittest.TestCase):
     def test_the_question_key_is_the_issue_or_a_hash_of_the_message(self):
         self.assertEqual(analyze.question_key(287, "Read it"), "287")
         self.assertEqual(analyze.question_key(0, "abc"), "qba7816bf")  # SHA-256 of "abc" begins ba7816bf
+
+
+class ItemIdTests(unittest.TestCase):
+    def found(self, template, text):
+        return analyze.item_ids(analyze.item_id_pattern(template), "docs/items.md", "## " + text + "\n")
+
+    def test_the_key_is_the_issue_or_names_the_question(self):
+        self.assertEqual(analyze.question_key(12, "Read the table."), "12")
+        key = analyze.question_key(0, "Read the table.")
+        self.assertRegex(key, r"\Aq[0-9a-f]{8}\Z")
+        self.assertEqual(analyze.question_key(0, "Read the table.\n"), key)
+        self.assertNotEqual(analyze.question_key(0, "Read the header."), key)
+
+    def test_a_file_named_with_the_key_and_no_suffix_is_not_valid(self):
+        for template in ("U-{issue}{suffix}", "U.{issue}{suffix}", "U{issue}-{suffix}", "U_{issue}_{suffix}"):
+            with self.subTest(template):
+                name = template.replace("{issue}", "12").split("{suffix}")[0].rstrip("-_") + ".md"
+                found = analyze.item_ids(analyze.item_id_pattern(template), "docs/items/" + name, "")
+                self.assertEqual(len(found), 1, name)
+                self.assertFalse(analyze.valid_new_id(template, "12", found.pop()), name)
+
+    def test_what_looks_like_an_item_id(self):
+        for text, item_id in (("U7 Tone", "U7"), ("U-7: Tone", "U-7"), ("U12", "U12"), ("U-12a Tone", "U-12a"),
+                              ("U-12abc Tone", "U-12abc"), ("U-q0123abcda Tone", "U-q0123abcda"), ("`U12` Tone", "U12"),
+                              ("[U12] Tone", "U12"), ("U7-to-do", "U7")):
+            with self.subTest(text):
+                self.assertEqual(self.found("U-{issue}{suffix}", text), {item_id})
+        for text in ("USB2 cable", "U-turn", "Tone U7", "U7X mode"):
+            with self.subTest(text):
+                self.assertEqual(self.found("U-{issue}{suffix}", text), set())
+        # With a separator before the suffix, an ID written with or without it is still seen whole.
+        self.assertEqual(self.found("U-{issue}-{suffix}", "U-12-a Tone"), {"U-12-a"})
+        self.assertEqual(self.found("U-{issue}-{suffix}", "U-12a Tone"), {"U-12a"})
+        pattern = analyze.item_id_pattern("U-{issue}{suffix}")
+        self.assertEqual(analyze.item_ids(pattern, "docs/items/U8-tone.md", ""), {"U8"})
+
+    def test_only_the_key_and_a_letter_suffix_are_valid(self):
+        template = "U-{issue}{suffix}"
+        for item_id in ("U-12a", "U-12ab"):
+            self.assertTrue(analyze.valid_new_id(template, "12", item_id), item_id)
+        for item_id in ("U-120", "U-12", "U-13a", "U12a", "U-12abc", "U8"):
+            self.assertFalse(analyze.valid_new_id(template, "12", item_id), item_id)
 
 
 class ManifestTests(unittest.TestCase):
@@ -1542,6 +1604,69 @@ class ResultTests(AnalyzeCase):
         self.gates.analyze_finish({})
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"], final["codes"]), (True, "UNCONFIRMED", "decode"))
+
+    def with_item_rules(self):
+        """A checkout whose policy names a generated file and an ID scheme, with two counted items, for issue 12."""
+        self.write_policy(generated_paths=["docs/index.md", "docs/lists/**"], new_id="U-{issue}{suffix}")
+        self.write("docs/items.md", "# Items\n\n## U7 Tone\n")
+        self.write("docs/items/U6-squelch.md", "Squelch\n")  # the ID is only in the file name
+        self.git("add", "-A")
+        self.git("commit", "-qm", "items")
+        self.gates.save("request.json", {"request": "Read the header.", "issue": 12, "source": "issue"})
+        self.ready_to_write()
+
+    def test_the_writer_gets_the_generated_files_and_this_runs_id(self):
+        self.with_item_rules()
+        settled = self.gates.analyze_settle({})
+        self.assertEqual(conforms("settle", settled), [])
+        self.assertEqual((settled["generated_paths"], settled["new_id"]),
+                         ('["docs/index.md", "docs/lists/**"]', "U-12{suffix}"))
+
+    def test_generated_files_and_counted_ids_are_refused(self):
+        cases = {"generated changed": ("docs/index.md", "# Notes\n\nOne item.\n", "generated"),
+                 "generated deleted": ("docs/index.md", None, "generated"),
+                 "generated added": ("docs/lists/open.md", "Open items\n", "generated"),
+                 "counted heading": ("docs/items.md", "# Items\n\n## U7 Tone\n\n## U8 Header\n", "new_id"),
+                 "counted file name": ("docs/items/U8-header.md", "Header\n", "new_id"),
+                 "another issue's key": ("docs/items.md", "# Items\n\n## U7 Tone\n\n## U-13a Header\n", "new_id")}
+        for name, (path, text, code) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.with_item_rules()
+                self.write_result()
+                if text is None:
+                    (self.repo / path).unlink()
+                else:
+                    self.write(path, text)
+                result = self.gates.analyze_result_check({})
+                self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""), result["reason"])
+                self.assertEqual(self.artifact("result-check.json")["codes"], [code])
+                self.assertEqual(rcf.changed(self.repo), [])
+                self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "2")
+                self.assertIn(code, analyze_gates.end_codes("REFUSED", None))
+
+    def test_new_items_with_this_runs_id_and_edits_of_old_items_are_committed(self):
+        self.with_item_rules()
+        self.write_result()
+        self.write("docs/items.md", "# Items\n\n## U7 Tone, revised\n\n## U-12a Header\n")
+        self.write("docs/items/U-12b-header.md", "## U-12b Header\n")
+        self.write("docs/items/U6-squelch.md", "Squelch, revised\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual(result["status"], "COMMITTED", result["reason"])
+
+    def test_a_heading_may_name_an_item_of_an_unchanged_file(self):
+        self.with_item_rules()
+        self.write_result(docs="## U7 and the header\n\nThe header block is 16 bytes long [C].\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual(result["status"], "COMMITTED", result["reason"])
+
+    def test_a_message_run_gets_the_key_of_its_request_text(self):
+        self.write_policy(new_id="U-{issue}{suffix}")
+        self.git("commit", "-qam", "ids")
+        self.gates.save("request.json", {"request": "Read the header.", "issue": 0, "source": "message"})
+        self.ready_to_write()
+        # SHA-256 of "Read the header." starts with 0e59b063.
+        self.assertEqual(self.state.value["settled"]["new_id"], "U-q0e59b063{suffix}")
 
     def test_nothing_confirmed_ends_open_without_a_commit(self):
         self.started()
