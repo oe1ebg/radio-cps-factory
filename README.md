@@ -64,7 +64,7 @@ tests/                  gate, filter, contract and tool tests
 
 ## Configure a project
 
-The project holds `.archon/radio-cps-factory.json`: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold. It never holds an oracle path, a repository reference or a deny-list term. See [Project policy](docs/architecture.md#project-policy-archonradio-cps-factoryjson).
+The project holds `.archon/radio-cps-factory.json`: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold. It never holds an oracle path, a repository reference or a deny-list term. See [Project policy](docs/architecture.md#project-policy-archonradio-cps-factoryjson). To set up a reverse-engineering repository, follow [Set up an oracle repository](docs/oracle-repo-setup.md).
 
 ## Run
 
