@@ -265,7 +265,9 @@ elif args[:2] == ["pr", "view"]:
         sys.stderr.write("no view\n")
         sys.exit(1)
     sys.stdout.write(json.dumps(answer))
-elif args[:2] != ["pr", "ready"] or (home / "refuse").exists():
+elif args[:1] == ["api"]:
+    sys.stdout.write("[]")  # no rule on the branch
+elif args[:2] not in (["pr", "ready"], ["pr", "edit"], ["pr", "comment"]) or (home / "refuse").exists():
     sys.stderr.write("refused\n")
     sys.exit(1)
 """
@@ -294,7 +296,7 @@ class ReadyTests(unittest.TestCase):
         ok = {"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}
         views = {str(n): {"number": n, "url": "https://example.invalid/pull/%d" % n, "headRefName": "archon/task-rcf-deliver-%d" % n,
                           "headRefOid": "a" * 40, "baseRefName": "trunk", "isDraft": True, "isCrossRepository": False,
-                          "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "statusCheckRollup": [ok]}
+                          "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "statusCheckRollup": [ok], "labels": []}
                  for n in (2, 3, 4, 5)}
         views["4"]["statusCheckRollup"] = [{**ok, "status": "IN_PROGRESS", "conclusion": ""}]  # checks still running
         views["5"]["statusCheckRollup"] = [{**ok, "conclusion": "FAILURE"}]
@@ -353,13 +355,21 @@ class RefreshTests(unittest.TestCase):
         run("git", "init", "-q", "--bare", "-b", "main", str(self.origin))
         run("git", "clone", "-q", str(self.origin), str(self.project))
         (self.project / ".archon").mkdir()
-        (self.project / ".archon" / "radio-cps-factory.json").write_text(json.dumps({"publication": "pull-request"}))
+        # Fails when the merged tree holds the file FAIL.
+        check = [sys.executable, "-c", "import pathlib, sys; sys.exit(pathlib.Path('FAIL').exists())"]
+        (self.project / ".archon" / "radio-cps-factory.json").write_text(json.dumps({
+            "schema_version": 1, "checks": [{"id": "unit", "argv": check, "timeout_seconds": 60}],
+            "qa_allowed_executables": [sys.executable], "allow_device_access": sys.platform != "darwin"}))
+        key = self.root / "automation"
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
         (self.project / "notes.md").write_text("a\n")
         self.commit("base")
         self.git("push", "-q", "origin", "HEAD:main")
         self.git("switch", "-q", "-c", "archon/task-rcf-deliver-9")
         (self.project / "notes.md").write_text("a\nbranch line\n")
-        self.commit("branch")
+        self.git("add", "-A")
+        self.git("-c", "user.name=Automation", "-c", "user.email=auto@localhost", "-c", "gpg.format=ssh",
+                 "-c", "user.signingkey=" + str(key), "commit", "-q", "-S", "-m", "branch")
         self.git("push", "-q", "origin", "HEAD:archon/task-rcf-deliver-9")
         self.git("switch", "-q", "main")
         (self.project / ".gitattributes").write_text("notes.md merge=union\n")
@@ -369,15 +379,18 @@ class RefreshTests(unittest.TestCase):
         self.head = self.remote("archon/task-rcf-deliver-9")
         (self.root / "prs.json").write_text(json.dumps([{
             "number": 9, "url": "https://example.invalid/pull/9", "headRefName": "archon/task-rcf-deliver-9",
-            "headRefOid": self.head, "isCrossRepository": False, "mergeStateStatus": "DIRTY", "mergeable": "CONFLICTING"}]))
-        key = self.root / "automation"
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+            "headRefOid": self.head, "isCrossRepository": False}]))
+        archon = bin_dir / "archon"  # no run is live
+        archon.write_text("#!" + sys.executable + "\nprint('{\"runs\": [], \"total\": 0}')\n")
+        archon.chmod(0o755)
         (self.root / "allowed").write_text("auto@localhost " + key.with_suffix(".pub").read_text())
         identity = self.root / "identity.json"
         identity.write_text(json.dumps({"name": "Automation", "email": "auto@localhost", "private_key": str(key),
                                         "public_key": str(key.with_suffix(".pub")), "allowed_signers": str(self.root / "allowed")}))
         self.env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(self.root),
-                    "FACTORY_SIGNING_CONFIG": str(identity)}
+                    "FACTORY_SIGNING_CONFIG": str(identity), "ARCHON_HOME": str(self.root / "archon-home")}
+        for name in ("ARCHON_CLI_COMMAND", "FACTORY_GH_TOKEN"):
+            self.env.pop(name, None)
 
     def git(self, *args):
         return run("git", *args, cwd=self.project).stdout.strip()
@@ -408,6 +421,17 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.refresh("--apply").stdout, "merged main into: https://example.invalid/pull/9\n"
                          "put back to draft before the push: https://example.invalid/pull/9\n")
         self.assertIn("pr ready https://example.invalid/pull/9 --undo", (self.root / "gh.log").read_text())
+
+    def test_a_failed_check_is_reported_and_an_error_exits_with_1(self):
+        (self.project / "FAIL").write_text("x\n")
+        self.commit("main breaks")
+        self.git("push", "-q", "origin", "HEAD:main")
+        result = self.refresh("--apply")
+        self.assertIn("checks failed, labelled factory:conflict: https://example.invalid/pull/9 (unit)", result.stdout)
+        self.assertEqual(self.remote("archon/task-rcf-deliver-9"), self.head)
+        self.env["FACTORY_SIGNING_CONFIG"] = str(self.root / "missing.json")
+        failed = run(sys.executable, str(ROOT / "tools/rcf_refresh.py"), str(self.project), env=self.env, check=False)
+        self.assertEqual(failed.returncode, 1)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
     "rcf-oracle": "rcf-oracle/rcf-oracle.yaml",
     "rcf-bench": "rcf-bench/rcf-bench.yaml",
     "rcf-analyze": "rcf-analyze/rcf-analyze.yaml",
-    "rcf-triage": "rcf-triage/rcf-triage.yaml"
+    "rcf-triage": "rcf-triage/rcf-triage.yaml",
+    "rcf-refresh": "rcf-refresh/rcf-refresh.yaml"
   }
 }

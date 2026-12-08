@@ -73,7 +73,7 @@ flowchart TD
 
 ### The plugin and its entrypoints
 
-The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze`, `rcf-triage` and `rcf-refresh` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 
 An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver`; a linked checkout or a signed tag runs as `rcf-deliver` ([Machine setup](#machine-setup), step 3).
 

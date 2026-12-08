@@ -35,7 +35,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 | `rcf-analyze` | `factory:analyze` | `issue` (optional) |
 | `rcf-triage` | `archon-triage` | `issue` (required) |
 
-- `.pack/pack.yaml` declares one recommended label binding per workflow: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.18 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
+- `.pack/pack.yaml` declares one recommended label binding per workflow of this table: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.18 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
 - The binding names the workflow by its YAML name. The entrypoints of `archon-plugin.json` carry the same names, because `archon pack bindings` and `archon validate` refuse a binding for a workflow that no entrypoint lists.
 - The `.shared/intake.py` gate (node `request`, after the read denials and before the first agent) turns the input into the request.
 
@@ -50,6 +50,8 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 
    The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. It also writes the three run-ended bindings of `rcf-triage`.
 3. Register each written file (the four triage bindings only in an oracle repository, see [Setup](#setup)) as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+
+   The command also writes `refresh-after-merge` (an event binding) and `refresh-schedule` (a timer) of `rcf-refresh`. They are not part of the intake: register them only for a repository with `refresh_prs: true` ([Refresh of open PRs](architecture.md#refresh-of-open-prs)).
 4. Run `archon trigger check`.
 
 Without `issue`, the workflows behave as before: the run's message is the request.
@@ -139,7 +141,7 @@ flowchart TD
   b3 --> analyze["rcf-analyze"]
 ```
 
-In a repository that binds `rcf-triage` (only an oracle repository does, see [Setup](#setup)), `archon-triage` is the one label for any work: the owner adds it, and `rcf-triage` routes the issue. The `factory:*` labels stay as direct entry points in every repository that registers their bindings.
+In a repository that binds `rcf-triage` (only an oracle repository does, see [Setup](#setup)), `archon-triage` is the one label for any work: the owner adds it, and `rcf-triage` routes the issue. `factory:deliver`, `factory:bench` and `factory:analyze` stay as direct entry points in every repository that registers their bindings.
 
 The run has seven nodes:
 
@@ -196,7 +198,7 @@ The agent may return the first six. Only the route gate returns `no_policy_for_r
 - When both labels are on the issue, the workflow's own label counts.
 - The started run keeps every owner approval of its workflow.
 
-`owner` starts nothing. Archon lists the item as `stopped` in `archon workflow attention`, with the reason code as the summary. `archon validate workflows rcf-triage` warns about this on purpose. The owner then adds a `factory:*` label, or edits the issue and removes and adds `archon-triage` again: the new add event is the new approval.
+`owner` starts nothing. Archon lists the item as `stopped` in `archon workflow attention`, with the reason code as the summary. `archon validate workflows rcf-triage` warns about this on purpose. The owner then adds one of the direct start labels, or edits the issue and removes and adds `archon-triage` again: the new add event is the new approval.
 
 A classifier that returns no schema-valid answer fails its node, and Archon fails the run: the run has no outcome and starts nothing. `issue-unclassified` posts the owner comment with `classifier_failed`; a failed comment does not change how the run ends. The gate's `unclear` rule covers an answer that reaches it but does not parse.
 

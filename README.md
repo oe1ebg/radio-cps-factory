@@ -25,6 +25,7 @@ flowchart TD
   pr["signed branch, by default with a draft pull request"]
   artifacts["outputs in the run's artifacts"]
   result["result commit: local or draft pull request"]
+  refresh["rcf-refresh, on a merge or a timer: merges the target into open factory PRs"]
   owner -->|"adds the label"| issue
   issue --> triage
   triage -->|"deliver"| deliver
@@ -36,6 +37,8 @@ flowchart TD
   deliver --> pr
   bench --> artifacts
   analyze --> result
+  refresh --> pr
+  refresh --> result
   owner -->|"approves specification, paths, radio session"| deliver
   owner -->|"approves the batch"| bench
   owner -->|"approves a bench session"| analyze
@@ -58,12 +61,13 @@ flowchart TD
 | Set up the machine | [Machine setup](docs/setup.md#machine-setup) |
 | Set up an oracle repository | [Set up an oracle repository](docs/oracle-repo-setup.md) |
 | Set up a product repository | [Product repository setup](docs/setup.md#product-repository-setup) |
-| Start work on an issue | Add a [`factory:*` label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`archon-triage`](docs/intake.md#triage-with-archon-triage) routes the issue |
+| Start work on an issue | Add a [start label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`archon-triage`](docs/intake.md#triage-with-archon-triage) routes the issue |
 | Approve a plan or spec | [the specification](docs/deliver.md#approve-the-specification), [a bench batch](docs/bench.md#run-a-batch), [an analysis bench session](docs/analyze.md#run) |
 | Read a run's result | [delivery](docs/deliver.md#read-the-result), [analysis](docs/analyze.md#evidence-and-outputs), [bench batch](docs/bench.md#read-the-result) |
 | Publish analysis results as PRs | [Publication](docs/analyze.md#publication) |
 | Add a bench VM job | [Run a batch](docs/bench.md#run-a-batch); its VM steps name `program`, `version`, `model`, `optional` outputs and `inputs` ([Plan format](docs/bench.md#plan-format)) |
 | Resume a stopped run | [delivery](docs/deliver.md#resume-or-abandon-a-run), [analysis loop](docs/analyze.md#interrupted-loop) |
+| Keep open factory PRs current with their target | [Refresh of open PRs](docs/architecture.md#refresh-of-open-prs) |
 | Find a policy key | [Project policy reference](docs/policy.md) |
 
 ## Docs index

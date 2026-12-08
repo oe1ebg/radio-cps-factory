@@ -35,7 +35,7 @@ The labels that Archon and the pack write (`archon-*`, `factory:*`) and the GitH
 
 ## The start labels
 
-`archon-triage` is the universal start label. In a repository with the `rcf-triage` binding, adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. Each `factory:*` label starts its one workflow directly. See [Issue intake](intake.md).
+`archon-triage` is the universal start label. In a repository with the `rcf-triage` binding, adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). See [Issue intake](intake.md).
 
 ## The palette file
 

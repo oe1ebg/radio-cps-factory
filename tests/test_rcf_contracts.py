@@ -280,7 +280,8 @@ class PromptReferenceTests(unittest.TestCase):
             texts = [(workflow.name, workflow.read_text(encoding="utf-8"))]
             texts += [(p.name, p.read_text(encoding="utf-8")) for p in sorted((workflow.parent / "commands").glob("*.md"))]
             found = [(name, *ref) for name, text in texts for ref in references(declared, text)]
-            self.assertTrue(found, workflow.name + ": no reference was checked")
+            if len(list(nodes(load(workflow)["nodes"]))) > 1:  # one node has nothing to reference
+                self.assertTrue(found, workflow.name + ": no reference was checked")
             for name, node, field, ok in found:
                 self.assertTrue(ok, name + " uses $" + node + ".output." + field)
 
@@ -836,6 +837,20 @@ class NodeTimeoutTests(unittest.TestCase):
         for node, seconds in rcf.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id.get(node), [seconds * 1000], node)  # one node of that id; milliseconds
             self.assertGreater(seconds, rcf.GATE_MARGIN_SECONDS)
+
+    def test_the_refresh_node_outlasts_one_pr_and_matches_its_label(self):
+        """A PR whose checks never fit the node would be deferred forever."""
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import analyze_gates
+        import refresh
+        self.assertEqual(self.timeouts("rcf-refresh"), {"refresh": [refresh.NODE_TIMEOUT_SECONDS["refresh"] * 1000]})
+        longest = max(analyze_gates.NODE_TIMEOUT_SECONDS["verify"], refresh.rcf.NODE_TIMEOUT_SECONDS["checkpoint"]) \
+            - refresh.rcf.GATE_MARGIN_SECONDS
+        self.assertGreaterEqual(refresh.NODE_TIMEOUT_SECONDS["refresh"],
+                                longest + refresh.REFRESH_PR_SECONDS + refresh.rcf.GATE_MARGIN_SECONDS)
+        label = next(x for x in json.loads((ROOT / "tools" / "labels.json").read_text(encoding="utf-8"))
+                     if x["name"] == refresh.rcf.CONFLICT_LABEL)
+        self.assertEqual((label["color"], label["description"]), (refresh.LABEL_COLOR, refresh.LABEL_DESCRIPTION))
 
     def test_locate_timeout_covers_the_clone_limits(self):
         rcf = self.rcf()
