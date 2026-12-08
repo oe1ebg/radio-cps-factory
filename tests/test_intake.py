@@ -482,6 +482,10 @@ class CommentTests(IntakeCase):
         self.assertEqual(self.ended("analyze", False, status="REFUSED", codes=["hex_run", "base64", "hex_run"]),
                          "rcf-analyze run abcd1234efgh ended: stopped, result REFUSED, reason base64, hex_run.")
 
+    def test_a_locked_analyze_run_posts_result_locked(self):
+        self.assertEqual(self.ended("analyze", False, status="LOCKED", codes=""),
+                         "rcf-analyze run abcd1234efgh ended: stopped, result LOCKED.")
+
     def test_an_open_run_posts_result_open_and_its_count(self):
         self.assertEqual(self.ended("analyze", True, status="OPEN", codes="", open=2),
                          "rcf-analyze run abcd1234efgh ended: completed, result OPEN, open questions 2.")

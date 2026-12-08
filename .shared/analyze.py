@@ -710,7 +710,7 @@ def scope_of(survey: Any, files: dict[str, str]) -> dict[str, Any]:
         covered = len(files)
         return {"schema_version": 1, "all": True, "entries": [], "files": covered, "note": note, "problems": problems}
     entries = sorted(set(entries))
-    covered = sum(1 for f in files if f in entries or any(e.endswith("/") and f.startswith(e) for e in entries))
+    covered = sum(1 for f in files if scopes_overlap(entries, [f]))
     return {"schema_version": 1, "all": False, "entries": entries, "files": covered, "note": note, "problems": []}
 
 

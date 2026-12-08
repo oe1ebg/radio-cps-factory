@@ -617,6 +617,52 @@ class TopicLockTests(PublishCase):
         self.assertEqual((result["ready"], result["problems"]), (False, [analyze_gates.LOCK_HELD]))
         self.assertEqual((self.holders(), self.lock.value["run_id"]), ([], OTHER_RUN))
 
+    def test_a_repository_lock_that_cannot_be_read_stops_a_topic_run(self):
+        def unreadable():
+            raise ValueError("State read failed")
+        self.started()
+        self.lock.get = unreadable
+        self.assertFalse(self.lock_gate(self.SCOPE)["ready"])
+        self.assertEqual(self.holders(), [])
+
+    def test_a_repository_lock_taken_while_a_topic_run_takes_its_topic_is_seen(self):
+        real = self.topics.put
+
+        def put(revision, value):
+            real(revision, value)
+            if base.RUN_ID in value.get("holders", {}):
+                self.lock.value = {"run_id": OTHER_RUN, "taken_at": "-"}
+        self.topics.put = put
+        self.assertEqual(self.locked(self.SCOPE)["problems"], [analyze_gates.LOCK_HELD])
+        self.assertEqual(self.holders(), [])
+
+    def test_a_run_without_a_result_releases_its_topic(self):
+        self.assertTrue(self.locked(self.SCOPE)["ready"])
+        self.gates.analyze_finish({})
+        self.assertEqual(self.publish()["status"], "SKIPPED")
+        self.assertEqual(self.holders(), [])
+
+    def test_a_record_or_release_that_times_out_does_not_stop_publish(self):
+        self.commit_result()
+        real = self.topics.put
+
+        def timeout(*_):
+            raise subprocess.TimeoutExpired("archon", 30)
+
+        def put(revision, value):  # the take before the push succeeds, the release does not
+            if base.RUN_ID not in value.get("holders", {}):
+                timeout()
+            real(revision, value)
+        self.topics.put = put
+        record = base.MemoryState()
+        record.put = timeout
+        self.pr_records[BRANCH.removeprefix(analyze_gates.RUN_BRANCH_PREFIX)] = record
+        published = self.publish()
+        self.assertEqual((published["status"], published["pr_url"]), ("PR_OPEN", PR_URL), published["reason"])
+        saved = self.artifact("publication.json")
+        self.assertTrue(saved["scope_record"].startswith("failed:"), saved)
+        self.assertTrue(saved["topic_lock"].startswith("kept:"), saved)
+
     def test_an_empty_scope_takes_the_repository_lock_unless_a_topic_is_held(self):
         self.holder("sub/")
         result = self.locked()
@@ -625,7 +671,7 @@ class TopicLockTests(PublishCase):
         self.assertEqual((self.lock.value, self.holders()), ({}, [OTHER_RUN]))
         self.alive[OTHER_RUN] = False
         self.assertTrue(self.lock_gate()["ready"])
-        self.assertEqual((self.lock.value["run_id"], self.holders()), (base.RUN_ID, []))
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
         self.gates.analyze_publish({})
         self.assertEqual(self.lock.value, {})
 
@@ -758,7 +804,38 @@ class TopicBesideRepositoryTests(PublishCase):
         self.assertEqual(self.lock.value, {})
         self.alive[OTHER_RUN] = False
         self.started()
-        self.assertEqual((self.lock.value["run_id"], self.topics.value), (base.RUN_ID, {}))
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
+
+    def preflight_refused(self):
+        with self.forge():
+            result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertEqual(self.lock.value, {})
+        return result["problems"]
+
+    def test_topic_holders_that_cannot_be_read_stop_preflight(self):
+        self.topics.value = {"holders": ["?"]}
+        self.assertTrue(self.preflight_refused()[0].startswith(analyze_gates.LOCK_HELD))
+
+    def test_a_topic_taken_while_preflight_takes_the_lock_is_seen(self):
+        real = self.lock.put
+
+        def put(revision, value):
+            real(revision, value)
+            if value:
+                self.topics.value = {"holders": {OTHER_RUN: {"entries": ["sub/"], "question": "99", "taken_at": "-"}}}
+        self.lock.put = put
+        self.assertEqual(self.preflight_refused(), [analyze_gates.LOCK_HELD])
+
+    def test_a_resumed_publish_beside_a_live_topic_holder_is_not_published(self):
+        self.committed()
+        self.lock.value = {}  # an earlier publish pass released it
+        self.topics.value = {"holders": {OTHER_RUN: {"entries": ["sub/"], "question": "99", "taken_at": "-"}}}
+        published = self.publish()
+        self.assertEqual(published["status"], "NOT_PUBLISHED")
+        self.assertIn(analyze_gates.LOCK_HELD, published["reason"])
+        self.assertFalse(self.remote_has_branch())
+        self.assertEqual(self.lock.value, {})
 
 
 class LocalPublishTests(PublishCase):

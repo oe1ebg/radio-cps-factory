@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 from typing import Any, Callable
@@ -474,7 +475,7 @@ class AnalyzeGates:
             store.put(store.get()[0], {"schema_version": 1, "branch": branch, "run_id": self.run_id,
                                        "entries": entries, "question": question})
             return "written"
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             return "failed: " + str(exc)[:200]
 
     def lock_state(self) -> Any:
@@ -531,24 +532,20 @@ class AnalyzeGates:
             return "kept: " + str(exc)[:200]
 
     # The repository's lock and the topic holders exclude each other. Every take writes its own document before it
-    # reads the other one, so of two racing runs at least one sees the other. It also removes an ended run from the
-    # other one, so a resume of that run finds it holds nothing and takes and checks again.
+    # reads the other one, so of two racing runs at least one sees the other. A topic take also removes an ended
+    # repository holder, so a resume of that run finds it holds nothing and takes and checks again.
     def take_repository(self) -> list[str]:
         """take_lock, and no live topic holder."""
         problems = self.take_lock()
         if problems:
             return problems
-        live: list[str] = []
-
-        def drop_ended(holders: dict[str, Any]) -> dict[str, Any] | None:
-            live[:] = [run for run in holders if run != self.run_id and self.is_live(run)]
-            return None if live or not holders else {}
         try:
-            self.change_topic_holders(drop_ended)
+            holders = topic_holders(self.topic_lock_state().get()[1])
         except (OSError, ValueError, TypeError) as exc:
             problems = [LOCK_HELD + " or the topic locks could not be read: " + str(exc)[:200]]
-        if live:
-            problems = [LOCK_HELD]
+        else:
+            if any(run != self.run_id and self.is_live(run) for run in holders):
+                problems = [LOCK_HELD]
         if problems:
             self.release_lock()
         return problems
@@ -608,13 +605,6 @@ class AnalyzeGates:
             return [LOCK_HELD + " or its lock could not be read: " + str(exc)[:200]]
         return []
 
-    def holds_topic(self) -> bool:
-        """Whether this run is a topic holder. A doubt is no."""
-        try:
-            return self.run_id in topic_holders(self.topic_lock_state().get()[1])
-        except (OSError, ValueError, TypeError):
-            return False
-
     def release_topic(self) -> str:
         """Remove this run, and only this run, from the topic holders. A doubt keeps it."""
         held = False
@@ -625,7 +615,7 @@ class AnalyzeGates:
             return {run: h for run, h in holders.items() if run != self.run_id} if held else None
         try:
             self.change_topic_holders(remove)
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             return "kept: " + str(exc)[:200]
         return "released" if held else "not held"
 
@@ -787,7 +777,7 @@ class AnalyzeGates:
             problems = self.take_and_check(step)
             if problems:
                 self.release_topic() if entries else self.release_lock()
-                self.notice("lock", "Analysis stopped: the lock is busy", stage="lock", status="refused")
+                self.notice("lock", "Analysis stopped at the lock", stage="lock", status="refused")
             self.update(lock_step={**step, "ready": not problems, "problems": problems})
         return {"ready": not problems, "problems": problems[:PROBLEMS_MAX], "mode": mode, "entries": len(entries)}
 
@@ -1477,9 +1467,10 @@ class AnalyzeGates:
         the target branch, only when the commit is HEAD, the checkout has no tracked change, the base was fresh and
         the target has not moved since, every commit after the target carries the automation signature, the branch is
         a result branch, this run holds its lock (the repository's, or its topic), and the title, body and commit
-        messages pass the outbound leak filter. A run that no longer holds the lock (an earlier publish pass of a
-        resumed run released it) takes it back by compare-and-set when nothing live excludes it, then checks the open
-        result PRs again. A topic run records its PR's scope before the push. Any refusal pushes nothing
+        messages pass the outbound leak filter. A run that no longer holds the repository's lock (an earlier publish
+        pass of a resumed run released it) takes it back by compare-and-set when nothing live excludes it, then checks
+        the open result PRs again; a topic run takes its topic and checks them every time. A topic run records its PR's
+        scope before the push. Any refusal pushes nothing
         (NOT_PUBLISHED, with the reason). Then the lock is released. Never a merge, never ready."""
         try:
             state = self.get()[1]
@@ -1531,9 +1522,10 @@ class AnalyzeGates:
             return refuse("The result was not built on a fresh base (" + str(fresh.get("reason") or "not recorded")
                           + ")", branch=branch)
         step = state.get("lock_step") or {}
-        if not (self.holds_topic() if step.get("entries") else self.holds_lock()):
+        if step.get("entries") or not self.holds_lock():
             # A resumed run: an earlier publish pass released the lock, and the gates that took it do not run again.
-            # While it was free another run may have opened a result PR, so the check comes after the take.
+            # While it was free another run may have opened a result PR, so the check comes after the take. A topic
+            # run takes and checks every time; taking a topic it holds changes nothing for others.
             problems = self.take_and_check(step)
             if problems:
                 return refuse(problems[0], branch=branch)
@@ -1575,8 +1567,10 @@ class AnalyzeGates:
         if not url:
             return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target, **scope,
                     "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the branch"}
+        unrecorded = ("; its scope record could not be written, so it stops every topic run until it is merged or closed"
+                      if scope and scope["scope_record"] != "written" else "")
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url, **scope,
-                "reason": "A draft PR to " + target_branch + " is open"}
+                "reason": "A draft PR to " + target_branch + " is open" + unrecorded}
 
     def search_notes(self, state: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
         """The search notes of every verified loop, in loop order, and how many records say that notes were left out."""
