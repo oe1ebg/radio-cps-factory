@@ -226,7 +226,7 @@ sequenceDiagram
   H-->>G: copy of the job files and outputs
   G->>G: analyse: read-only agent
   G->>H: finish: remove the job folder,<br/>release the lock
-  Note over G,H: No push, no PR. Only approved input files<br/>leave the Archon host
+  Note over G,H: No push, no PR. The bench host gets job files,<br/>approved commands and approved input files
 ```
 
 `rcf-bench/rcf-bench.yaml`, entrypoint `rcf-bench`. Runs in an oracle repository, one batch per run, in a worktree. Input: the request (what to capture or find out), as the run's message, or the optional input `issue` ([Issue intake](intake.md)).
@@ -275,7 +275,10 @@ The run's artifacts hold the plans (`plans/<n>.json`, `plan.json`), `batch.txt`,
 
 A resumed `dispatch` after a failed attempt starts again from a clean record and keeps the earlier copy as `job-attempt-<n>/`.
 
-Nothing of a bench run leaves the machine: no push, no PR. The one exception is the [input files](#inputs) the owner approved: they go to the bench host and the VM ([Inputs](#inputs) says who removes them). Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
+A bench run pushes nothing and opens no PR.
+What it sends to the bench host: its queue ticket and the lock, the job files (`JOB.json`, `SHEET.md`, `JOB.sig`), the approved bench commands and the [input files](#inputs) the owner approved. The VM agent reads the job there ([Inputs](#inputs) says who removes the input files).
+
+Node outputs and notices carry states, counts, step numbers and command ids, never the output of a bench command or a file of the job. Outputs are oracle content.
 
 ## VM agent start
 
@@ -421,7 +424,11 @@ A path that names a file in both roots is refused, and so is one in neither.
 - The name in `in/` is the last part of the path: 1 to 100 characters of `[A-Za-z0-9._-]`, not ending in `.`, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). Two different paths whose names differ only in case are refused, and so are names `x` and `.x.partial` together: the transfer's temporary file for `x` would remove the other. The same path in several steps is one file; twice in one step is refused. The gate never renames a file.
 - At most 5 different files per plan, 10 MiB each, 20 MiB together. `dispatch` may use 300 seconds for each of the two transfers of a file (write and read back); the plan's time budget counts them.
 
-**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` in the run's state. The owner's batch text lists path, root, size and SHA-256, so the approval covers that content. `dispatch` reads each file again before it takes the lock or runs a before step; a changed file fails it. After the before steps it makes `{job}/in` (a before step that made `in` itself fails `dispatch`), writes each file with the same transfer as the job files, reads it back and compares the hash. A mismatch fails `dispatch` before `JOB.json` exists, so the job is never ready. `JOB.json`, which is signed, holds each name, hash and size, and the VM agent [checks them](bench-agent.md#check-the-inputs) before use.
+**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` in the run's state. The owner's batch text lists path, root, size and SHA-256, so the approval covers that content.
+
+`dispatch` reads each file again before it takes the lock or runs a before step; a changed file fails it. After the before steps it makes `{job}/in` (a before step that made `in` itself fails `dispatch`), writes each file with the same transfer as the job files, reads it back and compares the hash. A mismatch fails `dispatch` before `JOB.json` exists, so the job is never ready.
+
+`JOB.json`, which is signed, holds each name, hash and size, and the VM agent [checks them](bench-agent.md#check-the-inputs) before use.
 
 **Where the names appear.** Source paths stay on the Archon host (plans, problems, the run's state, `batch.txt`, the approval text). `JOB.json` and `SHEET.md` hold the names in `in/`. Notices carry the number of inputs only.
 

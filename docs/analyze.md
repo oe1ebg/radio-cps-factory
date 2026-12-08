@@ -33,8 +33,8 @@ This page describes its nodes, its gates, its result and its publication.
 `rcf-analyze` (entrypoint `rcf-analyze`) runs the reverse-engineering loop of an oracle repository for one question: hash the vendor material, survey what the repository knows, analyse statically and by comparison, check and grade the hypotheses, run a bench session for the open questions that are bench work (kind `capture` or `bench_change`), and commit the docs, the notes and one data-free test on the run's branch.
 
 - Agents propose; the gates decide.
-- With `publication: "local"` (the default) nothing of a run leaves the machine: no push, no PR.
-- The one exception is the [input files](bench.md#inputs) of a bench session that the owner approved: they go to the bench host and the VM.
+- With `publication: "local"` (the default) a run pushes nothing and opens no PR.
+- A bench session that the owner approved uses the bench: the bench host gets the lock, the job files and the approved bench commands, and its approved [input files](bench.md#inputs) go to the bench host and the VM.
 - With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
 
 This document is the contract between the pack, the oracle repository's policy and the machine. It names no repository, host, path, radio or oracle content.
@@ -201,7 +201,11 @@ For example, "app code and a capture" is `{"min_files": 2, "kinds": [["app/**"],
 
 ## Subjects
 
-The two lanes work in parallel and merge only on the same subject and property, so they get the same names. The survey returns `subjects`: the fields, blocks and commands the question touches. In the first loop, `loop-start` writes `subjects.json`: these names and then the subjects of the survey's hypotheses, each once (any case, any white space), at most 100; invalid entries are left out and named by number (`problems`). Both lanes use a listed subject exactly when one fits, and their own words when none does. The gate matches no synonyms: a wrong merge would commit one lane's value under the other's evidence.
+The two lanes work in parallel and merge only on the same subject and property, so they get the same names. The survey returns `subjects`: the fields, blocks and commands the question touches.
+
+In the first loop, `loop-start` writes `subjects.json`: these names and then the subjects of the survey's hypotheses, each once (any case, any white space), at most 100; invalid entries are left out and named by number (`problems`).
+
+Both lanes use a listed subject exactly when one fits, and their own words when none does. The gate matches no synonyms: a wrong merge would commit one lane's value under the other's evidence.
 
 ## Scope
 
@@ -233,7 +237,11 @@ The node declares the file `optional: true`, because Archon checks the path when
 
 ## Verify
 
-Per loop: the data folder must still match the manifest (any change outside the run fails closed), the hypotheses and the grading as above, every check of `checks` on the real files, and the coverage check (logs in `loops/<n>/checks/`). Its output carries counts and states only. It plans a session when `bench` is `true`, an open question is bench work (kind `capture` or `bench_change`) and the loop is below `max_loops`. With the bench, these questions are selected before all others, so a `static` or `review` question never takes their place within `max_open_questions`. When no open question is bench work, the loops end and the end reason says so.
+Per loop: the data folder must still match the manifest (any change outside the run fails closed), the hypotheses and the grading as above, every check of `checks` on the real files, and the coverage check (logs in `loops/<n>/checks/`).
+
+Its output carries counts and states only. It plans a session when `bench` is `true`, an open question is bench work (kind `capture` or `bench_change`) and the loop is below `max_loops`.
+
+With the bench, these questions are selected before all others, so a `static` or `review` question never takes their place within `max_open_questions`. When no open question is bench work, the loops end and the end reason says so.
 
 ## Interrupted loop
 
@@ -251,7 +259,12 @@ A loop that analysed and found nothing, a rejected or failed session, and a fail
 
 ## Sessions
 
-A session is one rcf-bench batch, run by rcf-bench's gates (`.shared/bench_gates.py`, class `BenchGates`) with this run's settings: the loop's own state document and artifacts folder (`loops/<n>/bench/`), the approve node `loops.approve` (the step name Archon records the answer under), job number = loop number (job ID `<run id first 8>-<loop>`), and `embedded`: the run keeps its own read denials on a rejection, and rcf-bench's finish does not judge this run's failed nodes.
+A session is one rcf-bench batch, run by rcf-bench's gates (`.shared/bench_gates.py`, class `BenchGates`) with this run's settings:
+
+- the loop's own state document and artifacts folder (`loops/<n>/bench/`);
+- the approve node `loops.approve` (the step name Archon records the answer under);
+- job number = loop number (job ID `<run id first 8>-<loop>`);
+- `embedded`: the run keeps its own read denials on a rejection, and rcf-bench's finish does not judge this run's failed nodes.
 
 The lock, the approval record (`approval.json`, checked against Archon's `wait_answered` event), the job protocol and the plan rules are rcf-bench's.
 
@@ -265,11 +278,19 @@ The lock, the approval record (`approval.json`, checked against Archon's `wait_a
 
 Only the outputs of VM steps reach the data folder; bench-host commands leave only their logs.
 
-**Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM: at most 5 files and 20 MiB together, each approved by the owner with its hash, never copied back. `finish` removes the job folder on the bench host; the VM agent removes its own copies, which no gate can check. A data input must be in the run's manifest and still match it. Naming a data file as an input adds its path to the run's local records and the approval text, and its name to the job's `JOB.json` and `SHEET.md`; it adds nothing to notices, issue comments, the PR body or commits.
+**Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM: at most 5 files and 20 MiB together, each approved by the owner with its hash, never copied back.
+
+`finish` removes the job folder on the bench host; the VM agent removes its own copies, which no gate can check. A data input must be in the run's manifest and still match it.
+
+Naming a data file as an input adds its path to the run's local records and the approval text, and its name to the job's `JOB.json` and `SHEET.md`; it adds nothing to notices, issue comments, the PR body or commits.
 
 ## No bench
 
-Without `bench: true`, the loops never plan a session. `settle` writes `open-questions.json`: at most `max_open_questions` entries, each with `subject`, `property`, `unknown` (what is not known), `observation` (a suggested observation in plain words) and its `kind`. The observation is the one a lane proposed. A conflict is always of kind `review`, and the gate's sentence names the lanes and loops that disagree. When no lane proposed an observation, the kind is `review` and the sentence says that a person decides how to settle the point. When the leak filter withheld a proposed text, the kind stays and the sentence says that the text was withheld. The `capture` and `bench_change` entries are the operator's session at the radio; `static` and `review` entries are desk work. The run is useful before a radio is there.
+Without `bench: true`, the loops never plan a session. `settle` writes `open-questions.json`: at most `max_open_questions` entries, each with `subject`, `property`, `unknown` (what is not known), `observation` (a suggested observation in plain words) and its `kind`.
+
+The observation is the one a lane proposed. A conflict is always of kind `review`, and the gate's sentence names the lanes and loops that disagree. When no lane proposed an observation, the kind is `review` and the sentence says that a person decides how to settle the point. When the leak filter withheld a proposed text, the kind stays and the sentence says that the text was withheld.
+
+The `capture` and `bench_change` entries are the operator's session at the radio; `static` and `review` entries are desk work. The run is useful before a radio is there.
 
 - The open entries (one per subject and property) are ranked, so the same entries always give the same list: the survey's canonical subjects first (the survey reads the question), then conflicts, then grade `E` before `?`, then entries more lanes touched, then the order first seen.
 - The rest stay in `hypotheses.json` only.
@@ -279,7 +300,11 @@ Without `bench: true`, the loops never plan a session. `settle` writes `open-que
 
 `result-write` documents every candidate in `docs_paths` with its grade marker, records each in the notes file, and writes one test in `test_paths` that exercises code on synthetic bytes, without the data folder. It states each fact once in the docs, preferably in one table per section or subject with the subject in every row and the marker in the last column.
 
-The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay. It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 7). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate. It runs no coverage check. Logs go to `result/agent-checks/`. The result only informs the agent; `result-check` runs every check again and decides.
+The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay.
+
+It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 7). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate.
+
+It runs no coverage check. Logs go to `result/agent-checks/`. The result only informs the agent; `result-check` runs every check again and decides.
 
 **Grade marker.** A committed fact carries its grade in its paragraph, list item or table row: `[C]` or `[E]`, with the brackets, upper case. For example `The channel block is 16 bytes long [C].` or a table row `| Channel block | length | 16 | [C] |`. A line that says something is not known yet carries `[?]`, for example `The checksum algorithm is not known yet [?].`
 
@@ -351,7 +376,11 @@ Two runs that both take the next free number give two items the same ID. With `n
 
 `result-write` gets the template with the key filled in. An existing item keeps its ID.
 
-**What `result-check` looks at.** It reads the start of the name and of every ATX heading (`# …`) of each changed file in `docs_paths` that is no test and no generated file. In a heading it skips a leading `` ` ``, `*`, `[` or `(`. The text looks like an item ID when it starts with the template's letters (same case), an optional `-`, `_` or `.`, a number or `q` and 8 hex digits, and optionally lower-case letters (directly, or 1 or 2 after the template's separator before `{suffix}`), with no further letter or digit after it. So with the letters `U`, `U7`, `U-7` and `U-12a` look like IDs; `USB2` and `U-turn` do not.
+**What `result-check` looks at.** It reads the start of the name and of every ATX heading (`# …`) of each changed file in `docs_paths` that is no test and no generated file. In a heading it skips a leading `` ` ``, `*`, `[` or `(`.
+
+The text looks like an item ID when it starts with the template's letters (same case), an optional `-`, `_` or `.`, a number or `q` and 8 hex digits, and optionally lower-case letters (directly, or 1 or 2 after the template's separator before `{suffix}`), with no further letter or digit after it.
+
+So with the letters `U`, `U7`, `U-7` and `U-12a` look like IDs; `USB2` and `U-turn` do not.
 
 An ID is new when no name and no heading of a file in `docs_paths` at `HEAD` starts with it. Every new ID must be the template with this run's key and a suffix; otherwise the result is refused (`new_id`). The reason names a count, never the ID.
 

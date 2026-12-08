@@ -21,7 +21,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 ## Overview
 
 - A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` or `rcf-analyze`.
-- The label `archon-triage` starts `rcf-triage`, which routes the issue to one of them or to the owner (see [Triage with archon-triage](#triage-with-archon-triage)).
+- In an oracle repository, the label `archon-triage` starts `rcf-triage`, which routes the issue to one of them or to the owner (see [Triage with archon-triage](#triage-with-archon-triage)).
 - The label only starts the run.
 - Every approval stays in Archon: the specification review, the path review and the radio session of a delivery, the bench batch approval and the analysis bench sessions.
 - A run that started from an issue comments on that issue at fixed points (see [Comments on the issue](#comments-on-the-issue)).
@@ -49,7 +49,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
    ```
 
    The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. It also writes the three run-ended bindings of `rcf-triage`.
-3. Register each written file as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+3. Register each written file (the four triage bindings only in an oracle repository, see [Setup](#setup)) as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
 4. Run `archon trigger check`.
 
 Without `issue`, the workflows behave as before: the run's message is the request.
@@ -110,7 +110,13 @@ Baseline failing: audit, unit
 - The IDs are those of the policy's `checks` and of the oracles' checks.
 - A body has at most one such line. A line in a code block counts too.
 
-The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes ([Baseline](architecture.md#4-baseline)). A named check that passes on the base commit changes nothing. A named check that gave no result there (for example an oracle check whose oracle is not available) stops the run. A command that is missing on the machine can still end with an exit code; it then counts as failing, so read its log before you approve.
+The request gate reads the line from the text the label approved. A typed message is not read.
+
+The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes ([Baseline](architecture.md#4-baseline)).
+
+A named check that passes on the base commit changes nothing. A named check that gave no result there (for example an oracle check whose oracle is not available) stops the run.
+
+A command that is missing on the machine can still end with an exit code; it then counts as failing, so read its log before you approve.
 
 ## Triage with archon-triage
 
@@ -123,7 +129,7 @@ flowchart TD
   routes --> classify["classify: read-only agent proposes"]
   classify --> route["route gate decides"]
   classify -->|"failed"| failed["classify-failed, issue-unclassified: owner comment classifier_failed, run fails"]
-  route --> comment["issue-triaged: one comment on the issue"]
+  route -->|"every route"| comment["issue-triaged: one comment on the issue"]
   route -->|"deliver"| b1["run-ended binding deliver-after-triage"]
   route -->|"bench"| b2["run-ended binding bench-after-triage"]
   route -->|"analyze"| b3["run-ended binding analyze-after-triage"]
@@ -133,7 +139,7 @@ flowchart TD
   b3 --> analyze["rcf-analyze"]
 ```
 
-`archon-triage` is the one label that starts work in every repository with a factory policy. The owner adds it; `rcf-triage` routes the issue. The `factory:*` labels stay as direct entry points.
+In a repository that binds `rcf-triage` (only an oracle repository does, see [Setup](#setup)), `archon-triage` is the one label for any work: the owner adds it, and `rcf-triage` routes the issue. The `factory:*` labels stay as direct entry points in every repository that registers their bindings.
 
 The run has seven nodes:
 
@@ -213,7 +219,7 @@ The comment gate (`issue_comment`, event `triaged`) takes the route and the reas
 
 ### Setup
 
-Run the setup above. `archon pack bindings` writes the label binding `triage-from-label` and the three run-ended bindings `deliver-after-triage`, `bench-after-triage` and `analyze-after-triage` beside the `factory:*` bindings. Register all of them.
+Run the setup above. `archon pack bindings` writes the label binding `triage-from-label` and the three run-ended bindings `deliver-after-triage`, `bench-after-triage` and `analyze-after-triage` beside the `factory:*` bindings. In an oracle repository, register all of them.
 
 - Remove an SDLC intake binding on `archon-triage` from a repository before you bind `rcf-triage` there. Two bindings on one label would start both.
 - A label that is already on an issue when a binding first observes the repository starts nothing. Remove and add the label again to start the run.

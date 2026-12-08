@@ -133,7 +133,7 @@ How far UI Automation reaches depends on the program. Menus, standard dialogs an
 A project can name the tools its jobs need in a WinGet configuration file with pinned versions (policy field `vm_tools`, see [VM tools](bench.md#vm-tools)). `vm-start` checks that the VM has the fingerprint of that file and never installs. The owner, or a coordinating session, applies the file once with the helper, while no batch runs:
 
 1. In the VM: choose the fingerprint folder `<tools folder>\applied`, for example `C:\BenchTools\applied`, and let only administrators write to `<tools folder>` (the helper puts the copy of the file in `<tools folder>\tools`).
-   - Set `FACTORY_BENCH_VM_TOOLS_DIR` on the bench host machine settings to the fingerprint folder (see [bench.md](bench.md#machine-settings-archonenv)).
+   - On the Archon host, set `FACTORY_BENCH_VM_TOOLS_DIR` in `~/.archon/.env` to the fingerprint folder, then restart as [Machine settings](bench.md#machine-settings-archonenv) says.
    - Letters, digits, `.`, `_` and `-` only, no spaces.
 2. Make sure the VM runs, the guest agent answers and the agents' user is logged on (the task runs only then).
 3. Run `python3 tools/bench_vm_tools.py <path of the vm_tools file in the target checkout>`. The flags default to the `FACTORY_BENCH_*` settings (`--host`, `--vm`, `--libvirt-uri`, `--jobs`, `--tools-dir`); the VM account comes from `--vm-user` or `FACTORY_BENCH_VM_USER` (the helper only). `--timeout-seconds` limits the apply (default 3 hours).

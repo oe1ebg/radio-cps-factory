@@ -30,7 +30,7 @@ flowchart TD
   triage -->|"deliver"| deliver
   triage -->|"bench"| bench
   triage -->|"analyze"| analyze
-  triage -->|"owner"| owner
+  triage -->|"owner: starts nothing"| owner
   deliver --> oracle
   oracle -->|"filtered answers"| deliver
   deliver --> pr
@@ -58,8 +58,8 @@ flowchart TD
 | Set up the machine | [Machine setup](docs/setup.md#machine-setup) |
 | Set up an oracle repository | [Set up an oracle repository](docs/oracle-repo-setup.md) |
 | Set up a product repository | [Product repository setup](docs/setup.md#product-repository-setup) |
-| Start work on an issue | [Triage with archon-triage](docs/intake.md#triage-with-archon-triage) |
-| Approve a plan or spec | [Approve the specification](docs/deliver.md#approve-the-specification), [the bench batch](docs/bench.md#rcf-bench-workflow) |
+| Start work on an issue | Add a [`factory:*` label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`archon-triage`](docs/intake.md#triage-with-archon-triage) routes the issue |
+| Approve a plan or spec | [the specification](docs/deliver.md#approve-the-specification), [a bench batch](docs/bench.md#run-a-batch), [an analysis bench session](docs/analyze.md#run) |
 | Read a run's result | [delivery](docs/deliver.md#read-the-result), [analysis](docs/analyze.md#evidence-and-outputs), [bench batch](docs/bench.md#read-the-result) |
 | Publish analysis results as PRs | [Publication](docs/analyze.md#publication) |
 | Add a bench VM job | [Run a batch](docs/bench.md#run-a-batch); its VM steps name `program`, `version`, `model`, `optional` outputs and `inputs` ([Plan format](docs/bench.md#plan-format)) |
