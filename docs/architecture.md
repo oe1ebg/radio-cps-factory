@@ -490,8 +490,8 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 **Credentials and refusal**
 
 - Push and `gh` calls use the automation account's token when `FACTORY_GH_TOKEN` is set (see [Secrets of the factory](#secrets-of-the-factory)); the PR itself is read, opened, commented and drafted through [typed forge calls](#forge-credentials).
-- A refused push, `gh` call or forge call fails the step; the gate tries no other credential.
 - With `publication: "pull-request"`, a forge account or repository that does not match stops before the push.
+- A refused push, `gh` call or forge call fails the step; the gate tries no other credential.
 - Otherwise the run escalates: the notice names the reason, and the run ends (see [Escalation](#escalation)).
 
 #### Ready rule
@@ -772,7 +772,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - A refused call fails as it does without the token; there is no retry with another credential.
 - The remote must be an HTTPS URL; with the token set, preflight, `publish` and the refresh report any other remote as a problem and push nothing.
 - Preflight reads the token's login once (`gh api user`), records only the login as `forge_login` in `preflight.json`, and reports a failing call as a problem.
-- Without the variable, `forge_login` is `null` and the note says that the machine's own credential is used, and calls are unchanged.
+- Without the variable, `forge_login` is `null`, `gh` and git use the machine's own credential, and [typed forge calls](#forge-credentials) use the credential of Archon's forge config; the two accounts are not compared. The note says so.
 - The gate masks the token's value in the output of every command it stores or raises.
 - Out of scope: the oracle repository's clone and fetch (it is another repository with its own source variable).
 
@@ -782,7 +782,8 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - These calls use the credential of the machine's Archon forge config (`forge.hosts.<host>.token_env` in `~/.archon/config.yaml`), not `GH_TOKEN`.
 - With `FACTORY_GH_TOKEN` set, each gate process reads the forge's account (`actor.self`) before its first typed call and stops when it is not the token's account. Nothing is written then.
 - Without the variable there is no account to compare with: the gate records the forge's account and goes on.
-- The repository is the run's (`ARCHON_RUN_REPOSITORY`, as the engine's `repository()` reads it), or the push remote's outside a run. Before a push that a PR call follows, the two must name the same repository.
+- The repository is the run's (`ARCHON_RUN_REPOSITORY`, as the engine's `repository()` reads it), or the push remote's outside a run; the two must name the same repository.
+- The `gh` calls that list PRs, create the label or read the branch rules name that repository too, so `gh` does not pick another remote of the checkout. When it cannot be decided, the call is not made. The issue calls of intake still use `gh`'s repository.
 - A typed call that fails, or whose answer cannot be read, fails the step or is recorded as its error. There is no retry and no fallback to `gh`.
 - Text goes through the leak filter before any call that carries it; the request travels in a private temporary file, not in the arguments.
 
@@ -836,6 +837,7 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 - `tools/rcf_ready.py <project>` lists the project's open factory draft PRs with base `target_branch` that pass the ready rule (see [Publish](#10-publish)), and says why each other draft stays a draft; with `--apply` it marks the green ones ready.
 - It uses the same rule as preflight and merges nothing.
 - It reads `FACTORY_GH_TOKEN` from the environment and follows the same rule as the gate.
+- It needs `gh`, `archon` and [Archon's forge config](setup.md#machine-setup) (setup step 7), without `--apply` too.
 
 ### `tools/rcf_sweep.py`
 
@@ -908,6 +910,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 ### `tools/rcf_refresh.py`
 
 - `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check.
+- It needs `gh`, `archon` and [Archon's forge config](setup.md#machine-setup) (setup step 7), without `--apply` too.
 - It reads `FACTORY_SIGNING_CONFIG`, `FACTORY_GH_TOKEN`, every deny-list variable the policy names (`deny_list_env`, also an oracle's own) and, for analysis PRs, the data folder variable from the shell's environment, not from `~/.archon/.env`. Without the deny-list variables, the comment on a PR names no file or check.
 - Give it the checkout that the project's runs start from. The live-run skip sees only that clone's worktrees, and its lock is per clone: a second refresh on the same clone does nothing, one on another clone runs beside it.
 

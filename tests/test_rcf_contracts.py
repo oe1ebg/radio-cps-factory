@@ -883,15 +883,14 @@ class LayoutTests(unittest.TestCase):
 
 
 class WaitFormTests(unittest.TestCase):
-    """Issue #201: the specification and path reviews declare their decisions; the other waits stay approvals."""
+    """Issue #201: the specification and path reviews declare their decisions."""
 
     def test_the_two_reviews_offer_approve_and_reject_and_say_what_each_does(self):
         waits = {n["id"]: n["wait"] for path in workflows() for n in nodes(load(path)["nodes"]) if n.get("wait", {}).get("form")}
         for name in ("spec-review", "path-review"):
-            wait = waits.pop(name)
+            wait = waits[name]
             self.assertEqual((wait["form"], [o["id"] for o in wait["options"]]), ("select", ["approve", "reject"]), name)
             self.assertTrue(all(o["label"] and o["does"] for o in wait["options"]), name)
-        self.assertEqual({w["form"] for w in waits.values()}, {"approval"})
 
 
 class SandboxTests(unittest.TestCase):

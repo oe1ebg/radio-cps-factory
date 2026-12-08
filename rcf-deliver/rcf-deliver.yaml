@@ -661,7 +661,7 @@ nodes:
             options:
               - id: approve
                 label: "Approve"
-                does: "Accepts the specification; your text becomes its decision, or the answers to its questions. A specification the gate stopped stays stopped."
+                does: "Accepts a specification that waits for approval; your text becomes its decision. A specification with questions is not accepted: with text it is reworked with your answers, without text the run stops. A specification the gate stopped stays stopped."
               - id: reject
                 label: "Reject"
                 does: "With text, a specification that waits for your approval or answers is reworked with it. Otherwise the run stops."

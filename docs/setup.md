@@ -60,7 +60,7 @@ flowchart TD
 6. [ ] **Add the token of the automation account** (optional).
 
    - `FACTORY_GH_TOKEN=<token of the automation account>`.
-   - Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login.
+   - Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. Typed forge calls use the credential of Archon's forge config (next step), and the two accounts are not compared.
    - With it, every push, fetch and `gh` call of the gate uses this token and no other credential.
    - The pack is tested with a classic token with the scopes `repo` and `workflow`; the account needs write access to the project.
    - A run branch based on an older target can carry changes under `.github/workflows/`, and GitHub refuses that push from a token without the `workflow` scope.
@@ -128,6 +128,8 @@ archon hold lift                              # starts what the hold kept, in ar
 - The run row and its events stay.
 - `reuse_spec` can therefore only reuse a run that ended inside that window, and the run evidence on this machine lasts as long.
 - To keep more, set `retention.days` in the Archon config (`false` turns retention off); `archon workflow cleanup --retention` lists what the next pass would free.
+
+A pack that opens PRs through `archon forge` needs Archon's forge config for every project with `publication: "pull-request"` ([Machine setup](#machine-setup), step 7). Set it before you update such a machine.
 
 Do not run an older Archon binary against the database afterwards: newer versions write record fields that older ones refuse.
 
