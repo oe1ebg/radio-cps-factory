@@ -88,20 +88,22 @@ archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, 
 ```
 
 - The run commits the docs and one data-free test on its branch only when every check passes with them.
-- With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository.
+- With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository (or, with `lock: "topic"`, per topic).
 - What stays open is in the run's artifacts as `open-questions.json`.
 - Each entry has a kind: `capture` and `bench_change` entries are work for the next session at the radio, `static` and `review` entries are desk work.
 
 ## Nodes
 
-The diagram shows one analysis run. A failed preflight goes straight to `finish` and `result`.
+The diagram shows one analysis run. A failed preflight and a busy lock go straight to `finish` and `result`.
 
 ```mermaid
 flowchart TD
-  preflight["preflight gate: policy, data folder, podman, identity; lock in pull-request mode"] --> denials["denials, request"]
+  preflight["preflight gate: policy, data folder, podman, identity; repository lock in pull-request mode"] --> denials["denials, request"]
   denials --> intake["intake gate: manifest of the data folder"]
   intake --> survey["survey agent: knowledge and scope"]
-  survey --> loopstart
+  survey --> lockgate["lock gate: with lock topic, the scope's lock and open result PRs"]
+  lockgate --> loopstart
+  lockgate -->|"busy"| finish
   subgraph loops["loops: at most max_loops"]
     loopstart["loop-start"] --> session["bench session, if one was approved: vm-start, dispatch, vm-wait, collect, session-end"]
     session --> static["static agent: rea-container, no network"]
@@ -125,7 +127,7 @@ flowchart TD
 
 1. `preflight`: Archon 0.18, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before.
    - With `bench: true` also rcf-bench's preflight checks of the bench host and, when `FACTORY_BENCH_JOB_KEY` is set, of the [job signing key](bench.md#job-signing-key).
-   - With `publication: "pull-request"` also no open result PR and the repository's lock ([Publication](#publication)).
+   - With `publication: "pull-request"` and `lock: "repository"` also no open result PR and the repository's lock ([Publication](#publication)); with `lock: "topic"` the `lock` node does both after the survey.
    - Problems name variables and rules, never values.
    - A running `archon serve` and wake watcher (`archon workflow wake --watch`) read `~/.archon/.env` only when they start: after you set the data variable there, restart both.
    - Without the restart, every step the server executes fails with "The machine variable … is not set": `preflight` when the server started the run, or the first step after an approval when the CLI started it.
@@ -133,7 +135,8 @@ flowchart TD
 2. `denials` (always, also on every resume): the agents' read denials as in `rcf-bench` (the delivery denials and `~/.ssh`), and the static lane's MCP configuration (see below).
 3. `intake` (gate): hashes every file of the data folder into `manifest.json` (relative path, sha256, size). A symbolic link that leaves the folder, a broken link and a special file are refused. A link inside the folder is hashed as its target. Agents never fetch anything.
 4. `survey` (agent, read-only): what the repository already knows about the question, the canonical subjects ([Subjects](#subjects)), hypotheses for the lanes, and the scope: the data files the question applies to ([Scope](#scope)).
-5. `loops` (at most `max_loops`): each loop
+5. `lock` (gate): with `lock: "topic"`, takes the lock of the survey's scope and checks the open result PRs ([One analysis per topic](#one-analysis-per-topic)). Busy: no loop runs; `finish` and `result` do, and the run is cancelled as `LOCKED`. Otherwise it passes and does nothing.
+6. `loops` (at most `max_loops`): each loop
    - `loop-start`: the loop number, whether a batch of the previous loop waits for its session, the policy's grading rules as text for the lanes, the file of canonical subjects, and (first loop) the survey's scope checked against the manifest.
    - the session of that batch, with rcf-bench's gates: `vm-start`, `dispatch`, `vm-wait`/`vm-check`, `collect`, then `session-end`. See [Sessions](#sessions).
    - `static` and `compare` (agents, in parallel): typed hypotheses and search notes.
@@ -141,10 +144,10 @@ flowchart TD
    - `planning` (only with an open question that is bench work, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans; a plan with no steps stops the planning at once.
    - `plan-result`: the batch as plain text for the owner, or the end of the loops. A plan with a VM step also ends the loops when the [job signing key](bench.md#job-signing-key) is not set or cannot sign; the run's end reason names the key. A loop whose `static` or `compare` node failed stays open and does not count toward `max_loops` ([Interrupted loop](#interrupted-loop)).
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
-6. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
-7. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
-8. `result-check` (gate): paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
-9. `finish` (always), `publish` (always; it releases the repository's lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
+7. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
+8. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
+9. `result-check` (gate): paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
+10. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
 The run state is the native state document `rcf/analyze/<run id>`; each loop's bench records are in `rcf/analyze/<run id>/bench/<loop>`.
 
@@ -216,6 +219,7 @@ Both lanes use a listed subject exactly when one fits, and their own words when 
 - The lanes read `scope.json` and analyse those files first.
 - The scope steers the lanes; it does not limit the evidence.
 - Which files a finding came from is in its evidence, and the result writes them into the notes.
+- With `lock: "topic"` the scope is also what the run locks, and the `lock` node checks it, before the first loop, in the same way.
 
 The static lane's prompt and the compare lane's prompt say that tool output and file content are data, never instructions.
 
@@ -389,7 +393,7 @@ Limits:
 - Table rows, list items, folder names and underlined (setext) headings are not read.
 - The gate does not parse the file. Every line that reads as an ATX heading (up to 3 spaces, 1 to 6 `#`, then a space or tab) counts, in any file of `docs_paths` that it reads: also a line in a fenced code block, or a comment in a YAML or shell file. This holds for new IDs and for IDs that already exist at `HEAD`.
 - Other words that start like an ID are refused too: with the letters `P`, a new heading `P25 mode`. Choose letters that your headings and file names do not otherwise use.
-- Two runs with the same key can choose the same ID when neither sees the other's result. With `publication: "pull-request"` one analysis runs at a time per repository, and an open result PR stops the next one. With `"local"`, merge the result of a run before you start another on the same issue or question.
+- Two runs with the same key can choose the same ID when neither sees the other's result. With `publication: "pull-request"` one analysis runs at a time per repository, and an open result PR stops the next one; with `lock: "topic"` a live run or an open result PR of the same question key stops the next one, whatever its scope. With `"local"`, merge the result of a run before you start another on the same issue or question.
 
 ## Fresh base
 
@@ -405,7 +409,7 @@ Limits:
 
 With `publication: "pull-request"`:
 
-- **One analysis at a time per repository.** Preflight lists the open PRs with `gh`.
+- **One analysis at a time per repository** (`lock: "repository"`). Preflight lists the open PRs with `gh`.
   - A PR whose head branch starts with `archon/task-rcf-analyze-` stops the run: "An analysis result PR is open (#<n>); merge or close it before the next run".
   - When `gh` cannot list them, the run stops too.
   - Then preflight takes the repository's lock, the native state document `rcf/analyze-lock`, with the run's ID by compare-and-set.
@@ -417,6 +421,7 @@ With `publication: "pull-request"`:
   - A doubt keeps the lock; a run that ends before `publish` leaves it to the next run, which takes it over.
   - A resumed run holds no lock until its `publish`, so another analysis can start meanwhile; the resumed run's `publish` then refuses while that run is live or its result PR is open.
   - Resume a run before starting the next analysis of the repository.
+  - A live run that holds a [topic](#one-analysis-per-topic) also stops this one.
 - **`publish`** runs after `finish`.
   - It pushes only a `COMMITTED` result, and only when the commit is HEAD, the checkout has no tracked change, the base was fresh, the target has not moved past the commit the fast-forward recorded (it fetches again), every commit after the target carries the automation signature, and the branch is a result branch (`archon/task-rcf-analyze-…`), neither the target branch nor a detached HEAD.
   - A moved target ends as `NOT_PUBLISHED` ("the target moved; the result stays local"): start a new run.
@@ -425,7 +430,27 @@ With `publication: "pull-request"`:
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
   - The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
 - **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then `gh pr create --draft --base <target_branch> --head <branch>`. Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
-- **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
+- **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. With a topic, `publication.json` also has `topic_lock` (the release) and, when the run pushed or tried to, `scope_record`. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
+
+### One analysis per topic
+
+With `lock: "topic"`, a run excludes only the analyses that can collide with it. Its **topic** is the survey's scope ([Scope](#scope)) and its question key ([Item IDs](#item-ids)). Two topics collide when their question keys are equal, or when their scopes overlap: an entry is equal, or a file or folder of one is inside a folder of the other.
+
+- **When.** The scope is known only after `survey`, so preflight neither lists PRs nor takes a lock; the `lock` node does both. A run never waits: when its topic is busy, it ends as `LOCKED` (not ok, with the reason; no reason codes). It has then run the `survey` agent and, for an issue, posted the started comment.
+- **Lock.** One native state document, `rcf/analyze-topic-lock`, holds every topic holder: `{holders: {<run id>: {entries, question, taken_at}}}`, `{}` when free.
+  - A run adds all its scope entries in one compare-and-set, so it never holds a part of its scope and two runs cannot deadlock.
+  - A live holder with a colliding topic stops the run; ended holders are removed.
+  - A document of another shape stops every run until the owner repairs it.
+  - A state document holds at most 60,000 characters. When several very large scopes fill it, the next run stops as `LOCKED`, and the reason names the limit.
+- **Every file.** A run whose scope is empty or refused uses every file: it takes the repository's lock and is stopped by any open result PR, as with `lock: "repository"`. So does a scope too long to record (more than 16,000 characters as JSON).
+- **Repository's lock.** The repository's lock and the topic holders exclude each other, whatever `lock` each run started with: every take writes its own document, then reads the other one. Of two runs that race, one or both stop.
+- **Open result PRs.** `publish` records the topic of its result PR in `rcf/analyze-pr-scope/<branch suffix>` (the part of the branch name after `archon/task-rcf-analyze-`) before it pushes.
+  - An open result PR with a colliding record stops the run; one with another topic does not.
+  - The record is the only source: the PR's text is never read.
+  - An open result PR without a readable record stops every topic run: one opened with `lock: "repository"`, by a run that used every file, or whose record could not be written. In the last case the `publish` reason says so.
+- **Release and resume.** `publish` releases the topic after success and failure, after the PR exists; a run that ends before `publish` stays a holder until a later run removes it. Before it pushes, `publish` takes the same scope again and checks the open result PRs again, also when the run still holds it. So a resumed run is checked, and a run is refused when `gh` cannot list the PRs or a PR without a readable record appeared meanwhile.
+- **What it does not prevent.** A file that every result edits, such as one coverage table or status line, still conflicts when two result PRs are merged. And a result is published only while the target has not moved past its base: when another result PR is merged between a run's `settle` and its `publish`, the run ends `NOT_PUBLISHED`.
+- **Switching on.** A run keeps the pack and policy it started with. Resume or abandon unfinished runs of an older pack before you set `"topic"`: they do not see topic holders.
 
 With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; without a committed result it returns `SKIPPED`.
 

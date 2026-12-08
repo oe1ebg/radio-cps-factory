@@ -690,6 +690,12 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(top["request"]["depends_on"], ["denials"])
         self.assertEqual(top["survey"]["depends_on"], ["intake", "request"])
 
+    def test_the_loops_run_only_with_the_lock_of_the_survey_scope(self):
+        top = {n["id"]: n for n in self.doc()["nodes"]}
+        self.assertEqual(top["lock"]["depends_on"], ["survey"])
+        self.assertEqual((top["loops"]["depends_on"], top["loops"]["when"]), (["lock"], "$lock.output.ready == true"))
+        self.assertIn("lock", top["finish"]["depends_on"])
+
     def test_bounds_match_the_gates(self):
         gates = self.gates()
         by_id = {n["id"]: n for n in nodes(self.doc()["nodes"])}

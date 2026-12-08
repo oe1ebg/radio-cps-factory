@@ -49,6 +49,39 @@ class PublicationPolicyTests(unittest.TestCase):
             rcf.validate_policy({**base.DELIVERY, "analyze": base.analyze_policy(publication="push")})
 
 
+class TopicPolicyTests(unittest.TestCase):
+    def policy(self, without=(), **overrides):
+        policy = base.whole_policy(**{"publication": "pull-request", "notes_dir": "docs/notes",
+                                      "new_id": "U-{issue}{suffix}", "lock": "topic", **overrides})
+        for key in ("notes_path", *without):
+            del policy["analyze"][key]
+        return policy
+
+    def check(self, policy):
+        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
+
+    def test_repository_is_the_default_and_topic_needs_what_keeps_results_apart(self):
+        self.assertEqual(analyze.lock_mode(base.analyze_policy()), "repository")
+        self.check(base.whole_policy(lock="repository"))
+        self.check(self.policy())
+        with_notes_path = self.policy()
+        del with_notes_path["analyze"]["notes_dir"]
+        with_notes_path["analyze"]["notes_path"] = "docs/notes.md"
+        cases = {"other value": self.policy(lock="run"), "local": self.policy(publication="local"),
+                 "no publication": self.policy(without=("publication",)), "no new_id": self.policy(without=("new_id",)),
+                 "notes_path": with_notes_path}
+        for name, policy in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.check(policy)
+
+    def test_scopes_overlap_by_equal_entries_and_folders(self):
+        for a, b, overlap in (("a/x", "a/x", True), ("a/", "a/b/x", True), ("a/b/", "a/", True), ("a/x", "a/y", False),
+                              ("a/v5/", "a/v50/x", False), ("a/v5", "a/v5/", False)):
+            with self.subTest((a, b)):
+                self.assertEqual(analyze.scopes_overlap([a], [b]), overlap)
+                self.assertEqual(analyze.scopes_overlap([b], ["z", a]), overlap)
+
+
 class PublishCase(base.AnalyzeCase):
     """The checkout of AnalyzeCase with a bare remote that holds main, the run's branch cut from it, the repository's
     lock in memory and a gh stand-in."""
@@ -68,6 +101,8 @@ class PublishCase(base.AnalyzeCase):
         self.git("push", "-q", "origin", "main")
         self.git("switch", "-q", "-c", BRANCH)
         self.lock = base.MemoryState()
+        self.topics = base.MemoryState()
+        self.pr_records: dict[str, base.MemoryState] = {}
         self.alive = {OTHER_RUN: True}
         self.listed, self.listed_exit, self.create_exit = "[]", 0, 0
         self.gh_calls: list[list[str]] = []
@@ -75,7 +110,9 @@ class PublishCase(base.AnalyzeCase):
 
     def make(self):
         gates = super().make()
-        gates._lock_state = self.lock if hasattr(self, "lock") else None
+        if hasattr(self, "lock"):
+            gates._lock_state, gates._topic_state = self.lock, self.topics
+            gates.pr_scope_state = lambda name: self.pr_records.setdefault(name, base.MemoryState())
         gates.live = lambda run: self.alive.get(run, False)
         return gates
 
@@ -494,6 +531,327 @@ class PublishTests(PublishCase):
         published = self.publish()
         self.assertEqual((published["status"], self.gh_calls[1:]), ("SKIPPED", []))
         self.assertEqual(self.gates.analyze_result({})["status"], "OPEN")
+
+
+class TopicLockTests(PublishCase):
+    """analyze.lock "topic": this run and others share the lock documents and the PR records."""
+    TOPIC = {"lock": "topic", "notes_dir": "docs/notes", "new_id": "U-{issue}{suffix}"}
+    SCOPE = "sample-a.bin"
+
+    def setUp(self):
+        super().setUp()
+        policy = base.whole_policy(publication="pull-request", **self.TOPIC)
+        del policy["analyze"]["notes_path"]
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy))
+        self.git("commit", "-qam", "topic")
+        self.git("push", "-q", "origin", "HEAD:main")
+
+    def holder(self, *entries, question="99", run=OTHER_RUN):
+        self.topics.value = {"holders": {run: {"entries": list(entries), "question": question, "taken_at": "-"}}}
+
+    def lock_gate(self, *scope):
+        with self.forge():
+            result = self.gates.analyze_lock({"survey": {"scope": list(scope), "scope_note": "", "subjects": [],
+                                                         "hypotheses": []}})
+        self.assertEqual(base.conforms("lock", result), [])
+        return result
+
+    def locked(self, *scope):
+        self.started()
+        return self.lock_gate(*scope)
+
+    def holders(self):
+        return sorted(self.topics.value.get("holders", {}))
+
+    def result_pr(self, number=7, **record):
+        branch = analyze_gates.RUN_BRANCH_PREFIX + "0123"
+        self.listed = json.dumps([{"number": number, "headRefName": branch}])
+        if record:
+            store = self.pr_records["0123"] = base.MemoryState()
+            store.value = {"schema_version": 1, "branch": branch, "run_id": OTHER_RUN, "question": "99", **record}
+
+    def test_preflight_leaves_the_lock_and_the_open_prs_to_the_lock_gate(self):
+        self.result_pr()
+        self.holder("sample-a.bin")
+        self.started()
+        self.assertEqual((self.gh_calls, self.lock.value, self.holders()), ([], {}, [OTHER_RUN]))
+
+    def test_disjoint_scopes_both_take_their_locks(self):
+        self.holder("sub/")
+        result = self.locked(self.SCOPE)
+        self.assertEqual((result["ready"], result["mode"], result["entries"]), (True, "topic", 1))
+        self.assertEqual(self.holders(), sorted([OTHER_RUN, base.RUN_ID]))
+        self.assertEqual(self.lock.value, {})
+
+    def test_an_overlapping_scope_or_the_same_question_stops_the_second_run(self):
+        self.started()
+        question = self.gates.question_key()
+        cases = {"file in folder": (["sub/"], "99", ["sub/sample-b.bin"]),
+                 "reversed order": (["sub/", "sample-a.bin"], "99", ["sample-a.bin", "sub/"]),
+                 "same question": (["sub/"], question, ["sample-a.bin"])}
+        for name, (held, asked, scope) in cases.items():
+            with self.subTest(name):
+                (self.root / "artifacts" / "scope.json").unlink(missing_ok=True)
+                self.holder(*held, question=asked)
+                result = self.lock_gate(*scope)
+                self.assertEqual((result["ready"], result["problems"]), (False, [analyze_gates.TOPIC_HELD]))
+                self.assertEqual(self.holders(), [OTHER_RUN])
+        self.gates.analyze_finish({})
+        self.assertEqual(self.publish()["status"], "SKIPPED")
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"], final["codes"]), (False, "LOCKED", ""))
+        self.assertIn(analyze_gates.TOPIC_HELD, final["reason"])
+        self.assertEqual(self.holders(), [OTHER_RUN])
+
+    def test_a_holder_that_ended_is_taken_over(self):
+        self.holder(self.SCOPE)
+        self.alive[OTHER_RUN] = False
+        self.lock.value = {"run_id": OTHER_RUN, "taken_at": "-"}
+        self.assertTrue(self.locked(self.SCOPE)["ready"])
+        # Its resume finds it holds neither, so it must take and check again.
+        self.assertEqual((self.holders(), self.lock.value), ([base.RUN_ID], {}))
+
+    def test_a_live_repository_holder_stops_a_topic_run(self):
+        self.lock.value = {"run_id": OTHER_RUN, "taken_at": "-"}
+        result = self.locked(self.SCOPE)
+        self.assertEqual((result["ready"], result["problems"]), (False, [analyze_gates.LOCK_HELD]))
+        self.assertEqual((self.holders(), self.lock.value["run_id"]), ([], OTHER_RUN))
+
+    def test_a_repository_lock_that_cannot_be_read_stops_a_topic_run(self):
+        def unreadable():
+            raise ValueError("State read failed")
+        self.started()
+        self.lock.get = unreadable
+        self.assertFalse(self.lock_gate(self.SCOPE)["ready"])
+        self.assertEqual(self.holders(), [])
+
+    def test_a_repository_lock_taken_while_a_topic_run_takes_its_topic_is_seen(self):
+        real = self.topics.put
+
+        def put(revision, value):
+            real(revision, value)
+            if base.RUN_ID in value.get("holders", {}):
+                self.lock.value = {"run_id": OTHER_RUN, "taken_at": "-"}
+        self.topics.put = put
+        self.assertEqual(self.locked(self.SCOPE)["problems"], [analyze_gates.LOCK_HELD])
+        self.assertEqual(self.holders(), [])
+
+    def test_a_run_without_a_result_releases_its_topic(self):
+        self.assertTrue(self.locked(self.SCOPE)["ready"])
+        self.gates.analyze_finish({})
+        self.assertEqual(self.publish()["status"], "SKIPPED")
+        self.assertEqual(self.holders(), [])
+
+    def test_a_record_or_release_that_times_out_does_not_stop_publish(self):
+        self.commit_result()
+        real = self.topics.put
+
+        def timeout(*_):
+            raise subprocess.TimeoutExpired("archon", 30)
+
+        def put(revision, value):  # the take before the push succeeds, the release does not
+            if base.RUN_ID not in value.get("holders", {}):
+                timeout()
+            real(revision, value)
+        self.topics.put = put
+        record = base.MemoryState()
+        record.put = timeout
+        self.pr_records[BRANCH.removeprefix(analyze_gates.RUN_BRANCH_PREFIX)] = record
+        published = self.publish()
+        self.assertEqual((published["status"], published["pr_url"]), ("PR_OPEN", PR_URL), published["reason"])
+        saved = self.artifact("publication.json")
+        self.assertTrue(saved["scope_record"].startswith("failed:"), saved)
+        self.assertTrue(saved["topic_lock"].startswith("kept:"), saved)
+
+    def test_an_empty_scope_takes_the_repository_lock_unless_a_topic_is_held(self):
+        self.holder("sub/")
+        result = self.locked()
+        self.assertEqual((result["ready"], result["mode"], result["problems"]),
+                         (False, "repository", [analyze_gates.LOCK_HELD]))
+        self.assertEqual((self.lock.value, self.holders()), ({}, [OTHER_RUN]))
+        self.alive[OTHER_RUN] = False
+        self.assertTrue(self.lock_gate()["ready"])
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
+        self.gates.analyze_publish({})
+        self.assertEqual(self.lock.value, {})
+
+    def test_an_empty_scope_is_stopped_by_any_open_result_pr(self):
+        self.result_pr(entries=["sub/"])
+        result = self.locked()
+        self.assertEqual(result["problems"], [analyze_gates.OPEN_PR.format(7)])
+        self.assertEqual(self.lock.value, {})
+
+    def test_a_scope_too_long_to_record_takes_the_repository_lock(self):
+        with patch.object(analyze_gates, "TOPIC_RECORD_MAX", 10):
+            result = self.locked(self.SCOPE)
+        self.assertEqual((result["ready"], result["mode"], self.lock.value["run_id"]), (True, "repository", base.RUN_ID))
+
+    def test_a_lost_compare_and_set_is_tried_again_a_bounded_number_of_times(self):
+        real, lost = self.topics.put, []
+
+        def conflict(times):
+            def put(revision, value):
+                if len(lost) < times:
+                    lost.append(1)
+                    raise ValueError("CAS conflict")
+                real(revision, value)
+            return put
+        self.topics.put = conflict(1)
+        self.assertTrue(self.locked(self.SCOPE)["ready"])
+        self.gates.release_topic()
+        lost.clear()
+        self.topics.put = conflict(analyze_gates.LOCK_TRIES)
+        result = self.lock_gate(self.SCOPE)
+        self.assertFalse(result["ready"])
+        self.assertTrue(result["problems"][0].startswith(analyze_gates.TOPIC_HELD))
+        self.assertEqual(len(lost), analyze_gates.LOCK_TRIES)
+
+    def test_a_document_of_another_shape_stops_the_run_and_stays(self):
+        self.topics.value = {"holders": ["?"]}
+        self.assertFalse(self.locked(self.SCOPE)["ready"])
+        self.assertEqual(self.topics.value, {"holders": ["?"]})
+
+    def test_open_result_prs_block_by_their_recorded_scope(self):
+        self.started()
+        question = self.gates.question_key()
+        open_pr = analyze_gates.OPEN_TOPIC_PR.format(7)
+        cases = {"disjoint": ({"entries": ["sub/"]}, []),
+                 "overlap": ({"entries": [self.SCOPE]}, [open_pr]),
+                 "same question": ({"entries": ["sub/"], "question": question}, [open_pr]),
+                 "no record": ({}, [open_pr]),
+                 "other branch": ({"entries": ["sub/"], "branch": "x"}, [open_pr]),
+                 "other shape": ({"entries": "sub/"}, [open_pr])}
+        for name, (record, problems) in cases.items():
+            with self.subTest(name):
+                self.pr_records.clear()
+                self.result_pr(**record)
+                result = self.lock_gate(self.SCOPE)
+                self.assertEqual(result["problems"], problems)
+                self.assertEqual(self.holders(), [] if problems else [base.RUN_ID])
+                self.gates.release_topic()
+        self.listed_exit = 1
+        self.assertEqual(self.lock_gate(self.SCOPE)["problems"], [analyze_gates.PR_LIST_FAILED])
+
+    def commit_result(self):
+        self.assertTrue(self.locked(self.SCOPE)["ready"])
+        self.one_loop()
+        with self.forge():
+            notes = self.gates.analyze_settle({})["notes_path"]
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n")
+        self.write(notes, "# Notes\n\n" + base.notes_line())
+        self.write("tests/test_header.py", base.TEST_SOURCE)
+        checked = self.gates.analyze_result_check({})
+        self.assertEqual(checked["status"], "COMMITTED", checked["reason"])
+        self.gates.analyze_finish({})
+
+    def test_publish_records_the_scope_before_the_pr_and_releases_the_topic(self):
+        self.commit_result()
+        seen = []
+        real = rcf.forge_execute
+
+        def watch(argv, *args, **kwargs):
+            if argv[1:3] == ["pr", "create"]:
+                seen.append(self.gates.pr_scope(BRANCH))
+            return real(argv, *args, **kwargs)
+        with patch.object(rcf, "forge_execute", watch):
+            published = self.publish()
+        self.assertEqual(published["status"], "PR_OPEN", published["reason"])
+        self.assertEqual((seen[0]["entries"], seen[0]["question"]), ([self.SCOPE], self.gates.question_key()))
+        self.assertEqual(self.holders(), [])
+        record = self.artifact("publication.json")
+        self.assertEqual((record["topic_lock"], record["scope_record"]), ("released", "written"))
+
+    def test_a_resumed_publish_retakes_the_same_scope_and_checks_again(self):
+        cases = {"free": (None, None, "PR_OPEN"),
+                 "disjoint holder": ("sub/", None, "PR_OPEN"),
+                 "overlapping holder": (self.SCOPE, None, analyze_gates.TOPIC_HELD),
+                 "overlapping PR": (None, [self.SCOPE], analyze_gates.OPEN_TOPIC_PR.format(7))}
+        for name, (held, pr, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.commit_result()
+                self.topics.value = {}  # an earlier publish pass released it
+                if held:
+                    self.holder(held)
+                if pr:
+                    self.result_pr(entries=pr)
+                published = self.publish()
+                if expected == "PR_OPEN":
+                    self.assertEqual(published["status"], expected, published["reason"])
+                else:
+                    self.assertIn(expected, published["reason"])
+                    self.assertFalse(self.remote_has_branch())
+                self.assertEqual(self.holders(), [OTHER_RUN] if held else [])
+
+    def test_a_publish_that_still_holds_its_topic_checks_again(self):
+        def repository_run():
+            self.lock.value = {"run_id": OTHER_RUN, "taken_at": "-"}
+        cases = {"repository holder": (repository_run, analyze_gates.LOCK_HELD),
+                 "PR without a record": (self.result_pr, analyze_gates.OPEN_TOPIC_PR.format(7))}
+        for name, (appear, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.commit_result()
+                self.assertEqual(self.holders(), [base.RUN_ID])
+                appear()
+                published = self.publish()
+                self.assertEqual(published["status"], "NOT_PUBLISHED", published["reason"])
+                self.assertIn(expected, published["reason"])
+                self.assertFalse(self.remote_has_branch())
+
+
+class TopicBesideRepositoryTests(PublishCase):
+    """A run with lock "repository" (the default) while other runs use lock "topic"."""
+
+    def test_the_lock_gate_passes_and_touches_nothing(self):
+        self.started()
+        self.gh_calls.clear()
+        before = dict(self.lock.value)
+        self.assertEqual(self.gates.analyze_lock({}),
+                         {"ready": True, "problems": [], "mode": "repository", "entries": 0})
+        self.assertEqual((self.gh_calls, self.lock.value, self.topics.revision), ([], before, 0))
+        self.assertNotIn("lock_step", self.state.value)
+
+    def test_a_live_topic_holder_stops_preflight(self):
+        self.topics.value = {"holders": {OTHER_RUN: {"entries": ["sub/"], "question": "99", "taken_at": "-"}}}
+        with self.forge():
+            result = self.gates.analyze_preflight({})
+        self.assertEqual((result["ready"], result["problems"]), (False, [analyze_gates.LOCK_HELD]))
+        self.assertEqual(self.lock.value, {})
+        self.alive[OTHER_RUN] = False
+        self.started()
+        self.assertEqual(self.lock.value["run_id"], base.RUN_ID)
+
+    def preflight_refused(self):
+        with self.forge():
+            result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        self.assertEqual(self.lock.value, {})
+        return result["problems"]
+
+    def test_topic_holders_that_cannot_be_read_stop_preflight(self):
+        self.topics.value = {"holders": ["?"]}
+        self.assertTrue(self.preflight_refused()[0].startswith(analyze_gates.LOCK_HELD))
+
+    def test_a_topic_taken_while_preflight_takes_the_lock_is_seen(self):
+        real = self.lock.put
+
+        def put(revision, value):
+            real(revision, value)
+            if value:
+                self.topics.value = {"holders": {OTHER_RUN: {"entries": ["sub/"], "question": "99", "taken_at": "-"}}}
+        self.lock.put = put
+        self.assertEqual(self.preflight_refused(), [analyze_gates.LOCK_HELD])
+
+    def test_a_resumed_publish_beside_a_live_topic_holder_is_not_published(self):
+        self.committed()
+        self.lock.value = {}  # an earlier publish pass released it
+        self.topics.value = {"holders": {OTHER_RUN: {"entries": ["sub/"], "question": "99", "taken_at": "-"}}}
+        published = self.publish()
+        self.assertEqual(published["status"], "NOT_PUBLISHED")
+        self.assertIn(analyze_gates.LOCK_HELD, published["reason"])
+        self.assertFalse(self.remote_has_branch())
+        self.assertEqual(self.lock.value, {})
 
 
 class LocalPublishTests(PublishCase):

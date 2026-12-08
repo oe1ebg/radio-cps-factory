@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository, or per topic with the policy's lock topic."
 provider: claude
 worktree:
   enabled: true
@@ -36,6 +36,12 @@ display:
           kind: agent
           covers:
             - survey
+        - title: "Lock"
+          text: "With lock topic: takes the lock of the survey's scope and checks the open result PRs."
+          icon: check
+          kind: gate
+          covers:
+            - lock
     - label: "Session"
       cards:
         - title: "Loop start"
@@ -118,7 +124,7 @@ display:
     - label: "End"
       cards:
         - title: "Finish"
-          text: "Ends open sessions, releases the bench lock, removes the volume, the MCP configuration and the denials, publishes a committed result as a draft PR when the policy says so, releases the repository's lock, and decides."
+          text: "Ends sessions, frees the bench lock, removes volume, MCP file and denials, opens a draft PR if the policy says so, frees the analysis lock, and decides."
           icon: stop
           kind: gate
           covers:
@@ -324,6 +330,34 @@ nodes:
       required: [summary, subjects, hypotheses, scope, scope_note]
       additionalProperties: false
 
+  - id: lock
+    display:
+      label: "Lock"
+      text: "With lock topic: takes the lock of the survey's scope, or the repository's lock for an empty scope, and checks the open result PRs. Otherwise passes."
+    mutates_checkout: false
+    depends_on: [survey]
+    script: lock
+    runtime: bun
+    timeout: 600000
+    with:
+      survey: "$survey.output"
+    output_format:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        problems:
+          type: array
+          items:
+            type: string
+        mode:
+          type: string
+          enum: [none, repository, topic]
+        entries:
+          type: integer
+      required: [ready, problems, mode, entries]
+      additionalProperties: false
+
   # ---------------------------------------------------------------- loops
   # One loop: the session of the batch the previous loop planned (if any), the two lanes, the gate, and a plan for
   # the open bench work. Archon: a wait must end the body, so each loop first runs the batch that the owner answered at
@@ -332,7 +366,8 @@ nodes:
     display:
       label: "Analysis loops"
       text: "Session, lanes, gate and experiment plan, at most max_loops times."
-    depends_on: [survey]
+    depends_on: [lock]
+    when: "$lock.output.ready == true"
     loop_group:
       max_iterations: 5  # LOOPS_MAX in .shared/analyze_gates.py; the gate enforces max_loops
       on_exhausted: complete
@@ -1072,7 +1107,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: ends open sessions, releases the bench lock, removes the run's volume, the MCP configuration and the denials."
-    depends_on: [preflight, denials, request, issue-start, intake, survey, loops, settle, result-write, result-check]
+    depends_on: [preflight, denials, request, issue-start, intake, survey, lock, loops, settle, result-write, result-check]
     trigger_rule: all_done
     script: finish
     runtime: bun
@@ -1083,7 +1118,7 @@ nodes:
   - id: publish
     display:
       label: "Publish"
-      text: "pull-request policy, committed result: checks base, signatures and leaks, opens a draft PR. Otherwise pushes nothing. Then releases the repository lock."
+      text: "pull-request policy, committed result: checks base, signatures and leaks, opens a draft PR. Otherwise pushes nothing. Then releases the analysis lock."
     depends_on: [finish]
     trigger_rule: all_done
     script: publish
@@ -1172,7 +1207,7 @@ nodes:
   - id: stopped
     display:
       label: "Stopped"
-      text: "Ends a run without a result: stopped at preflight, refused at the result gate, or incomplete."
+      text: "Ends a run without a result: stopped at preflight or at the lock, refused at the result gate, or incomplete."
     depends_on: [result, issue-end]
     when: "$result.output.ok != true"
     cancel: "Analysis ended without a result: $result.output.reason"
