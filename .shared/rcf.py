@@ -64,6 +64,9 @@ ORACLE_CLONE_WAIT, ORACLE_CLONE_SECONDS, ORACLE_FETCH_SECONDS = 900, 600, 600
 CI_WAIT_DEFAULT, CI_POLL_SECONDS, CI_NAMES_SHOWN, CI_NAME_LENGTH = 1800, 30, 10, 40
 NODE_TIMEOUT_SECONDS = {"checkpoint": 7200, "qa-prepare": 3600, "qa-run": 7200, "radio": 21600, "ci": 7200,
                         "locate": ORACLE_CLONE_WAIT + ORACLE_CLONE_SECONDS + ORACLE_FETCH_SECONDS + GATE_MARGIN_SECONDS}
+MAX_ROUNDS_TOP = 8  # the highest policy values of max_rounds, max_qa_retries and max_review_rounds
+MAX_QA_RETRIES_TOP = 4
+MAX_REVIEW_ROUNDS_TOP = 4
 SYNC_ROUNDS = 2  # rounds that merge a target that advanced after a ready round, and validate again
 # Owner approvals of extra affected_paths per run (a round that changed or needs files outside the approved scope).
 PATH_APPROVALS = 2
@@ -74,12 +77,14 @@ REVIEW_LENSES = ("seams", "code", "tests", "errors", "docs", "ux")
 REVIEW_VERIFIERS = 3
 REVIEW_ASKS = 2  # questions per run to the owner about findings kept at the review limit; then it stops
 REVIEW_LENS_FINDINGS = 30
+REVIEW_FINDING_KEYS = ("file", "line", "severity", "requirement", "text", "prior")
+REVIEW_SEVERITIES = ("blocking", "note")
 REVIEW_TEXT_MAX = 300
 REVIEW_BRIEF_FINDINGS = 20  # kept findings in a brief and in the owner's question
 REVIEW_PR_NOTES = 60  # review notes in a PR body, which GitHub limits to 65536 characters
-# The most iterations the build loop can use; the gates enforce each part: max_rounds (<= 8), max_qa_retries (<= 4),
-# sync rounds, path approvals, blocked questions, refused answers, max_review_rounds (<= 4) and review questions.
-ROUND_ITERATIONS = 8 + 4 + SYNC_ROUNDS + 2 + BLOCKED_QUESTIONS + ANSWER_REFUSALS + 4 + REVIEW_ASKS
+# The most iterations the build loop can use; the gates enforce each part.
+ROUND_ITERATIONS = (MAX_ROUNDS_TOP + MAX_QA_RETRIES_TOP + SYNC_ROUNDS + PATH_APPROVALS + BLOCKED_QUESTIONS
+                    + ANSWER_REFUSALS + MAX_REVIEW_ROUNDS_TOP + REVIEW_ASKS)
 OWNER_TEXT_MAX = 8000  # characters of owner text (answers, feedback, approval); longer text is refused, never cut
 SPEC_REWORKS = 3  # reworked specifications per run, after gate problems or the owner's answers or feedback
 # Files that change together (issue #186): the recent commits read, the largest commit that still counts (a wider one
@@ -594,6 +599,11 @@ def tail(text: str, limit: int = 4000) -> str:
     return text if len(text) <= limit else "…" + text[-limit:]
 
 
+def rounds_outside_max_rounds(state: dict[str, Any]) -> int:
+    """The rounds that other limits bound: QA retries, sync rounds, owner approvals and review repairs."""
+    return sum(state.get(key, 0) for key in ("qa_retries", "sync_rounds", "path_rounds", "review_rounds"))
+
+
 def own_change_tree(cwd: Path, target: str, since: str) -> str:
     """The tree to diff HEAD against so that only the run's own work after `since` shows: `since` merged with what
     HEAD already has of the target, without a checkout. A diff from `since` itself would also show the target's changes
@@ -630,24 +640,25 @@ def diff_ranges(cwd: Path, tree: str, commit: str) -> tuple[str, dict[str, list[
     return diff["stdout"], ranges
 
 
-def review_finding_problems(item: Any, anchors: dict[str, list[list[int]]], requirements: set[str],
-                            prior: set[str]) -> list[str]:
-    """Reason codes why the gate refuses a lens's finding; empty for a valid one."""
-    if (not isinstance(item, dict) or set(item) != {"file", "line", "severity", "requirement", "text", "prior"}
-            or item["severity"] not in ("blocking", "note")
+def review_finding(item: Any, full: dict[str, list[list[int]]], new: dict[str, list[list[int]]],
+                   requirements: set[str], prior: set[str]) -> tuple[dict[str, Any], list[str]]:
+    """A lens's finding as the gate takes it, and the reason codes why it refuses it (empty: it takes it). Only the
+    shape, the location and an empty text refuse a finding: another slip must not drop a blocking one. So a line break
+    or an excess in the text is removed, and an unknown requirement or earlier finding is blanked. A finding that
+    raises an open one again may lie anywhere in the diff (full), another only in what is new."""
+    if (not isinstance(item, dict) or set(item) != set(REVIEW_FINDING_KEYS) or item["severity"] not in REVIEW_SEVERITIES
             or not all(isinstance(item[k], str) for k in ("file", "requirement", "text", "prior"))):
-        return ["shape"]
-    line, text = item["line"], item["text"]
+        return {}, ["shape"]
+    taken = {**item, "text": " ".join(item["text"].split())[:REVIEW_TEXT_MAX],
+             "requirement": item["requirement"] if item["requirement"] in requirements else "",
+             "prior": item["prior"] if item["prior"] in prior else ""}
+    line, anchors = item["line"], full if taken["prior"] else new
     codes = []
     if type(line) is not int or not any(first <= line <= last for first, last in anchors.get(item["file"], [])):
         codes.append("anchor")
-    if item["requirement"] and item["requirement"] not in requirements:
-        codes.append("requirement")
-    if item["prior"] and item["prior"] not in prior:
-        codes.append("prior")
-    if not text.strip() or len(text.splitlines()) != 1 or len(text) > REVIEW_TEXT_MAX:
+    if not taken["text"]:
         codes.append("text")
-    return codes
+    return taken, codes
 
 
 def apply_review_votes(findings: list[dict[str, Any]], voters: list[Any]) -> list[dict[str, Any]]:
@@ -901,12 +912,12 @@ def validate_rest(policy: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Shells are not allowed QA executables")
     if policy.get("publication", "pull-request") not in ("pull-request", "push", "none"):
         raise ValueError("Policy publication must be pull-request, push or none")
-    if type(policy.get("max_rounds", 4)) is not int or not 1 <= policy.get("max_rounds", 4) <= 8:
-        raise ValueError("Policy max_rounds must be 1..8")
-    if type(policy.get("max_qa_retries", 2)) is not int or not 0 <= policy.get("max_qa_retries", 2) <= 4:
-        raise ValueError("Policy max_qa_retries must be 0..4")
-    if type(policy.get("max_review_rounds", 2)) is not int or not 0 <= policy.get("max_review_rounds", 2) <= 4:
-        raise ValueError("Policy max_review_rounds must be 0..4")
+    if type(policy.get("max_rounds", 4)) is not int or not 1 <= policy.get("max_rounds", 4) <= MAX_ROUNDS_TOP:
+        raise ValueError("Policy max_rounds must be 1.." + str(MAX_ROUNDS_TOP))
+    if type(policy.get("max_qa_retries", 2)) is not int or not 0 <= policy.get("max_qa_retries", 2) <= MAX_QA_RETRIES_TOP:
+        raise ValueError("Policy max_qa_retries must be 0.." + str(MAX_QA_RETRIES_TOP))
+    if type(policy.get("max_review_rounds", 2)) is not int or not 0 <= policy.get("max_review_rounds", 2) <= MAX_REVIEW_ROUNDS_TOP:
+        raise ValueError("Policy max_review_rounds must be 0.." + str(MAX_REVIEW_ROUNDS_TOP))
     for key, default, top in (("approve_over_requirements", APPROVE_OVER_REQUIREMENTS, 20),
                               ("approve_over_affected_paths", APPROVE_OVER_AFFECTED_PATHS, 200)):
         if type(policy.get(key, default)) is not int or not 0 <= policy.get(key, default) <= top:
@@ -3116,8 +3127,7 @@ class Gates:
         # A sync round is bounded by SYNC_ROUNDS in the verdict; it does not use up max_rounds or max_qa_retries.
         if not reopened and not last.get("target_moved") and not approval and not last.get("review_repair") and (
                 last.get("qa_retry") and retries >= self.policy().get("max_qa_retries", 2)
-                or not last.get("qa_retry") and number - 1 - retries - state.get("sync_rounds", 0)
-                - state.get("path_rounds", 0) - state.get("review_rounds", 0) >= limit):
+                or not last.get("qa_retry") and number - 1 - rounds_outside_max_rounds(state) >= limit):
             return {"allowed": False, "round": number, "implement": False, "reason": "Round limit exhausted",
                     "model": state.get("model")}
         # Edits that a failed attempt at this round left in the checkout. They are an implementer's work, never the
@@ -4533,7 +4543,9 @@ class Gates:
 
         if not patch:
             return passed(None, "No change of the run's own to review")
-        folder = "rounds/" + str(number) + "/review/"
+        # One folder per reviewed commit: a round that is opened again never writes over the finished review whose
+        # findings the state still names as open.
+        folder = "rounds/" + str(number) + "/review/" + head[:12] + "/"
         files = {name: {"full": spans} for name, spans in ranges.items()}
         cursor = prior = delta = None
         if last:
@@ -4558,7 +4570,7 @@ class Gates:
             "notes": [n for r in reports for n in r.get("notes") or []], "prior_findings": prior})
         forced = sorted({"code", *(f["lens"] for f in kept_findings(self.read(prior)))} if prior else {"code"})
         state["review"] = {**review, "open": {"round": number, "commit": head, "cursor": cursor, "prior": prior,
-                                              "forced": forced}}
+                                              "folder": folder, "forced": forced}}
         self.put_state(revision, state)
         none = "none: first review"
         return {"review": True, "round": number, "commit": head, "continuation": bool(cursor),
@@ -4576,22 +4588,13 @@ class Gates:
             raise ValueError("No code review of this round at this commit reached this step")
         return revision, state, current
 
-    def review_lenses(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The lenses of this review: those the gate forces and those the route agent picks."""
-        revision, state, current = self.open_review("forced")
-        route = data["route"]
-        current["lenses"] = [lens for lens in REVIEW_LENSES if lens in current["forced"] or route[lens] is True]
-        current.pop("findings", None)
-        self.put_state(revision, state)
-        return {**{lens: lens in current["lenses"] for lens in REVIEW_LENSES},
-                "reason": str(route["reason"])[:REVIEW_TEXT_MAX]}
-
     def review_findings(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Collect the lenses' findings. A finding must name a line of the reviewed diff: a new one on a later review a
-        line of the correction. A refused finding is recorded by reason codes, never its text."""
-        revision, state, current = self.open_review("lenses")
-        number, review = current["round"], state["review"]
-        folder = "rounds/" + str(number) + "/review/"
+        """Collect the findings of the lenses that ran: those the gate forces and those the route agent picked. A
+        finding must name a line of the reviewed diff: a new one on a later review a line of the correction. A refused
+        finding is recorded by reason codes, never its text."""
+        revision, state, current = self.open_review("forced")
+        number, review, folder = current["round"], state["review"], current["folder"]
+        current["lenses"] = [x for x in REVIEW_LENSES if x in current["forced"] or data["route"][x] is True]
         files = self.read(folder + "diff.json")["files"]
         full = {name: spans["full"] for name, spans in files.items() if "full" in spans}
         new = {name: spans["delta"] for name, spans in files.items() if "delta" in spans} if current["cursor"] else full
@@ -4607,14 +4610,13 @@ class Gates:
             # The code lens checks every earlier finding, the others their own.
             own = {key for key, f in earlier.items() if lens in ("code", f["lens"])}
             for position, item in enumerate(report["findings"], 1):
-                again = isinstance(item, dict) and bool(item.get("prior"))
-                codes = (["shape"] if position > REVIEW_LENS_FINDINGS else
-                         review_finding_problems(item, full if again else new, requirements, own))
+                taken, codes = (({}, ["shape"]) if position > REVIEW_LENS_FINDINGS else
+                                review_finding(item, full, new, requirements, own))
                 if codes:
                     refused.append({"lens": lens, "finding": position, "codes": codes})
                     continue
-                findings.append({"id": "R" + str(serial), "lens": lens, **item,
-                                 "status": "note" if item["severity"] == "note" else "open"})
+                findings.append({"id": "R" + str(serial), "lens": lens, **taken,
+                                 "status": "note" if taken["severity"] == "note" else "open"})
                 serial += 1
             answers += [{"id": x["id"], "lens": lens, "reason": str(x.get("reason") or "")[:REVIEW_TEXT_MAX]}
                         for x in report["resolved"] if isinstance(x, dict) and x.get("id") in own]
@@ -4635,8 +4637,7 @@ class Gates:
         """Apply the verifiers' votes and finish the review of this commit. Archon skips this node when a route, lens
         or verifier node failed."""
         revision, state, current = self.open_review("findings")
-        number, review = current["round"], state["review"]
-        folder = "rounds/" + str(number) + "/review/"
+        number, review, folder = current["round"], state["review"], current["folder"]
         record = self.read(current["findings"])
         record["findings"] = apply_review_votes(
             record["findings"], [data.get("votes" + str(n)) for n in range(1, REVIEW_VERIFIERS + 1)])
@@ -4660,7 +4661,7 @@ class Gates:
                      for x in record["refused"]] or ["none"])]
         report = self.artifacts / folder / "report.md"
         report.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        review.update(open=None, rounds=sorted({*review.get("rounds", []), number}),
+        review.update(open=None, records=[*review.get("records", []), current["findings"]],
                       last={"round": number, "commit": current["commit"], "kept": len(kept), "report": str(report),
                             "findings": current["findings"]})
         self.put_state(revision, state)
@@ -4703,8 +4704,7 @@ class Gates:
             return {"round": number, "ready": False, "stop": False, "reason": str(start.get("reason") or "")[:600],
                     "ask": True, "paths_review": str(pending.get("refused") or "") + "\n\n" + str(pending.get("review") or "")}
         point = self.read("rounds/" + str(number) + "/checkpoint.json")
-        qa_path = self.artifacts / "rounds" / str(number) / "qa.json"
-        qa = json.loads(qa_path.read_text(encoding="utf-8")) if qa_path.exists() else None
+        qa = self.round_record(number, "qa.json")
         failing = [c for c in point["checks"] if c["exit_code"] != 0]
         radio_needed = bool(self.approved().get("radio_checks"))
         # Rounds validate the candidate against the project and the oracle. Radio requirements stay pending: the
@@ -4763,7 +4763,7 @@ class Gates:
         if qa_retry:
             exhausted = retries >= self.policy().get("max_qa_retries", 2)
         else:
-            exhausted = number - retries - syncs - state.get("path_rounds", 0) >= self.policy().get("max_rounds", 4)
+            exhausted = number - rounds_outside_max_rounds(state) >= self.policy().get("max_rounds", 4)
         if moved:
             exhausted = syncs >= SYNC_ROUNDS
         if review_kept:
@@ -4832,15 +4832,13 @@ class Gates:
                   "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": drift, "blocked": blocked_now,
                   "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected,
                   "ask": bool(ask), "ask_paths": ask["paths"] if ask else [], "review_repair": review_repair,
-                  "review": {"kept": len(kept), "report": review.get("report")},
                   "review_findings": [{k: f[k] for k in ("id", "lens", "file", "line", "requirement", "text")}
                                       for f in kept[:REVIEW_BRIEF_FINDINGS]]}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
         compact = {k: result[k] for k in ("round", "commit", "ready", "stop", "reason", "failing_tests", "uncovered",
                                            "reverted", "fixtures_unchanged", "qa_retry", "target_moved", "outside_scope",
-                                           "blocked", "commit_rejected", "review_repair", "review",
-                                           "review_findings")}
+                                           "blocked", "commit_rejected", "review_repair", "review_findings")}
         compact["qa_problems"] = [str(p)[:300] for p in result["qa_problems"][:10]]
         compact["qa_failures"] = result["qa_failures"]
         compact["failing_checks"] = [{"id": c["id"], "log": c["log"], "digest": ends(c["digest"], 40)} for c in failing]
@@ -5278,7 +5276,7 @@ class Gates:
         review = self.state.get()[1].get("review") or {}
         if not review.get("last"):
             return []
-        records = [self.read("rounds/" + str(n) + "/review/findings.json") for n in review.get("rounds", [])]
+        records = [self.read(path) for path in review.get("records", [])]
         others = [f for r in records for f in r["findings"] if f["status"] in ("note", "disproved", "pre_existing")]
         notes = sum(f["status"] == "note" for f in others)
         shown, withheld, codes = [], 0, set()
@@ -5694,7 +5692,7 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 ACTIONS = ("preflight", "init", "denials", "baseline", "request", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa",
-           "review_start", "review_lenses", "review_findings", "review_gate", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
+           "review_start", "review_findings", "review_gate", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
 
 
 def gate_action(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:

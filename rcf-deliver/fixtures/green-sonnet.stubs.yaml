@@ -9,7 +9,7 @@
 # a reachable `workflow:` node fails a dry run by design. A live run covers it.
 fixture:
   expect: completed
-  reached: [denials, baseline, spec-decide, spec-result, implement, checkpoint, qa, qa-run, review-start, review-route, review-lenses, review-seams, review-code, review-findings, review-gate, verdict, radio-plan, finish, publish, ci]
+  reached: [denials, baseline, spec-decide, spec-result, implement, checkpoint, qa, qa-run, review-start, review-route, review-seams, review-code, review-findings, review-gate, verdict, radio-plan, finish, publish, ci]
   resolved-text-contains:
     implement: BRIEF-TEXT
     specification: Add a tone field to the channel editor.
@@ -47,7 +47,6 @@ qa:
 qa-run: {status: PASS}
 review-start: {review: true, reason: first review, round: 1, commit: COMMIT-ID, continuation: false, diff: DIFF-FILE, delta: "none: first review", index: INDEX-FILE, prior: "none: first review", context: CONTEXT-FILE, seams: false, code: true, tests: false, errors: false, docs: false, ux: false}
 review-route: {seams: true, code: true, tests: false, errors: false, docs: false, ux: false, reason: a new field}
-review-lenses: {seams: true, code: true, tests: false, errors: false, docs: false, ux: false, reason: a new field}
 review-seams: {findings: [], resolved: []}
 review-code:
   findings:

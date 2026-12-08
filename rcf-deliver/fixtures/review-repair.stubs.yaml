@@ -2,7 +2,7 @@
 # published (a dry run runs the loop once, so the run ends in the escalation). `publish` and `ci` have no stub.
 fixture:
   expect: cancelled
-  reached: [qa, qa-run, review-start, review-route, review-lenses, review-seams, review-code, review-findings, review-verify-1, review-verify-2, review-verify-3, review-gate, verdict, radio-plan, finish, result, escalated-stop]
+  reached: [qa, qa-run, review-start, review-route, review-seams, review-code, review-findings, review-verify-1, review-verify-2, review-verify-3, review-gate, verdict, radio-plan, finish, result, escalated-stop]
   resolved-text-contains:
     review-code: DIFF-FILE
     review-verify-1: FINDINGS-FILE
@@ -37,7 +37,6 @@ qa:
 qa-run: {status: PASS}
 review-start: {review: true, reason: first review, round: 1, commit: COMMIT-ID, continuation: false, diff: DIFF-FILE, delta: "none: first review", index: INDEX-FILE, prior: "none: first review", context: CONTEXT-FILE, seams: false, code: true, tests: false, errors: false, docs: false, ux: false}
 review-route: {seams: true, code: true, tests: false, errors: false, docs: false, ux: false, reason: a new field}
-review-lenses: {seams: true, code: true, tests: false, errors: false, docs: false, ux: false, reason: a new field}
 review-seams: {findings: [], resolved: []}
 review-code:
   findings:

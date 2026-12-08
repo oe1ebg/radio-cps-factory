@@ -133,7 +133,6 @@ display:
           covers:
             - rounds.review-start
             - rounds.review-route
-            - rounds.review-lenses
             - rounds.review-seams
             - rounds.review-code
             - rounds.review-tests
@@ -1231,48 +1230,13 @@ nodes:
             required: [seams, code, tests, errors, docs, ux, reason]
             additionalProperties: false
 
-        - id: review-lenses
-          display:
-            label: "Lens gate"
-            text: "Adds the lenses the gate requires to the route agent's choice."
-          mutates_checkout: false
-          depends_on: [review-start, review-route]
-          trigger_rule: none_failed_min_one_success
-          when: "$review-start.output.review == true"
-          script: review-lenses
-          runtime: bun
-          timeout: 60000
-          with:
-            route:
-              from: $review-route.output
-              if_skipped: ""
-          output_format:
-            type: object
-            properties:
-              seams:
-                type: boolean
-              code:
-                type: boolean
-              tests:
-                type: boolean
-              errors:
-                type: boolean
-              docs:
-                type: boolean
-              ux:
-                type: boolean
-              reason:
-                type: string
-            required: [seams, code, tests, errors, docs, ux, reason]
-            additionalProperties: false
-
         - id: review-seams
           display:
             label: "Review: Seams"
             text: "Reads the change for types, contracts and boundaries."
           mutates_checkout: false
-          depends_on: [review-lenses]
-          when: "$review-lenses.output.seams == true"
+          depends_on: [review-start, review-route]
+          when: "$review-start.output.seams == true || $review-route.output.seams == true"
           command: review-lens
           model: sonnet
           with:
@@ -1328,8 +1292,8 @@ nodes:
             label: "Review: Code"
             text: "Reads the change for correctness and fit with the project."
           mutates_checkout: false
-          depends_on: [review-lenses]
-          when: "$review-lenses.output.code == true"
+          depends_on: [review-start, review-route]
+          when: "$review-start.output.review == true"
           command: review-lens
           model: opus
           with:
@@ -1385,8 +1349,8 @@ nodes:
             label: "Review: Tests"
             text: "Reads the change for regression protection."
           mutates_checkout: false
-          depends_on: [review-lenses]
-          when: "$review-lenses.output.tests == true"
+          depends_on: [review-start, review-route]
+          when: "$review-start.output.tests == true || $review-route.output.tests == true"
           command: review-lens
           model: sonnet
           with:
@@ -1442,8 +1406,8 @@ nodes:
             label: "Review: Errors"
             text: "Reads the change for swallowed failures and fallbacks."
           mutates_checkout: false
-          depends_on: [review-lenses]
-          when: "$review-lenses.output.errors == true"
+          depends_on: [review-start, review-route]
+          when: "$review-start.output.errors == true || $review-route.output.errors == true"
           command: review-lens
           model: sonnet
           with:
@@ -1499,8 +1463,8 @@ nodes:
             label: "Review: Docs"
             text: "Reads the change for stale or missing documentation."
           mutates_checkout: false
-          depends_on: [review-lenses]
-          when: "$review-lenses.output.docs == true"
+          depends_on: [review-start, review-route]
+          when: "$review-start.output.docs == true || $review-route.output.docs == true"
           command: review-lens
           model: sonnet
           with:
@@ -1556,8 +1520,8 @@ nodes:
             label: "Review: UX"
             text: "Reads the change for what the user of the change meets."
           mutates_checkout: false
-          depends_on: [review-lenses]
-          when: "$review-lenses.output.ux == true"
+          depends_on: [review-start, review-route]
+          when: "$review-start.output.ux == true || $review-route.output.ux == true"
           command: review-lens
           model: opus
           with:
@@ -1613,13 +1577,16 @@ nodes:
             label: "Finding gate"
             text: "Keeps the findings that name a line of the reviewed diff."
           mutates_checkout: false
-          depends_on: [review-start, review-lenses, review-seams, review-code, review-tests, review-errors, review-docs, review-ux]
+          depends_on: [review-start, review-route, review-seams, review-code, review-tests, review-errors, review-docs, review-ux]
           trigger_rule: none_failed_min_one_success
           when: "$review-start.output.review == true"
           script: review-findings
           runtime: bun
           timeout: 60000
           with:
+            route:
+              from: $review-route.output
+              if_skipped: ""
             seams:
               from: $review-seams.output
               if_skipped: ""

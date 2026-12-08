@@ -33,7 +33,7 @@ It replaces the earlier generic Factory pack for these projects. That pack stays
 Archon's Console draws the pack from the `display:` words in each workflow: the phases and cards of a run, and a label and a line per node. The engine never reads them.
 
 - The nodes that must not change the checkout declare `mutates_checkout: false`.
-- These are the read-only agents `oracle-questions`, `specification` and the reviewers of the [code review](#code-review), and the gate nodes `questions`, `answers`, `spec-decide`, `spec-check`, `spec-result`, `review-start`, `review-lenses`, `review-findings`, `review-gate`, `verdict`, `result` and `radio-plan`.
+- These are the read-only agents `oracle-questions`, `specification` and the reviewers of the [code review](#code-review), and the gate nodes `questions`, `answers`, `spec-decide`, `spec-check`, `spec-result`, `review-start`, `review-findings`, `review-gate`, `verdict`, `result` and `radio-plan`.
 - Archon compares the checkout's git-visible state before and after each of these nodes, and fails the node, naming the changed paths.
 - Writes to the run's artifacts and inside `.git` (`git fetch`, `git merge-tree`) do not count.
 
@@ -325,7 +325,7 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 
 #### Code review
 
-A round whose checks and QA passed gets a code review before the verdict. The rules are in `rcf.py` (`review_start`, `review_lenses`, `review_findings`, `review_gate`).
+A round whose checks and QA passed gets a code review before the verdict. The rules are in `rcf.py` (`review_start`, `review_findings`, `review_gate`).
 
 **What is reviewed**
 
@@ -343,16 +343,17 @@ A round whose checks and QA passed gets a code review before the verdict. The ru
 **Findings**
 
 - A finding names a file and a line in a hunk of the reviewed diff. On a later review a new finding must lie in the correction; one that raises an open finding again may lie anywhere in the diff. A finding about missing code names the changed line where it belongs.
-- The gate refuses a finding without such a line, with an unknown requirement or earlier finding, or with a text that is not one line of at most 300 characters. A refused finding does not block and is not published. The report names its lens, number and reason codes, never its text.
+- The gate refuses a finding without such a line, with an empty text or without the fields of a finding. A refused finding does not block and is not published. The report names its lens, number and reason codes, never its text.
+- Other slips do not refuse a finding: its text is made one line of at most 300 characters, and an unknown requirement or earlier finding is left blank.
 - Three independent verifiers judge each blocking finding. It is `disproved` when two say it is not real, `pre_existing` when two say it was there before the change, else `kept`. A verifier without a vote upholds it.
 - A kept finding stays open until its lens or the `code` lens resolves it. A lens that raises it again replaces it; the new finding closes it when it is only a note or the verifiers demote it.
-- `rounds/<n>/review/` holds the diff, `findings.json` and `report.md`.
+- `rounds/<n>/review/<commit>/` holds the diff, `findings.json` and `report.md` of the review of that commit. A round that is opened again does not write over a finished review.
 
 **Kept findings**
 
 - The verdict is not ready, and the next round's brief names them (`review_findings`, at most 20). The implementer fixes each one or says in its notes why it is wrong.
 - These rounds count against `max_review_rounds` (default 2), not against `max_rounds`.
-- A round that changes nothing gets no new review and stops the run for no progress.
+- A round that changes nothing gets no new review. Below the limit it stops the run for no progress; at the limit the owner is asked.
 - At the limit the owner is asked (`path-review`). Approval, with or without text, opens one more round that repairs them; the text goes through the same leak filter and limits as an answer to a [blocked implementer](#blocked-implementer). A rejection stops the run. There are at most two such questions per run; after that the run stops. A run with kept findings never publishes.
 
 **A review that does not finish**

@@ -459,7 +459,7 @@ class ReadOnlyNodeTests(unittest.TestCase):
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
                  "spec-result", "verdict", "result", "radio-plan", "ci",
                  # The code review: its agents and gates write only artifacts and state.
-                 *REVIEW_AGENTS, "review-start", "review-lenses", "review-findings", "review-gate",
+                 *REVIEW_AGENTS, "review-start", "review-findings", "review-gate",
                  # The intake request and the comments on the issue touch the tracker and the run state, never the checkout.
                  "request", "issue-start", "issue-spec-ask", "issue-spec-stopped", "issue-path-ask", "issue-radio-ask", "issue-end"}
     WRITES = {"init", "denials", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
@@ -552,18 +552,39 @@ class CodeReviewTests(unittest.TestCase):
 
     def test_a_failed_reviewer_skips_the_gates_after_it(self):
         by_id = self.by_id()
-        for name in ("review-lenses", "review-findings", "review-gate"):
+        for name in ("review-findings", "review-gate"):
             self.assertEqual(by_id[name]["trigger_rule"], "none_failed_min_one_success", name)
 
     def test_the_gates_get_every_reviewers_output(self):
         """A dry run does not check `with:` values."""
         by_id = self.by_id()
         sources = {name: {k: v["from"] for k, v in by_id[name]["with"].items()}
-                   for name in ("review-lenses", "review-findings", "review-gate")}
-        self.assertEqual(sources["review-lenses"], {"route": "$review-route.output"})
-        self.assertEqual(sources["review-findings"], {lens: "$review-%s.output" % lens
-                                                      for lens in ("seams", "code", "tests", "errors", "docs", "ux")})
+                   for name in ("review-findings", "review-gate")}
+        self.assertEqual(sources["review-findings"], {name: "$review-%s.output" % name for name in
+                                                      ("route", "seams", "code", "tests", "errors", "docs", "ux")})
         self.assertEqual(sources["review-gate"], {"votes%d" % n: "$review-verify-%d.output" % n for n in (1, 2, 3)})
+
+    def test_a_lens_runs_when_the_gate_forces_it_or_the_route_picks_it(self):
+        """The finding gate expects a report from exactly these lenses."""
+        by_id = self.by_id()
+        for lens in ("seams", "tests", "errors", "docs", "ux"):
+            self.assertEqual(by_id["review-" + lens]["when"],
+                             "$review-start.output.%s == true || $review-route.output.%s == true" % (lens, lens))
+        self.assertEqual(by_id["review-code"]["when"], "$review-start.output.review == true")
+
+    def test_the_lens_schemas_match_the_finding_gate(self):
+        """A value the schema allows and the gate does not would drop a finding without blocking."""
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        by_id = self.by_id()
+        for lens in rcf.REVIEW_LENSES:
+            listed = by_id["review-" + lens]["output_format"]["properties"]["findings"]
+            item = listed["items"]
+            self.assertEqual((listed["maxItems"], set(item["required"]), set(item["properties"]),
+                              tuple(item["properties"]["severity"]["enum"]), item["properties"]["text"]["maxLength"]),
+                             (rcf.REVIEW_LENS_FINDINGS, set(rcf.REVIEW_FINDING_KEYS), set(rcf.REVIEW_FINDING_KEYS),
+                              rcf.REVIEW_SEVERITIES, rcf.REVIEW_TEXT_MAX), lens)
+        self.assertEqual(len([i for i in by_id if i.startswith("review-verify-")]), rcf.REVIEW_VERIFIERS)
 
     def test_the_loop_bound_matches_the_gates(self):
         sys.path.insert(0, str(ROOT / ".shared"))
