@@ -757,8 +757,11 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertIn("subjects", by_id["loop-start"]["output_format"]["required"])
         self.assertEqual(by_id["survey"]["output_format"]["properties"]["subjects"]["maxItems"], analyze.SUBJECTS_MAX)
         for lane in ("static", "compare"):
-            self.assertIn("$loop-start.output.subjects",
-                          (ROOT / "rcf-analyze" / "commands" / (lane + ".md")).read_text(encoding="utf-8"), lane)
+            text = (ROOT / "rcf-analyze" / "commands" / (lane + ".md")).read_text(encoding="utf-8")
+            self.assertIn("$loop-start.output.subjects", text, lane)
+            # The prompt explains each kind of observation, so it names them itself: the same set as the gate's.
+            explained = text.split("`kind` is ", 1)[1].split("\n", 1)[0]
+            self.assertEqual(set(re.findall(r"`(\w+)` \(", explained)), set(analyze.OBSERVATION_KINDS), lane)
             self.assertIn("notes", by_id[lane]["output_format"]["required"])
             self.assertEqual(by_id[lane]["output_format"]["properties"]["notes"]["maxItems"], analyze.NOTES_MAX)
             observation = item(lane)["properties"]["observation"]["properties"]
