@@ -7,7 +7,7 @@ An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers
 1. **Preflight**: Archon version, project policy, signing identity, deny lists, device isolation, oracle sources, disk space and worktree count.
 2. **Baseline**: the project's checks and every oracle's checks run on the untouched base commit. A check that already fails stops the run before an agent starts, unless the issue names it as one the run repairs. A pass is stored per project and reused for the same commit, policy and oracle fixtures.
 3. **Oracle desk**: protocol questions go to one read-only child run per oracle. Only answers that pass a deterministic leak filter come back.
-4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked only for decisions, new dependencies, radio-safety changes, large orders and named failing baseline checks.
+4. **Specification**: requirements traced to the project's own spec IDs. The owner is asked for decisions, new dependencies, radio-safety changes, large orders and named failing baseline checks.
 5. **Rounds**: a sonnet implementer with a sandboxed shell, and opus for the radio-safety part only, a signed commit, the project's checks and every oracle's conformance checks without device access, then independent QA.
 6. **Radio session**, when the specification needs the real radio: the operator connects it and is present; the gate runs the policy's fixed radio checks with only the radio's port open.
 7. **Publication**: a push without force and a draft pull request, after a leak check of the PR text. A checks gate then waits for the project's checks of the published commit, and marks the PR ready only when they all passed, the PR has no conflict and its base is the target branch. Otherwise it stays a draft.
@@ -111,7 +111,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" 
   --input target_ref=refs/heads/<branch> --input reuse_spec=<earlier run ID>
 ```
 
-`reuse_spec` needs `target_ref`. At init, before any agent starts, the gate checks that the earlier run belongs to this project and that its `approved-spec.json` matches the approved digest in its run state. It then runs the specification gate on it again with the current policy and spec file. The run stops with the reason if any check fails, or if the current gate gives a reason for owner approval that the earlier approval did not cover. In that case, start the run without `reuse_spec`. A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands. The run's `00-specification.md` says so.
+`reuse_spec` needs `target_ref`. At init, before any agent starts, the gate checks that the earlier run belongs to this project and that its `approved-spec.json` matches the approved digest in its run state. It then runs the specification gate on it again with the current policy and spec file. The run stops with the reason if any check fails, or if the current gate gives a reason for owner approval that the earlier approval did not cover. The baseline gate also stops the run, after it ran the checks, when a check named in the issue fails on the base commit and the earlier approval did not show it. In these cases, start the run without `reuse_spec`. A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands. The run's `00-specification.md` says so.
 
 ### Run a bench batch
 

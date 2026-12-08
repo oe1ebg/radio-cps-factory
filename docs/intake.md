@@ -49,7 +49,7 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `label_event_missing` | the issue's timeline has no event that added the label the gate checks (also when more than 100 label and rename events newer than it exist) |
 | `issue_edited_after_label` | the body was last edited at or after the time the label was last added |
 | `issue_renamed_after_label` | the title was changed at or after the time the label was last added |
-| `baseline_line_invalid` | `rcf-deliver` only: the `Baseline failing:` line is given more than once, is empty, or holds something that is not a check ID |
+| `baseline_line_invalid` | `rcf-deliver` only: the `Baseline failing:` line is given more than once, has an empty entry or names a check twice |
 | `baseline_check_unknown` | `rcf-deliver` only: the line names a check the policy does not have (the message lists the policy's check IDs) |
 
 ### Why the history is checked
@@ -75,7 +75,7 @@ Baseline failing: audit, unit
 - The IDs are those of the policy's `checks` and of the oracles' checks.
 - A body has at most one such line. A line in a code block counts too.
 
-The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes (docs/architecture.md). A named check that passes on the base commit changes nothing.
+The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes (docs/architecture.md). A named check that passes on the base commit changes nothing. A named check that could not run there stops the run.
 
 ## Triage with archon-triage
 
