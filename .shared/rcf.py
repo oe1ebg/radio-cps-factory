@@ -1416,6 +1416,138 @@ def archon_command() -> list[str]:
     return command
 
 
+# Typed forge operations (issue #201). The credential is the one of the machine's Archon forge config, not
+# FACTORY_GH_TOKEN, so every call goes through forge_call(), which first proves that both name the same account.
+FORGE_SECONDS = 120
+FORGE_MEMO: dict[tuple[str, ...], Any] = {}  # one gate process reads each login and repository once
+
+
+def archon_forge(cwd: Path, op: str, request: dict[str, Any]) -> Any:
+    """The Python port of the engine's forge(): one `archon forge <op>`, with the request in a private file so that
+    authored text stays out of argv. Returns the operation's value. Every other answer is a ValueError; nothing is
+    retried and no other credential or tool is tried."""
+    folder = Path(tempfile.mkdtemp(prefix="rcf-forge-"))
+    try:
+        data = folder / "request.json"
+        with open(os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+            json.dump(request, handle)
+        try:
+            ran = execute([*archon_command(), "forge", op, "--json", "--data-file", str(data)], cwd,
+                          timeout=FORGE_SECONDS)
+        except OSError as exc:
+            raise ValueError("forge " + op + ": the archon command did not run: " + type(exc).__name__) from None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    try:
+        answer = json.loads(ran["stdout"])
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool):
+        raise ValueError("forge " + op + " gave no answer (exit " + str(ran["exit_code"])
+                         + "); a write may or may not have happened")
+    if not answer["ok"]:
+        error, mutation = answer.get("error"), answer.get("mutation")
+        error = error if isinstance(error, dict) else {}
+        outcome = (mutation.get("outcome") if isinstance(mutation, dict) else None) or "failed"
+        raise ValueError("forge " + op + " " + str(outcome) + ": " + str(error.get("kind")) + ": "
+                         + str(error.get("message"))[:200])
+    # Exit 2 with an ok answer is a completed operation that the host could not record on the run.
+    result = answer.get("result")
+    if not isinstance(result, dict) or result.get("op") != op or "value" not in result:
+        raise ValueError("forge " + op + " answered for another operation")
+    return result["value"]
+
+
+def repo_name(repo: dict[str, str]) -> str:
+    return repo["host"] + "/" + repo["path"]
+
+
+def same_repo(first: dict[str, str], second: dict[str, str]) -> bool:
+    return repo_name(first).casefold() == repo_name(second).casefold()
+
+
+def resolve_remote(cwd: Path, url: str, web: bool = False) -> dict[str, Any]:
+    """What a forge plugin makes of a remote URL, or with web of a web URL. The URL stays out of every message: a
+    remote URL can carry a credential."""
+    found = archon_forge(cwd, "resolve", {"remote": url, **({"web": True} if web else {})})
+    if not isinstance(found, dict) or found.get("kind") != "resolved" or not isinstance(found.get("repo"), dict):
+        raise ValueError("A URL does not resolve to a repository through a forge plugin")
+    return found
+
+
+def forge_repository(cwd: Path, remote: str) -> dict[str, str]:
+    """The repository of this run's forge calls, read as the engine's repository() reads it (ARCHON_RUN_REPOSITORY).
+    It must be the repository the remote pushes to: a PR call must not name another one than the branch went to.
+    Outside a run, and for a run without a repository, it is the remote's."""
+    key = ("repository", str(cwd), remote)
+    if key not in FORGE_MEMO:
+        got = execute(["git", "remote", "get-url", "--push", remote], cwd)
+        if got["exit_code"] != 0:
+            raise ValueError("There is no remote " + remote)
+        pushed = resolve_remote(cwd, got["stdout"].strip())["repo"]
+        source = json.loads(os.environ.get("ARCHON_RUN_REPOSITORY") or "null")
+        run = pushed if source is None else (source["repo"] if "repo" in source
+                                             else resolve_remote(cwd, source["remote"])["repo"])
+        if not same_repo(run, pushed):
+            raise ValueError("The run's repository is " + repo_name(run) + ", but remote " + remote + " pushes to "
+                             + repo_name(pushed))
+        FORGE_MEMO[key] = run
+    return FORGE_MEMO[key]
+
+
+def pr_ref_from_url(cwd: Path, url: str) -> dict[str, Any]:
+    """The typed reference of the PR at a web URL."""
+    found = resolve_remote(cwd, url, web=True)
+    subject = found.get("subject")
+    if not isinstance(subject, dict) or subject.get("kind") != "pr":
+        raise ValueError("Not a pull request URL: " + url[:200])
+    return {"repo": found["repo"], "number": subject["number"]}
+
+
+def token_login(cwd: Path) -> str | None:
+    """The account FACTORY_GH_TOKEN belongs to, or None when gh cannot read it."""
+    key = ("token", str(cwd))
+    if key not in FORGE_MEMO:
+        asked = forge_execute(["gh", "api", "user", "--jq", ".login"], cwd, timeout=60)
+        login = asked["stdout"].strip()
+        if asked["exit_code"] != 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
+            return None
+        FORGE_MEMO[key] = login
+    return FORGE_MEMO[key]
+
+
+def check_forge_actor(cwd: Path, repo: dict[str, str]) -> str:
+    """The login the typed forge calls act as on repo. With FACTORY_GH_TOKEN set it must be the token's account, the
+    automation account. Without it there is no account to compare with."""
+    key = ("actor", str(cwd), repo_name(repo))
+    if key not in FORGE_MEMO:
+        found = archon_forge(cwd, "actor.self", {"repo": repo})
+        actor = found.get("actor") if isinstance(found, dict) else None
+        login = actor.get("login") if isinstance(actor, dict) else None
+        if not isinstance(login, str) or not login:
+            raise ValueError("The account of Archon's forge could not be read; nothing was written")
+        FORGE_MEMO[key] = login
+    actor_login = FORGE_MEMO[key]
+    if forge_token():
+        expected = token_login(cwd)
+        if expected is None:
+            raise ValueError("FACTORY_GH_TOKEN's login could not be read; nothing was written")
+        if expected.casefold() != actor_login.casefold():
+            raise ValueError("Archon's forge acts as " + actor_login + " on " + repo_name(repo)
+                             + ", not as the automation account " + expected + "; nothing was written")
+    return actor_login
+
+
+def forge_call(cwd: Path, repo: dict[str, str], op: str, request: dict[str, Any]) -> Any:
+    """One typed forge operation on repo, after the actor check."""
+    check_forge_actor(cwd, repo)
+    return archon_forge(cwd, op, request)
+
+
+def set_pr_draft(cwd: Path, ref: dict[str, Any], draft: bool) -> None:
+    forge_call(cwd, ref["repo"], "pr.draft" if draft else "pr.ready", {"ref": ref})
+
+
 # `archon workflow resume` accepts a failed or a paused run, so a failed run is live too.
 LIVE_RUN_STATUSES = ("running", "pending", "paused", "failed")
 LIVE_RUN_LIMIT = 1000
@@ -2162,11 +2294,9 @@ class Gates:
         problems: list[str] = []
         if policy.get("publication", "pull-request") != "none":
             problems += [p for p in [forge_remote_problem(self.cwd, policy.get("target_remote", "origin"))[1]] if p]
-        asked = forge_execute(["gh", "api", "user", "--jq", ".login"], self.cwd, timeout=60)
-        login = asked["stdout"].strip()
-        if asked["exit_code"] != 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
+        login = token_login(self.cwd)
+        if login is None:
             problems.append("FACTORY_GH_TOKEN is not valid: gh could not read the account it belongs to")
-            return None, problems
         return login, problems
 
     def target_policy(self) -> tuple[dict[str, Any], dict[str, Any]]:
