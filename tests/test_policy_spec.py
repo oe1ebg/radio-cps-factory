@@ -496,16 +496,46 @@ class StackParentMergedTests(T.Repo):
             self.assertNotIn("PARENT = 1", text)
             self.assertNotIn("<<<<<<<", text)
 
+    def assert_only_the_runs_lines(self, reviewed, *patches):
+        for name in patches:
+            lines = Path(reviewed[name]).read_text(encoding="utf-8").splitlines()
+            changed = [x for x in lines if x[:1] in "+-" and not x.startswith(("+++", "---"))]
+            self.assertEqual(changed, self.EXPECTED[name], name)
+
     def test_the_review_leaves_out_a_merged_parent_before_the_target_is_merged_in(self):
         self.begin_shared()
         with self.forge(None):
             self.stacked_round({"src/channels.py": self.SHARED % (8, 1)})
-        head = self.git("rev-parse", self.PARENT)
+            T.run_review(self.gates)
+            head = self.parent_writes(2)
+            self.stacked_round({})  # merges the parent branch
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 2) + "# done\n"})
         merge_commit = self.land("squash", delete=True)
         with self.forge(self.merged(head, merge_commit)):
             reviewed = self.gates.review_start({})
-        files = json.loads(Path(reviewed["index"]).read_text(encoding="utf-8"))["files"]
-        self.assertEqual(list(files), ["src/channels.py"])
+        self.EXPECTED = {"diff": ["-    return 4", "+    return 8", "+# done"], "delta": ["+# done"]}
+        self.assert_only_the_runs_lines(reviewed, "diff", "delta")
+
+    def test_a_review_after_the_landed_parent_was_merged_ignores_later_target_changes(self):
+        self.begin_shared()
+        with self.forge(None):
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 1)})
+        head = self.parent_writes(2)  # a change the run never merged from the parent branch
+        merge_commit = self.land("squash", delete=True)
+        with self.forge(self.merged(head, merge_commit)):
+            # The round merges the target with the landed parent; the implementer resolves the conflict.
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 2), "src/earlier.py": "X = 2\n"})
+            T.run_review(self.gates)
+            self.git("switch", "-q", "main")
+            self.git("pull", "-q", "origin", "main")
+            self.write("src/channels.py", self.SHARED % (4, 3))
+            self.git("commit", "-q", "-am", "target changes the parent's line")
+            self.git("push", "-q", "origin", "main")
+            self.git("switch", "-q", self.RUN)
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 3) + "# done\n"})
+            reviewed = self.gates.review_start({})
+        self.EXPECTED = {"diff": ["-    return 4", "+    return 8", "+# done"], "delta": ["+# done"]}
+        self.assert_only_the_runs_lines(reviewed, "diff", "delta")
 
     def test_a_target_ref_run_never_asks_the_forge(self):
         T.RoundTests.start_on(self, "refs/remotes/origin/archon/task-earlier", publish_earlier=True)

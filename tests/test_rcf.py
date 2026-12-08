@@ -4327,6 +4327,33 @@ class ReviewTests(Repo):
         self.assertIn("1 review notes withheld by the outbound leak filter (deny_term)", body)
         self.assertEqual(self.gates.publish({})["status"], "PUSHED")
 
+    def test_a_candidate_that_passed_without_agents_is_not_reported_as_reviewed(self):
+        self.write("src/channels.py", self.WIDE)  # the requirement already holds at the base
+        self.git("commit", "-q", "-am", "wide")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.begin()
+        self.build()
+        self.assertEqual(self.gates.review_start({})["reason"], "No change of the run's own to review")
+        summary = "\n".join(self.gates.review_summary())
+        self.assertIn("none ran", summary)
+        self.assertNotIn("no blocking finding", summary)
+
+    def test_the_pr_body_names_the_commit_the_agents_read_not_one_that_passed_without_them(self):
+        self.begin()
+        self.judge(self.build(self.WIDE))
+        read = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        self.write("src/other.py", "OTHER = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "target moved")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "rcf-deliver-1")
+        self.build()  # merges the target, and no change of the run's own
+        self.assertEqual(self.gates.review_start({})["reason"], "Nothing changed since the reviewed commit")
+        summary = "\n".join(self.gates.review_summary())
+        self.assertIn(read[:12], summary)
+        self.assertNotIn(self.git("rev-parse", "HEAD")[:12], summary)
+
     def test_a_kept_blocker_starts_a_repair_round_and_the_next_review_gets_the_prior_findings(self):
         self.begin(max_rounds=1)
         start = self.build(self.WIDE)

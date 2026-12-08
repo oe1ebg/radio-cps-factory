@@ -330,7 +330,7 @@ A round whose checks and QA passed gets a code review before the verdict. The ru
 **What is reviewed**
 
 - The run's own change: the diff from the run's base to the candidate commit, without the target's changes that rounds merged in. The base is merged with what the candidate has of the target (`git merge-tree`), and the candidate is compared with that tree. The scope is never a PR, and no agent chooses it.
-- After a [stack parent](#stack-parent-merged-and-kept) was merged by squash or rebase, only the files of the run's own commits are reviewed, and the target's version of the parent's lines counts.
+- After a [stack parent](#stack-parent-merged-and-kept) was merged by squash or rebase, its lines stay out of the review. Until the candidate merges the target, it is compared with the parent commits it has; after that, the target's version of the parent's lines counts.
 - Commits that the run did not make are not reviewed, also those it carries from an earlier run ([Continue an escalated run](deliver.md#continue-an-escalated-run)). Earlier runs' findings are not loaded.
 - A later review gets the previous findings and the correction since the reviewed commit.
 - A commit that was already reviewed is not reviewed again. Its result stands, for example in a QA retry or a round that changed nothing.

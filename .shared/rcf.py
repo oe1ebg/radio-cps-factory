@@ -611,11 +611,20 @@ def rounds_outside_max_rounds(state: dict[str, Any]) -> int:
 def own_change_tree(cwd: Path, target: str, since: str, parent_head: str | None = None) -> str:
     """The tree to diff HEAD against so that only the run's own work after `since` shows: `since` merged with what
     HEAD already has of the target, without a checkout. A diff from `since` itself would also show the target's changes
-    that rounds merged. After a stack parent was merged by squash or rebase (parent_head), what `since` has of the parent
-    is the merge base: the target's version of those lines counts, also when the parent changed them later."""
-    base = ["--merge-base=" + git(cwd, "merge-base", since, parent_head)] if parent_head else []
+    that rounds merged. parent_head is the head of a stack parent that was merged, possibly by squash or rebase. Until
+    HEAD merges the target after that, what HEAD has from upstream is the parent's commits. The first time it does,
+    `since` still holds the parent's original commits, which the target does not have: they are the merge base."""
+    def before_landing(commit: str) -> bool:
+        has = git(cwd, "merge-base", target, commit)
+        return execute(["git", "merge-base", "--is-ancestor", has, parent_head], cwd)["exit_code"] == 0
+
+    upstream, base = git(cwd, "merge-base", target, "HEAD"), []
+    if parent_head and before_landing("HEAD"):
+        upstream = git(cwd, "merge-base", "HEAD", parent_head)
+    elif parent_head and before_landing(since):
+        base = ["--merge-base=" + git(cwd, "merge-base", since, parent_head)]
     merged = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--no-messages", *base,
-                      git(cwd, "merge-base", target, "HEAD"), since], cwd)
+                      upstream, since], cwd)
     tree = (merged["stdout"].splitlines() or [""])[0]
     if merged["exit_code"] not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
         raise ValueError("The change since " + since[:12] + " cannot be computed: git merge-tree --write-tree failed "
@@ -623,16 +632,11 @@ def own_change_tree(cwd: Path, target: str, since: str, parent_head: str | None 
     return tree
 
 
-def diff_ranges(cwd: Path, tree: str, commit: str,
-                paths: list[str] | None = None) -> tuple[str, dict[str, list[list[int]]]]:
+def diff_ranges(cwd: Path, tree: str, commit: str) -> tuple[str, dict[str, list[list[int]]]]:
     """The patch from tree to commit and, for each file that has lines at the commit, the [first, last] line numbers
-    of its hunks there, context lines included. A binary file, a deletion and a path that git quotes have none.
-    paths limits the diff to these files."""
-    if paths == []:
-        return "", {}  # git reads an empty path list as every file
+    of its hunks there, context lines included. A binary file, a deletion and a path that git quotes have none."""
     diff = execute(["git", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                    "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", tree, commit,
-                    "--", *(":(literal)" + path for path in paths or [])], cwd)
+                    "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", tree, commit], cwd)
     if diff["exit_code"] != 0:
         raise ValueError("git diff failed: " + diff["stderr"].strip()[:500])
     ranges: dict[str, list[list[int]]] = {}
@@ -4545,11 +4549,9 @@ class Gates:
         if last and last["commit"] == head:
             return {"review": False, "reason": "Reviewed at this commit in round " + str(last["round"])}
         target = self.target()[1]
-        # A merged stack parent's files are not the run's, also while the candidate has not merged the target yet.
-        own = self.own_files(target) if self.parent_head else None
 
         def change(since: str) -> tuple[str, dict[str, list[list[int]]]]:
-            return diff_ranges(self.cwd, own_change_tree(self.cwd, target, since, self.parent_head), head, own)
+            return diff_ranges(self.cwd, own_change_tree(self.cwd, target, since, self.parent_head), head)
 
         patch, ranges = change(self.context()["base_sha"])
 
