@@ -213,20 +213,20 @@ sequenceDiagram
   participant G as Gates on the Archon host
   participant H as Bench host
   participant V as VM agent
-  G->>G: preflight, denials, planning, plan-result
+  G->>G: preflight, denials,<br/>planning, plan-result
   G->>O: the whole batch in plain text
   O->>G: approve
   G->>H: queue: ticket, then the bench lock
   G->>H: vm-start: VM and agent task
-  G->>H: dispatch: before steps, approved input files, SHEET.md, JOB.sig, JOB.json
-  V->>H: check the signed job, write CLAIMED
-  V->>H: write out/, RESULT.json, RESULTS.md
-  G->>H: vm-wait: status checks between durable waits
+  G->>H: dispatch: before steps,<br/>approved input files,<br/>SHEET.md, JOB.sig, JOB.json
+  V->>H: check the signed job,<br/>write CLAIMED
+  V->>H: write out/, RESULT.json,<br/>RESULTS.md
+  G->>H: vm-wait: status checks<br/>between durable waits
   G->>H: collect: after steps
   H-->>G: copy of the job files and outputs
   G->>G: analyse: read-only agent
-  G->>H: finish: remove the job folder, release the lock
-  Note over G,H: No push, no PR. Only approved input files leave the Archon host
+  G->>H: finish: remove the job folder,<br/>release the lock
+  Note over G,H: No push, no PR. Only approved input files<br/>leave the Archon host
 ```
 
 `rcf-bench/rcf-bench.yaml`, entrypoint `rcf-bench`. Runs in an oracle repository, one batch per run, in a worktree. Input: the request (what to capture or find out), as the run's message, or the optional input `issue` ([Issue intake](intake.md)).

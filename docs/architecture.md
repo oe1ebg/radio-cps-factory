@@ -560,7 +560,7 @@ Confidential knowledge from an oracle must never reach a project repository. Con
 
 Archon may keep its local records of oracle runs. They stay on the machine.
 
-The diagram shows what the leak filter scans, and where. An arrow with a label that names a scan is filtered.
+The diagram shows what the leak filter scans, and where. The labels name the scan of each step, or say that there is none.
 
 ```mermaid
 flowchart TD
@@ -568,7 +568,7 @@ flowchart TD
   answer -->|"filter node scan, then the parent's scan"| agents["delivery agents"]
   approval["owner's text at an approval"] -->|"leak filter"| agents
   feedback["owner's specification answers and rework feedback"] -->|"no scan"| spec["specification agent"]
-  spec -->|"spec-check scan of the text publish sends"| agents
+  spec -->|"spec-check scans only the text publish sends"| agents
   agents -->|"checkpoint scan of changed files"| commit["commit on the run's branch"]
   commit -->|"publish scan of PR title, body, commit messages"| github["GitHub"]
 ```

@@ -16,7 +16,7 @@ Each step is one action. Machine values stay on the machine; repository values a
 The diagram shows which process runs where, and which credential names live where.
 
 ```mermaid
-flowchart LR
+flowchart TD
   subgraph host["Archon host"]
     serve["archon serve"]
     wake["wake watcher"]
