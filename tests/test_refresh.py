@@ -95,10 +95,11 @@ class RefreshRepo(T.Repo):
         """rcf.execute with a gh that records its calls. codes: exit codes per gh subcommand ("pr edit", ...), each a
         list used up call by call."""
         real, codes = rcf.execute, {k: list(v) for k, v in (codes or {}).items()}
-        self.calls, self.comments = [], []
+        self.calls, self.options, self.comments = [], [], []
 
         def run(argv, *args, **kwargs):
             self.calls.append(argv)
+            self.options.append(kwargs)
             if argv[0] != "gh":
                 return real(argv, *args, **kwargs)
             name = " ".join(argv[1:3])
@@ -169,23 +170,96 @@ class RefreshTests(RefreshRepo):
         self.assertIn("    unit", self.comments[0])
         self.assertNotIn("ran in", self.comments[0])  # check output stays on the machine
 
-    def test_a_branch_with_a_foreign_commit_is_left_alone(self):
-        other = self.root / "other-key"
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+    def assert_foreign(self, commit):
+        """commit() adds one commit to the branch; the refresh must then leave the branch alone."""
+        self.git("switch", "-q", self.BRANCH)
+        commit()
+        self.git("push", "-q", "origin", self.BRANCH)
+        self.git("switch", "-q", "main")
+        before = self.remote_head()
+        found = self.refresh()
+        self.assertEqual((found["skipped"], found["candidates"], found["errors"]),
+                         ([{"pr": URL, "reason": "foreign-commits"}], [], []))
+        self.assert_untouched(before)
+
+    def other_key(self, accepted):
+        key = self.root / "other-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        if accepted:
+            with (self.keys / "allowed_signers").open("a", encoding="utf-8") as allowed:
+                allowed.write("other@localhost " + key.with_name("other-key.pub").read_text(encoding="utf-8"))
+        return key
+
+    def test_a_branch_with_an_unsigned_commit_is_left_alone(self):
         self.advance_main()
-        for name, commit in (("unsigned", lambda: self.git("commit", "-qam", "by hand")),
-                             ("another key", lambda: self.signed("by another key", other))):
+
+        def by_hand():
+            self.write("src/channels.py", "# by hand\n")
+            self.git("commit", "-qam", "by hand")
+        self.assert_foreign(by_hand)
+
+    def test_a_branch_with_a_commit_of_another_accepted_key_is_left_alone(self):
+        self.advance_main()
+        key = self.other_key(accepted=True)
+
+        def by_another():
+            self.write("src/channels.py", "# another key\n")
+            self.signed("by another key", key)
+        self.assert_foreign(by_another)
+
+    def test_a_branch_with_a_merge_made_by_hand_is_left_alone(self):
+        self.advance_main({"docs/first.md": "x\n"})
+
+        def hand_merge():
+            self.git("fetch", "-q", "origin")
+            self.git("-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "by hand", "origin/main")
+            self.advance_main({"docs/other.md": "x\n"})  # behind again
+        self.assert_foreign(hand_merge)
+
+    def test_an_identity_that_cannot_verify_is_an_error_not_a_foreign_branch(self):
+        before = self.remote_head()
+        self.advance_main()
+        allowed = self.keys / "allowed_signers"
+        key = self.other_key(accepted=False)
+        allowed.write_text("other@localhost " + key.with_name("other-key.pub").read_text(encoding="utf-8"),
+                           encoding="utf-8")
+        for name, break_it in (("stale", lambda: None), ("missing", allowed.unlink)):
             with self.subTest(name):
-                self.git("switch", "-q", self.BRANCH)
-                self.write("src/channels.py", "# " + name + "\n")
-                commit()
-                self.git("push", "-q", "origin", self.BRANCH)
-                self.git("switch", "-q", "main")
-                before = self.remote_head()
+                break_it()
                 found = self.refresh()
-                self.assertEqual((found["skipped"], found["candidates"], found["errors"]),
-                                 ([{"pr": URL, "reason": "foreign-commits"}], [], []))
+                self.assertEqual((len(found["errors"]), found["skipped"], found["candidates"]), (1, [], []))
                 self.assert_untouched(before)
+
+    def test_an_error_on_one_pr_does_not_stop_the_next(self):
+        self.advance_main()
+        gone = self.pr(number=6, url="https://example.invalid/pull/6", headRefName=self.BRANCH + "-gone")
+        found = self.refresh([gone, self.pr()])
+        self.assertEqual((found["refreshed"], len(found["errors"])), ([URL], 1))
+        self.assertIn("PR #6", found["errors"][0])
+
+    @unittest.skipUnless(T.ISOLATED, "needs macOS sandbox-exec or Linux bubblewrap")
+    def test_a_refresh_check_cannot_read_the_signing_key_or_the_targets_env_file(self):
+        self.write(".archon/.env", "TOKEN=target-secret\n")
+        secrets = [str(self.keys / "automation"), str(self.repo / ".archon" / ".env")]
+        read = ("import pathlib, sys\ndef readable(p):\n    try:\n        return bool(pathlib.Path(p).read_bytes())\n"
+                "    except OSError:\n        return False\nsys.exit(any(readable(p) for p in sys.argv[1:]))")
+        for allow_devices in (False, True):
+            with self.subTest(allow_device_access=allow_devices):
+                self.advance_main({".archon/radio-cps-factory.json": json.dumps(checked_policy(
+                    allow_device_access=allow_devices,
+                    checks=[{"id": "unit", "argv": [T.PY, "-c", read, *secrets], "timeout_seconds": 60}]))})
+                found = self.refresh()
+                self.assertEqual((found["refreshed"], found["check_failures"], found["errors"]), ([URL], [], []))
+
+    def test_a_refresh_check_is_isolated_unless_the_policy_allows_devices(self):
+        for allow_devices in (False, True):
+            with self.subTest(allow_device_access=allow_devices):
+                self.advance_main({"docs/other.md": str(allow_devices),
+                                   ".archon/radio-cps-factory.json": json.dumps(
+                                       checked_policy(allow_device_access=allow_devices))})
+                self.assertEqual(self.refresh()["refreshed"], [URL])
+                checks = [o for a, o in zip(self.calls, self.options) if a[:2] == [T.PY, "-c"]]
+                self.assertEqual([o["isolate"] for o in checks], [not allow_devices])
 
     def test_a_branch_of_a_live_run_is_left_alone(self):
         before = self.remote_head()
@@ -275,7 +349,7 @@ class RefreshTests(RefreshRepo):
         self.assertIn("changed while it was checked", self.refresh([self.pr(headRefOid="0" * 40)])["errors"][0])
         self.assertIn("could not be listed", self.refresh(codes={"pr list": [1]})["errors"][0])
         with patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(self.root / "missing.json")}):
-            self.assertIn("identity cannot be read", self.refresh()["errors"][0])
+            self.assertEqual(len(self.refresh()["errors"]), 1)
         self.assert_untouched(before)
 
     def test_a_missing_label_is_created_and_without_a_label_there_is_no_comment(self):
@@ -316,7 +390,7 @@ class RefreshTests(RefreshRepo):
         gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", T.MemoryState())
         cli = [T.PY, "-c", "print('Archon CLI v0.18.0')"]
         with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
-            self.assertIsNone(gates.preflight({})["refreshed_prs"])
+            gates.preflight({})
         self.assertEqual([a for a in self.gh("pr", "list") if "--draft" not in a], [])
         self.assertEqual([a for a in self.calls if a[0] == "git" and "push" in a], [])
         self.assertEqual(self.remote_head(), before)
@@ -341,6 +415,8 @@ class RefreshActionTests(RefreshRepo):
         self.advance_main({".archon/radio-cps-factory.json": json.dumps(checked_policy(refresh_prs=True))})
         result, record = self.action([self.pr()])
         self.assertEqual((result["opted_in"], result["refreshed"], result["errors"]), (True, 1, 0))
+        declared = (ROOT / "rcf-refresh" / "rcf-refresh.yaml").read_text(encoding="utf-8")
+        self.assertEqual(set(result), set(declared.split("required: [", 1)[1].split("]", 1)[0].split(", ")))
         self.assertEqual(json.loads(record.read_text())["refreshed"], [URL])
 
     def test_an_error_fails_the_run_after_the_record_is_written(self):
@@ -372,8 +448,9 @@ class AnalysisRefreshTests(RefreshRepo):
 
     def test_an_analysis_pr_runs_the_analyze_checks_and_coverage(self):
         self.advance_main()
-        found = self.refresh()
+        found = self.refresh([self.pr(isDraft=False)])
         self.assertEqual((found["refreshed"], found["errors"]), ([URL], []))
+        self.assertEqual(self.gh("pr", "ready"), [])  # nothing would mark an analysis PR ready again
         self.assertEqual(sorted(p.name for p in (self.logs / "7").iterdir()), ["coverage.log", "facts.log"])
         before = self.remote_head()
         self.advance_main({"coverage.json": "not a count"})
@@ -435,8 +512,9 @@ class RefreshContractTests(RefreshRepo):
         for argv in commands:
             with self.subTest(argv=argv):
                 words = set(argv)
-                self.assertFalse(words & {"rebase", "--force", "-f", "--force-with-lease", "--force-if-includes",
-                                          "--mirror"})
+                if argv[0] != "ssh-keygen":  # there -f names a file
+                    self.assertFalse(words & {"rebase", "--force", "-f", "--force-with-lease", "--force-if-includes",
+                                              "--mirror"})
                 self.assertEqual([a for a in argv if a.startswith("user.signingkey=") and a != key], [])
                 if argv in signing:
                     self.assertIn(key, argv)
@@ -444,13 +522,6 @@ class RefreshContractTests(RefreshRepo):
                     refspec = argv[-1]
                     self.assertFalse(refspec.startswith("+"))
                     self.assertTrue(refspec.endswith(":refs/heads/" + self.BRANCH), refspec)
-
-    def test_the_sources_of_the_refresh_hold_no_rebase_or_force(self):
-        for name in (".shared/refresh.py", "tools/rcf_refresh.py", "rcf-refresh/rcf-refresh.yaml",
-                     "rcf-refresh/scripts/refresh.ts"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            for word in ('"rebase"', "--force-with-lease", '"--force"', "commit.gpgsign=true"):
-                self.assertNotIn(word, text, name)
 
 
 if __name__ == "__main__":

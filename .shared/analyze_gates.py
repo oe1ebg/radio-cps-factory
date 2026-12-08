@@ -82,6 +82,16 @@ ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_i
            "analyze_run_check", "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
 
 
+def coverage_counts(result: dict[str, Any]) -> dict[str, int] | None:
+    """The {covered, total} of a coverage command's result, or None when it failed or printed something else."""
+    if result["exit_code"] != 0:
+        return None
+    try:
+        return analyze.parse_coverage(result["stdout"])
+    except ValueError:
+        return None
+
+
 class ContextState:
     """A read-only stand-in for rcf.Gates' state: the commit, check and leak helpers of rcf.Gates read only the
     context (the policy and the automation identity)."""
@@ -259,13 +269,7 @@ class AnalyzeGates:
     def coverage(self, folder: str, context: dict[str, Any] | None = None) -> dict[str, int] | None:
         """The coverage check's {covered, total}, or None when it failed or printed something else."""
         context = context if context is not None else self.context()
-        found = self.run_command(context["analyze"]["coverage"], "coverage", folder, context)
-        if found["exit_code"] != 0:
-            return None
-        try:
-            return analyze.parse_coverage(found["stdout"])
-        except ValueError:
-            return None
+        return coverage_counts(self.run_command(context["analyze"]["coverage"], "coverage", folder, context))
 
     # -- the bench session of one loop: rcf-bench's gates with this run's settings
     def native_bench_state(self, number: int) -> Any:

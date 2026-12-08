@@ -288,7 +288,7 @@ class PublishTests(T.Repo):
         view = {"number": 1, "url": URL, "headRefName": "archon/task-rcf-deliver-1", "headRefOid": self.git("rev-parse", "HEAD"),
                 "baseRefName": "main", "isDraft": True, "isCrossRepository": False, "mergeable": "MERGEABLE",
                 "mergeStateStatus": "DRAFT", "statusCheckRollup": [{"name": "unit", "status": "COMPLETED",
-                                                                    "conclusion": "SUCCESS"}]}
+                                                                    "conclusion": "SUCCESS"}], "labels": []}
 
         def gh(argv):
             return answer(argv, json.dumps(view) if argv[1:3] == ["pr", "view"] else "[]" if argv[1:3] == ["pr", "list"]
@@ -311,7 +311,7 @@ class ReadyAndRefreshTests(T.Repo):
     def test_ready_and_pr_reads_use_the_token(self):
         draft = {"number": 5, "url": URL, "isDraft": True, "isCrossRepository": False, "headRefName": self.BRANCH,
                  "baseRefName": "main"}
-        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT",
+        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "labels": [],
                 "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
 
         def gh(argv):

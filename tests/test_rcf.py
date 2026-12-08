@@ -4960,7 +4960,7 @@ class PreflightTests(Repo):
         """Issues #169, #203: a draft that passes the ready rule leaves draft state; gh trouble never stops a run."""
         draft = {"number": 5, "url": "https://example.invalid/pull/5", "isDraft": True, "isCrossRepository": False,
                  "headRefName": "archon/task-rcf-deliver-5", "baseRefName": "main"}
-        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT",
+        view = {**draft, "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "labels": [],
                 "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
         red = {**view, "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}]}
         listed_ok = json.dumps([draft])

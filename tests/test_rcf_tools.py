@@ -296,7 +296,7 @@ class ReadyTests(unittest.TestCase):
         ok = {"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}
         views = {str(n): {"number": n, "url": "https://example.invalid/pull/%d" % n, "headRefName": "archon/task-rcf-deliver-%d" % n,
                           "headRefOid": "a" * 40, "baseRefName": "trunk", "isDraft": True, "isCrossRepository": False,
-                          "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "statusCheckRollup": [ok]}
+                          "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT", "statusCheckRollup": [ok], "labels": []}
                  for n in (2, 3, 4, 5)}
         views["4"]["statusCheckRollup"] = [{**ok, "status": "IN_PROGRESS", "conclusion": ""}]  # checks still running
         views["5"]["statusCheckRollup"] = [{**ok, "conclusion": "FAILURE"}]

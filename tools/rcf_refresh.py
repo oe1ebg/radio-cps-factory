@@ -50,10 +50,10 @@ def main() -> int:
     for error in found["draft_errors"]:
         print("warning: " + error, file=sys.stderr)
     for item in found["conflicts"]:
-        state = "labelled " + refresh.CONFLICT_LABEL if item["pr"] in found["labelled"] else "nothing pushed"
+        state = "labelled " + rcf.CONFLICT_LABEL if item["pr"] in found["labelled"] else "nothing pushed"
         print("conflict, " + state + ": " + item["pr"] + " (" + ", ".join(item["files"]) + ")")
     for item in found["check_failures"]:
-        state = "labelled " + refresh.CONFLICT_LABEL if item["pr"] in found["labelled"] else "nothing pushed"
+        state = "labelled " + rcf.CONFLICT_LABEL if item["pr"] in found["labelled"] else "nothing pushed"
         print("checks failed, " + state + ": " + item["pr"] + " (" + ", ".join(item["checks"]) + "); logs in "
               + str(logs))
     for item in found["skipped"]:

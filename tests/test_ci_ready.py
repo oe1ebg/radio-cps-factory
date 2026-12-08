@@ -18,7 +18,7 @@ def view(**changes):
     """The JSON of `gh pr view` for a draft factory PR to main whose one check passed."""
     base = {"number": 5, "url": URL, "headRefName": "archon/task-rcf-deliver-5", "headRefOid": HEAD,
             "baseRefName": "main", "isDraft": True, "isCrossRepository": False, "mergeable": "MERGEABLE",
-            "mergeStateStatus": "DRAFT", "statusCheckRollup": [OK]}
+            "mergeStateStatus": "DRAFT", "statusCheckRollup": [OK], "labels": []}
     base.update(changes)
     return base
 
@@ -109,11 +109,17 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual((found["ready"], found["state"], found["reasons"]), (False, "SKIPPED", [reason]))
         self.assertEqual(self.rule(view(isCrossRepository=None))["state"], "UNREADABLE")
 
+    def test_the_conflict_label_of_the_refresh_keeps_the_draft(self):
+        """Issue #290: the head can be green while its merge with the target failed the checks."""
+        found = self.rule(view(labels=[{"name": "bug"}, {"name": "factory:conflict"}]))
+        self.assertEqual((found["ready"], found["state"], found["reasons"]), (False, "RED", ["conflict-label"]))
+        self.assertTrue(self.rule(view(labels=[{"name": "bug"}]))["ready"])
+
     def test_anything_unreadable_keeps_the_draft(self):
         for value in (None, "not a PR", [], 7, {}, view(statusCheckRollup=None), view(statusCheckRollup="x"),
                       view(statusCheckRollup=["x"]), view(statusCheckRollup=[check(conclusion="WEIRD")]),
                       view(statusCheckRollup=[check(status="WEIRD", conclusion="")]),
-                      view(statusCheckRollup=[check(status="COMPLETED", conclusion="")])):
+                      view(statusCheckRollup=[check(status="COMPLETED", conclusion="")]), view(labels=None)):
             with self.subTest(value=value):
                 found = self.rule(value)
                 self.assertEqual((found["ready"], found["state"]), (False, "UNREADABLE"), found)

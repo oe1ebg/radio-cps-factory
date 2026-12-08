@@ -11,7 +11,6 @@ comment from a fixed template, and every later refresh leaves it alone until a p
 from __future__ import annotations
 
 import copy
-import fcntl
 import hashlib
 import json
 import os
@@ -31,7 +30,6 @@ import leakguard  # noqa: E402
 import rcf  # noqa: E402
 
 KINDS = {rcf.RUN_BRANCH_PREFIX: "deliver", analyze_gates.RUN_BRANCH_PREFIX: "analyze"}
-CONFLICT_LABEL = "factory:conflict"
 LABEL_COLOR = "D4A72C"  # tools/labels.json holds the same entry
 LABEL_DESCRIPTION = "The factory could not bring this PR up to date; a person must resolve it"
 NODE_TIMEOUT_SECONDS = {"refresh": 10800}  # rcf-refresh.yaml
@@ -51,11 +49,7 @@ class refresh_lock:
     def __enter__(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(self.path, "w")
-        try:
-            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        return True
+        return rcf.wait_for_flock(self.handle, 0, 0)
 
     def __exit__(self, *exc: Any) -> None:
         self.handle.close()
@@ -80,22 +74,11 @@ def kind_commands(policy: dict[str, Any], kind: str, cwd: Path) -> tuple[list[di
     runs analyze.checks and the coverage check with the data folder, as rcf-analyze does."""
     if kind == "deliver":
         return rcf.validate_policy(copy.deepcopy(policy))["checks"], {}
-    analyze.validate_analyze(copy.deepcopy(policy), rcf.matches, rcf.validate_commands, rcf.safe_argv)
+    analyze.validate_analyze(copy.deepcopy(policy))
     settings = policy["analyze"]
     folder = analyze_gates.data_folder(settings["data_env"], os.environ, cwd)
     return ([*settings["checks"], {**settings["coverage"], "id": "coverage", "coverage": True}],
             {settings["data_env"]: str(folder)})
-
-
-def passed(item: dict[str, Any], result: dict[str, Any]) -> bool:
-    if result["exit_code"] != 0:
-        return False
-    if item.get("coverage"):
-        try:
-            analyze.parse_coverage(result["stdout"])
-        except ValueError:
-            return False
-    return True
 
 
 def conflict_comment(target_branch: str, problem: str, items: list[str], policy: dict[str, Any]) -> str:
@@ -105,7 +88,7 @@ def conflict_comment(target_branch: str, problem: str, items: list[str], policy:
     what, heading = (("merging `" + target_branch + "` into this branch conflicts", "Conflicting files")
                      if problem == "conflict" else
                      ("checks fail on the merge of `" + target_branch + "` into this branch", "Failed checks"))
-    after = ("Nothing was pushed. Resolve this on the branch, then remove the label `" + CONFLICT_LABEL + "`. The factory "
+    after = ("Nothing was pushed. Resolve this on the branch, then remove the label `" + rcf.CONFLICT_LABEL + "`. The factory "
              "refreshes only a branch whose own commits carry its signature, so it leaves a branch with a commit of "
              "yours alone.")
     bare = "The factory could not bring this PR up to date.\n\n" + after
@@ -190,16 +173,7 @@ class Refresh:
     def read_target(self) -> None:
         """Fetch the target and read the policy of that exact commit: neither a PR branch nor an old checkout decides
         what runs. The checkout's copy of the policy only names the target, as in preflight."""
-        try:
-            checkout = json.loads((self.cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            checkout = {}
-        checkout = checkout if isinstance(checkout, dict) else {}
-        self.remote = str(checkout.get("target_remote", "origin"))
-        self.branch = str(checkout.get("target_branch", "main"))
-        for value in (self.remote, self.branch):
-            if not re.fullmatch(r"[A-Za-z0-9._/-]+", value) or ".." in value:
-                raise ValueError("Invalid target_remote or target_branch")
+        _, self.remote, self.branch = rcf.checkout_target(self.cwd)
         self.found["target"] = self.branch
         self.host, problem = rcf.forge_remote_problem(self.cwd, self.remote)
         if problem:
@@ -230,21 +204,27 @@ class Refresh:
             head = str(pr.get("headRefName", ""))
             if not re.fullmatch(r"[A-Za-z0-9._/-]+", head) or ".." in head or not head.startswith(tuple(KINDS)):
                 continue
-            if any(label.get("name") == CONFLICT_LABEL for label in pr.get("labels") or []):
+            if any(label.get("name") == rcf.CONFLICT_LABEL for label in pr.get("labels") or []):
                 self.skip(str(pr.get("url")), "labelled")
                 continue
             mine.append(pr)
         return sorted(mine, key=lambda p: p["number"])
 
     def read_identity(self) -> None:
+        """Preflight's checks of the identity. Without them a key that cannot verify would make every branch look
+        foreign, and the refresh would report success."""
         try:
-            identity = rcf.read_identity(os.environ["FACTORY_SIGNING_CONFIG"])
-            self.key = str(Path(identity["private_key"]).expanduser().resolve())
-            self.allowed = str(Path(identity["allowed_signers"]).expanduser().resolve())
-            self.who = ["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"]]
-            self.fingerprint = rcf.key_fingerprint(str(Path(identity["public_key"]).expanduser().resolve()))
-        except (OSError, ValueError, KeyError, TypeError):
-            raise ValueError("The automation identity cannot be read; nothing was pushed") from None
+            public = rcf.Gates.identity()
+            rcf.Gates.prove_signing()
+            private = rcf.read_identity(os.environ["FACTORY_SIGNING_CONFIG"])["private_key"]
+            self.key = str(Path(private).expanduser().resolve())
+            self.allowed = public["allowed_signers"]
+            self.who = ["-c", "user.name=" + public["name"], "-c", "user.email=" + public["email"]]
+            self.fingerprint = rcf.key_fingerprint(public["public_key"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # Only the gate's own ValueError texts name no path of the identity.
+            reason = str(exc) if type(exc) is ValueError else "it cannot be read"
+            raise ValueError("The automation identity cannot be used (" + reason + "); nothing was pushed") from None
 
     def refresh(self, require_opt_in: bool) -> None:
         self.read_target()
@@ -256,19 +236,11 @@ class Refresh:
             return
         self.read_identity()
         live = live_branches(self.cwd)
-        self.fetch(["+refs/heads/" + p["headRefName"] + ":" + self.space + "/" + str(p["number"]) for p in prs])
         for pr in prs:
             try:
                 self.one(pr, live)
             except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
                 self.error("PR #" + str(pr["number"]) + ": " + str(exc)[:200])
-
-    def own_commits_signed(self, head: str) -> bool:
-        """Every commit of the branch that the target does not have, merge commits included, carries a good signature
-        of the automation key (the rule of Gates.unverified). Names and addresses prove nothing."""
-        log = rcf.git(self.cwd, "-c", "gpg.ssh.allowedSignersFile=" + self.allowed, "log", "--format=%H %G? %GK",
-                      head, "^" + self.target)
-        return all(line.split()[1:] == ["G", self.fingerprint] for line in log.splitlines())
 
     def merge_queued(self) -> bool:
         """Issue #191: with a merge queue on the target, a PR that merges cleanly is the queue's."""
@@ -281,6 +253,8 @@ class Refresh:
 
     def one(self, pr: dict[str, Any], live: set[str]) -> None:
         url, number = str(pr.get("url")), str(pr["number"])
+        # One fetch per PR: a branch deleted since the list must not stop the others.
+        self.fetch(["+refs/heads/" + pr["headRefName"] + ":" + self.space + "/" + number])
         head = rcf.git(self.cwd, "rev-parse", self.space + "/" + number)
         if head != pr.get("headRefOid"):
             raise ValueError("changed while it was checked; left as it is")
@@ -288,7 +262,7 @@ class Refresh:
             return
         if pr["headRefName"] in live:
             return self.skip(url, "live-run")
-        if not self.own_commits_signed(head):
+        if rcf.unsigned_commits(self.cwd, self.allowed, self.fingerprint, head, "^" + self.target):
             return self.skip(url, "foreign-commits")
         # The branch is the first parent, as in the gate's own merge, so own_files computes the same tree again.
         merged = rcf.execute(["git", "--attr-source=" + self.target, "merge-tree", "--write-tree", "--name-only",
@@ -349,7 +323,9 @@ class Refresh:
                 log = self.logs / number / (item["id"] + ".log")
                 log.parent.mkdir(parents=True, exist_ok=True)
                 rcf.write_command_log(log, result["argv"], result["stdout"], result["stderr"])
-            if not passed(item, result):
+            passed = (analyze_gates.coverage_counts(result) is not None if item.get("coverage")
+                      else result["exit_code"] == 0)
+            if not passed:
                 failed.append(item["id"])
         rcf.remove_tree(holder)
         return failed
@@ -365,19 +341,22 @@ class Refresh:
             return self.skip(url, "changed")
         if pr["headRefName"] in live_branches(self.cwd):
             return self.skip(url, "live-run")
-        if pr.get("isDraft") is False:
-            # A push starts the checks again, so a ready PR goes back to draft first; pr_ready marks it ready again
-            # once they pass (issue #203). A failure here is recorded and never blocks the merge.
+        drafted = ""
+        if pr.get("isDraft") is False and pr["headRefName"].startswith(rcf.RUN_BRANCH_PREFIX):
+            # A push starts the checks again, so a ready delivery PR goes back to draft first; pr_ready marks it ready
+            # again once they pass (issue #203). The ready rule admits no other branch: an analysis PR that went back
+            # to draft would stay one. A failure here is recorded and never blocks the merge.
             undone = rcf.forge_execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
             if undone["exit_code"] == 0:
                 self.found["drafted"].append(url)
+                drafted = " (the PR was put back to draft)"
             else:
                 self.found["draft_errors"].append("PR #" + str(pr["number"]) + " could not be put back to draft: "
                                                   + undone["stderr"].strip()[:200])
         pushed = rcf.forge_execute(["git", "push", "--quiet", self.remote, commit + ":" + ref], self.cwd, timeout=300,
                                    host=self.host)
         if pushed["exit_code"] != 0:
-            raise ValueError("push failed: " + pushed["stderr"].strip()[:200])
+            raise ValueError("push failed" + drafted + ": " + pushed["stderr"].strip()[:200])
         self.found["refreshed"].append(url)
 
     def mark(self, url: str, problem: str, items: list[str]) -> None:
@@ -385,15 +364,15 @@ class Refresh:
         again, so without it nothing is posted."""
         if not self.apply:
             return
-        add = ["gh", "pr", "edit", url, "--add-label", CONFLICT_LABEL]
+        add = ["gh", "pr", "edit", url, "--add-label", rcf.CONFLICT_LABEL]
         added = rcf.forge_execute(add, self.cwd, timeout=120)
         if added["exit_code"] != 0:
             # The repository may not have the label yet. No --force: an existing label keeps its colour.
-            rcf.forge_execute(["gh", "label", "create", CONFLICT_LABEL, "--color", LABEL_COLOR, "--description",
+            rcf.forge_execute(["gh", "label", "create", rcf.CONFLICT_LABEL, "--color", LABEL_COLOR, "--description",
                                LABEL_DESCRIPTION], self.cwd, timeout=120)
             added = rcf.forge_execute(add, self.cwd, timeout=120)
         if added["exit_code"] != 0:
-            raise ValueError("the label " + CONFLICT_LABEL + " could not be added: " + added["stderr"].strip()[:200])
+            raise ValueError("the label " + rcf.CONFLICT_LABEL + " could not be added: " + added["stderr"].strip()[:200])
         self.found["labelled"].append(url)
         posted = rcf.forge_execute(["gh", "pr", "comment", url, "--body-file", "-"], self.cwd, timeout=120,
                                    stdin=conflict_comment(self.branch, problem, items, self.policy))

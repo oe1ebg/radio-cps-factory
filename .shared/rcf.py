@@ -1651,8 +1651,9 @@ def baseline_store(cwd: Path) -> NativeState:
 
 
 RUN_BRANCH_PREFIX = "archon/task-rcf-deliver-"
+CONFLICT_LABEL = "factory:conflict"  # the refresh sets it; a person removes it (issue #290)
 PR_FIELDS = ("number,url,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,"
-             "statusCheckRollup")
+             "statusCheckRollup,labels")
 CHECK_PASSED = frozenset(("SUCCESS", "SKIPPED", "NEUTRAL"))
 CHECK_FAILED = frozenset(("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"))
 CHECK_RUNNING = frozenset(("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"))
@@ -1681,12 +1682,12 @@ def check_outcome(entry: Any) -> tuple[str, str]:
 
 def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, require_checks: bool = True) -> dict[str, Any]:
     """The one rule that marks a PR ready for review (issue #203). A PR is ready only when its base is the target
-    branch, it is on a factory run branch and not from a fork, its head is the commit the caller expects (without
+    branch, it is on a factory run branch and not from a fork, it has no factory:conflict label, its head is the commit the caller expects (without
     one, the head that this same read shows), GitHub reports no conflict with the base, and every check of that head
     has finished without failure, with at least one check. require_checks=False (policy ci_checks: false) skips the
     last point only. `pr` is the JSON of `gh pr view --json` with PR_FIELDS. Anything that cannot be read keeps the
-    draft. Returns {ready, state, reasons, failed, unfinished}: state is GREEN, RED (a check failed or a conflict:
-    waiting does not help), PENDING (waiting may help), UNREADABLE or SKIPPED (this PR is not for the pack to mark);
+    draft. Returns {ready, state, reasons, failed, unfinished}: state is GREEN, RED (a check failed, a conflict or
+    the label: waiting does not help), PENDING (waiting may help), UNREADABLE or SKIPPED (this PR is not for the pack to mark);
     reasons are codes; failed and unfinished name checks."""
     out: dict[str, Any] = {"ready": False, "state": "UNREADABLE", "reasons": [], "failed": [], "unfinished": []}
     if not isinstance(pr, dict):
@@ -1716,6 +1717,11 @@ def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, requ
         pending.append("mergeable-unknown")  # GitHub computes it later: not yet, never yes
     elif mergeable != "MERGEABLE":
         unreadable.append("unreadable-mergeable")
+    labels = pr.get("labels")
+    if not isinstance(labels, list) or not all(isinstance(label, dict) for label in labels):
+        unreadable.append("unreadable-labels")
+    elif any(label.get("name") == CONFLICT_LABEL for label in labels):
+        red.append("conflict-label")
     if require_checks:
         rollup = pr.get("statusCheckRollup")
         if not isinstance(rollup, list):
@@ -1808,6 +1814,27 @@ def merge_queue(cwd: Path, branch: str) -> bool | None:
     if not isinstance(rules, list):
         return None
     return any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules)
+
+
+def checkout_target(cwd: Path) -> tuple[dict[str, Any], str, str]:
+    """The checkout's copy of the policy, and the target remote and branch it names. It decides nothing else."""
+    try:
+        checkout = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        checkout = {}
+    checkout = checkout if isinstance(checkout, dict) else {}
+    remote, branch = str(checkout.get("target_remote", "origin")), str(checkout.get("target_branch", "main"))
+    for value in (remote, branch):
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", value) or ".." in value:
+            raise ValueError("Invalid target_remote or target_branch")
+    return checkout, remote, branch
+
+
+def unsigned_commits(cwd: Path, allowed_signers: str, fingerprint: str, *revisions: str) -> list[str]:
+    """The commits of the revisions, merge commits included, without a good signature of the key with this
+    fingerprint. Names and addresses prove nothing."""
+    log = git(cwd, "-c", "gpg.ssh.allowedSignersFile=" + allowed_signers, "log", "--format=%H %G? %GK", *revisions)
+    return [line.split()[0] for line in log.splitlines() if line.split()[1:] != ["G", fingerprint]]
 
 
 # ---------------------------------------------------------------- gates
@@ -2120,7 +2147,6 @@ class Gates:
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy": policy,
             "policy_digest": sha(policy) if policy else None, "policy_source": source, "identity_public": identity,
             "pack_digest": pack_digest(), "archon": version["stdout"].strip()[:80], "ready_drafts": ready_drafts,
-            "refreshed_prs": None,  # preflight merges into no PR; rcf-refresh does (issue #290)
             "forge_login": forge_login,
             "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for every forge action"
                            if forge_token() else "FACTORY_GH_TOKEN is not set; the machine's own credential is used"),
@@ -2147,15 +2173,7 @@ class Gates:
         """The project policy as it is now on the target branch, not as an adopted or old run checkout has it: an old
         branch must not bring older, weaker rules. The checkout's copy only names the target. Without that remote the
         local target branch counts; a remote that cannot be fetched, or a target without the file, stops the run."""
-        try:
-            checkout = json.loads((self.cwd / POLICY_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            checkout = {}
-        checkout = checkout if isinstance(checkout, dict) else {}
-        remote, branch = str(checkout.get("target_remote", "origin")), str(checkout.get("target_branch", "main"))
-        for value in (remote, branch):
-            if not re.fullmatch(r"[A-Za-z0-9._/-]+", value) or ".." in value:
-                raise ValueError("Invalid target_remote or target_branch")
+        checkout, remote, branch = checkout_target(self.cwd)
         if execute(["git", "remote", "get-url", remote], self.cwd)["exit_code"] == 0:
             ref = "refs/remotes/" + remote + "/" + branch
             fetched = self.fetch_branch(remote, branch, ref, 120)
@@ -2184,7 +2202,8 @@ class Gates:
             problems.append(str(worktrees) + " worktrees exist; clean up with tools/rcf_sweep.py before starting more runs")
         return problems
 
-    def identity(self) -> dict[str, Any]:
+    @staticmethod
+    def identity() -> dict[str, Any]:
         path = os.environ.get("FACTORY_SIGNING_CONFIG")
         if not path:
             raise ValueError("FACTORY_SIGNING_CONFIG is not set")
@@ -2199,7 +2218,8 @@ class Gates:
                 "public_key": str(Path(identity["public_key"]).expanduser().resolve()),
                 "allowed_signers": str(Path(identity["allowed_signers"]).expanduser().resolve())}
 
-    def prove_signing(self) -> None:
+    @staticmethod
+    def prove_signing() -> None:
         """Sign a throwaway payload with the automation key and verify it against the allowed signers, the way git
         verifies a commit. Everything happens in a temporary directory outside the repository."""
         identity = read_identity(os.environ["FACTORY_SIGNING_CONFIG"])
@@ -3361,9 +3381,8 @@ class Gates:
         Nor are those of a stack parent merged by squash or rebase (parent_head)."""
         public = self.context()["identity_public"]
         fingerprint = key_fingerprint(public["public_key"])
-        log = git(self.cwd, "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "log", "--format=%H %G? %GK",
-                  "HEAD", "^" + self.context()["base_sha"], "^" + target, *self.not_parent())
-        return [line.split()[0] for line in log.splitlines() if line.split()[1:] != ["G", fingerprint]]
+        return unsigned_commits(self.cwd, public["allowed_signers"], fingerprint,
+                                "HEAD", "^" + self.context()["base_sha"], "^" + target, *self.not_parent())
 
     def checkpoint(self, data: dict[str, Any]) -> dict[str, Any]:
         """After the implementer: enforce boundaries, commit signed, run every check at that exact commit."""

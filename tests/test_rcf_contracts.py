@@ -838,11 +838,12 @@ class NodeTimeoutTests(unittest.TestCase):
         import analyze_gates
         import refresh
         self.assertEqual(self.timeouts("rcf-refresh"), {"refresh": [refresh.NODE_TIMEOUT_SECONDS["refresh"] * 1000]})
-        longest = analyze_gates.NODE_TIMEOUT_SECONDS["verify"] - refresh.rcf.GATE_MARGIN_SECONDS
+        longest = max(analyze_gates.NODE_TIMEOUT_SECONDS["verify"], refresh.rcf.NODE_TIMEOUT_SECONDS["checkpoint"]) \
+            - refresh.rcf.GATE_MARGIN_SECONDS
         self.assertGreaterEqual(refresh.NODE_TIMEOUT_SECONDS["refresh"],
                                 longest + refresh.REFRESH_PR_SECONDS + refresh.rcf.GATE_MARGIN_SECONDS)
         label = next(x for x in json.loads((ROOT / "tools" / "labels.json").read_text(encoding="utf-8"))
-                     if x["name"] == refresh.CONFLICT_LABEL)
+                     if x["name"] == refresh.rcf.CONFLICT_LABEL)
         self.assertEqual((label["color"], label["description"]), (refresh.LABEL_COLOR, refresh.LABEL_DESCRIPTION))
 
     def test_locate_timeout_covers_the_clone_limits(self):
