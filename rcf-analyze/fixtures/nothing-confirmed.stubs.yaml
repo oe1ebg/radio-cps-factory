@@ -10,13 +10,15 @@ denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
+  subjects: []
   summary: The repository documents nothing about the question.
   hypotheses: []
   scope: []
   scope_note: The survey could not tell which files apply.
-loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true}
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE}
 session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 static:
+  notes: []
   hypotheses:
     - subject: Header block
       property: length
@@ -26,9 +28,10 @@ static:
       evidence:
         - {file: sample-a.bin, sha256: aaaa}
 compare:
+  notes: []
   hypotheses: []
 verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 0, open: 1, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
-plan-result: {status: NONE, continue: false, batch: "", reason: The policy does not use the bench; the open questions are the session plan}
+plan-result: {status: NONE, continue: false, batch: "", reason: The policy does not use the bench; open-questions.json holds what stays open}
 settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
