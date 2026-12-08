@@ -79,6 +79,10 @@ REVIEW_ASKS = 2  # questions per run to the owner about findings kept at the rev
 REVIEW_LENS_FINDINGS = 30
 REVIEW_FINDING_KEYS = ("file", "line", "severity", "requirement", "text", "prior")
 REVIEW_SEVERITIES = ("blocking", "note")
+# A verifier's vote: two "no" to a question demote a blocking finding to that status.
+REVIEW_DEMOTIONS = (("real", "disproved"), ("belongs", "pre_existing"))
+REVIEW_VOTE_KEYS = ("id", *(question for question, _ in REVIEW_DEMOTIONS), "reason")
+REVIEW_RESOLVED_KEYS = ("id", "reason")  # a lens's answer that closes an earlier finding
 REVIEW_TEXT_MAX = 300
 REVIEW_BRIEF_FINDINGS = 20  # kept findings in a brief and in the owner's question
 REVIEW_PR_NOTES = 60  # review notes in a PR body, which GitHub limits to 65536 characters
@@ -604,11 +608,13 @@ def rounds_outside_max_rounds(state: dict[str, Any]) -> int:
     return sum(state.get(key, 0) for key in ("qa_retries", "sync_rounds", "path_rounds", "review_rounds"))
 
 
-def own_change_tree(cwd: Path, target: str, since: str) -> str:
+def own_change_tree(cwd: Path, target: str, since: str, parent_head: str | None = None) -> str:
     """The tree to diff HEAD against so that only the run's own work after `since` shows: `since` merged with what
     HEAD already has of the target, without a checkout. A diff from `since` itself would also show the target's changes
-    that rounds merged."""
-    merged = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--no-messages",
+    that rounds merged. After a stack parent was merged by squash or rebase (parent_head), what `since` has of the parent
+    is the merge base: the target's version of those lines counts, also when the parent changed them later."""
+    base = ["--merge-base=" + git(cwd, "merge-base", since, parent_head)] if parent_head else []
+    merged = execute(["git", "--attr-source=" + target, "merge-tree", "--write-tree", "--no-messages", *base,
                       git(cwd, "merge-base", target, "HEAD"), since], cwd)
     tree = (merged["stdout"].splitlines() or [""])[0]
     if merged["exit_code"] not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
@@ -617,11 +623,16 @@ def own_change_tree(cwd: Path, target: str, since: str) -> str:
     return tree
 
 
-def diff_ranges(cwd: Path, tree: str, commit: str) -> tuple[str, dict[str, list[list[int]]]]:
+def diff_ranges(cwd: Path, tree: str, commit: str,
+                paths: list[str] | None = None) -> tuple[str, dict[str, list[list[int]]]]:
     """The patch from tree to commit and, for each file that has lines at the commit, the [first, last] line numbers
-    of its hunks there, context lines included. A binary file, a deletion and a path that git quotes have none."""
+    of its hunks there, context lines included. A binary file, a deletion and a path that git quotes have none.
+    paths limits the diff to these files."""
+    if paths == []:
+        return "", {}  # git reads an empty path list as every file
     diff = execute(["git", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                    "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", tree, commit], cwd)
+                    "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", tree, commit,
+                    "--", *(":(literal)" + path for path in paths or [])], cwd)
     if diff["exit_code"] != 0:
         raise ValueError("git diff failed: " + diff["stderr"].strip()[:500])
     ranges: dict[str, list[list[int]]] = {}
@@ -677,7 +688,7 @@ def apply_review_votes(findings: list[dict[str, Any]], voters: list[Any]) -> lis
         if finding["severity"] != "blocking":
             return "note"
         cast = [v[finding["id"]] for v in votes if finding["id"] in v]
-        for key, outcome in (("real", "disproved"), ("belongs", "pre_existing")):
+        for key, outcome in REVIEW_DEMOTIONS:
             if sum(v.get(key) is False for v in cast) >= 2:
                 return outcome
         return "kept"
@@ -690,7 +701,9 @@ def kept_findings(record: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def review_line(finding: dict[str, Any]) -> str:
-    return (finding["id"] + " " + finding["file"] + ":" + str(finding["line"]) + " [" + finding["lens"] + "] "
+    """The line number is that of the commit the finding was made at: a later round may have moved the line."""
+    return (finding["id"] + " " + finding["file"] + ":" + str(finding["line"]) + " at " + finding["commit"][:12]
+            + " [" + finding["lens"] + "] "
             + finding["text"] + (" (" + finding["requirement"] + ")" if finding["requirement"] else ""))
 
 
@@ -4532,7 +4545,13 @@ class Gates:
         if last and last["commit"] == head:
             return {"review": False, "reason": "Reviewed at this commit in round " + str(last["round"])}
         target = self.target()[1]
-        patch, ranges = diff_ranges(self.cwd, own_change_tree(self.cwd, target, self.context()["base_sha"]), head)
+        # A merged stack parent's files are not the run's, also while the candidate has not merged the target yet.
+        own = self.own_files(target) if self.parent_head else None
+
+        def change(since: str) -> tuple[str, dict[str, list[list[int]]]]:
+            return diff_ranges(self.cwd, own_change_tree(self.cwd, target, since, self.parent_head), head, own)
+
+        patch, ranges = change(self.context()["base_sha"])
 
         def passed(findings: str | None, reason: str) -> dict[str, Any]:
             report = (last or {}).get("report")
@@ -4552,7 +4571,7 @@ class Gates:
             cursor, prior = last["commit"], last.get("findings")
             if execute(["git", "merge-base", "--is-ancestor", cursor, head], self.cwd)["exit_code"] != 0:
                 raise ValueError("The reviewed commit " + cursor[:12] + " is not an ancestor of the candidate")
-            delta, correction = diff_ranges(self.cwd, own_change_tree(self.cwd, target, cursor), head)
+            delta, correction = change(cursor)
             if not delta and not last["kept"]:
                 return passed(prior, "Nothing changed since the reviewed commit")
             for name, spans in correction.items():
@@ -4613,13 +4632,17 @@ class Gates:
                 taken, codes = (({}, ["shape"]) if position > REVIEW_LENS_FINDINGS else
                                 review_finding(item, full, new, requirements, own))
                 if codes:
-                    refused.append({"lens": lens, "finding": position, "codes": codes})
+                    # Only the fixed severity token of the finding is kept, so that a refused blocker shows as one.
+                    severity = item.get("severity") if isinstance(item, dict) else None
+                    refused.append({"lens": lens, "finding": position, "codes": codes,
+                                    "severity": severity if severity in REVIEW_SEVERITIES else "unknown"})
                     continue
-                findings.append({"id": "R" + str(serial), "lens": lens, **taken,
+                findings.append({"id": "R" + str(serial), "lens": lens, "commit": current["commit"], **taken,
                                  "status": "note" if taken["severity"] == "note" else "open"})
                 serial += 1
-            answers += [{"id": x["id"], "lens": lens, "reason": str(x.get("reason") or "")[:REVIEW_TEXT_MAX]}
-                        for x in report["resolved"] if isinstance(x, dict) and x.get("id") in own]
+            closing, why = REVIEW_RESOLVED_KEYS
+            answers += [{"id": x[closing], "lens": lens, "reason": str(x.get(why) or "")[:REVIEW_TEXT_MAX]}
+                        for x in report["resolved"] if isinstance(x, dict) and x.get(closing) in own]
         raised = {f["prior"] for f in findings}
         resolved = [x for x in answers if x["id"] not in raised]
         closed = raised | {x["id"] for x in resolved}
@@ -4657,7 +4680,8 @@ class Gates:
         lines += ["", "## Resolved", "",
                   *(["- " + x["id"] + " [" + x["lens"] + "] " + x["reason"] for x in record["resolved"]] or ["none"]),
                   "", "## Refused by the gate", "",
-                  *(["- " + x["lens"] + " finding " + str(x["finding"]) + ": " + ", ".join(x["codes"])
+                  *(["- " + x["lens"] + " finding " + str(x["finding"]) + " (" + x["severity"] + "): "
+                     + ", ".join(x["codes"])
                      for x in record["refused"]] or ["none"])]
         report = self.artifacts / folder / "report.md"
         report.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -4832,7 +4856,7 @@ class Gates:
                   "fixtures_unchanged": point["fixtures_unchanged"], "outside_scope": drift, "blocked": blocked_now,
                   "unchanged": unchanged, "unsigned_commits": unsigned, "commit_rejected": rejected,
                   "ask": bool(ask), "ask_paths": ask["paths"] if ask else [], "review_repair": review_repair,
-                  "review_findings": [{k: f[k] for k in ("id", "lens", "file", "line", "requirement", "text")}
+                  "review_findings": [{k: f[k] for k in ("id", "lens", "commit", "file", "line", "requirement", "text")}
                                       for f in kept[:REVIEW_BRIEF_FINDINGS]]}
         self.save("rounds/" + str(number) + "/verdict.json", result)
         result.update(qa_retry=qa_retry, target_moved=moved)
@@ -5241,7 +5265,8 @@ class Gates:
         if carried and base != carried["branch"]:
             lines += ["", "**Earlier work included:** " + str(carried["commits"]) + " commits of the unpublished branch `"
                       + carried["branch"] + "` (an earlier run that this run continued). The leak filter scanned every "
-                      "commit since `" + base + "`, and the checks and QA above cover the whole candidate."]
+                      "commit since `" + base + "`, and the checks and QA above cover the whole candidate. The code "
+                      "review does not read these commits."]
         parent = context.get("stack_parent") or {}
         target_branch = self.policy().get("target_branch", "main")
         if parent.get("status") == "STACKED" and base == parent.get("branch"):
@@ -5277,6 +5302,9 @@ class Gates:
         if not review.get("last"):
             return []
         records = [self.read(path) for path in review.get("records", [])]
+        if not records:
+            return ["**Code review:** none ran: the run has no change of its own to review."]
+        refused = [x for r in records for x in r["refused"]]
         others = [f for r in records for f in r["findings"] if f["status"] in ("note", "disproved", "pre_existing")]
         notes = sum(f["status"] == "note" for f in others)
         shown, withheld, codes = [], 0, set()
@@ -5290,9 +5318,10 @@ class Gates:
                 shown.append(line)
         more = len(shown) - REVIEW_PR_NOTES
         return ["**Code review:** " + str(len(records)) + (" review" if len(records) == 1 else " reviews")
-                + ", the last at `" + review["last"]["commit"][:12] + "`: no blocking finding kept; "
+                + ", the last at `" + records[-1]["commit"][:12] + "`: no blocking finding kept; "
                 + str(len(others) - notes) + " demoted, " + str(notes) + " notes, "
-                + str(sum(len(r["refused"]) for r in records)) + " findings refused by the gate.",
+                + str(len(refused)) + " findings refused by the gate, "
+                + str(sum(x["severity"] == "blocking" for x in refused)) + " of them blocking.",
                 *(["", "**Review notes:**", "", "```text", *shown[:REVIEW_PR_NOTES], "```"] if shown else []),
                 *([str(more) + " more review notes are in the run's artifacts."] if more > 0 else []),
                 *([str(withheld) + " review notes withheld by the outbound leak filter (" + ", ".join(sorted(codes))

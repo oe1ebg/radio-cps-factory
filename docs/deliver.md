@@ -125,6 +125,7 @@ Read them with `archon workflow artifacts RUN_ID`. Archon removes them after a t
 - If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths.
 - The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits.
 - The leak filter scans every commit the PR carries.
+- The [code review](architecture.md#code-review) reads only what the new run changes. It does not read the earlier run's commits or its findings: name each finding to repair in the request.
 
 ### Reuse an approved specification
 

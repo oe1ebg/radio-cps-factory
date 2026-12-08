@@ -447,6 +447,66 @@ class StackParentMergedTests(T.Repo):
             self.assertNotIn(target, self.git("rev-list", "HEAD").split())
             self.assertEqual(self.gates.own_files(target), ["src/channels.py"])
 
+    SHARED = "def width():\n    return %d\n" + "".join("A%d = %d\n" % (i, i) for i in range(12)) + "PARENT = %d\n"
+
+    def parent_writes(self, value):
+        """The parent PR changes a file of its own and a line of src/channels.py, which the run changes too."""
+        self.git("switch", "-q", self.PARENT)
+        self.write("src/earlier.py", "X = %d\n" % value)
+        self.write("src/channels.py", self.SHARED % (4, value))
+        self.git("commit", "-q", "-am", "feat: parent %d" % value)
+        self.git("push", "-q", "origin", self.PARENT)
+        self.git("switch", "-q", self.RUN)
+        return self.git("rev-parse", self.PARENT)
+
+    def stacked_round(self, text):
+        """A round up to the QA gate, in a run stacked on a parent that changed src/channels.py."""
+        start = self.gates.round_start({})
+        for name, content in text.items():
+            self.write(name, content)
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        return start
+
+    def begin_shared(self):
+        self.begin()
+        self.parent_writes(1)
+        self.git("reset", "-q", "--hard", self.PARENT)
+        context = {**self.gates.context(), "base_sha": self.git("rev-parse", "HEAD")}  # init resets to the parent
+        revision, state = self.gates.state.get()
+        self.gates.state.put(revision, {**state, "context": context})
+        self.gates.save("context.json", context)
+        self.gates = rcf.Gates(self.repo, self.gates.artifacts, "run1", self.gates.state)  # no automatic review
+
+    def test_the_review_leaves_out_a_squash_merged_parent(self):
+        self.begin_shared()
+        with self.forge(None):
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 1)})
+            T.run_review(self.gates)
+        head = self.parent_writes(2)  # the parent changes its lines again, then its PR is squash-merged
+        merge_commit = self.land("squash", delete=True)
+        with self.forge(self.merged(head, merge_commit)):
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 2) + "# done\n", "src/earlier.py": "X = 2\n"})
+            reviewed = self.gates.review_start({})
+        for patch_file in (reviewed["diff"], reviewed["delta"]):
+            text = Path(patch_file).read_text(encoding="utf-8")
+            self.assertIn("+# done", text)
+            self.assertNotIn("src/earlier.py", text)
+            self.assertNotIn("PARENT = 1", text)
+            self.assertNotIn("<<<<<<<", text)
+
+    def test_the_review_leaves_out_a_merged_parent_before_the_target_is_merged_in(self):
+        self.begin_shared()
+        with self.forge(None):
+            self.stacked_round({"src/channels.py": self.SHARED % (8, 1)})
+        head = self.git("rev-parse", self.PARENT)
+        merge_commit = self.land("squash", delete=True)
+        with self.forge(self.merged(head, merge_commit)):
+            reviewed = self.gates.review_start({})
+        files = json.loads(Path(reviewed["index"]).read_text(encoding="utf-8"))["files"]
+        self.assertEqual(list(files), ["src/channels.py"])
+
     def test_a_target_ref_run_never_asks_the_forge(self):
         T.RoundTests.start_on(self, "refs/remotes/origin/archon/task-earlier", publish_earlier=True)
         self.gates.approve({"check": self.spec()})

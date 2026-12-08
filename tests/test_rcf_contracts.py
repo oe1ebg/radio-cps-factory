@@ -586,6 +586,18 @@ class CodeReviewTests(unittest.TestCase):
                               rcf.REVIEW_SEVERITIES, rcf.REVIEW_TEXT_MAX), lens)
         self.assertEqual(len([i for i in by_id if i.startswith("review-verify-")]), rcf.REVIEW_VERIFIERS)
 
+    def test_the_answer_schemas_match_the_review_gates(self):
+        """A key the gate does not read would let no verifier demote a finding, and no lens close one."""
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        by_id = self.by_id()
+        for names, field, keys in ((["review-" + lens for lens in rcf.REVIEW_LENSES], "resolved", rcf.REVIEW_RESOLVED_KEYS),
+                                   (["review-verify-" + str(n) for n in range(1, rcf.REVIEW_VERIFIERS + 1)], "votes",
+                                    rcf.REVIEW_VOTE_KEYS)):
+            for name in names:
+                item = by_id[name]["output_format"]["properties"][field]["items"]
+                self.assertEqual((set(item["required"]), set(item["properties"])), (set(keys), set(keys)), name)
+
     def test_the_loop_bound_matches_the_gates(self):
         sys.path.insert(0, str(ROOT / ".shared"))
         import rcf

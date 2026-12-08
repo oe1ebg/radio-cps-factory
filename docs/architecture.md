@@ -330,6 +330,8 @@ A round whose checks and QA passed gets a code review before the verdict. The ru
 **What is reviewed**
 
 - The run's own change: the diff from the run's base to the candidate commit, without the target's changes that rounds merged in. The base is merged with what the candidate has of the target (`git merge-tree`), and the candidate is compared with that tree. The scope is never a PR, and no agent chooses it.
+- After a [stack parent](#stack-parent-merged-and-kept) was merged by squash or rebase, only the files of the run's own commits are reviewed, and the target's version of the parent's lines counts.
+- Commits that the run did not make are not reviewed, also those it carries from an earlier run ([Continue an escalated run](deliver.md#continue-an-escalated-run)). Earlier runs' findings are not loaded.
 - A later review gets the previous findings and the correction since the reviewed commit.
 - A commit that was already reviewed is not reviewed again. Its result stands, for example in a QA retry or a round that changed nothing.
 - Without a change of its own, or with no change since the reviewed commit and no open finding, the review passes without agents.
@@ -343,7 +345,7 @@ A round whose checks and QA passed gets a code review before the verdict. The ru
 **Findings**
 
 - A finding names a file and a line in a hunk of the reviewed diff. On a later review a new finding must lie in the correction; one that raises an open finding again may lie anywhere in the diff. A finding about missing code names the changed line where it belongs.
-- The gate refuses a finding without such a line, with an empty text or without the fields of a finding. A refused finding does not block and is not published. The report names its lens, number and reason codes, never its text.
+- The gate refuses a finding without such a line, with an empty text or without the fields of a finding. A refused finding does not block and is not published. The report names its lens, number, severity and reason codes, never its text, and the PR body counts the refused findings and the blocking ones among them.
 - Other slips do not refuse a finding: its text is made one line of at most 300 characters, and an unknown requirement or earlier finding is left blank.
 - Three independent verifiers judge each blocking finding. It is `disproved` when two say it is not real, `pre_existing` when two say it was there before the change, else `kept`. A verifier without a vote upholds it.
 - A kept finding stays open until its lens or the `code` lens resolves it. A lens that raises it again replaces it; the new finding closes it when it is only a note or the verifiers demote it.

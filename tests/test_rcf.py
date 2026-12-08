@@ -4322,7 +4322,7 @@ class ReviewTests(Repo):
         self.assertEqual((gate["kept"], gate["notes"]), (0, 2))
         self.assertTrue(verdict["ready"], verdict)
         body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
-        self.assertIn("note: R1 src/channels.py:2 [code] The name could say the unit.", body)
+        self.assertRegex(body, r"note: R1 src/channels.py:2 at [0-9a-f]{12} \[code\] The name could say the unit\.")
         self.assertNotIn("SecretVendorTool", body)
         self.assertIn("1 review notes withheld by the outbound leak filter (deny_term)", body)
         self.assertEqual(self.gates.publish({})["status"], "PUSHED")
@@ -4336,8 +4336,9 @@ class ReviewTests(Repo):
         again = self.gates.round_start({})
         self.assertEqual((again["allowed"], again["implement"]), (True, True), again)
         previous = json.loads(again["brief"])["previous"]
-        self.assertEqual([(f["id"], f["file"], f["line"]) for f in previous["review_findings"]],
-                         [("R1", "src/channels.py", 2)])
+        self.assertEqual(previous["review_findings"], [{
+            "id": "R1", "lens": "errors", "commit": self.findings_of(1)["commit"], "file": "src/channels.py", "line": 2,
+            "requirement": "REQ-1", "text": "The width is not checked."}])
         self.assertEqual(self.gates.state.value["review_rounds"], 1)
         self.write("src/channels.py", self.WIDE_AGAIN)
         self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "notes": ["R1: fixed"]}})
@@ -4361,6 +4362,15 @@ class ReviewTests(Repo):
         _, gate, verdict = self.judge(self.build(self.WIDE + "# done\n"),
                                       resolved={"code": [{"id": "R1", "reason": "checked now"}]})
         self.assertEqual((gate["kept"], verdict["ready"]), (0, True), verdict)
+
+    def test_resolving_a_later_finding_does_not_close_an_earlier_one(self):
+        self.begin()
+        self.judge(self.build(self.WIDE), findings={"code": [finding()]})
+        self.judge(self.build(self.WIDE_AGAIN), findings={"code": [finding(text="Another one.")]})
+        later = self.findings_of(2)["findings"][0]["id"]
+        _, gate, verdict = self.judge(self.build(self.WIDE + "# done\n"),
+                                      resolved={"code": [{"id": later, "reason": "checked now"}]})
+        self.assertEqual((gate["kept"], verdict["ready"]), (1, False), verdict)
 
     def test_a_demoted_blocker_costs_no_round_and_appears_as_a_note(self):
         upheld = [{"id": "R3", "real": False, "belongs": False, "reason": "r"}]
@@ -4390,16 +4400,23 @@ class ReviewTests(Repo):
         self.judge(self.build(self.WIDE), findings={"code": [finding()]})
         start = self.gates.round_start({})
         self.write("src/channels.py", "def width():\n    return 0\n")
-        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s", "notes": ["R1 is wrong: 8 is checked."]}})
         self.assertFalse(self.gates.verdict({"start": start})["stop"])
         previous = json.loads(self.gates.round_start({})["brief"])["previous"]
         self.assertEqual([f["id"] for f in previous["review_findings"]], ["R1"])
+        self.write("src/channels.py", self.WIDE_AGAIN)
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        context = Path(self.gates.review_start({})["context"]).read_text(encoding="utf-8")
+        self.assertIn("R1 is wrong: 8 is checked.", context)  # from the round that did not pass
 
     def test_at_the_review_limit_the_run_waits_and_a_reject_publishes_nothing(self):
         self.begin(max_review_rounds=0)
         _, _, verdict = self.judge(self.build(self.WIDE), findings={"code": [finding()]})
         self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True), verdict)
-        self.assertIn("R1 src/channels.py:2 [code] The width is not checked.", verdict["paths_review"])
+        self.assertRegex(verdict["paths_review"],
+                         r"R1 src/channels.py:2 at [0-9a-f]{12} \[code\] The width is not checked\.")
         self.assertEqual(self.gates.state.value["pending_paths"]["kind"], "review")
         stopped = self.gates.round_start({"decision": {"decision": "reject"}})
         self.assertFalse(stopped["allowed"])
@@ -4436,6 +4453,9 @@ class ReviewTests(Repo):
         self.assertEqual((gate["refused"], gate["kept"], verdict["ready"]), (4, 0, True))
         report = Path(self.gates.state.value["review"]["last"]["report"]).read_text(encoding="utf-8")
         self.assertNotIn("Elsewhere", report)
+        self.assertEqual([x["severity"] for x in self.findings_of(1)["refused"]], ["blocking"] * 4)
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
+        self.assertIn("4 of them blocking", body)
 
     def test_a_slip_beside_the_location_does_not_drop_a_blocking_finding(self):
         self.begin()
@@ -4519,6 +4539,14 @@ class ReviewTests(Repo):
             text = Path(patch_file).read_text(encoding="utf-8")
             self.assertIn("src/channels.py", text)
             self.assertNotIn("src/other.py", text)
+
+    def test_file_names_with_spaces_or_other_letters_are_named_exactly(self):
+        for name in ("src/two words.py", "src/Überblick.py"):
+            self.write(name, "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "names")
+        ranges = rcf.diff_ranges(self.repo, "HEAD~1", "HEAD")[1]
+        self.assertEqual(ranges, {"src/two words.py": [[1, 1]], "src/Überblick.py": [[1, 1]]})
 
     def test_a_round_that_does_not_pass_gets_no_review(self):
         self.begin()
