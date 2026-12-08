@@ -36,7 +36,7 @@ REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
                 "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
-                "max_open_questions", "publication", "generated_paths", "new_id"}
+                "max_open_questions", "publication", "generated_paths", "new_id", "lock"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
@@ -44,6 +44,9 @@ PATHS_MAX = 20
 # Where a committed result goes (analyze.publication): it stays on the run's local branch, or the publish gate pushes
 # the branch and opens a draft PR to the target branch.
 PUBLICATIONS = ("local", "pull-request")
+# What one analysis excludes while it runs (analyze.lock, publication pull-request): every other analysis of the
+# repository, or only those of an overlapping scope or the same question.
+LOCKS = ("repository", "topic")
 # The variables a data folder variable must never be: the factory's own secrets and the bench variables.
 RESERVED_ENVS = {"FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY",
                  "SSH_AUTH_SOCK", "HOME", "PATH"}
@@ -101,6 +104,10 @@ def bench_on(analyze: dict[str, Any]) -> bool:
 def publication(analyze: dict[str, Any]) -> str:
     """local (default): the result commit stays on the run's branch. pull-request: publish pushes it as a draft PR."""
     return analyze.get("publication", PUBLICATIONS[0])
+
+
+def lock_mode(analyze: dict[str, Any]) -> str:
+    return analyze.get("lock", LOCKS[0])
 
 
 def commit_grades(analyze: dict[str, Any]) -> list[str]:
@@ -240,6 +247,15 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         raise ValueError("Policy analyze commit_grades must be [\"C\"] or [\"C\", \"E\"]")
     if "publication" in analyze and analyze["publication"] not in PUBLICATIONS:
         raise ValueError("Policy analyze publication must be \"local\" or \"pull-request\"")
+    if "lock" in analyze and analyze["lock"] not in LOCKS:
+        raise ValueError("Policy analyze lock must be \"repository\" or \"topic\"")
+    if lock_mode(analyze) == "topic":
+        # Analyses in parallel must not write one notes file or choose one item ID.
+        if publication(analyze) != "pull-request":
+            raise ValueError("Policy analyze lock \"topic\" needs publication \"pull-request\"")
+        for key in ("notes_dir", "new_id"):
+            if key not in analyze:
+                raise ValueError("Policy analyze lock \"topic\" needs " + key)
     for key in ("target_remote", "target_branch"):
         if key in policy and (not isinstance(policy[key], str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", policy[key])
                               or ".." in policy[key] or policy[key].startswith("-")):
@@ -696,6 +712,13 @@ def scope_of(survey: Any, files: dict[str, str]) -> dict[str, Any]:
     entries = sorted(set(entries))
     covered = sum(1 for f in files if f in entries or any(e.endswith("/") and f.startswith(e) for e in entries))
     return {"schema_version": 1, "all": False, "entries": entries, "files": covered, "note": note, "problems": []}
+
+
+def scopes_overlap(a: list[str], b: list[str]) -> bool:
+    """Whether two lists of scope entries can name one file: an equal entry, or an entry inside a folder of the other
+    list. Folders end in /."""
+    return any(x == y or (x.endswith("/") and y.startswith(x)) or (y.endswith("/") and x.startswith(y))
+               for x in a for y in b)
 
 
 # ---------------------------------------------------------------- the result's docs and test

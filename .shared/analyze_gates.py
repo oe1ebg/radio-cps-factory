@@ -8,9 +8,9 @@ manifest, the hypotheses, the open questions, check logs, the bench records) is 
 policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
 session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR with a body of fixed fields, after the outbound leak filter; one
-analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight, and
-publish takes a released lock back). Node outputs and notices carry states and counts, never radio, vendor or
-tool-output content.
+analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight), or with
+the policy's lock "topic" one per scope and question (the lock gate after the survey). publish takes a released lock
+back. Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ DATA_CODES = ("hex_dump", "hex_run", "base64", "hex_bytes", "decimal_bytes")  # 
 LANE_TEXT_CODES = leakguard.DIFF_CODES + DATA_CODES  # what a lane's observation and search notes must be free of
 # The allow-lists of the ended comment on the issue (intake.end_fields): the result's status words, and the reason
 # codes of a REFUSED result, one per rule of the result check (docs/analyze.md) and the leak filter's codes.
-END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE")
+END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE", "LOCKED")
 PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes", "generated", "new_id")
 REFUSED_CODES = PROBLEM_CODES + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name") + DATA_CODES
 PROBLEMS_MAX = 50
@@ -69,6 +69,13 @@ PROBLEMS_MAX = 50
 # archon/task-<workflow>-<id>), the repository's lock is one native state document, and the PR body has fixed fields.
 RUN_BRANCH_PREFIX = "archon/task-rcf-analyze-"
 LOCK_KEY = "rcf/analyze-lock"
+# analyze.lock "topic": one document holds every topic holder, so a take of several scope entries is one
+# compare-and-set; and one document per result branch records what its PR's result covers.
+TOPIC_LOCK_KEY = "rcf/analyze-topic-lock"
+PR_SCOPE_PREFIX = "rcf/analyze-pr-scope/"
+PR_SCOPE_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+TOPIC_RECORD_MAX = 16000  # characters of one run's scope entries; a longer scope takes the repository's lock
+LOCK_TRIES = 5  # compare-and-set tries on the topic document, which runs of other topics write too
 FETCH_SECONDS = 300
 PR_LIST_LIMIT = "200"
 OPEN_PR = "An analysis result PR is open (#{}); merge or close it before the next run"
@@ -76,8 +83,11 @@ PR_LIST_FAILED = ("The open PRs could not be listed with gh; with publication pu
                   "run (one analysis at a time per repository)")
 LOCK_HELD = "Another analysis run of this repository is active"
 TARGET_MOVED = "the target moved; the result stays local"
-ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_loop_start", "analyze_vm_start",
-           "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
+TOPIC_HELD = "Another analysis run of this repository holds an overlapping scope or the same question"
+OPEN_TOPIC_PR = ("An analysis result PR with an overlapping or unknown scope is open (#{}); merge or close it before the "
+                 "next run of this topic")
+ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_intake", "analyze_lock",
+           "analyze_loop_start", "analyze_vm_start", "analyze_dispatch", "analyze_vm_check", "analyze_collect", "analyze_session_end", "analyze_verify",
            "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
            "analyze_run_check", "analyze_result_check", "analyze_finish", "analyze_publish", "analyze_result")
 
@@ -99,12 +109,35 @@ def as_object(value: Any) -> Any:
     return bench_gates.as_object(value)
 
 
+def is_topic(value: Any) -> bool:
+    """Whether a record names a topic: {entries: [str], question: str}."""
+    return (isinstance(value, dict) and isinstance(value.get("question"), str) and isinstance(value.get("entries"), list)
+            and all(isinstance(e, str) for e in value["entries"]))
+
+
+def same_topic(record: dict[str, Any], entries: list[str], question: str) -> bool:
+    """Two analyses of one question can choose the same new item ID, whatever their scopes."""
+    return record["question"] == question or analyze.scopes_overlap(record["entries"], entries)
+
+
+def topic_holders(value: Any) -> dict[str, Any]:
+    """The holders in the topic document {holders: {run id: {entries, question, taken_at}}}, empty when free. Another
+    shape raises: it is never overwritten."""
+    if value == {}:
+        return {}
+    holders = value.get("holders") if isinstance(value, dict) else None
+    if not isinstance(holders, dict) or not all(is_topic(h) for h in holders.values()):
+        raise ValueError("The topic lock document has an unknown shape")
+    return holders
+
+
 class AnalyzeGates:
     def __init__(self, cwd: Path | None = None, artifacts: Path | None = None, run_id: str | None = None,
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
                  environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None,
                  sleep: Callable[[float], None] | None = None, bench_state: Callable[[int], Any] | None = None,
-                 podman: str | None = None, lock_state: Any = None):
+                 podman: str | None = None, lock_state: Any = None, topic_state: Any = None,
+                 pr_scope_state: Callable[[str], Any] | None = None):
         self.cwd = Path(rcf.git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
         if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
@@ -125,6 +158,8 @@ class AnalyzeGates:
         self.bench_state = bench_state or self.native_bench_state
         self.podman = podman
         self._lock_state = lock_state
+        self._topic_state = topic_state
+        self.pr_scope_state = pr_scope_state or self.native_pr_scope_state
 
     # -- storage
     def save(self, name: str, value: Any) -> Path:
@@ -352,16 +387,18 @@ class AnalyzeGates:
         if rcf.changed(self.cwd):
             problems.append("The checkout has changes; the result commit needs a clean checkout")
         problems += rcf.agent_settings_problems(self.cwd) + self.mcp_problems() + self.unprojected_agents()
-        publishes = bool(policy) and analyze.publication(policy) == "pull-request"
-        if publishes and not problems:
+        # With lock "topic" both wait for the survey's scope (analyze_lock).
+        repository_lock = (bool(policy) and analyze.publication(policy) == "pull-request"
+                           and analyze.lock_mode(policy) == "repository")
+        if repository_lock and not problems:
             problems += self.open_result_pr_problems()
         if not problems:
             coverage = self.coverage("preflight", context)
             if coverage is None:
                 problems.append("The coverage check failed or did not print {covered, total}; its log is in the "
                                 "run's artifacts (preflight/coverage.log)")
-        if publishes and not problems:
-            problems += self.take_lock()
+        if repository_lock and not problems:
+            problems += self.take_repository()
         ready = not problems
         self.save("preflight.json", {"schema_version": 1, "ready": ready, "problems": problems, "coverage": coverage,
                                      "archon": version["stdout"].strip()[:80] if version else None, "checked_at": rcf.now()})
@@ -374,7 +411,7 @@ class AnalyzeGates:
         if not state.get("context"):
             context.update(coverage_before=coverage, created_at=rcf.now())
             state.update(context=context, stage="INTAKE", loop=0)
-            if publishes:
+            if repository_lock:
                 state["lock"] = {"key": LOCK_KEY}  # publish releases it while this run holds it, after the PR exists
             self.state.put(revision, state)
         elif state["context"].get("policy_digest") != context["policy_digest"]:
@@ -384,10 +421,12 @@ class AnalyzeGates:
                 "max_hypotheses": analyze.setting(policy, "max_hypotheses"), "covered": coverage["covered"],
                 "total": coverage["total"]}
 
-    # -- one analysis at a time per repository (publication pull-request)
-    def open_result_pr_problems(self) -> list[str]:
+    # -- one analysis at a time per repository, or per topic (publication pull-request)
+    def open_result_pr_problems(self, topic: tuple[list[str], str] | None = None) -> list[str]:
         """An open PR whose head is a result branch of rcf-analyze stops the run: its result would conflict with the
-        next one. When gh cannot list the open PRs, the run stops too (fail closed)."""
+        next one. topic (scope entries, question key) narrows this to the PRs of an overlapping scope or the same
+        question, by the record publish wrote for the PR's branch; a PR without a readable record stops the run, and
+        this run's own branch does not. When gh cannot list the open PRs, the run stops too (fail closed)."""
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--limit", PR_LIST_LIMIT, "--json",
                                     "number,headRefName"], self.cwd, timeout=120)
         try:
@@ -396,9 +435,47 @@ class AnalyzeGates:
             prs = None
         if not isinstance(prs, list):
             return [PR_LIST_FAILED]
-        numbers = sorted(p.get("number") for p in prs if isinstance(p, dict) and isinstance(p.get("number"), int)
+        results = sorted((p["number"], str(p.get("headRefName") or "")) for p in prs
+                         if isinstance(p, dict) and isinstance(p.get("number"), int)
                          and str(p.get("headRefName") or "").startswith(RUN_BRANCH_PREFIX))
-        return [OPEN_PR.format(numbers[0])] if numbers else []
+        if topic is None:
+            return [OPEN_PR.format(results[0][0])] if results else []
+        own = rcf.git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        for number, branch in results:
+            if branch != own:
+                record = self.pr_scope(branch)
+                if record is None or same_topic(record, *topic):
+                    return [OPEN_TOPIC_PR.format(number)]
+        return []
+
+    def native_pr_scope_state(self, name: str) -> Any:
+        store = rcf.NativeState(self.cwd, "analyze-pr-scope")
+        store.key = PR_SCOPE_PREFIX + name
+        return store
+
+    def pr_scope(self, branch: str) -> dict[str, Any] | None:
+        """What publish recorded for the result PR of a branch, or None when there is no readable record."""
+        name = branch.removeprefix(RUN_BRANCH_PREFIX)
+        if not PR_SCOPE_NAME.fullmatch(name):
+            return None
+        try:
+            value = self.pr_scope_state(name).get()[1]
+        except (OSError, ValueError, TypeError):
+            return None
+        if not is_topic(value) or value.get("schema_version") != 1 or value.get("branch") != branch:
+            return None
+        return value
+
+    def write_pr_scope(self, branch: str, entries: list[str], question: str) -> str:
+        """Record what the result PR of a branch covers, before the PR exists. A failed write does not stop publish: a
+        PR without a record stops every later topic run."""
+        try:
+            store = self.pr_scope_state(branch.removeprefix(RUN_BRANCH_PREFIX))
+            store.put(store.get()[0], {"schema_version": 1, "branch": branch, "run_id": self.run_id,
+                                       "entries": entries, "question": question})
+            return "written"
+        except (OSError, ValueError, TypeError) as exc:
+            return "failed: " + str(exc)[:200]
 
     def lock_state(self) -> Any:
         """The repository's analysis lock: one native state document {run_id, taken_at}, empty when free."""
@@ -452,6 +529,112 @@ class AnalyzeGates:
             return "released"
         except (OSError, ValueError, TypeError) as exc:
             return "kept: " + str(exc)[:200]
+
+    # The repository's lock and the topic holders exclude each other. Every take writes its own document before it
+    # reads the other one, so of two racing runs at least one sees the other. It also removes an ended run from the
+    # other one, so a resume of that run finds it holds nothing and takes and checks again.
+    def take_repository(self) -> list[str]:
+        """take_lock, and no live topic holder."""
+        problems = self.take_lock()
+        if problems:
+            return problems
+        live: list[str] = []
+
+        def drop_ended(holders: dict[str, Any]) -> dict[str, Any] | None:
+            live[:] = [run for run in holders if run != self.run_id and self.is_live(run)]
+            return None if live or not holders else {}
+        try:
+            self.change_topic_holders(drop_ended)
+        except (OSError, ValueError, TypeError) as exc:
+            problems = [LOCK_HELD + " or the topic locks could not be read: " + str(exc)[:200]]
+        if live:
+            problems = [LOCK_HELD]
+        if problems:
+            self.release_lock()
+        return problems
+
+    def topic_lock_state(self) -> Any:
+        if self._topic_state is None:
+            store = rcf.NativeState(self.cwd, "analyze-topic-lock")
+            store.key = TOPIC_LOCK_KEY
+            self._topic_state = store
+        return self._topic_state
+
+    def change_topic_holders(self, change: Callable[[dict[str, Any]], dict[str, Any] | None]) -> None:
+        """One compare-and-set of the topic holders: change gets them and returns the new ones, or None to write
+        nothing. A lost write is tried again on a fresh read."""
+        for left in reversed(range(LOCK_TRIES)):
+            store = self.topic_lock_state()
+            revision, value = store.get()
+            holders = change(topic_holders(value))
+            if holders is None:
+                return
+            try:
+                store.put(revision, {"holders": holders} if holders else {})
+                return
+            except ValueError:
+                if not left:
+                    raise
+
+    def take_topic(self, entries: list[str], question: str) -> list[str]:
+        """Add this run to the topic holders unless a live one has an overlapping scope or the same question, all
+        entries at once; ended holders go. Then no live run may hold the repository's lock. It never waits."""
+        busy = False
+
+        def add(holders: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal busy
+            kept = {run: h for run, h in holders.items() if run != self.run_id and self.is_live(run)}
+            busy = any(same_topic(h, entries, question) for h in kept.values())
+            if busy:
+                return None
+            return {**kept, self.run_id: {"entries": entries, "question": question, "taken_at": rcf.now()}}
+        try:
+            self.change_topic_holders(add)
+        except (OSError, ValueError, TypeError) as exc:
+            return [TOPIC_HELD + " or its lock could not be taken: " + str(exc)[:200]]
+        if busy:
+            return [TOPIC_HELD]
+        try:
+            store = self.lock_state()
+            revision, value = store.get()
+            holder = value.get("run_id")
+            if holder and holder != self.run_id:
+                if self.is_live(str(holder)):
+                    self.release_topic()
+                    return [LOCK_HELD]
+                store.put(revision, {})
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self.release_topic()
+            return [LOCK_HELD + " or its lock could not be read: " + str(exc)[:200]]
+        return []
+
+    def holds_topic(self) -> bool:
+        """Whether this run is a topic holder. A doubt is no."""
+        try:
+            return self.run_id in topic_holders(self.topic_lock_state().get()[1])
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def release_topic(self) -> str:
+        """Remove this run, and only this run, from the topic holders. A doubt keeps it."""
+        held = False
+
+        def remove(holders: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal held
+            held = self.run_id in holders
+            return {run: h for run, h in holders.items() if run != self.run_id} if held else None
+        try:
+            self.change_topic_holders(remove)
+        except (OSError, ValueError, TypeError) as exc:
+            return "kept: " + str(exc)[:200]
+        return "released" if held else "not held"
+
+    def take_and_check(self, step: dict[str, Any]) -> list[str]:
+        """Take what the run's lock step names (its topic, or without scope entries the repository's lock), then check
+        the open result PRs: one that another run opened before the take is seen."""
+        topic = (step["entries"], step["question"]) if step.get("entries") else None
+        return ((self.take_topic(*topic) if topic else self.take_repository())
+                or self.open_result_pr_problems(topic))
 
     def podman_problems(self, policy: dict[str, Any]) -> list[str]:
         podman = self.podman or shutil.which("podman")
@@ -583,6 +766,30 @@ class AnalyzeGates:
         if analyze.build_manifest(self.data_dir())["digest"] != manifest["digest"]:
             raise ValueError("The data folder changed outside this run; start a new run")
         return manifest
+
+    # -- the lock of the survey's scope (analyze.lock "topic")
+    def analyze_lock(self, data: dict[str, Any]) -> dict[str, Any]:
+        """After the survey. With publication pull-request and lock "topic": take the lock of the survey's scope and
+        question, or the repository's lock when the scope is every file or too long to record, then check the open
+        result PRs. Busy: release what was taken, and the run goes to its end. Otherwise preflight did this, or there
+        is no lock: pass."""
+        policy = self.policy()
+        mode = "repository" if analyze.publication(policy) == "pull-request" else "none"
+        entries: list[str] = []
+        problems: list[str] = []
+        if mode == "repository" and analyze.lock_mode(policy) == "topic":
+            scope = self.survey_scope(data.get("survey"))
+            if not scope["all"] and len(json.dumps(scope["entries"])) <= TOPIC_RECORD_MAX:
+                mode, entries = "topic", scope["entries"]
+            step = {"entries": entries, "question": self.question_key(), "ready": None, "problems": []}
+            # Recorded before the take, so publish releases also what a failed node left.
+            self.update(lock_step=step, **({} if entries else {"lock": {"key": LOCK_KEY}}))
+            problems = self.take_and_check(step)
+            if problems:
+                self.release_topic() if entries else self.release_lock()
+                self.notice("lock", "Analysis stopped: the lock is busy", stage="lock", status="refused")
+            self.update(lock_step={**step, "ready": not problems, "problems": problems})
+        return {"ready": not problems, "problems": problems[:PROBLEMS_MAX], "mode": mode, "entries": len(entries)}
 
     # -- loops
     def analyze_loop_start(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1269,11 +1476,11 @@ class AnalyzeGates:
         publication pull-request and a committed result: push the run's branch without force and open a draft PR to
         the target branch, only when the commit is HEAD, the checkout has no tracked change, the base was fresh and
         the target has not moved since, every commit after the target carries the automation signature, the branch is
-        a result branch, this run holds the repository's lock, and the title, body and commit messages pass the
-        outbound leak filter. A run that no longer holds the lock (an earlier publish pass of a resumed run released
-        it) takes it back by compare-and-set when it is free or its holder has ended, then checks for an open result
-        PR as preflight does. Any refusal pushes nothing (NOT_PUBLISHED, with the reason). Never a merge, never
-        ready."""
+        a result branch, this run holds its lock (the repository's, or its topic), and the title, body and commit
+        messages pass the outbound leak filter. A run that no longer holds the lock (an earlier publish pass of a
+        resumed run released it) takes it back by compare-and-set when nothing live excludes it, then checks the open
+        result PRs again. A topic run records its PR's scope before the push. Any refusal pushes nothing
+        (NOT_PUBLISHED, with the reason). Then the lock is released. Never a merge, never ready."""
         try:
             state = self.get()[1]
         except ValueError:
@@ -1293,6 +1500,8 @@ class AnalyzeGates:
             # Held until the PR exists, so the next run's preflight sees the open result PR. A run that never reaches
             # publish leaves the lock to a later run, which takes it over once this run has ended.
             result["lock"] = self.release_lock()
+        if (state.get("lock_step") or {}).get("entries"):
+            result["topic_lock"] = self.release_topic()
         if context:
             self.save("publication.json", result)
             self.update(publication={k: result[k] for k in ("status", "branch", "pr_url")})
@@ -1321,10 +1530,11 @@ class AnalyzeGates:
         if not fresh.get("fresh") or not fresh.get("target_sha"):
             return refuse("The result was not built on a fresh base (" + str(fresh.get("reason") or "not recorded")
                           + ")", branch=branch)
-        if not self.holds_lock():
-            # A resumed run: an earlier publish pass released the lock, and preflight does not run again. While the
-            # lock was free another run may have opened a result PR, so the check comes after the take.
-            problems = self.take_lock() or self.open_result_pr_problems()
+        step = state.get("lock_step") or {}
+        if not (self.holds_topic() if step.get("entries") else self.holds_lock()):
+            # A resumed run: an earlier publish pass released the lock, and the gates that took it do not run again.
+            # While it was free another run may have opened a result PR, so the check comes after the take.
+            problems = self.take_and_check(step)
             if problems:
                 return refuse(problems[0], branch=branch)
         recorded = fresh["target_sha"]
@@ -1354,16 +1564,18 @@ class AnalyzeGates:
         if problem:
             return refuse(problem, branch=branch, target_sha=target)
         body_file = self.save("pr-body.md", body)
+        scope = ({"scope_record": self.write_pr_scope(branch, step["entries"], step["question"])}
+                 if step.get("entries") else {})
         push = rcf.forge_execute(["git", "push", remote, "HEAD:refs/heads/" + branch], self.cwd, timeout=300, host=host)
         if push["exit_code"] != 0:
-            return refuse("The push was refused", branch=branch, target_sha=target)
+            return refuse("The push was refused", branch=branch, target_sha=target, **scope)
         pr = rcf.forge_execute(["gh", "pr", "create", "--draft", "--base", target_branch, "--head", branch, "--title", title,
                                 "--body-file", str(body_file)], self.cwd, timeout=120)
         url = pr["stdout"].strip().splitlines()[-1] if pr["exit_code"] == 0 and pr["stdout"].strip() else ""
         if not url:
-            return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target,
+            return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target, **scope,
                     "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the branch"}
-        return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url,
+        return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url, **scope,
                 "reason": "A draft PR to " + target_branch + " is open"}
 
     def search_notes(self, state: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
@@ -1385,9 +1597,12 @@ class AnalyzeGates:
         checked = state.get("result_check") or {}
         settled = state.get("settled") or {}
         context = state.get("context") or {}
+        lock_step = state.get("lock_step") or {}
         if not context:
             problems = (self.read("preflight.json", {}) or {}).get("problems") or ["the run was not initialized"]
             status, reason = "PREFLIGHT", "Preflight: " + "; ".join(problems)[:600]
+        elif lock_step.get("ready") is False:
+            status, reason = "LOCKED", "Lock: " + "; ".join(lock_step["problems"])[:600]
         elif checked:
             status, reason = checked["status"], checked["reason"]
         elif settled and any(loop.get("verified") for loop in (state.get("loops") or {}).values()):

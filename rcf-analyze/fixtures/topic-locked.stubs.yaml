@@ -1,0 +1,20 @@
+# lock topic: another run holds the survey's scope. No loop starts; finish and result run, and the run is cancelled.
+fixture:
+  expect: cancelled
+  reached: [preflight, survey, lock, finish, publish, result, stopped]
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  subjects: []
+  summary: The repository documents the header block.
+  hypotheses: []
+  scope: [sample-a.bin]
+  scope_note: The question is about this file.
+lock: {ready: false, problems: ["Another analysis run of this repository holds an overlapping scope or the same question"], mode: topic, entries: 1}
+finish: {}
+publish: {status: SKIPPED, pr_url: "", reason: No committed result}
+result: {ok: false, status: LOCKED, reason: "Lock: another analysis run holds an overlapping scope", report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

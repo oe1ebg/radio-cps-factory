@@ -16,6 +16,7 @@ survey:
   hypotheses: []
   scope: [app/]
   scope_note: The question names the current build.
+lock: {ready: true, problems: [], mode: none, entries: 0}
 loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 1, scope_all: false, subjects: SUBJECTS-FILE}
 session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 static:
