@@ -266,7 +266,7 @@ class StackParentMergedTests(T.Repo):
 
     def merged(self, head, merge_commit, **over):
         return {"number": 7, "state": "MERGED", "baseRefName": "main", "headRefName": self.PARENT, "headRefOid": head,
-                "mergeCommit": {"oid": merge_commit}, "isCrossRepository": False, **over}
+                "mergeCommit": {"oid": merge_commit}, **over}
 
     def add_parent_commit(self):
         """The parent gets a commit (unsigned) after the run started; the run merges it in a sync round."""
@@ -359,7 +359,6 @@ class StackParentMergedTests(T.Repo):
                  "another PR": self.merged(head, merge_commit, number=8),
                  "another base": self.merged(head, merge_commit, baseRefName="release"),
                  "another head branch": self.merged(head, merge_commit, headRefName="archon/task-other"),
-                 "a fork": self.merged(head, merge_commit, isCrossRepository=True),
                  "a head without the run's base": self.merged(before, merge_commit),
                  "a head that is not a commit id": self.merged("HEAD", merge_commit),
                  "a merge commit not in main": self.merged(head, head),
@@ -371,6 +370,63 @@ class StackParentMergedTests(T.Repo):
                 self.assertIsNone(self.gates.parent_head)
         with self.forge(self.merged(head, merge_commit)):  # the same repository, with a matching answer
             self.assertEqual(self.gates.target()[0], self.MAIN)
+
+    def next_action(self):
+        """The next gate action is a new process: only the run state and the artifacts carry over."""
+        self.gates = rcf.Gates(self.repo, self.gates.artifacts, "run1", self.gates.state)
+
+    def a_confirmed_merge_outlasts_a_failed_read(self, delete):
+        self.begin()
+        head = self.add_parent_commit()
+        with self.forge(None):
+            self.round()
+        merge_commit = self.land("squash", delete)
+        self.next_action()
+        with self.forge(self.merged(head, merge_commit)):
+            start = self.gates.round_start({})  # the forge answers once, here; the target is merged in
+        self.implement()
+        self.next_action()
+        with self.forge(None):
+            point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        if point["qa"]:
+            for action in (lambda: self.gates.qa_prepare({}), lambda: self.gates.qa({"report": self.qa_report()})):
+                self.next_action()
+                with self.forge(None):
+                    action()
+        self.next_action()
+        with self.forge(None):
+            verdict = self.gates.verdict({"start": start})
+        self.assertTrue(verdict["ready"], verdict)
+        self.next_action()
+        with self.forge(None):
+            published = self.gates.publish({})
+        self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
+
+    def test_a_confirmed_merge_of_a_kept_parent_outlasts_a_failed_forge_read(self):
+        self.a_confirmed_merge_outlasts_a_failed_read(delete=False)
+
+    def test_a_confirmed_merge_of_a_deleted_parent_outlasts_a_failed_forge_read(self):
+        self.a_confirmed_merge_outlasts_a_failed_read(delete=True)
+
+    def test_a_kept_parent_with_a_commit_after_the_merged_head_stays_the_base(self):
+        self.begin()
+        head = self.git("rev-parse", self.PARENT)
+        merge_commit = self.land("squash", delete=False)
+        self.add_parent_commit()  # pushed to the kept branch after the PR was merged at head
+        with self.forge(self.merged(head, merge_commit)):
+            self.assertEqual(self.gates.target()[0], "refs/remotes/origin/" + self.PARENT)
+        self.assertIsNone(self.gates.parent_head)
+
+    def test_own_files_leave_out_a_merged_parent_before_the_target_is_merged_in(self):
+        self.begin()
+        head = self.add_parent_commit()
+        with self.forge(None):
+            self.round()
+        merge_commit = self.land("squash", delete=True)
+        with self.forge(self.merged(head, merge_commit)):
+            target = self.gates.target()[1]
+            self.assertNotIn(target, self.git("rev-list", "HEAD").split())
+            self.assertEqual(self.gates.own_files(target), ["src/channels.py"])
 
     def test_a_target_ref_run_never_asks_the_forge(self):
         T.RoundTests.start_on(self, "refs/remotes/origin/archon/task-earlier", publish_earlier=True)
