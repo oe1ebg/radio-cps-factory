@@ -37,7 +37,7 @@ This document is the contract between the pack, the oracle repository's policy a
 | `docs_paths`, `test_paths` | Required. 1–20 globs inside the repository: the only paths the result commit may touch. They may not cover the policy file, `.claude/settings.json` or `.rcf-analyze/`. |
 | `notes_path` | Required. One file path (no glob) inside `docs_paths`: the notes file where the result records each finding with its grade, location and evidence files ([Result](#result)). It is required because the static lane's `C` and `E` always carry a location. |
 | `generated_paths` | Optional, default empty. At most 20 globs inside the repository: files that only a tool writes. A result may not add, change or delete one, also inside `docs_paths` or `test_paths`. They may not cover `notes_path`. See [Generated files](#generated-files). |
-| `new_id` | Optional. The template of a new item ID: 1–8 letters, an optional `-`, `_` or `.`, `{issue}`, an optional `-`, `_` or `.`, `{suffix}`, for example `U-{issue}{suffix}`. See [Item IDs](#item-ids). Missing: item IDs are not checked. |
+| `new_id` | Optional. The template of a new item ID: 1–8 letters, an optional `-`, `_` or `.`, `{issue}`, an optional `-` or `_`, `{suffix}`, for example `U-{issue}{suffix}`. See [Item IDs](#item-ids). Missing: item IDs are not checked. |
 | `grading` | Optional. The repository's grading rules, per grade `C` and `E`: `{min_files, kinds}`. `min_files` (1–10, default 1): the evidence names at least that many different files. `kinds` (0–5 groups): each group is a list of 1–20 globs, relative to the data folder, and at least one evidence file must match a glob of each group. See [Grading](#grading). Missing: `C` and `E` need one evidence file. |
 | `commit_grades` | Optional. `["C"]` (default) or `["C", "E"]`: the grades the result may commit. |
 | `max_open_questions` | 0–20, default 3: open questions per run (and per loop for the experiment plan). |
@@ -237,7 +237,7 @@ Do not commit generated files. The repository's tool builds them when someone ne
 
 Two runs that both take the next free number give two items the same ID. With `new_id`, a new ID is built from the **issue or question key** and a letter suffix instead:
 
-- The issue or question key names the question of a run: the issue number (`12`), or for a run without an issue `q` and the first 8 hex digits of the SHA-256 of the request text (`q3f9a01b2`).
+- The issue or question key names the question of a run: the issue number (`12`), or for a run without an issue `q` and the first 8 hex digits of the SHA-256 of the request text (`q3f9a01b2`). Surrounding white space in the request is ignored.
 - The suffix is 1 or 2 lower-case letters. With `U-{issue}{suffix}` the run of issue 12 may add `U-12a`, `U-12b`, …, `U-12aa`.
 
 `result-write` gets the template with the key filled in. An existing item keeps its ID.
@@ -249,6 +249,7 @@ An ID is new when no name and no heading of a file in `docs_paths` at `HEAD` sta
 Limits:
 
 - Table rows, list items, folder names and underlined (setext) headings are not read.
+- The gate does not parse the file. Every line that reads as an ATX heading (up to 3 spaces, 1 to 6 `#`, then a space or tab) counts, in any file of `docs_paths` that it reads: also a line in a fenced code block, or a comment in a YAML or shell file. This holds for new IDs and for IDs that already exist at `HEAD`.
 - Other words that start like an ID are refused too: with the letters `P`, a new heading `P25 mode`. Choose letters that your headings and file names do not otherwise use.
 - Two runs with the same key can choose the same ID when neither sees the other's result. With `publication: "pull-request"` one analysis runs at a time per repository, and an open result PR stops the next one. With `"local"`, merge the result of a run before you start another on the same issue or question.
 

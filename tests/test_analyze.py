@@ -210,6 +210,7 @@ class PolicyTests(unittest.TestCase):
             "new_id without letters": whole_policy(new_id="{issue}{suffix}"),
             "new_id with a counter": whole_policy(new_id="U{n}"),
             "new_id two separators": whole_policy(new_id="U--{issue}{suffix}"),
+            "new_id dot before the suffix": whole_policy(new_id="U-{issue}.{suffix}"),
             "new_id not a string": whole_policy(new_id=["U-{issue}{suffix}"]),
             "absolute docs path": whole_policy(docs_paths=["/docs/**"]),
             "up docs path": whole_policy(docs_paths=["../docs/**"]),
@@ -610,6 +611,14 @@ class ItemIdTests(unittest.TestCase):
         self.assertRegex(key, r"\Aq[0-9a-f]{8}\Z")
         self.assertEqual(analyze.question_key(0, "Read the table.\n"), key)
         self.assertNotEqual(analyze.question_key(0, "Read the header."), key)
+
+    def test_a_file_named_with_the_key_and_no_suffix_is_not_valid(self):
+        for template in ("U-{issue}{suffix}", "U.{issue}{suffix}", "U{issue}-{suffix}", "U_{issue}_{suffix}"):
+            with self.subTest(template):
+                name = template.replace("{issue}", "12").split("{suffix}")[0].rstrip("-_") + ".md"
+                found = analyze.item_ids(analyze.item_id_pattern(template), "docs/items/" + name, "")
+                self.assertEqual(len(found), 1, name)
+                self.assertFalse(analyze.valid_new_id(template, "12", found.pop()), name)
 
     def test_what_looks_like_an_item_id(self):
         for text, item_id in (("U7 Tone", "U7"), ("U-7: Tone", "U-7"), ("U12", "U12"), ("U-12a Tone", "U-12a"),
@@ -1382,6 +1391,20 @@ class ResultTests(AnalyzeCase):
         self.write("docs/items/U-12b-header.md", "## U-12b Header\n")
         result = self.gates.analyze_result_check({})
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
+
+    def test_a_heading_may_name_an_item_of_an_unchanged_file(self):
+        self.with_item_rules()
+        self.write_result(docs="## U7 and the header\n\nThe header block is 16 bytes long [C].\n")
+        result = self.gates.analyze_result_check({})
+        self.assertEqual(result["status"], "COMMITTED", result["reason"])
+
+    def test_a_message_run_gets_the_key_of_its_request_text(self):
+        self.write_policy(new_id="U-{issue}{suffix}")
+        self.git("commit", "-qam", "ids")
+        self.gates.save("request.json", {"request": "Read the header.", "issue": 0, "source": "message"})
+        self.ready_to_write()
+        # SHA-256 of "Read the header." starts with 0e59b063.
+        self.assertEqual(self.state.value["settled"]["new_id"], "U-q0e59b063{suffix}")
 
     def test_nothing_confirmed_ends_open_without_a_commit(self):
         self.started()
