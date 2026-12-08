@@ -15,13 +15,14 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / ".shared"))
+import forgefake as F  # noqa: E402
 import test_analyze as base  # noqa: E402  (the module: discovery would run its classes again)
 import analyze  # noqa: E402
 import analyze_gates  # noqa: E402
 import rcf  # noqa: E402
 
 BRANCH = analyze_gates.RUN_BRANCH_PREFIX + "abcdef01"
-PR_URL = "https://example.invalid/owner/repo/pull/12"
+PR_URL = F.pr_url(1)
 OTHER_RUN = "0f0f0f0f-0000-4000-8000-000000000000"
 
 
@@ -104,8 +105,15 @@ class PublishCase(base.AnalyzeCase):
         self.topics = base.MemoryState()
         self.pr_records: dict[str, base.MemoryState] = {}
         self.alive = {OTHER_RUN: True}
-        self.listed, self.listed_exit, self.create_exit = "[]", 0, 0
+        self.listed, self.listed_exit = "[]", 0
         self.gh_calls: list[list[str]] = []
+        self.typed = F.Forge()
+        rcf.FORGE_MEMO.clear()
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for ambient in ("ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN"):
+            os.environ.pop(ambient, None)
         self.gates = self.make()
 
     def make(self):
@@ -126,12 +134,10 @@ class PublishCase(base.AnalyzeCase):
                 if argv[1:3] == ["pr", "list"]:
                     return {"argv": argv, "exit_code": self.listed_exit, "stdout": self.listed, "stderr": "",
                             "timed_out": False}
-                if argv[1:3] == ["pr", "create"]:
-                    return {"argv": argv, "exit_code": self.create_exit, "stdout": PR_URL + "\n" if not self.create_exit
-                            else "", "stderr": "", "timed_out": False}
                 raise AssertionError("unexpected gh call " + " ".join(argv[:3]))
             return real(argv, *args, **kwargs)
-        with patch.object(rcf, "execute", fake):
+        self.typed.other = fake
+        with patch.object(rcf, "execute", self.typed):
             yield
 
     def advance_target(self, name="docs/other.md"):
@@ -250,7 +256,9 @@ class OneAnalysisTests(PublishCase):
         self.assertFalse(result["ready"])
         self.assertIn(analyze_gates.OPEN_PR.format(12), result["problems"])
         self.assertEqual(self.lock.value, {})  # not taken
-        self.assertEqual(self.gh_calls[0][:4], ["gh", "pr", "list", "--state"])
+        listed = self.gh_calls[0]
+        self.assertEqual(listed[:4], ["gh", "pr", "list", "--state"])
+        self.assertEqual(listed[listed.index("--repo") + 1], "example.invalid/owner/project")
 
     def test_other_open_prs_do_not_stop_it(self):
         self.listed = json.dumps([{"number": 3, "headRefName": "feature/x"}])
@@ -337,10 +345,11 @@ class PublishTests(PublishCase):
         pushed = subprocess.run(["git", "rev-parse", BRANCH], cwd=self.origin, check=True, capture_output=True,
                                 text=True).stdout.strip()
         self.assertEqual(pushed, commit)
-        create = next(c for c in self.gh_calls if c[1:3] == ["pr", "create"])
-        self.assertIn("--draft", create)
-        self.assertEqual((create[create.index("--base") + 1], create[create.index("--head") + 1]), ("main", BRANCH))
-        self.assertFalse([c for c in self.gh_calls if c[1:3] in (["pr", "merge"], ["pr", "ready"])])
+        (op, created), = self.typed.writes()  # one write: nothing is marked ready, nothing is merged
+        self.assertEqual((op, created["draft"], created["base"], created["head"], created["headRevision"]),
+                         ("pr.create", True, "main", BRANCH, commit))
+        self.assertEqual((created["repo"], created["headRepo"]), (F.REPO, F.REPO))
+        self.assertEqual(created["body"], (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8"))
         self.assertEqual(self.state.value["publication"], {"status": "PR_OPEN", "branch": BRANCH, "pr_url": PR_URL})
         self.assertEqual(self.artifact("publication.json")["status"], "PR_OPEN")
         final = self.gates.analyze_result({})
@@ -372,7 +381,8 @@ class PublishTests(PublishCase):
                 published = self.publish()
                 self.assertEqual(published["status"], "PR_OPEN", published["reason"])
                 self.assertTrue(self.remote_has_branch())
-                self.assertEqual([c[1:3] for c in self.gh_calls], [["pr", "list"], ["pr", "create"]])
+                self.assertEqual([c[1:3] for c in self.gh_calls], [["pr", "list"]])
+                self.assertEqual(len(self.typed.of("pr.create")), 1)
                 self.assertEqual(self.lock.value, {})
                 self.assertEqual(self.artifact("publication.json")["lock"], "released")
 
@@ -455,7 +465,7 @@ class PublishTests(PublishCase):
         self.assertEqual(published["status"], "NOT_PUBLISHED")
         self.assertIn(reason, published["reason"])
         self.assertFalse(self.remote_has_branch())
-        self.assertFalse([c for c in self.gh_calls if c[1:3] == ["pr", "create"]])
+        self.assertEqual(self.typed.writes(), [])
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (False, "NOT_PUBLISHED"))
         self.assertIn(reason, final["reason"])
@@ -493,6 +503,7 @@ class PublishTests(PublishCase):
         self.gates.analyze_result_check({})
         self.gates.analyze_finish({})
         published = self.refused("leak filter")
+        self.assertEqual(self.typed.writes(), [])
         self.assertNotIn("someone", published["reason"])
         record = self.artifact("publication.json")
         self.assertEqual(record["leaks"][0]["field"], "body")
@@ -517,10 +528,25 @@ class PublishTests(PublishCase):
 
     def test_a_failed_pr_create_is_not_published_and_names_the_pushed_branch(self):
         self.committed()
-        self.create_exit = 1
+        self.typed.fail = {"pr.create"}
         published = self.publish()
         self.assertEqual(published["status"], "NOT_PUBLISHED")
         self.assertIn("pushed", published["reason"])
+        self.assertTrue(self.remote_has_branch())
+
+    def test_another_repository_than_the_remotes_is_not_published(self):
+        self.committed()
+        rcf.FORGE_MEMO.clear()  # publish is its own gate process
+        other = {"repo": {"host": "example.invalid", "path": "someone/else"}}
+        with patch.dict(os.environ, {"ARCHON_RUN_REPOSITORY": json.dumps(other)}):
+            self.refused("run's repository is example.invalid/someone/else")
+
+    def test_another_account_is_not_published(self):
+        self.committed()
+        self.typed.login = "owner"
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok-invented"}), \
+                patch.object(rcf, "token_login", return_value=F.LOGIN):
+            self.refused("acts as owner")
 
     def test_without_a_committed_result_nothing_is_pushed(self):
         self.started()
@@ -747,13 +773,13 @@ class TopicLockTests(PublishCase):
     def test_publish_records_the_scope_before_the_pr_and_releases_the_topic(self):
         self.commit_result()
         seen = []
-        real = rcf.forge_execute
+        real = rcf.forge_call
 
-        def watch(argv, *args, **kwargs):
-            if argv[1:3] == ["pr", "create"]:
+        def watch(cwd, repo, op, request):
+            if op == "pr.create":
                 seen.append(self.gates.pr_scope(BRANCH))
-            return real(argv, *args, **kwargs)
-        with patch.object(rcf, "forge_execute", watch):
+            return real(cwd, repo, op, request)
+        with patch.object(rcf, "forge_call", watch):
             published = self.publish()
         self.assertEqual(published["status"], "PR_OPEN", published["reason"])
         self.assertEqual((seen[0]["entries"], seen[0]["question"]), ([self.SCOPE], self.gates.question_key()))
@@ -861,7 +887,7 @@ class LocalPublishTests(PublishCase):
         self.committed()
         published = self.publish()
         self.assertEqual((published["status"], published["pr_url"]), ("KEPT_LOCAL", ""))
-        self.assertEqual(self.gh_calls, [])
+        self.assertEqual((self.gh_calls, self.typed.calls), ([], []))
         self.assertFalse(self.remote_has_branch())
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))

@@ -657,7 +657,14 @@ nodes:
           when: "$spec-check.output.owner == true"
           wait:
             attention: "The specification needs you before code is written (reasons at the top). Approve, with your decisions or answers as text, to continue. Reject with text to get a reworked specification; reject without text to stop. Approval does not authorize merging.\n\n$spec-check.output.review"
-            form: approval
+            form: select
+            options:
+              - id: approve
+                label: "Approve"
+                does: "Accepts a specification that waits for approval; your text becomes its decision. A specification with questions is not accepted: with text it is reworked with your answers, without text the run stops. A specification the gate stopped stays stopped."
+              - id: reject
+                label: "Reject"
+                does: "With text, a specification that waits for your approval or answers is reworked with it. Otherwise the run stops."
 
   - id: spec-result
     display:
@@ -1188,7 +1195,14 @@ nodes:
           when: "$verdict.output.ask == true"
           wait:
             attention: "$verdict.output.paths_review"
-            form: approval
+            form: select
+            options:
+              - id: approve
+                label: "Approve"
+                does: "Approves the listed paths, or answers the blocked implementer with your text, and starts another round."
+              - id: reject
+                label: "Reject"
+                does: "Ends the run escalated."
 
   # ---------------------------------------------------------------- physical radio, with the operator
   - id: radio-plan

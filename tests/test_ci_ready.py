@@ -1,12 +1,14 @@
 """The rule that marks a PR ready, and the gates that apply it (issue #203): publish leaves a draft, the ci gate waits
 for the checks of the published commit, preflight and rcf_ready.py mark only green drafts ready. gh is faked."""
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
 import test_rcf as T  # noqa: E402
 
 rcf = T.rcf
@@ -133,17 +135,17 @@ class RuleTests(unittest.TestCase):
 
 
 class FakeGh:
-    """Answers `gh pr view` from a list (the last answer repeats), records every gh call, and moves a fake clock."""
+    """Answers `gh pr view` from a list (the last answer repeats), records every gh call, and moves a fake clock.
+    self.forge answers the typed forge calls and passes the rest here."""
     def __init__(self, views, ready_exit=0):
-        self.views, self.ready_exit, self.calls, self.now, self.naps = list(views), ready_exit, [], 0.0, []
+        self.views, self.calls, self.now, self.naps = list(views), [], 0.0, []
+        self.forge = F.Forge(self.execute, fail={"pr.ready", "pr.draft"} if ready_exit else ())
 
     def execute(self, argv, *args, **kwargs):
         self.calls.append(argv)
         if argv[1:3] == ["pr", "view"]:
             answer = self.views.pop(0) if len(self.views) > 1 else self.views[0]
             return {"exit_code": 0 if answer is not None else 1, "stdout": json.dumps(answer), "stderr": "no answer"}
-        if argv[1:3] == ["pr", "ready"] and self.ready_exit:
-            return {"exit_code": 1, "stdout": "", "stderr": "no permission"}
         return {"exit_code": 0, "stdout": "", "stderr": ""}
 
     def sleep(self, seconds):
@@ -154,7 +156,9 @@ class FakeGh:
         return self.now
 
     def readied(self):
-        return [a[3:] for a in self.calls if a[1:3] == ["pr", "ready"]]
+        """The PRs marked ready (number) or put back to draft (number, "draft")."""
+        return [[r["ref"]["number"]] + (["draft"] if op == "pr.draft" else [])
+                for op, r in self.forge.writes()]
 
     def views_read(self):
         return len([a for a in self.calls if a[1:3] == ["pr", "view"]])
@@ -172,7 +176,8 @@ class CiGateTests(T.Repo):
         self.gates.save("publication.json", published)
         self.gates.update(stage="PUBLISHED", publication={k: published.get(k) for k in ("status", "branch", "base", "commit", "pr_url", "draft")})
         self.notices = []
-        return patch.object(rcf, "execute", self.fake.execute)
+        rcf.FORGE_MEMO.clear()
+        return patch.object(rcf, "execute", self.fake.forge)
 
     def run_ci(self, *args, **kwargs):
         with self.prepare(*args, **kwargs), patch.object(self.gates, "notice", lambda key, text, **l: self.notices.append(text)):
@@ -184,7 +189,7 @@ class CiGateTests(T.Repo):
     def test_green_marks_the_pr_ready_and_records_it(self):
         found = self.run_ci([view()])
         self.assertEqual((found["status"], found["draft"]), ("GREEN", False))
-        self.assertEqual(self.fake.readied(), [[URL]])
+        self.assertEqual(self.fake.readied(), [[5]])
         self.assertEqual(self.saved()["ci"], {"status": "GREEN", "failed": [], "unfinished": [], "reasons": []})
         self.assertFalse(self.saved()["draft"])
         publication = self.gates.state.get()[1]["publication"]
@@ -220,7 +225,7 @@ class CiGateTests(T.Repo):
     def test_checks_that_appear_on_the_second_poll_are_waited_for(self):
         found = self.run_ci([view(statusCheckRollup=[]), view(statusCheckRollup=[check("build", "QUEUED", "")]), view()])
         self.assertEqual((found["status"], found["draft"], self.fake.naps, self.fake.views_read()), ("GREEN", False, [30, 30], 3))
-        self.assertEqual(self.fake.readied(), [[URL]])
+        self.assertEqual(self.fake.readied(), [[5]])
 
     def test_no_checks_at_all_wait_the_full_time_then_report_pending(self):
         found = self.run_ci([view(statusCheckRollup=[])], ci_wait_seconds=60)
@@ -229,7 +234,7 @@ class CiGateTests(T.Repo):
 
     def test_ci_checks_false_marks_a_pr_ready_without_checks(self):
         self.assertEqual(self.run_ci([view(statusCheckRollup=[])], ci_checks=False)["status"], "GREEN")
-        self.assertEqual(self.fake.readied(), [[URL]])
+        self.assertEqual(self.fake.readied(), [[5]])
 
     def test_a_conflict_is_red_at_once(self):
         found = self.run_ci([view(mergeable="CONFLICTING")])
@@ -257,12 +262,18 @@ class CiGateTests(T.Repo):
 
     def test_a_ready_pr_with_a_red_check_goes_back_to_draft(self):
         found = self.run_ci([view(isDraft=False, statusCheckRollup=[check("build", conclusion="FAILURE")])])
-        self.assertEqual((found["status"], found["draft"], self.fake.readied()), ("RED", True, [[URL, "--undo"]]))
+        self.assertEqual((found["status"], found["draft"], self.fake.readied()), ("RED", True, [[5, "draft"]]))
 
     def test_a_refused_ready_is_recorded_and_the_node_still_passes(self):
         found = self.run_ci([view()], ready_exit=1)
         self.assertEqual((found["status"], found["draft"]), ("GREEN", True))
-        self.assertEqual(self.saved()["draft_error"], "no permission")
+        self.assertIn("no permission", self.saved()["draft_error"])
+        self.assertNotIn("PR marked ready", self.notices[0])
+
+    def test_a_refused_draft_does_not_claim_that_the_pr_is_a_draft(self):
+        found = self.run_ci([view(isDraft=False, statusCheckRollup=[check("build", conclusion="FAILURE")])], ready_exit=1)
+        self.assertEqual((found["status"], found["draft"]), ("RED", False))
+        self.assertNotIn("stays a draft", self.notices[0])
 
     def test_a_publication_without_a_due_check_is_skipped_and_calls_no_gh(self):
         found = self.run_ci([view()], saved={"ci_due": False})
@@ -310,24 +321,32 @@ class ReadyGreenPrTests(unittest.TestCase):
         base.update(changes)
         return base
 
+    def setUp(self):
+        rcf.FORGE_MEMO.clear()
+        env = patch.dict(os.environ, {"FACTORY_GH_TOKEN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
     def sweep(self, prs, views=None, apply=True, ready_exit=0, listed_exit=0, **kwargs):
         self.calls = []
         views = views or {}
 
         def fake(argv, *args, **extra):
+            if argv[0] == "git":
+                return {"exit_code": 0, "stdout": "https://example.invalid/owner/project.git\n", "stderr": ""}
             self.calls.append(argv)
             if argv[1:3] == ["pr", "list"]:
                 return {"exit_code": listed_exit, "stdout": json.dumps(prs), "stderr": "gh: no access" if listed_exit else ""}
-            if argv[1:3] == ["pr", "view"]:
-                found = views.get(argv[3], view(number=int(argv[3]), url="https://example.invalid/pull/" + argv[3],
-                                                headRefName="archon/task-rcf-deliver-" + argv[3]))
-                return {"exit_code": 0, "stdout": json.dumps(found), "stderr": ""}
-            return {"exit_code": ready_exit, "stdout": "", "stderr": "gh: denied" if ready_exit else ""}
-        with patch.object(rcf, "execute", fake):
-            return rcf.ready_green_prs(Path("."), "main", apply=apply, **kwargs)
+            number = argv[3].rsplit("/", 1)[1]  # read by URL, which names the repository
+            found = views.get(number, view(number=int(number), url=argv[3],
+                                           headRefName="archon/task-rcf-deliver-" + number))
+            return {"exit_code": 0, "stdout": json.dumps(found), "stderr": ""}
+        self.forge = F.Forge(fake, fail={"pr.ready"} if ready_exit else ())
+        with patch.object(rcf, "execute", self.forge):
+            return rcf.ready_green_prs(Path("."), "origin", "main", apply=apply, **kwargs)
 
     def readied(self):
-        return [a[3] for a in self.calls if a[1:3] == ["pr", "ready"]]
+        return [F.pr_url(request["ref"]["number"]) for request in self.forge.of("pr.ready")]
 
     def test_only_a_green_factory_draft_to_the_target_is_marked_ready(self):
         prs = [self.listed(1), self.listed(2, isCrossRepository=True), self.listed(3, headRefName="feature/x"),
@@ -342,6 +361,7 @@ class ReadyGreenPrTests(unittest.TestCase):
                          [("5", "PENDING", ["build"]), ("7", "RED", [])])
         self.assertEqual(found["errors"], [])
         listed = self.calls[0]
+        self.assertEqual(listed[listed.index("--repo") + 1], "example.invalid/owner/project")
         self.assertEqual(listed[listed.index("--base") + 1], "main")
         self.assertIn("--draft", listed)
 
@@ -359,15 +379,35 @@ class ReadyGreenPrTests(unittest.TestCase):
         self.assertIn("could not be listed: gh: no access", found["errors"][0])
         found = self.sweep([self.listed(1)], ready_exit=1)
         self.assertEqual(found["ready"], [])
-        self.assertIn("PR #1 could not be marked ready: gh: denied", found["errors"][0])
+        self.assertIn("PR #1 could not be marked ready: forge pr.ready not_applied: forbidden", found["errors"][0])
+
+    def test_a_repository_that_cannot_be_decided_lists_nothing(self):
+        """gh would pick one itself: the sweep must not read another repository than the typed calls write to."""
+        with patch.object(rcf, "forge_repository", side_effect=ValueError("pushes to another")):
+            found = self.sweep([self.listed(1)])
+        self.assertEqual((self.calls, found["ready"]), ([], []))
+        self.assertIn("pushes to another", found["errors"][0])
+
+    def test_another_account_marks_nothing(self):
+        def gh(argv, *args, **kwargs):
+            if argv[0] == "git":
+                return {"exit_code": 0, "stdout": "https://example.invalid/owner/project.git\n", "stderr": ""}
+            out = F.LOGIN if argv[1] == "api" else json.dumps([self.listed(1)]) if argv[2] == "list" else json.dumps(
+                view(number=1, headRefName="archon/task-rcf-deliver-1"))
+            return {"exit_code": 0, "stdout": out, "stderr": ""}
+        forge = F.Forge(gh, login="owner")
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok-invented"}), patch.object(rcf, "execute", forge):
+            found = rcf.ready_green_prs(Path("."), "origin", "main")
+        self.assertEqual((found["ready"], forge.writes()), ([], []))
+        self.assertIn("acts as owner", found["errors"][0])
 
     def test_a_pr_that_cannot_be_read_stays_a_draft(self):
         def fake(argv, *args, **extra):
             if argv[1:3] == ["pr", "list"]:
                 return {"exit_code": 0, "stdout": json.dumps([self.listed(1)]), "stderr": ""}
             return {"exit_code": 1, "stdout": "", "stderr": "gh: gone"}
-        with patch.object(rcf, "execute", fake):
-            found = rcf.ready_green_prs(Path("."), "main")
+        with patch.object(rcf, "execute", fake), patch.object(rcf, "gh_repo", return_value=[]):
+            found = rcf.ready_green_prs(Path("."), "origin", "main")
         self.assertEqual((found["ready"], found["candidates"]), ([], []))
         self.assertIn("PR #1 could not be read: gh: gone", found["errors"][0])
 

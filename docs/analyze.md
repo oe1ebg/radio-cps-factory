@@ -49,7 +49,7 @@ The `analyze` key, with every setting, its default and its limits, is in [Projec
 - `podman`, with the rea-container image pulled by its digest.
 - The automation identity (`FACTORY_SIGNING_CONFIG`), as for `rcf-deliver`: the result commit is signed with it.
 - With `bench: true`: the bench variables of [bench.md](bench.md).
-- With `publication: "pull-request"`: `gh` and push access to `target_remote`, as for `rcf-deliver` (`FACTORY_GH_TOKEN` when the machine sets it).
+- With `publication: "pull-request"`: `gh` and push access to `target_remote`, as for `rcf-deliver` (`FACTORY_GH_TOKEN` when the machine sets it), and [Archon's forge config](setup.md#machine-setup) (setup step 7).
 
 ## Data folder layout
 
@@ -429,7 +429,7 @@ With `publication: "pull-request"`:
   - The body has fixed fields, built by the gate: the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
   - The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
-- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then `gh pr create --draft --base <target_branch> --head <branch>`. Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
+- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then a draft PR to `target_branch` with the typed forge call `pr.create`. Before the push, the run's repository must be the one the remote pushes to and, when `FACTORY_GH_TOKEN` is set, the forge's account must be the token's ([Forge credentials](architecture.md#forge-credentials)). Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
 - **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. With a topic, `publication.json` also has `topic_lock` (the release) and, when the run pushed or tried to, `scope_record`. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
 
 ### One analysis per topic

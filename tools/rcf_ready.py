@@ -12,15 +12,16 @@ the same on demand, for example right after a merge.
 A PR is marked ready only when it is an open draft, not from a fork, its head is a factory run branch, its base is
 the policy's target_branch, it does not carry the label factory:conflict, GitHub shows no conflict, and every check of its head commit has finished without
 failure (at least one check exists; the policy key ci_checks: false skips this last point). Every other draft stays
-a draft, and the tool says why. The tool runs `gh` in the project's checkout and merges nothing. If FACTORY_GH_TOKEN is set in the environment, every gh call uses that token and
-no other credential. It exits with 1 when gh failed.
+a draft, and the tool says why. The tool reads PRs with `gh` in the project's checkout, marks them ready with
+`archon forge pr.ready`, and merges nothing. It needs `gh`, `archon` and Archon's forge config (docs/setup.md,
+machine setup step 7), without --apply too. If FACTORY_GH_TOKEN is set in the environment, every gh call uses that
+token, and Archon's forge credential must belong to the same account. It exits with 1 when gh or the forge failed.
 """
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
-import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".shared"))
@@ -43,10 +44,11 @@ def main() -> int:
     if policy.get("publication", "pull-request") != "pull-request":
         print("The project publishes without PRs; nothing to do.")
         return 0
-    target = str(policy.get("target_branch", "main"))
-    if not re.fullmatch(r"[A-Za-z0-9._/-]+", target) or ".." in target:
-        raise SystemExit("Invalid target_branch in " + rcf.POLICY_FILE)
-    found = rcf.ready_green_prs(repo, target, apply=args.apply, require_checks=policy.get("ci_checks", True))
+    try:
+        _, remote, target = rcf.checkout_target(repo)
+    except ValueError as exc:
+        raise SystemExit(str(exc) + " in " + rcf.POLICY_FILE)
+    found = rcf.ready_green_prs(repo, remote, target, apply=args.apply, require_checks=policy.get("ci_checks", True))
     for url in found["ready"] if args.apply else found["candidates"]:
         print(("ready: " if args.apply else "would mark ready: ") + url)
     for item in found["waiting"]:

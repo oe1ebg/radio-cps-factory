@@ -400,7 +400,7 @@ class AnalyzeGates:
         repository_lock = (bool(policy) and analyze.publication(policy) == "pull-request"
                            and analyze.lock_mode(policy) == "repository")
         if repository_lock and not problems:
-            problems += self.open_result_pr_problems()
+            problems += self.open_result_pr_problems(self.target_of(context)[0])
         if not problems:
             coverage = self.coverage("preflight", context)
             if coverage is None:
@@ -431,13 +431,17 @@ class AnalyzeGates:
                 "total": coverage["total"]}
 
     # -- one analysis at a time per repository, or per topic (publication pull-request)
-    def open_result_pr_problems(self, topic: tuple[list[str], str] | None = None) -> list[str]:
+    def open_result_pr_problems(self, remote: str, topic: tuple[list[str], str] | None = None) -> list[str]:
         """An open PR whose head is a result branch of rcf-analyze stops the run: its result would conflict with the
         next one. topic (scope entries, question key) narrows this to the PRs of an overlapping scope or the same
         question, by the record publish wrote for the PR's branch; a PR without a readable record stops the run, and
         this run's own branch does not. When gh cannot list the open PRs, the run stops too (fail closed)."""
+        try:
+            repo = rcf.gh_repo(self.cwd, remote)
+        except ValueError as exc:
+            return [PR_LIST_FAILED + " (" + str(exc)[:200] + ")"]
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--limit", PR_LIST_LIMIT, "--json",
-                                    "number,headRefName"], self.cwd, timeout=120)
+                                    "number,headRefName", *repo], self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
         except ValueError:
@@ -632,7 +636,7 @@ class AnalyzeGates:
         the open result PRs: one that another run opened before the take is seen."""
         topic = (step["entries"], step["question"]) if step.get("entries") else None
         return ((self.take_topic(*topic) if topic else self.take_repository())
-                or self.open_result_pr_problems(topic))
+                or self.open_result_pr_problems(self.target_of(self.context())[0], topic))
 
     def podman_problems(self, policy: dict[str, Any]) -> list[str]:
         podman = self.podman or shutil.which("podman")
@@ -1560,21 +1564,28 @@ class AnalyzeGates:
             return refuse("The outbound leak filter withheld the PR (" + ", ".join(
                 x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + ")", branch=branch, target_sha=target,
                 leaks=leaks)
+        try:
+            repo = rcf.forge_repository(self.cwd, remote)
+            rcf.check_forge_actor(self.cwd, repo)  # before the push, which a typed pr.create follows
+        except ValueError as exc:
+            return refuse(str(exc), branch=branch, target_sha=target)
         host, problem = rcf.forge_remote_problem(self.cwd, remote)
         if problem:
             return refuse(problem, branch=branch, target_sha=target)
-        body_file = self.save("pr-body.md", body)
+        self.save("pr-body.md", body)
         scope = ({"scope_record": self.write_pr_scope(branch, step["entries"], step["question"])}
                  if step.get("entries") else {})
         push = rcf.forge_execute(["git", "push", remote, "HEAD:refs/heads/" + branch], self.cwd, timeout=300, host=host)
         if push["exit_code"] != 0:
             return refuse("The push was refused", branch=branch, target_sha=target, **scope)
-        pr = rcf.forge_execute(["gh", "pr", "create", "--draft", "--base", target_branch, "--head", branch, "--title", title,
-                                "--body-file", str(body_file)], self.cwd, timeout=120)
-        url = pr["stdout"].strip().splitlines()[-1] if pr["exit_code"] == 0 and pr["stdout"].strip() else ""
-        if not url:
+        try:
+            url = rcf.forge_call(self.cwd, repo, "pr.create", {"repo": repo, "headRepo": repo, "head": branch,
+                                 "headRevision": head, "base": target_branch, "title": title, "body": body,
+                                 "draft": True})["pr"]["url"]
+        except ValueError as exc:
             return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target, **scope,
-                    "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the branch"}
+                    "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the "
+                              "branch (" + str(exc)[:300] + ")"}
         unrecorded = ("; its scope record could not be written, so it stops every topic run until it is merged or closed"
                       if scope and scope["scope_record"] != "written" else "")
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url, **scope,

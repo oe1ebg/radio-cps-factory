@@ -12,8 +12,10 @@ touched, and only when all of its own commits carry the automation signature and
 is signed with the automation identity (FACTORY_SIGNING_CONFIG, needed for the dry run too) and pushed only when it is
 clean and the checks of the target's policy pass on it. A conflict or a failed check pushes nothing: with --apply the PR
 gets the label factory:conflict and a comment, and is left alone until the label is removed. The dry run runs no check
-and changes nothing. If FACTORY_GH_TOKEN is set, every gh call, fetch and push uses that token and no other credential;
-the remote must then be an HTTPS URL. These variables, the policy's deny-list variables (deny_list_env, also an
+and changes nothing. Drafts and comments go through `archon forge`, with the credential of Archon's forge config. If
+FACTORY_GH_TOKEN is set, every gh call, fetch and push uses that token and no other credential, Archon's forge must act
+as the same account, and the remote must be an HTTPS URL. The tool needs `gh`, `archon` and Archon's forge config
+(docs/setup.md, machine setup step 7), without --apply too. These variables, the policy's deny-list variables (deny_list_env, also an
 oracle's own) and, for analysis PRs, the data folder variable come from the shell's environment, not from
 ~/.archon/.env. Without the deny-list variables the comment names no file or check. It exits with 1 when an error
 occurred.
