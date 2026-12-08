@@ -179,6 +179,14 @@ class BaselineTests(T.Repo):
             self.gates.baseline({})
         self.assertNotIn("baseline", self.gates.state.value)
 
+    def test_a_named_check_that_times_out_goes_on(self):
+        self.start()
+        self.named("conformance")
+        hung = lambda check: {**rcf.oracle_refusal(check, ""), "timed_out": True}
+        with patch.object(self.gates, "run_oracle_check", hung):
+            result = self.gates.baseline({})
+        self.assertEqual((result["status"], result["allowed_failing"]), ("ALLOWED", ["conformance"]))
+
     def test_a_named_check_that_passes_is_no_exception(self):
         self.start()
         self.named("unit")
@@ -274,21 +282,27 @@ class RepairTests(T.Repo):
         self.git("commit", "-q", "-m", "broken base")
         self.start()
         self.gates.update(intake={"issue": 7, "baseline_allowed": ["unit"]})
-        self.assertEqual(self.gates.baseline({})["allowed_failing"], ["unit"])
+
+    def approve_after_baseline(self, data):
+        self.assertEqual(self.gates.baseline(data)["allowed_failing"], ["unit"])
         self.spec()
         self.assertEqual(self.gates.approve({"decision": json.dumps({"decision": "approve"})})["status"], "PASS")
 
     def test_a_named_check_that_still_fails_is_not_ready(self):
+        self.approve_after_baseline({})
         _, _, verdict = self.round(width=123, expected=123)
         self.assertFalse(verdict["ready"])
 
     def test_a_repaired_check_is_ready_and_the_pr_body_names_it(self):
+        refused = lambda check: rcf.oracle_refusal(check, "The oracle is not available on this machine")
+        with patch.object(self.gates, "run_oracle_check", refused):
+            self.approve_after_baseline({"baseline": "continue"})
         _, _, verdict = self.round(width=8)
         self.assertTrue(verdict["ready"], verdict)
         body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")  # as publish
         line, = [x for x in body.splitlines() if x.startswith("**Repaired baseline checks:**")]
         self.assertIn("`unit`", line)
-        self.assertNotIn("`conformance`", line)  # it passed at the base commit
+        self.assertNotIn("`conformance`", line)  # it gave no result at the base commit, so nothing was repaired
         self.assertIn(self.gates.context()["base_sha"][:12], line)
 
 

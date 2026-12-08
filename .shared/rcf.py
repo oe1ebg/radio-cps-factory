@@ -2398,12 +2398,12 @@ class Gates:
         if isinstance(earlier, dict) and earlier.get("key") and (earlier["status"] in ("PASS", "ALLOWED")
                                                                   or mode == "continue"):
             # a resumed node
-            return {k: earlier.get(k) for k in ("status", "failing", "allowed_failing", "reused_from", "ran")}
+            return {k: earlier.get(k) for k in ("status", "failing", "failed", "allowed_failing", "reused_from", "ran")}
         commit = self.head()
         key = sha({"commit": commit, "policy": sha(policy), "fixtures": sha(self.fixture_digest(policy))})
         passed = self.baseline_passes()
         if key in passed:
-            result = {"status": "PASS", "failing": [], "allowed_failing": [],
+            result = {"status": "PASS", "failing": [], "failed": [], "allowed_failing": [],
                       "reused_from": passed[key].get("run"), "ran": []}
         else:
             before = set(changed(self.cwd))
@@ -2421,8 +2421,9 @@ class Gates:
                                "oracle": c.get("oracle"),
                                "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
             failing = [c for c in stored if c["exit_code"] != 0]
-            # A named check is excepted only when it ran and failed or timed out, not when it gave no result.
-            excepted = [c["id"] for c in failing if c["id"] in allowed and (c["exit_code"] is not None or c["timed_out"])]
+            # `failing` also holds the checks that gave no result; `failed` only those that ran and failed or timed out.
+            failed = [c["id"] for c in failing if c["exit_code"] is not None or c["timed_out"]]
+            excepted = [i for i in failed if i in allowed]
             blocked = [c for c in failing if c["id"] not in excepted]
             self.save("baseline/baseline.json", {"commit": commit, "key": key, "checks": stored, "cleaned": cleaned,
                                                  "allowed": sorted(allowed),
@@ -2435,6 +2436,7 @@ class Gates:
                                  "by hand with the input baseline set to continue.")
             result = {"status": "CONTINUE" if blocked else "ALLOWED" if failing else "PASS",
                       "failing": [c["id"] for c in failing],
+                      "failed": failed,
                       "allowed_failing": excepted,
                       "reused_from": None, "ran": [c["id"] for c in stored]}
             if not failing:
@@ -4912,7 +4914,7 @@ class Gates:
             except (OSError, ValueError):
                 continue
         # publish needs a ready verdict, so every check that failed on the base commit passes at the candidate.
-        repaired = (self.state.get()[1].get("baseline") or {}).get("failing") or []
+        repaired = (self.state.get()[1].get("baseline") or {}).get("failed") or []
         lines = [str(spec.get("summary", "")), "", "| Requirement | Implements | Verified by | Result |", "|---|---|---|---|"]
         lines += ["| " + r["id"] + " | " + ", ".join(r["spec_refs"]) + " | " + r["verification"] + " | "
                   + coverage_after_radio(qa["coverage"].get(r["id"], "?"), r, verdict) + " |" for r in spec["requirements"]]

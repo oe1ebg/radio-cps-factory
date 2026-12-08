@@ -75,7 +75,7 @@ Baseline failing: audit, unit
 - The IDs are those of the policy's `checks` and of the oracles' checks.
 - A body has at most one such line. A line in a code block counts too.
 
-The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes (docs/architecture.md). A named check that passes on the base commit changes nothing. A named check that could not run there stops the run.
+The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes (docs/architecture.md). A named check that passes on the base commit changes nothing. A named check that gave no result there (for example an oracle check whose oracle is not available) stops the run. A command that is missing on the machine can still end with an exit code; it then counts as failing, so read its log before you approve.
 
 ## Triage with archon-triage
 
