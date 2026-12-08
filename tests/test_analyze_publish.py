@@ -783,6 +783,22 @@ class TopicLockTests(PublishCase):
                     self.assertFalse(self.remote_has_branch())
                 self.assertEqual(self.holders(), [OTHER_RUN] if held else [])
 
+    def test_a_publish_that_still_holds_its_topic_checks_again(self):
+        def repository_run():
+            self.lock.value = {"run_id": OTHER_RUN, "taken_at": "-"}
+        cases = {"repository holder": (repository_run, analyze_gates.LOCK_HELD),
+                 "PR without a record": (self.result_pr, analyze_gates.OPEN_TOPIC_PR.format(7))}
+        for name, (appear, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.commit_result()
+                self.assertEqual(self.holders(), [base.RUN_ID])
+                appear()
+                published = self.publish()
+                self.assertEqual(published["status"], "NOT_PUBLISHED", published["reason"])
+                self.assertIn(expected, published["reason"])
+                self.assertFalse(self.remote_has_branch())
+
 
 class TopicBesideRepositoryTests(PublishCase):
     """A run with lock "repository" (the default) while other runs use lock "topic"."""
