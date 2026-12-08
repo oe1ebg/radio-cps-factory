@@ -344,7 +344,7 @@ FORGE_MASK = "***"
 
 
 def forge_token() -> str:
-    """The automation account's token, or empty: then the gate uses the machine's own credential, as before."""
+    """The automation account's token, or empty: then gh and git use the machine's own credential."""
     return os.environ.get(FORGE_TOKEN_ENV, "").strip()
 
 
@@ -1426,18 +1426,14 @@ def archon_forge(cwd: Path, op: str, request: dict[str, Any]) -> Any:
     """The Python port of the engine's forge(): one `archon forge <op>`, with the request in a private file so that
     authored text stays out of argv. Returns the operation's value. Every other answer is a ValueError; nothing is
     retried and no other credential or tool is tried."""
-    folder = Path(tempfile.mkdtemp(prefix="rcf-forge-"))
-    try:
-        data = folder / "request.json"
-        with open(os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
-            json.dump(request, handle)
+    with tempfile.NamedTemporaryFile("w", prefix="rcf-forge-", suffix=".json", encoding="utf-8") as data:
+        json.dump(request, data)
+        data.flush()
         try:
-            ran = execute([*archon_command(), "forge", op, "--json", "--data-file", str(data)], cwd,
+            ran = execute([*archon_command(), "forge", op, "--json", "--data-file", data.name], cwd,
                           timeout=FORGE_SECONDS)
         except OSError as exc:
             raise ValueError("forge " + op + ": the archon command did not run: " + type(exc).__name__) from None
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
     try:
         answer = json.loads(ran["stdout"])
     except ValueError:
@@ -1451,10 +1447,14 @@ def archon_forge(cwd: Path, op: str, request: dict[str, Any]) -> Any:
         outcome = (mutation.get("outcome") if isinstance(mutation, dict) else None) or "failed"
         raise ValueError("forge " + op + " " + str(outcome) + ": " + str(error.get("kind")) + ": "
                          + str(error.get("message"))[:200])
-    # Exit 2 with an ok answer is a completed operation that the host could not record on the run.
     result = answer.get("result")
     if not isinstance(result, dict) or result.get("op") != op or "value" not in result:
         raise ValueError("forge " + op + " answered for another operation")
+    if ran["exit_code"] not in (0, 2):
+        raise ValueError("forge " + op + " did not end normally (exit " + str(ran["exit_code"])
+                         + "); a write may or may not have happened")
+    if ran["exit_code"] == 2:  # completed, but the host could not record it on the run; stderr says why
+        print(ran["stderr"].strip()[:500], file=sys.stderr)
     return result["value"]
 
 
@@ -1495,6 +1495,12 @@ def forge_repository(cwd: Path, remote: str) -> dict[str, str]:
     return FORGE_MEMO[key]
 
 
+def gh_repo(cwd: Path, remote: str) -> list[str]:
+    """gh picks its own repository among a checkout's remotes. A gh call that lists PRs or creates a label names the
+    one the typed calls use."""
+    return ["--repo", repo_name(forge_repository(cwd, remote))]
+
+
 def pr_ref_from_url(cwd: Path, url: str) -> dict[str, Any]:
     """The typed reference of the PR at a web URL."""
     found = resolve_remote(cwd, url, web=True)
@@ -1510,9 +1516,8 @@ def token_login(cwd: Path) -> str | None:
     if key not in FORGE_MEMO:
         asked = forge_execute(["gh", "api", "user", "--jq", ".login"], cwd, timeout=60)
         login = asked["stdout"].strip()
-        if asked["exit_code"] != 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
-            return None
-        FORGE_MEMO[key] = login
+        valid = asked["exit_code"] == 0 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login)
+        FORGE_MEMO[key] = login if valid else None  # a failure too: preflight reports what its checks were skipped for
     return FORGE_MEMO[key]
 
 
@@ -1890,14 +1895,20 @@ def read_pr(cwd: Path, ref: str, fields: str = PR_FIELDS) -> tuple[dict[str, Any
     return (pr, "") if isinstance(pr, dict) else (None, viewed["stderr"].strip()[:200] or "no readable answer")
 
 
-def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_checks: bool = True) -> dict[str, Any]:
+def ready_green_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True,
+                    require_checks: bool = True) -> dict[str, Any]:
     """Mark ready every open factory draft that goes to the target branch and passes pr_ready (issues #169, #203):
     a stacked PR whose parent was merged, and a PR whose checks finished after the run that opened it. Any other
     draft stays a draft; `waiting` says why. This never raises: a PR that cannot be read or changed stays a draft,
     and the returned errors say why."""
     found: dict[str, Any] = {"candidates": [], "ready": [], "waiting": [], "errors": []}
+    try:
+        repo = gh_repo(cwd, remote)
+    except ValueError as exc:
+        found["errors"].append("Open draft PRs could not be listed: " + str(exc)[:200])
+        return found
     listed = forge_execute(["gh", "pr", "list", "--state", "open", "--draft", "--base", target_branch, "--limit", "100",
-                      "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository"], cwd, timeout=120)
+                      "--json", "number,url,headRefName,baseRefName,isDraft,isCrossRepository", *repo], cwd, timeout=120)
     try:
         prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
     except ValueError:
@@ -1911,7 +1922,7 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
                 and pr.get("baseRefName") == target_branch and isinstance(pr.get("number"), int)):
             continue
         url = str(pr.get("url"))
-        current, problem = read_pr(cwd, str(pr["number"]))
+        current, problem = read_pr(cwd, url)
         if current is None:
             found["errors"].append("PR #" + str(pr["number"]) + " could not be read: " + problem)
             continue
@@ -1932,12 +1943,16 @@ def ready_green_prs(cwd: Path, target_branch: str, apply: bool = True, require_c
     return found
 
 
-def merge_queue(cwd: Path, branch: str) -> bool | None:
+def merge_queue(cwd: Path, remote: str, branch: str) -> bool | None:
     """Whether a ruleset puts the branch behind a GitHub merge queue (issue #191), or None when the rules cannot be
     read. The queue tests each PR on top of the branch and the PRs ahead of it, so a PR that is only behind needs no
     merge of the target."""
-    read = forge_execute(["gh", "api", "repos/{owner}/{repo}/rules/branches/" + urllib.parse.quote(branch, safe=""),
-                    "--paginate"], cwd, timeout=120)
+    try:
+        repo = forge_repository(cwd, remote)
+    except ValueError:
+        return None
+    read = forge_execute(["gh", "api", "repos/" + repo["path"] + "/rules/branches/" + urllib.parse.quote(branch, safe=""),
+                    "--hostname", repo["host"], "--paginate"], cwd, timeout=120)
     try:
         rules = json.loads(read["stdout"]) if read["exit_code"] == 0 else None
     except ValueError:
@@ -2262,7 +2277,8 @@ class Gates:
                     else:
                         # A draft that passes the ready rule (issue #203) leaves draft state: a stacked PR whose parent
                         # was merged since the last run (issue #169), or a PR whose checks finished after its run.
-                        ready_drafts = ready_green_prs(self.cwd, policy.get("target_branch", "main"),
+                        ready_drafts = ready_green_prs(self.cwd, policy.get("target_remote", "origin"),
+                                                       policy.get("target_branch", "main"),
                                                        require_checks=policy.get("ci_checks", True))
             for tool in policy.get("required_tools", []):
                 if not shutil.which(tool):
@@ -2289,7 +2305,8 @@ class Gates:
             "forge_login": forge_login, "forge_actor": forge_actor,
             "forge_note": ("The automation account's token (FACTORY_GH_TOKEN) is used for gh and git; typed forge "
                            "calls must act as the same account"
-                           if forge_token() else "FACTORY_GH_TOKEN is not set; the machine's own credential is used"),
+                           if forge_token() else "FACTORY_GH_TOKEN is not set; gh and git use the machine's own "
+                           "credential, typed forge calls use Archon's, and the accounts are not compared"),
             "checked_at": now()}
         self.save("preflight.json", result)
         if not ready:
@@ -3368,7 +3385,7 @@ class Gates:
             return True, ""
         number = str(parent["number"])
         pr, problem = self.cached("stack parent pr", lambda: read_pr(
-            self.cwd, number, "number,state,baseRefName,headRefName,headRefOid,mergeCommit"))
+            self.cwd, str(parent.get("url")), "number,state,baseRefName,headRefName,headRefOid,mergeCommit"))
         if pr is None:
             return False, "the forge's record of PR #" + number + " could not be read: " + problem
         head, merged = pr.get("headRefOid"), pr.get("mergeCommit")
@@ -4953,10 +4970,12 @@ class Gates:
             _, state = self.state.get()
             self.update(publication={**(state.get("publication") or {}), "draft": draft, "ci": ci})
         failed = "Checks failed, " if "checks-failed" in ci["reasons"] else ""  # RED also means conflict or label
-        words = {"GREEN": "Checks passed, PR marked ready: ", "RED": failed + "PR stays a draft: ",
-                 "PENDING": "Checks not finished after " + str(wait) + " s, PR stays a draft: ",
-                 "UNREADABLE": "Checks could not be read, PR stays a draft: ",
-                 "SKIPPED": "Checks not read, PR stays a draft: "}
+        # draft is what the PR is now: a refused draft change (draft_error) leaves it as it was.
+        stays = "PR stays a draft: " if draft is not False else "PR is still ready for review: "
+        words = {"GREEN": "Checks passed, " + ("PR marked ready: " if draft is False else
+                                               "but the PR could not be marked ready and stays a draft: "),
+                 "RED": failed + stays, "PENDING": "Checks not finished after " + str(wait) + " s, " + stays,
+                 "UNREADABLE": "Checks could not be read, " + stays, "SKIPPED": "Checks not read, " + stays}
         text = words[ci["status"]] + str(url or saved.get("branch"))
         for label, items in (("Failed", ci["failed"]), ("Unfinished", ci["unfinished"])):
             if items:
@@ -5104,8 +5123,12 @@ class Gates:
             return {"status": "SKIPPED", "reason": "Stacking needs publication pull-request"}
         if git(self.cwd, "log", "--format=%H", "HEAD", "--not", "--remotes"):
             return {"status": "SKIPPED", "reason": "The run started from a branch with unpublished commits"}
+        try:
+            repo = gh_repo(self.cwd, policy.get("target_remote", "origin"))
+        except ValueError as exc:
+            return {"status": "SKIPPED", "reason": "Open PRs unavailable: " + str(exc)[:200]}
         listed = forge_execute(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json",
-                          "number,url,headRefName,baseRefName,createdAt,isCrossRepository,body"], self.cwd)
+                          "number,url,headRefName,baseRefName,createdAt,isCrossRepository,body", *repo], self.cwd)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
         except ValueError:

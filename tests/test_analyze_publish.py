@@ -501,7 +501,7 @@ class PublishTests(PublishCase):
         self.gates.analyze_result_check({})
         self.gates.analyze_finish({})
         published = self.refused("leak filter")
-        self.assertEqual(self.typed.calls, [])
+        self.assertEqual(self.typed.writes(), [])
         self.assertNotIn("someone", published["reason"])
         record = self.artifact("publication.json")
         self.assertEqual(record["leaks"][0]["field"], "body")
@@ -534,6 +534,7 @@ class PublishTests(PublishCase):
 
     def test_another_repository_than_the_remotes_is_not_published(self):
         self.committed()
+        rcf.FORGE_MEMO.clear()  # publish is its own gate process
         other = {"repo": {"host": "example.invalid", "path": "someone/else"}}
         with patch.dict(os.environ, {"ARCHON_RUN_REPOSITORY": json.dumps(other)}):
             self.refused("run's repository is example.invalid/someone/else")

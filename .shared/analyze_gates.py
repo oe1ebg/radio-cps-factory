@@ -400,7 +400,7 @@ class AnalyzeGates:
         repository_lock = (bool(policy) and analyze.publication(policy) == "pull-request"
                            and analyze.lock_mode(policy) == "repository")
         if repository_lock and not problems:
-            problems += self.open_result_pr_problems()
+            problems += self.open_result_pr_problems(self.target_of(context)[0])
         if not problems:
             coverage = self.coverage("preflight", context)
             if coverage is None:
@@ -431,13 +431,17 @@ class AnalyzeGates:
                 "total": coverage["total"]}
 
     # -- one analysis at a time per repository, or per topic (publication pull-request)
-    def open_result_pr_problems(self, topic: tuple[list[str], str] | None = None) -> list[str]:
+    def open_result_pr_problems(self, remote: str, topic: tuple[list[str], str] | None = None) -> list[str]:
         """An open PR whose head is a result branch of rcf-analyze stops the run: its result would conflict with the
         next one. topic (scope entries, question key) narrows this to the PRs of an overlapping scope or the same
         question, by the record publish wrote for the PR's branch; a PR without a readable record stops the run, and
         this run's own branch does not. When gh cannot list the open PRs, the run stops too (fail closed)."""
+        try:
+            repo = rcf.gh_repo(self.cwd, remote)
+        except ValueError as exc:
+            return [PR_LIST_FAILED + " (" + str(exc)[:200] + ")"]
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--limit", PR_LIST_LIMIT, "--json",
-                                    "number,headRefName"], self.cwd, timeout=120)
+                                    "number,headRefName", *repo], self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
         except ValueError:
@@ -632,7 +636,7 @@ class AnalyzeGates:
         the open result PRs: one that another run opened before the take is seen."""
         topic = (step["entries"], step["question"]) if step.get("entries") else None
         return ((self.take_topic(*topic) if topic else self.take_repository())
-                or self.open_result_pr_problems(topic))
+                or self.open_result_pr_problems(self.target_of(self.context())[0], topic))
 
     def podman_problems(self, policy: dict[str, Any]) -> list[str]:
         podman = self.podman or shutil.which("podman")

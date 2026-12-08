@@ -5227,7 +5227,7 @@ class StackTests(Repo):
             return real(argv, *args, **kwargs)
         before = self.git("rev-parse", "HEAD")
         try:
-            with patch.object(rcf, "execute", fake):
+            with patch.object(rcf, "execute", F.Forge(fake)):
                 result = self.gates.stack_parent(rcf.validate_policy(policy(**{"publication": "pull-request", "stack": True, **overrides})),
                                                  from_issue)
         finally:
@@ -5318,7 +5318,7 @@ class StackTests(Repo):
                 self.gates.state = MemoryState()
                 pre = {"ready": True, "policy": pol, "policy_digest": "d", "pack_digest": "p",
                        "identity_public": self.gates.identity()}
-                with patch.object(rcf, "execute", fake):
+                with patch.object(rcf, "execute", F.Forge(fake)):
                     context = self.gates.init({"preflight": pre, "issue": issue})
                 self.assertEqual(context["stack_parent"]["status"], status)
                 self.assertEqual(self.git("rev-parse", "HEAD") == sha, status == "STACKED")

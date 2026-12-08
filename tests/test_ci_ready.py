@@ -268,6 +268,12 @@ class CiGateTests(T.Repo):
         found = self.run_ci([view()], ready_exit=1)
         self.assertEqual((found["status"], found["draft"]), ("GREEN", True))
         self.assertIn("no permission", self.saved()["draft_error"])
+        self.assertNotIn("PR marked ready", self.notices[0])
+
+    def test_a_refused_draft_does_not_claim_that_the_pr_is_a_draft(self):
+        found = self.run_ci([view(isDraft=False, statusCheckRollup=[check("build", conclusion="FAILURE")])], ready_exit=1)
+        self.assertEqual((found["status"], found["draft"]), ("RED", False))
+        self.assertNotIn("stays a draft", self.notices[0])
 
     def test_a_publication_without_a_due_check_is_skipped_and_calls_no_gh(self):
         found = self.run_ci([view()], saved={"ci_due": False})
@@ -326,15 +332,18 @@ class ReadyGreenPrTests(unittest.TestCase):
         views = views or {}
 
         def fake(argv, *args, **extra):
+            if argv[0] == "git":
+                return {"exit_code": 0, "stdout": "https://example.invalid/owner/project.git\n", "stderr": ""}
             self.calls.append(argv)
             if argv[1:3] == ["pr", "list"]:
                 return {"exit_code": listed_exit, "stdout": json.dumps(prs), "stderr": "gh: no access" if listed_exit else ""}
-            found = views.get(argv[3], view(number=int(argv[3]), url="https://example.invalid/pull/" + argv[3],
-                                            headRefName="archon/task-rcf-deliver-" + argv[3]))
+            number = argv[3].rsplit("/", 1)[1]  # read by URL, which names the repository
+            found = views.get(number, view(number=int(number), url=argv[3],
+                                           headRefName="archon/task-rcf-deliver-" + number))
             return {"exit_code": 0, "stdout": json.dumps(found), "stderr": ""}
         self.forge = F.Forge(fake, fail={"pr.ready"} if ready_exit else ())
         with patch.object(rcf, "execute", self.forge):
-            return rcf.ready_green_prs(Path("."), "main", apply=apply, **kwargs)
+            return rcf.ready_green_prs(Path("."), "origin", "main", apply=apply, **kwargs)
 
     def readied(self):
         return [F.pr_url(request["ref"]["number"]) for request in self.forge.of("pr.ready")]
@@ -352,6 +361,7 @@ class ReadyGreenPrTests(unittest.TestCase):
                          [("5", "PENDING", ["build"]), ("7", "RED", [])])
         self.assertEqual(found["errors"], [])
         listed = self.calls[0]
+        self.assertEqual(listed[listed.index("--repo") + 1], "example.invalid/owner/project")
         self.assertEqual(listed[listed.index("--base") + 1], "main")
         self.assertIn("--draft", listed)
 
@@ -371,14 +381,23 @@ class ReadyGreenPrTests(unittest.TestCase):
         self.assertEqual(found["ready"], [])
         self.assertIn("PR #1 could not be marked ready: forge pr.ready not_applied: forbidden", found["errors"][0])
 
+    def test_a_repository_that_cannot_be_decided_lists_nothing(self):
+        """gh would pick one itself: the sweep must not read another repository than the typed calls write to."""
+        with patch.object(rcf, "forge_repository", side_effect=ValueError("pushes to another")):
+            found = self.sweep([self.listed(1)])
+        self.assertEqual((self.calls, found["ready"]), ([], []))
+        self.assertIn("pushes to another", found["errors"][0])
+
     def test_another_account_marks_nothing(self):
         def gh(argv, *args, **kwargs):
+            if argv[0] == "git":
+                return {"exit_code": 0, "stdout": "https://example.invalid/owner/project.git\n", "stderr": ""}
             out = F.LOGIN if argv[1] == "api" else json.dumps([self.listed(1)]) if argv[2] == "list" else json.dumps(
                 view(number=1, headRefName="archon/task-rcf-deliver-1"))
             return {"exit_code": 0, "stdout": out, "stderr": ""}
         forge = F.Forge(gh, login="owner")
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok-invented"}), patch.object(rcf, "execute", forge):
-            found = rcf.ready_green_prs(Path("."), "main")
+            found = rcf.ready_green_prs(Path("."), "origin", "main")
         self.assertEqual((found["ready"], forge.writes()), ([], []))
         self.assertIn("acts as owner", found["errors"][0])
 
@@ -387,8 +406,8 @@ class ReadyGreenPrTests(unittest.TestCase):
             if argv[1:3] == ["pr", "list"]:
                 return {"exit_code": 0, "stdout": json.dumps([self.listed(1)]), "stderr": ""}
             return {"exit_code": 1, "stdout": "", "stderr": "gh: gone"}
-        with patch.object(rcf, "execute", fake):
-            found = rcf.ready_green_prs(Path("."), "main")
+        with patch.object(rcf, "execute", fake), patch.object(rcf, "gh_repo", return_value=[]):
+            found = rcf.ready_green_prs(Path("."), "origin", "main")
         self.assertEqual((found["ready"], found["candidates"]), ([], []))
         self.assertIn("PR #1 could not be read: gh: gone", found["errors"][0])
 

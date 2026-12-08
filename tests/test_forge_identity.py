@@ -322,7 +322,7 @@ class ReadyAndRefreshTests(T.Repo):
                           else json.dumps(view))
         recorder = Recorder(gh)
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), patch.object(rcf, "execute", F.Forge(recorder)):
-            found = rcf.ready_green_prs(self.repo, "main")
+            found = rcf.ready_green_prs(self.repo, "origin", "main")
             read = rcf.read_pr(self.repo, "5")
         self.assertEqual(found["ready"], [URL])
         self.assertEqual(read[0]["number"], 5)
@@ -433,6 +433,21 @@ class PreflightTests(T.Repo):
         self.assertEqual(saved["problems"], ["FACTORY_GH_TOKEN is not valid: gh could not read the account it belongs to"])
         self.assertIsNone(saved["forge_login"])
         self.assertNotIn(TOKEN, json.dumps(saved))
+
+    def test_a_login_that_could_not_be_read_once_leaves_a_problem(self):
+        """The repository and account checks are skipped for it, so a later success must not make the run ready."""
+        answers = [("", 1), ("automation-account\n", 0)]
+
+        def gh(argv):
+            if argv[1] != "api":
+                return answer(argv, "[]")
+            return answer(argv, *(answers.pop(0) if len(answers) > 1 else answers[0]))
+        rcf.FORGE_MEMO.clear()
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), \
+                patch.object(rcf, "forge_remote_problem", return_value=(None, None)):
+            result, saved = self.preflight(gh)
+        self.assertIsNone(result)
+        self.assertEqual((len(saved["problems"]), saved["forge_actor"], saved["ready_drafts"]), (1, None, None), saved)
 
     def test_a_remote_that_is_not_https_is_a_problem(self):
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}):

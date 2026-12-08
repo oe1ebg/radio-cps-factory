@@ -323,7 +323,7 @@ class RefreshTests(RefreshRepo):
         self.advance_main({"docs/notes.md": "other\n", ".gitattributes": ""})
         self.assertEqual(self.refresh(apply=False)["conflicts"][0]["files"], ["docs/notes.md"])
         self.assert_untouched(before)
-        self.assertEqual(self.forge.calls, [])
+        self.assertEqual([op for op, _ in self.forge.calls], ["resolve"])  # which repository gh lists
 
     def test_a_ready_pr_goes_back_to_draft_before_the_push_and_a_refused_undo_never_blocks_it(self):
         self.advance_main()
@@ -384,6 +384,13 @@ class RefreshTests(RefreshRepo):
         self.assert_untouched(before)
         self.advance_main({"docs/notes.md": "other\n", ".gitattributes": ""})
         self.assertEqual(self.refresh(rules=QUEUE)["labelled"], [URL])
+
+    def test_gh_is_told_the_repository_that_the_typed_calls_use(self):
+        self.advance_main()
+        self.refresh(rules=QUEUE)
+        listed, rules = self.gh("pr", "list")[0], self.gh("api")[0]
+        self.assertEqual(listed[listed.index("--repo") + 1], "example.invalid/owner/project")
+        self.assertEqual(rules[2:5], ["repos/owner/project/rules/branches/main", "--hostname", "example.invalid"])
 
     def test_unreadable_branch_rules_refresh_and_say_so(self):
         self.advance_main()

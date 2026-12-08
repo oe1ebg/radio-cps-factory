@@ -260,7 +260,7 @@ if args[:2] == ["pr", "list"]:
     sys.stdout.write((home / "prs.json").read_text())
 elif args[:2] == ["pr", "view"]:
     views = home / "views.json"
-    answer = json.loads(views.read_text()).get(args[2]) if views.exists() else None
+    answer = json.loads(views.read_text()).get(args[2].rsplit("/", 1)[-1]) if views.exists() else None
     if answer is None:
         sys.stderr.write("no view\n")
         sys.exit(1)
@@ -325,6 +325,8 @@ class ReadyTests(unittest.TestCase):
         self.env = stub_env(self.root)
         self.project = self.root / "project"
         (self.project / ".archon").mkdir(parents=True)
+        for command in (["init", "-q"], ["remote", "add", "origin", "https://example.invalid/owner/project.git"]):
+            run("git", "-C", str(self.project), *command, env=self.env)
         self.policy({"publication": "pull-request", "target_branch": "trunk"})
         prs = [{"number": n, "url": "https://example.invalid/pull/%d" % n, "isDraft": True, "isCrossRepository": False,
                 "headRefName": head, "baseRefName": "trunk"}

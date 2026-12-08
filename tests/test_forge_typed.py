@@ -43,7 +43,7 @@ class ArchonForgeTests(unittest.TestCase):
         self.assertEqual(self.seen["argv"][:6], ["the-archon", "--x", "forge", "pr.ready", "--json", "--data-file"])
         self.assertNotIn("private words", " ".join(self.seen["argv"]))
         self.assertEqual((self.seen["request"], self.seen["mode"]), ({"ref": "private words"}, 0o600))
-        self.assertFalse(self.seen["data"].parent.exists())
+        self.assertFalse(self.seen["data"].exists())
 
     def test_the_file_is_removed_when_the_command_does_not_run(self):
         seen = []
@@ -53,10 +53,15 @@ class ArchonForgeTests(unittest.TestCase):
             raise FileNotFoundError("archon")
         with patch.object(rcf, "execute", fake), self.assertRaisesRegex(ValueError, "did not run"):
             rcf.archon_forge(Path("."), "pr.ready", {})
-        self.assertFalse(seen[0].parent.exists())
+        self.assertFalse(seen[0].exists())
 
     def test_exit_2_with_an_ok_answer_is_done(self):
         self.assertIsNone(self.call(ok("pr.ready", None), code=2))
+
+    def test_an_ok_answer_of_a_command_that_did_not_end_normally_fails(self):
+        for code in (1, None):  # None: the command ran out of time
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "did not end normally"):
+                self.call(ok("pr.ready", None), code=code)
 
     def test_every_other_answer_fails_closed(self):
         refused = json.dumps({"ok": False, "error": {"kind": "forbidden", "message": "no"},

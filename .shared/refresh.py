@@ -189,7 +189,8 @@ class Refresh:
 
     def open_prs(self) -> list[dict[str, Any]]:
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--base", self.branch, "--limit", "100",
-                                    "--json", "number,url,headRefName,headRefOid,isCrossRepository,isDraft,labels"],
+                                    "--json", "number,url,headRefName,headRefOid,isCrossRepository,isDraft,labels",
+                                    *rcf.gh_repo(self.cwd, self.remote)],
                                    self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -237,7 +238,7 @@ class Refresh:
         self.read_identity()
         if self.apply:
             # Before the first write of any kind, labels and pushes too (issue #201).
-            rcf.check_forge_actor(self.cwd, rcf.pr_ref_from_url(self.cwd, str(prs[0]["url"]))["repo"])
+            rcf.check_forge_actor(self.cwd, rcf.forge_repository(self.cwd, self.remote))
         live = live_branches(self.cwd)
         for pr in prs:
             try:
@@ -248,7 +249,7 @@ class Refresh:
     def merge_queued(self) -> bool:
         """Issue #191: with a merge queue on the target, a PR that merges cleanly is the queue's."""
         if not self.queue_read:
-            self.queue_read, self.queue = True, rcf.merge_queue(self.cwd, self.branch)
+            self.queue_read, self.queue = True, rcf.merge_queue(self.cwd, self.remote, self.branch)
             if self.queue is None:
                 self.error("The rules of " + self.branch + " could not be read; PRs that are only behind are refreshed "
                            "as without a merge queue")
