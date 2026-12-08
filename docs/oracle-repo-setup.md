@@ -31,7 +31,7 @@ The label `archon-triage` on an issue starts `rcf-triage`, which routes the issu
 
 ## rcf-deliver keys
 
-Set these beside the three required keys. The [policy table](architecture.md#project-policy-archonradio-cps-factoryjson) gives their rules and defaults.
+The [policy table](architecture.md#project-policy-archonradio-cps-factoryjson) gives the rules and defaults of these keys.
 
 - [ ] `spec_file` and `requirement_pattern`: where the requirement IDs are.
 - [ ] `checks`: the repository's test commands.
@@ -46,7 +46,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 - [ ] CI runs on pull requests, drafts included, and on pushes to the target branch. A delivery PR leaves draft only after its checks passed ([CI on drafts](architecture.md#what-a-run-does)).
 - [ ] The workflow's permissions are read-only unless a step needs more.
 - [ ] Every action is pinned to a full commit SHA.
-- [ ] CI runs the same test command as the policy's `checks`, and the coverage command.
+- [ ] CI runs the same test commands as the policy's `checks` and `analyze.checks`, whichever the repository has, and the coverage command.
 - [ ] Tests run without vendor data: a test that needs it skips when the data variable (`analyze.data_env`) is not set.
 - [ ] CI checks that generated files are fresh.
 - [ ] CI uses no secrets.
@@ -63,7 +63,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 - [ ] `~/.archon/.env` holds the variables below. Their values never go into a repository.
   - `FACTORY_SIGNING_CONFIG`.
   - `FACTORY_GH_TOKEN`, optional: the token of the automation account. [Install](../README.md#install) gives its scopes and the remote URL it needs.
-  - Each variable the policy names: `analyze.data_env`, the deny lists, the oracle sources and runners, the radio ports.
+  - Each variable the policy names.
   - For the bench: the [bench variables](bench.md#machine-settings-archonenv).
 - [ ] `archon serve` and the wake watcher (`archon workflow wake --watch`) were restarted after the last change of that file.
 - [ ] For `rcf-analyze`: `podman` is installed ([Machine](analyze.md#machine)).
