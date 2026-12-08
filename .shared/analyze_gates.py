@@ -1358,19 +1358,26 @@ class AnalyzeGates:
             return refuse("The outbound leak filter withheld the PR (" + ", ".join(
                 x["field"] + ": " + "/".join(x["reasons"]) for x in leaks) + ")", branch=branch, target_sha=target,
                 leaks=leaks)
+        try:
+            repo = rcf.forge_repository(self.cwd, remote)
+            rcf.check_forge_actor(self.cwd, repo)  # before the push, which a typed pr.create follows
+        except ValueError as exc:
+            return refuse(str(exc), branch=branch, target_sha=target)
         host, problem = rcf.forge_remote_problem(self.cwd, remote)
         if problem:
             return refuse(problem, branch=branch, target_sha=target)
-        body_file = self.save("pr-body.md", body)
+        self.save("pr-body.md", body)
         push = rcf.forge_execute(["git", "push", remote, "HEAD:refs/heads/" + branch], self.cwd, timeout=300, host=host)
         if push["exit_code"] != 0:
             return refuse("The push was refused", branch=branch, target_sha=target)
-        pr = rcf.forge_execute(["gh", "pr", "create", "--draft", "--base", target_branch, "--head", branch, "--title", title,
-                                "--body-file", str(body_file)], self.cwd, timeout=120)
-        url = pr["stdout"].strip().splitlines()[-1] if pr["exit_code"] == 0 and pr["stdout"].strip() else ""
-        if not url:
+        try:
+            url = rcf.forge_call(self.cwd, repo, "pr.create", {"repo": repo, "headRepo": repo, "head": branch,
+                                 "headRevision": head, "base": target_branch, "title": title, "body": body,
+                                 "draft": True})["pr"]["url"]
+        except ValueError as exc:
             return {"status": "NOT_PUBLISHED", "branch": branch, "target_sha": target,
-                    "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the branch"}
+                    "reason": "The branch was pushed, but opening the draft PR failed; open it by hand or delete the "
+                              "branch (" + str(exc)[:300] + ")"}
         return {"status": "PR_OPEN", "branch": branch, "target_sha": target, "pr_url": url,
                 "reason": "A draft PR to " + target_branch + " is open"}
 

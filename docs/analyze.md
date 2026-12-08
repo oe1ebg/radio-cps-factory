@@ -424,7 +424,7 @@ With `publication: "pull-request"`:
   - The body has fixed fields, built by the gate: the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
   - The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
-- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then `gh pr create --draft --base <target_branch> --head <branch>`. Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
+- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then a draft PR to `target_branch` with the typed forge call `pr.create`. Before the push, the run's repository must be the one the remote pushes to, and the forge's account must be the automation account's ([Forge credentials](architecture.md#forge-credentials)). Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
 - **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
 
 With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; without a committed result it returns `SKIPPED`.
