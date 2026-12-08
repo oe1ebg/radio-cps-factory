@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles what stays open, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Analysis
   short: Analyze
-  blurb: "One analysis question in an oracle repository: static and compare lanes propose typed hypotheses, the gates check them, a bench session settles what stays open, and a gate commits docs and a data-free test. It stays local, or a gate opens a draft PR when the policy says so."
+  blurb: "One analysis question in an oracle repository: lanes propose typed hypotheses, gates check them, a bench session covers open bench work (capture or bench_change), and a gate commits docs and a data-free test. It stays local, or opens a draft PR if the policy says so."
   phases:
     - label: "Preflight"
       cards:
@@ -79,7 +79,7 @@ display:
     - label: "Plan"
       cards:
         - title: "Experiment plan"
-          text: "An agent plans a bench batch for what stays open; the plan gate checks it, at most four times."
+          text: "An agent plans a batch for the open bench work (capture or bench_change); the plan gate checks it, at most four times."
           icon: document
           kind: agent
           covers:
@@ -326,7 +326,7 @@ nodes:
 
   # ---------------------------------------------------------------- loops
   # One loop: the session of the batch the previous loop planned (if any), the two lanes, the gate, and a plan for
-  # what stays open. Archon: a wait must end the body, so each loop first runs the batch that the owner answered at
+  # the open bench work. Archon: a wait must end the body, so each loop first runs the batch that the owner answered at
   # the end of the previous loop. The gate ends the loops (plan-result); max_iterations only bounds them.
   - id: loops
     display:
@@ -741,12 +741,12 @@ nodes:
             required: [loop, valid, refused, downgraded, candidates, open, checks_pass, failing, covered, total, plan, questions]
             additionalProperties: false
 
-        # The experiment plan: rcf-bench's plan gate, for what stays open. Problems go back to the agent; the gate
+        # The experiment plan: rcf-bench's plan gate, for the open bench work. Problems go back to the agent; the gate
         # stops after four plans.
         - id: planning
           display:
             label: "Experiment plan"
-            text: "Plans and checks a bench batch for the open questions, at most four times."
+            text: "Plans and checks a bench batch for the open bench work, at most four times."
           depends_on: [verify]
           when: "$verify.output.plan == true"
           loop_group:
@@ -786,7 +786,7 @@ nodes:
               - id: experiment
                 display:
                   label: "Experiment"
-                  text: "An agent writes a bench batch in the rcf-bench plan format for the open questions."
+                  text: "An agent writes a bench batch in the rcf-bench plan format for the open bench work."
                 mutates_checkout: false
                 depends_on: [plan-start]
                 when: "$plan-start.output.plan == true"
