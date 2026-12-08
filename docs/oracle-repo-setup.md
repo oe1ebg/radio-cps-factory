@@ -39,7 +39,7 @@ The label `archon-triage` on an issue starts `rcf-triage`, which routes the issu
 1. [ ] The data folder follows the [Data folder layout](analyze.md#data-folder-layout).
 2. [ ] The vendor files are listed with their hashes (`MANIFEST.sha256` of that layout), without private file names.
 3. [ ] The repository records what is not decoded yet, and has a coverage command, for example `tools/coverage.py`. The pack holds neither and defines no format for the record. It defines only the output of `analyze.coverage` ([Analyze key](policy.md#analyze-key-analyze)).
-4. [ ] The `analyze` key is set ([Analyze key](policy.md#analyze-key-analyze)), with `publication` chosen: `local` (default) or `pull-request`. With `pull-request`, one result PR is open at a time, and a run needs `gh` and push access ([Publication](analyze.md#publication)).
+4. [ ] The `analyze` key is set ([Analyze key](policy.md#analyze-key-analyze)), with `publication` chosen: `local` (default) or `pull-request`. With `pull-request`, one result PR is open at a time (with `lock: "topic"`, one per topic), and a run needs `gh` and push access ([Publication](analyze.md#publication)).
 5. [ ] The `grading` globs match the repository's evidence. They are relative to the data folder ([Grading](analyze.md#grading)).
 6. [ ] Git does not track `.rcf-analyze/`.
 7. [ ] The image of `rea_image` is on the machine, pulled by its digest. A run never pulls.

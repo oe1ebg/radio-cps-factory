@@ -16,6 +16,7 @@ survey:
   hypotheses: []
   scope: []
   scope_note: The survey could not tell which files apply.
+lock: {ready: true, problems: [], mode: none, entries: 0}
 loop-start: {loop: 2, session: true, vm_start: true, max_hypotheses: 50, reason: A batch of loop 1 waits for its session, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE}
 vm-start: {agent: cli, vm_started: false, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 20}
 dispatch: {approved: true, vm: true, job_id: abcdefgh-1, steps_run: 1, reason: "Dispatched: the VM job is written"}

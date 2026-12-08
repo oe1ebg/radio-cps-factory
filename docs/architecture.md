@@ -725,6 +725,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - A gate commits the docs and one data-free test on the run's branch with the automation identity, only when every check passes with the change.
 - With the analyze key `publication: "local"` (the default) nothing is pushed.
 - With `"pull-request"` the `publish` gate pushes the signed commit without force and opens a draft PR with a body of fixed fields, after the outbound leak filter, and only when the target has not moved since the fast-forward; an open result PR or a live run that holds the repository's lock (`rcf/analyze-lock`) stops preflight.
+- With `lock: "topic"` a gate after the survey excludes only the live runs and open result PRs of an overlapping scope or the same question.
 - See [Analysis](analyze.md).
 
 ## Devices
