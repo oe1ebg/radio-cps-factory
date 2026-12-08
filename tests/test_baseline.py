@@ -143,6 +143,78 @@ class BaselineTests(T.Repo):
         self.gates.baseline({})
         self.assertNotIn("baseline_failing", json.loads(self.gates.round_start({})["brief"]))
 
+    def named(self, *ids):
+        """What the request gate records for an issue with a `Baseline failing:` line."""
+        self.gates.update(intake={"issue": 7, "baseline_allowed": list(ids)})
+
+    def test_a_named_failing_check_goes_on_is_recorded_and_is_never_stored(self):
+        self.break_base()
+        self.start()
+        self.named("unit")
+        result = self.gates.baseline({})
+        self.assertEqual((result["status"], result["failing"], result["allowed_failing"]), ("ALLOWED", ["unit"], ["unit"]))
+        self.assertEqual(T.conforms("baseline", result), [])
+        self.assertEqual(self.gates.state.value["baseline"]["allowed_failing"], ["unit"])
+        self.assertEqual(self.passes(), {})
+        ran, hook = self.counting(self.gates)
+        with hook:
+            self.assertEqual(self.gates.baseline({}), result)  # a resumed node
+        self.assertEqual(ran, [])
+
+    def test_a_failing_check_outside_the_names_stops_the_run(self):
+        self.break_base()
+        self.start(oracle_checks=[{"id": "conformance", "argv": [T.PY, "-c", "raise SystemExit(3)"], "timeout_seconds": 60}])
+        self.named("unit")
+        with self.assertRaises(ValueError) as caught:
+            self.gates.baseline({})
+        self.assertIn("conformance (log ", str(caught.exception))
+        self.assertNotIn("unit (log ", str(caught.exception))
+        self.assertNotIn("baseline", self.gates.state.value)
+
+    def test_a_named_check_that_could_not_run_stops_the_run(self):
+        self.start()
+        self.named("conformance")
+        refused = lambda check: rcf.oracle_refusal(check, "The oracle is not available on this machine")
+        with patch.object(self.gates, "run_oracle_check", refused), self.assertRaisesRegex(ValueError, "conformance \\(log "):
+            self.gates.baseline({})
+        self.assertNotIn("baseline", self.gates.state.value)
+
+    def test_a_named_check_that_times_out_goes_on(self):
+        self.start()
+        self.named("conformance")
+        hung = lambda check: {**rcf.oracle_refusal(check, ""), "timed_out": True}
+        with patch.object(self.gates, "run_oracle_check", hung):
+            result = self.gates.baseline({})
+        self.assertEqual((result["status"], result["allowed_failing"]), ("ALLOWED", ["conformance"]))
+
+    def test_a_named_check_that_passes_is_no_exception(self):
+        self.start()
+        self.named("unit")
+        result = self.gates.baseline({})
+        self.assertEqual((result["status"], result["allowed_failing"]), ("PASS", []))
+        check = self.spec()
+        self.assertFalse(check["approval_required"])
+        self.assertNotIn("baseline_failing_allowed", self.gates.read("spec.json"))
+
+    def test_a_specification_with_named_failing_checks_always_asks_the_owner(self):
+        self.break_base()
+        self.start()
+        self.named("unit")
+        self.gates.baseline({})
+        check = self.spec()
+        self.assertEqual((check["status"], check["approval_required"], check["owner"]), ("READY", True, True))
+        self.assertEqual(self.gates.read("spec.json")["baseline_failing_allowed"], ["unit"])
+        self.assertEqual(self.gates.approve({"decision": json.dumps({"decision": "approve"})})["status"], "PASS")
+        self.assertEqual(self.gates.approved()["baseline_failing_allowed"], ["unit"])
+
+    def test_the_owner_can_reject_the_named_checks(self):
+        self.break_base()
+        self.start()
+        self.named("unit")
+        self.gates.baseline({})
+        self.spec()
+        self.assertEqual(self.gates.approve({"decision": json.dumps({"decision": "reject"})})["status"], "REJECTED")
+
     def test_the_input_accepts_only_empty_or_continue(self):
         self.start()
         for bad in ("yes", "Continue ", "skip", 1, True, ["continue"]):
@@ -190,6 +262,48 @@ class BaselineTests(T.Repo):
             for number in range(3):
                 self.gates.baseline_remember("key" + str(number), "c", [])
         self.assertEqual(list(self.passes()), ["key1", "key2"])
+
+
+class RepairTests(T.Repo):
+    """A run that starts on a named failing check is ready only when the check passes at the candidate."""
+    implement = T.RoundTests.implement
+    qa_report = T.RoundTests.qa_report
+    round = T.RoundTests.round
+
+    def setUp(self):
+        super().setUp()
+        self.gates.baselines = T.MemoryState()
+        # Another size than the repair writes: Python would reuse the baseline's bytecode for a same-size rewrite
+        # within one second.
+        self.write("src/channels.py", "def width():\n    return 4  # broken\n")
+        self.write("tests/test_base_width.py", "import unittest\nfrom src.channels import width\n\n\n"
+                   "class W(unittest.TestCase):\n    def test_width(self):\n        self.assertEqual(width(), 8)\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "broken base")
+        self.start()
+        self.gates.update(intake={"issue": 7, "baseline_allowed": ["unit"]})
+
+    def approve_after_baseline(self, data):
+        self.assertEqual(self.gates.baseline(data)["allowed_failing"], ["unit"])
+        self.spec()
+        self.assertEqual(self.gates.approve({"decision": json.dumps({"decision": "approve"})})["status"], "PASS")
+
+    def test_a_named_check_that_still_fails_is_not_ready(self):
+        self.approve_after_baseline({})
+        _, _, verdict = self.round(width=123, expected=123)
+        self.assertFalse(verdict["ready"])
+
+    def test_a_repaired_check_is_ready_and_the_pr_body_names_it(self):
+        refused = lambda check: rcf.oracle_refusal(check, "The oracle is not available on this machine")
+        with patch.object(self.gates, "run_oracle_check", refused):
+            self.approve_after_baseline({"baseline": "continue"})
+        _, _, verdict = self.round(width=8)
+        self.assertTrue(verdict["ready"], verdict)
+        body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")  # as publish
+        line, = [x for x in body.splitlines() if x.startswith("**Repaired baseline checks:**")]
+        self.assertIn("`unit`", line)
+        self.assertNotIn("`conformance`", line)  # it gave no result at the base commit, so nothing was repaired
+        self.assertIn(self.gates.context()["base_sha"][:12], line)
 
 
 if __name__ == "__main__":
