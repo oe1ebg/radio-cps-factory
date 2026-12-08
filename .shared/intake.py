@@ -35,8 +35,8 @@ REASONS = {
     "label_event_missing": "The issue's timeline has no event that added the label the gate checks",
     "issue_edited_after_label": "The issue body was edited at or after the label was added",
     "issue_renamed_after_label": "The issue title was changed at or after the label was added",
-    "baseline_line_invalid": "The issue's Baseline failing line is given more than once, is empty, or holds something that "
-                             "is not a check ID",
+    "baseline_line_invalid": "The issue's Baseline failing line is given more than once, has an empty entry or names a "
+                             "check twice",
     "baseline_check_unknown": "The issue's Baseline failing line names a check the policy does not have",
 }
 # One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
@@ -171,7 +171,7 @@ def baseline_line(text: str, known: set[str]) -> list[str]:
     if not lines:
         return []
     ids = [re.sub(r"^`(.*)`$", r"\1", part.strip()) for part in lines[0].split(",")]
-    if len(lines) > 1 or len(set(ids)) != len(ids) or not all(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", x) for x in ids):
+    if len(lines) > 1 or len(set(ids)) != len(ids) or "" in ids:
         raise refuse("baseline_line_invalid")
     if set(ids) - known:
         raise refuse("baseline_check_unknown", ". The policy's check IDs: " + ", ".join(sorted(known)))

@@ -341,15 +341,16 @@ class BaselineLineTests(unittest.TestCase):
             self.assertEqual(intake.baseline_line(text, self.KNOWN), ids, text)
 
     def test_a_line_that_cannot_be_read_is_refused(self):
-        for text in ("Baseline failing:", "Baseline failing: unit,,audit", "Baseline failing: Unit", "Baseline failing: unit, unit",
-                     "Baseline failing: unit and audit", "Baseline failing: unit\nBaseline failing: audit"):
+        for text in ("Baseline failing:", "Baseline failing: unit,,audit", "Baseline failing: unit, unit",
+                     "Baseline failing: unit\nBaseline failing: audit"):
             with self.assertRaisesRegex(ValueError, "baseline_line_invalid", msg=text):
                 intake.baseline_line(text, self.KNOWN)
 
     def test_an_unknown_id_is_refused_without_repeating_the_issue(self):
-        with self.assertRaisesRegex(ValueError, "baseline_check_unknown") as caught:
-            intake.baseline_line("Baseline failing: zzz-secret", self.KNOWN)
-        self.assertNotIn("zzz-secret", str(caught.exception))
+        for text in ("Baseline failing: zzz-secret", "Baseline failing: Unit", "Baseline failing: unit and zzz-secret"):
+            with self.assertRaisesRegex(ValueError, "baseline_check_unknown", msg=text) as caught:
+                intake.baseline_line(text, self.KNOWN)
+            self.assertNotIn("zzz-secret", str(caught.exception))
 
 
 class DeliverRoutingTests(unittest.TestCase):

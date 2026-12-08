@@ -171,6 +171,14 @@ class BaselineTests(T.Repo):
         self.assertNotIn("unit (log ", str(caught.exception))
         self.assertNotIn("baseline", self.gates.state.value)
 
+    def test_a_named_check_that_could_not_run_stops_the_run(self):
+        self.start()
+        self.named("conformance")
+        refused = lambda check: rcf.oracle_refusal(check, "The oracle is not available on this machine")
+        with patch.object(self.gates, "run_oracle_check", refused), self.assertRaisesRegex(ValueError, "conformance \\(log "):
+            self.gates.baseline({})
+        self.assertNotIn("baseline", self.gates.state.value)
+
     def test_a_named_check_that_passes_is_no_exception(self):
         self.start()
         self.named("unit")
@@ -257,6 +265,9 @@ class RepairTests(T.Repo):
     def setUp(self):
         super().setUp()
         self.gates.baselines = T.MemoryState()
+        # Another size than the repair writes: Python would reuse the baseline's bytecode for a same-size rewrite
+        # within one second.
+        self.write("src/channels.py", "def width():\n    return 4  # broken\n")
         self.write("tests/test_base_width.py", "import unittest\nfrom src.channels import width\n\n\n"
                    "class W(unittest.TestCase):\n    def test_width(self):\n        self.assertEqual(width(), 8)\n")
         self.git("add", "-A")

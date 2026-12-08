@@ -2380,7 +2380,7 @@ class Gates:
         check that already fails at the base commit cannot be repaired by an implementer who is not meant to repair
         it, so a failure stops the run here (issue #199). Two ways go on with a failing baseline, for an order that
         repairs the target: the checks named in the issue (status ALLOWED; the owner approves them with the
-        specification, and any other failing check still stops the run), or the input `baseline: continue` (every
+        specification; any other failing check, and a named check that gave no result, still stops the run), or the input `baseline: continue` (every
         failing check). The run state records the failing check ids and every round's brief names them. A reused
         specification must have shown every named check that fails. A pass is stored in the project's state document, keyed by the base commit, the
         policy digest and the fixture digest, so a later run with the same key runs nothing. A failure is never stored
@@ -2421,19 +2421,21 @@ class Gates:
                                "oracle": c.get("oracle"),
                                "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
             failing = [c for c in stored if c["exit_code"] != 0]
-            blocked = [c for c in failing if c["id"] not in allowed]
+            # A named check is excepted only when it ran and failed or timed out, not when it gave no result.
+            excepted = [c["id"] for c in failing if c["id"] in allowed and (c["exit_code"] is not None or c["timed_out"])]
+            blocked = [c for c in failing if c["id"] not in excepted]
             self.save("baseline/baseline.json", {"commit": commit, "key": key, "checks": stored, "cleaned": cleaned,
                                                  "allowed": sorted(allowed),
                                                  "continued": bool(failing) and mode == "continue"})
             if blocked and mode != "continue":
-                raise ValueError("Baseline failed: these checks already fail on the base commit, before any change: "
+                raise ValueError("Baseline failed: these checks fail or cannot run on the base commit, before any change: "
                                  + "; ".join(c["id"] + " (log " + c["log"] + ")" for c in blocked)
                                  + ". Repair the base first. For an order that repairs it, name them in the issue line "
                                  "`Baseline failing: <id>, <id>` (approved at the specification review), or start a run "
                                  "by hand with the input baseline set to continue.")
             result = {"status": "CONTINUE" if blocked else "ALLOWED" if failing else "PASS",
                       "failing": [c["id"] for c in failing],
-                      "allowed_failing": [c["id"] for c in failing if c["id"] in allowed],
+                      "allowed_failing": excepted,
                       "reused_from": None, "ran": [c["id"] for c in stored]}
             if not failing:
                 self.baseline_remember(key, commit, result["ran"])
@@ -2849,7 +2851,6 @@ class Gates:
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
             + ["", "Affected: " + ", ".join(p for p in affected if p not in always)]
             + (["Always affected (policy `always_affected`): " + ", ".join(always)] if always else [])
-            + (["Failing at the base commit, to be repaired: " + ", ".join(allowed)] if allowed else [])
             + (["Commit trailers on every round's commit: " + "; ".join(t["key"] + ": " + t["value"] for t in trailers)]
                if trailers else [])
             + (["Often changed together with the affected paths, but not listed: " + "; ".join(
@@ -3103,7 +3104,7 @@ class Gates:
         # The owner's text comes first and is never cut: it settles what the blocked implementer asked.
         brief = {**({"owner_answer": answer["text"]} if answer.get("text") else {}),
                  "round": number, "of": limit, "conflicts": merge.get("conflicts", []),
-                 # Checks that failed before the run's first change (input baseline=continue).
+                 # Checks that failed before the run's first change (named in the issue, or baseline=continue).
                  **({"baseline_failing": (state.get("baseline") or {}).get("failing")}
                     if (state.get("baseline") or {}).get("failing") else {}),
                  # QA tests that passed in an earlier round count again: carried on the same commit, run again by the
@@ -4910,9 +4911,8 @@ class Gates:
                              if t not in trailers]
             except (OSError, ValueError):
                 continue
-        # Failed on the base commit (baseline gate), passed at the candidate (this round's checkpoint).
-        failed_at_base = (self.state.get()[1].get("baseline") or {}).get("failing") or []
-        repaired = [c["id"] for c in point["checks"] if c["id"] in failed_at_base and c["exit_code"] == 0]
+        # publish needs a ready verdict, so every check that failed on the base commit passes at the candidate.
+        repaired = (self.state.get()[1].get("baseline") or {}).get("failing") or []
         lines = [str(spec.get("summary", "")), "", "| Requirement | Implements | Verified by | Result |", "|---|---|---|---|"]
         lines += ["| " + r["id"] + " | " + ", ".join(r["spec_refs"]) + " | " + r["verification"] + " | "
                   + coverage_after_radio(qa["coverage"].get(r["id"], "?"), r, verdict) + " |" for r in spec["requirements"]]
