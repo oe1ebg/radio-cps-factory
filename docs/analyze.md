@@ -21,6 +21,8 @@ This page describes its nodes, its gates, its result and its publication.
 - [Sessions](#sessions)
 - [No bench](#no-bench)
 - [Result](#result)
+- [Generated files](#generated-files)
+- [Item IDs](#item-ids)
 - [Fresh base](#fresh-base)
 - [Publication](#publication)
 - [Evidence and outputs](#evidence-and-outputs)
@@ -141,7 +143,7 @@ flowchart TD
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
 6. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
 7. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
-8. `result-check` (gate): paths, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
+8. `result-check` (gate): paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
 9. `finish` (always), `publish` (always; it releases the repository's lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
 The run state is the native state document `rcf/analyze/<run id>`; each loop's bench records are in `rcf/analyze/<run id>/bench/<loop>`.
@@ -277,7 +279,7 @@ Without `bench: true`, the loops never plan a session. `settle` writes `open-que
 
 `result-write` documents every candidate in `docs_paths` with its grade marker, records each in the notes file, and writes one test in `test_paths` that exercises code on synthetic bytes, without the data folder. It states each fact once in the docs, preferably in one table per section or subject with the subject in every row and the marker in the last column.
 
-The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay. It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 5). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate. It runs no coverage check. Logs go to `result/agent-checks/`. The result only informs the agent; `result-check` runs every check again and decides.
+The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay. It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 7). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate. It runs no coverage check. Logs go to `result/agent-checks/`. The result only informs the agent; `result-check` runs every check again and decides.
 
 **Grade marker.** A committed fact carries its grade in its paragraph, list item or table row: `[C]` or `[E]`, with the brackets, upper case. For example `The channel block is 16 bytes long [C].` or a table row `| Channel block | length | 16 | [C] |`. A line that says something is not known yet carries `[?]`, for example `The checksum algorithm is not known yet [?].`
 
@@ -302,15 +304,17 @@ The evidence files say which build the finding came from.
    - A `[?]` line is accepted for any subject: the gate cannot tell whether it also states a value, so the prompt forbids that and the owner's review checks it.
 3. Notes: the notes file must exist and hold, for every candidate, one line with its marker, its subject, its location (when it has one) and each of its evidence files. With `notes_dir`, the notes file must be new (added, not modified) and the only change in that folder, at any depth: a changed, deleted or second file there is refused. Problems name candidate numbers and the notes file, never values or other files.
 4. The test's source: a test whose added lines name a docs folder (the fixed folders of `docs_paths`, as a string or followed by `/`), the notes path, the notes folder (as a string or followed by `/`), or a string that ends in `.md` is refused. A test checks code, not the wording of the docs.
-5. The leak filter scans every added line: deny lists, paths and e-mail addresses (as `rcf-deliver`), and raw data (hex dumps, long hex runs, base64, byte lists).
+5. Generated files: no changed file may match `generated_paths` ([Generated files](#generated-files)).
+6. Item IDs, with `new_id`: every new item ID is one of this run ([Item IDs](#item-ids)).
+7. The leak filter scans every added line: deny lists, paths and e-mail addresses (as `rcf-deliver`), and raw data (hex dumps, long hex runs, base64, byte lists).
    - The base64 check skips the exact paths of the manifest's files, because the notes must name them and a deep path with mixed-case names looks like base64; base64 anywhere else on the line is still refused.
    - A binary file is refused.
    - A test that names the data folder, its variable or a file of the manifest is refused.
    - A file counts by its path in the data folder, anywhere in the text, or by its basename when that has 6 or more characters and an extension, as a whole token or path segment.
    - A word such as `config` is no file name, and the basenames of files in a version-control folder (`.git`, `.hg`, `.svn`) never count alone.
    - Findings carry reason codes, never the text.
-6. Every check and the coverage check must pass with the change in place.
-7. Then one commit with the automation identity on the run's branch (`docs: record <n> graded findings of an analysis run`). No push here; `publish` decides.
+8. Every check and the coverage check must pass with the change in place.
+9. Then one commit with the automation identity on the run's branch (`docs: record <n> graded findings of an analysis run`). No push here; `publish` decides.
 
 What the gate cannot check:
 
@@ -320,13 +324,43 @@ What the gate cannot check:
 - The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; then only the notes path or notes folder and the `.md` rule apply.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
-Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (scope, test or leak filter; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes).
+Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (a rule before the checks; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes).
 
 A run with nothing confirmed ends `OPEN`, without a commit (`INCOMPLETE` when no loop was verified, see [Interrupted loop](#interrupted-loop)).
 
-A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3, the markers and the candidate lines), `notes` (rule 3, the `notes_dir` rule), and the leak filter's codes (rule 5).
+A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3, the markers and the candidate lines), `notes` (rule 3, the `notes_dir` rule), `generated` (rule 5), `new_id` (rule 6), and the leak filter's codes (rule 7).
 
 The ended comment on the issue posts them ([intake.md](intake.md)).
+
+## Generated files
+
+A generated file is made from other files by a tool: an index, a list of open items, a count. Two runs that both edit one conflict, so a result never writes it.
+
+Do not commit generated files. The repository's tool builds them when someone needs them, and git ignores them.
+
+- `analyze.checks` and the coverage check compare no committed copy: there is no stale check. A check or a coverage command that needs a generated file builds it from the sources.
+- The repository's own CI keeps generated files current: it builds them from the sources, so a broken generator fails CI, and there is no committed copy that can be out of date.
+- `generated_paths` guards the rule. A result that adds, changes or deletes a matching file is refused (`generated`). This covers a repository that still tracks such a file, and a new file at a generated path that git does not ignore. Stop tracking a generated file before you rely on the rule: a check that rewrites a tracked file leaves the checkout dirty, and the gate fails.
+
+## Item IDs
+
+Two runs that both take the next free number give two items the same ID. With `new_id`, a new ID is built from the **issue or question key** and a letter suffix instead:
+
+- The issue or question key names the question of a run: the issue number (`12`), or for a run without an issue `q` and the first 8 hex digits of the SHA-256 of the request text (`q3f9a01b2`). Surrounding white space in the request is ignored.
+- The suffix is 1 or 2 lower-case letters. With `U-{issue}{suffix}` the run of issue 12 may add `U-12a`, `U-12b`, …, `U-12aa`.
+
+`result-write` gets the template with the key filled in. An existing item keeps its ID.
+
+**What `result-check` looks at.** It reads the start of the name and of every ATX heading (`# …`) of each changed file in `docs_paths` that is no test and no generated file. In a heading it skips a leading `` ` ``, `*`, `[` or `(`. The text looks like an item ID when it starts with the template's letters (same case), an optional `-`, `_` or `.`, a number or `q` and 8 hex digits, and optionally lower-case letters (directly, or 1 or 2 after the template's separator before `{suffix}`), with no further letter or digit after it. So with the letters `U`, `U7`, `U-7` and `U-12a` look like IDs; `USB2` and `U-turn` do not.
+
+An ID is new when no name and no heading of a file in `docs_paths` at `HEAD` starts with it. Every new ID must be the template with this run's key and a suffix; otherwise the result is refused (`new_id`). The reason names a count, never the ID.
+
+Limits:
+
+- Table rows, list items, folder names and underlined (setext) headings are not read.
+- The gate does not parse the file. Every line that reads as an ATX heading (up to 3 spaces, 1 to 6 `#`, then a space or tab) counts, in any file of `docs_paths` that it reads: also a line in a fenced code block, or a comment in a YAML or shell file. This holds for new IDs and for IDs that already exist at `HEAD`.
+- Other words that start like an ID are refused too: with the letters `P`, a new heading `P25 mode`. Choose letters that your headings and file names do not otherwise use.
+- Two runs with the same key can choose the same ID when neither sees the other's result. With `publication: "pull-request"` one analysis runs at a time per repository, and an open result PR stops the next one. With `"local"`, merge the result of a run before you start another on the same issue or question.
 
 ## Fresh base
 

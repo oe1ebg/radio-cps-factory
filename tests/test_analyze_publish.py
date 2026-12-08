@@ -27,7 +27,7 @@ OTHER_RUN = "0f0f0f0f-0000-4000-8000-000000000000"
 
 class PublicationPolicyTests(unittest.TestCase):
     def check(self, policy):
-        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv)
+        analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
 
     def test_local_and_pull_request_pass_and_local_is_the_default(self):
         for value in ("local", "pull-request"):

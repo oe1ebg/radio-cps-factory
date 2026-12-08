@@ -36,7 +36,7 @@ REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
                 "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
-                "max_open_questions", "publication"}
+                "max_open_questions", "publication", "generated_paths", "new_id"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
@@ -78,6 +78,15 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 MANIFEST_MAX_FILES = 50000
+
+# analyze.new_id: <letters><separator>{issue}<separator>{suffix}. The fixed letters are what makes an item ID
+# detectable in a heading or a file name. No "." before {suffix}: a file extension would count as the suffix.
+SEPARATOR = "[-_.]?"
+NEW_ID = re.compile(r"([A-Za-z]{1,8})" + SEPARATOR + r"\{issue\}([-_]?)\{suffix\}")
+# The question key of a run without an issue: the mark, then this many hex digits.
+KEY_MARK, KEY_DIGITS = "q", 8
+SUFFIX = "[a-z]{1,2}"
+HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*)$", re.M)
 
 
 def setting(analyze: dict[str, Any], key: str) -> int:
@@ -151,12 +160,6 @@ def validate_notes_dir(value: Any, docs_paths: list[str], matches: Any) -> None:
         raise ValueError("Policy analyze notes_dir must not be " + value)
 
 
-def question_key(issue: int, request: str) -> str:
-    """What names the question of a run: its issue number, or for a run from a message q and the first 8 hex digits of
-    the message's SHA-256."""
-    return str(issue) if issue > 0 else "q" + hashlib.sha256(request.encode("utf-8")).hexdigest()[:8]
-
-
 def notes_file(analyze: dict[str, Any], key: str, run_id: str) -> str:
     """The notes file of one run: notes_path, or the run's own new file in notes_dir."""
     if "notes_dir" in analyze:
@@ -164,13 +167,15 @@ def notes_file(analyze: dict[str, Any], key: str, run_id: str) -> str:
     return analyze["notes_path"]
 
 
-def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = None, safe_argv: Any = None) -> None:
+def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = None, safe_argv: Any = None,
+                     plain_relative: Any = None) -> None:
     """The analyze key of a policy (the whole policy is given: bench: true needs its bench key). Raises ValueError
-    with the first problem. matches, validate_commands and safe_argv are rcf.py's (given by the caller, so this
-    module does not import rcf.py)."""
-    if matches is None or validate_commands is None or safe_argv is None:
+    with the first problem. matches, validate_commands, safe_argv and plain_relative are rcf.py's (given by the caller,
+    so this module does not import rcf.py)."""
+    if matches is None or validate_commands is None or safe_argv is None or plain_relative is None:
         import rcf  # noqa: PLC0415 - only when called without the helpers
         matches, validate_commands, safe_argv = rcf.matches, rcf.validate_commands, rcf.safe_argv
+        plain_relative = rcf.plain_relative
     if not isinstance(policy, dict) or "analyze" not in policy:
         raise ValueError("The policy has no analyze key")
     analyze = policy["analyze"]
@@ -212,6 +217,22 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         validate_notes_dir(analyze["notes_dir"], analyze["docs_paths"], matches)
     else:
         validate_notes_path(analyze["notes_path"], analyze["docs_paths"], matches)
+    if "generated_paths" in analyze and analyze["generated_paths"] != []:
+        validate_globs(analyze["generated_paths"], "generated_paths")
+        # Such an entry matches no path, and the rule would be off without a word.
+        if not all(plain_relative(g) for g in analyze["generated_paths"]):
+            raise ValueError("Policy analyze generated_paths must have no empty or . segment; for a folder write "
+                             "<folder>/**")
+        if "notes_dir" in analyze:
+            # One file name of each key form, as validate_notes_dir checks against docs_paths.
+            if any(matches(notes_file(analyze, key, "00000000"), analyze["generated_paths"])
+                   for key in (question_key(1, ""), question_key(0, ""))):
+                raise ValueError("Policy analyze generated_paths must not cover the files of notes_dir")
+        elif matches(analyze["notes_path"], analyze["generated_paths"]):
+            raise ValueError("Policy analyze generated_paths must not cover notes_path")
+    if "new_id" in analyze and (not isinstance(analyze["new_id"], str) or not NEW_ID.fullmatch(analyze["new_id"])):
+        raise ValueError("Policy analyze new_id must be <letters><optional - _ .>{issue}<optional - _>{suffix}, "
+                         "for example U-{issue}{suffix}")
     if "grading" in analyze:
         validate_grading(analyze["grading"])
     if "commit_grades" in analyze and (not isinstance(analyze["commit_grades"], list)
@@ -795,6 +816,36 @@ def reads_docs(source: str, docs_paths: list[str], notes_path: str = "", notes_d
         if re.search(r"(?<![\w.-])" + re.escape(path) + r"/|[\"']" + re.escape(quoted) + r"[\"'/]", source):
             return True
     return bool(notes_path) and notes_path in source or bool(re.search(r"\.md[\"']", source, re.I))
+
+
+# ---------------------------------------------------------------- new item IDs
+
+def question_key(issue: Any, request: str) -> str:
+    """The issue or question key: the issue number, or for a run without an issue the key mark and hex digits of the
+    request text. It names the question, not the run."""
+    if type(issue) is int and issue > 0:
+        return str(issue)
+    return KEY_MARK + hashlib.sha256(request.strip().encode("utf-8")).hexdigest()[:KEY_DIGITS]
+
+
+def item_id_pattern(template: str) -> re.Pattern[str]:
+    """What looks like an item ID of the template's scheme: its letters, then a number or a question key, then
+    optionally letters, directly or after the template's separator."""
+    prefix, separator = NEW_ID.fullmatch(template).groups()
+    key = "(?:[0-9]+|%s[0-9a-f]{%d})" % (KEY_MARK, KEY_DIGITS)
+    return re.compile(re.escape(prefix) + SEPARATOR + key + "(?:[a-z]+|" + re.escape(separator) + SUFFIX
+                      + r")?(?![A-Za-z0-9])")
+
+
+def item_ids(pattern: re.Pattern[str], name: str, content: str) -> set[str]:
+    """The item IDs that start the file's name or a line that reads as an ATX heading, wherever that line is."""
+    texts = [name.rsplit("/", 1)[-1], *HEADING.findall(content)]
+    return {found.group() for found in (pattern.match(text.lstrip("`*[(")) for text in texts) if found}
+
+
+def valid_new_id(template: str, key: str, item_id: str) -> bool:
+    stem = template.replace("{issue}", key).replace("{suffix}", "")
+    return bool(re.fullmatch(re.escape(stem) + SUFFIX, item_id))
 
 
 # ---------------------------------------------------------------- coverage
