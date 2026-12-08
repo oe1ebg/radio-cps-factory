@@ -1,6 +1,30 @@
 # Issue intake: start a run from a label
 
-A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` or `rcf-analyze`. The label `archon-triage` starts `rcf-triage`, which routes the issue to one of them or to the owner (see Triage with archon-triage). The label only starts the run. Every approval stays in Archon: the specification review, the path review and the radio session of a delivery, the bench batch approval and the analysis bench sessions. A run that started from an issue comments on that issue at fixed points (see Comments on the issue).
+A label on an issue starts a run; `archon-triage` routes the issue first.
+Setup, the checks on the issue, triage and the comments back on the issue.
+
+**Contents**
+
+- [Overview](#overview)
+- [What the pack gives](#what-the-pack-gives)
+- [Setup for a target repository](#setup-for-a-target-repository)
+- [Breaking change: entrypoint names](#breaking-change-entrypoint-names)
+- [What the gate checks](#what-the-gate-checks)
+- [Failing baseline checks](#failing-baseline-checks)
+- [Triage with archon-triage](#triage-with-archon-triage)
+- [The delivery PR closes the issue](#the-delivery-pr-closes-the-issue)
+- [Comments on the issue](#comments-on-the-issue)
+- [What stays in Archon](#what-stays-in-archon)
+- [Open points](#open-points)
+- [See also](#see-also)
+
+## Overview
+
+- A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` or `rcf-analyze`.
+- In an oracle repository, the label `archon-triage` starts `rcf-triage`, which routes the issue to one of them or to the owner (see [Triage with archon-triage](#triage-with-archon-triage)).
+- The label only starts the run.
+- Every approval stays in Archon: the specification review, the path review and the radio session of a delivery, the bench batch approval and the analysis bench sessions.
+- A run that started from an issue comments on that issue at fixed points (see [Comments on the issue](#comments-on-the-issue)).
 
 ## What the pack gives
 
@@ -25,7 +49,7 @@ A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` o
    ```
 
    The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. It also writes the three run-ended bindings of `rcf-triage`.
-3. Register each written file as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+3. Register each written file (the four triage bindings only in an oracle repository, see [Setup](#setup)) as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
 
    The command also writes `refresh-after-merge` (an event binding) and `refresh-schedule` (a timer) of `rcf-refresh`. They are not part of the intake: register them only for a repository with `refresh_prs: true` ([Refresh of open PRs](architecture.md#refresh-of-open-prs)).
 4. Run `archon trigger check`.
@@ -34,7 +58,10 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 
 ## Breaking change: entrypoint names
 
-The keys under `entrypoints` in `archon-plugin.json` changed from `deliver`, `oracle`, `bench` and `analyze` to `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze`. Archon 0.18 accepts a pack binding only for a workflow whose YAML name is an entrypoint key. An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three. A linked or project copy runs under the YAML name and does not change.
+- The keys under `entrypoints` in `archon-plugin.json` changed from `deliver`, `oracle`, `bench` and `analyze` to `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze`.
+- Archon 0.18 accepts a pack binding only for a workflow whose YAML name is an entrypoint key.
+- An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three.
+- A linked or project copy runs under the YAML name and does not change.
 
 ## What the gate checks
 
@@ -56,7 +83,15 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 
 ### Why the history is checked
 
-A stranger can open an issue, the owner reads it and adds the label, and the author can then edit the body. The label approves the text as it was when the owner added it. After the checks above, the gate makes one read-only `gh api graphql` call for the issue's `lastEditedAt` (body edits) and its `LABELED_EVENT` and `RENAMED_TITLE_EVENT` items. It checks one label: the workflow's own label when it is on the issue, else `archon-triage`. It takes the newest event that added that label as the approval, and refuses when the body or the title changed at or after it. A tie is a refusal, because the order is then unknown. A malformed answer is `issue_unreadable`; the gate fails closed on doubt. The node's output records the approval as `label_actor` (the login that added the label) and `labeled_at`, and both are empty without an issue. The edit check cannot see a change made after the gate has read the issue; the window is the time between the two calls.
+- A stranger can open an issue, the owner reads it and adds the label, and the author can then edit the body.
+- The label approves the text as it was when the owner added it.
+- After the checks above, the gate makes one read-only `gh api graphql` call for the issue's `lastEditedAt` (body edits) and its `LABELED_EVENT` and `RENAMED_TITLE_EVENT` items.
+- It checks one label: the workflow's own label when it is on the issue, else `archon-triage`.
+- It takes the newest event that added that label as the approval, and refuses when the body or the title changed at or after it.
+- A tie is a refusal, because the order is then unknown.
+- A malformed answer is `issue_unreadable`; the gate fails closed on doubt.
+- The node's output records the approval as `label_actor` (the login that added the label) and `labeled_at`, and both are empty without an issue.
+- The edit check cannot see a change made after the gate has read the issue; the window is the time between the two calls.
 
 The message holds the code and a fixed sentence, never text of the issue.
 
@@ -77,11 +112,36 @@ Baseline failing: audit, unit
 - The IDs are those of the policy's `checks` and of the oracles' checks.
 - A body has at most one such line. A line in a code block counts too.
 
-The request gate reads the line from the text the label approved. A typed message is not read. The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes (docs/architecture.md). A named check that passes on the base commit changes nothing. A named check that gave no result there (for example an oracle check whose oracle is not available) stops the run. A command that is missing on the machine can still end with an exit code; it then counts as failing, so read its log before you approve.
+The request gate reads the line from the text the label approved. A typed message is not read.
+
+The baseline lets only the named checks fail, the owner approves them at the specification review, and the run is ready only when every check passes ([Baseline](architecture.md#4-baseline)).
+
+A named check that passes on the base commit changes nothing. A named check that gave no result there (for example an oracle check whose oracle is not available) stops the run.
+
+A command that is missing on the machine can still end with an exit code; it then counts as failing, so read its log before you approve.
 
 ## Triage with archon-triage
 
-`archon-triage` is the one label that starts work in every repository with a factory policy. The owner adds it; `rcf-triage` routes the issue. The `factory:*` labels stay as direct entry points.
+The diagram shows how the label `archon-triage` leads to a workflow or to the owner.
+
+```mermaid
+flowchart TD
+  label["owner adds the label archon-triage"] --> request["request: intake gate"]
+  request --> routes["routes: what the policy allows"]
+  routes --> classify["classify: read-only agent proposes"]
+  classify --> route["route gate decides"]
+  classify -->|"failed"| failed["classify-failed, issue-unclassified: owner comment classifier_failed, run fails"]
+  route -->|"every route"| comment["issue-triaged: one comment on the issue"]
+  route -->|"deliver"| b1["run-ended binding deliver-after-triage"]
+  route -->|"bench"| b2["run-ended binding bench-after-triage"]
+  route -->|"analyze"| b3["run-ended binding analyze-after-triage"]
+  route -->|"owner"| owner["owner: starts nothing. Reasons include protected_path, paths_unreadable, no_policy_for_route, unclear"]
+  b1 --> deliver["rcf-deliver"]
+  b2 --> bench["rcf-bench"]
+  b3 --> analyze["rcf-analyze"]
+```
+
+In a repository that binds `rcf-triage` (only an oracle repository does, see [Setup](#setup)), `archon-triage` is the one label for any work: the owner adds it, and `rcf-triage` routes the issue. `factory:deliver`, `factory:bench` and `factory:analyze` stay as direct entry points in every repository that registers their bindings.
 
 The run has seven nodes:
 
@@ -99,7 +159,10 @@ The run has seven nodes:
 4. `route`: the route gate (`.shared/triage.py`). It decides; the agent only proposes.
    - An answer that does not parse becomes `owner` with `unclear`: not an object, other fields, or a reason code that does not belong to the route.
    - A route the policy does not allow becomes `owner` with `no_policy_for_route`.
-   - For `deliver`, `bench` and `analyze`, the gate then reads the paths. A proposed path that is not a plain relative path or glob (`/` separators, no leading `/`, no empty, `.` or `..` part), or a policy whose `protected_paths` is not a list of strings, becomes `owner` with `paths_unreadable`. A path that overlaps a pattern of the policy's `protected_paths` becomes `owner` with `protected_path`; the gate uses the same glob matcher as `rcf-deliver`'s specification check. Fail closed: what the gate cannot read goes to the owner.
+   - For `deliver`, `bench` and `analyze`, the gate then reads the paths.
+     - A proposed path that is not a plain relative path or glob (`/` separators, no leading `/`, no empty, `.` or `..` part), or a policy whose `protected_paths` is not a list of strings, becomes `owner` with `paths_unreadable`.
+     - A path that overlaps a pattern of the policy's `protected_paths` becomes `owner` with `protected_path`; the gate uses the same glob matcher as `rcf-deliver`'s specification check.
+     - Fail closed: what the gate cannot read goes to the owner.
    - Otherwise the route stays.
 
    Its `route` is the run's outcome (`returns: { node: route, outcome: route, summary: reason }`).
@@ -128,9 +191,14 @@ The agent may return the first six. Only the route gate returns `no_policy_for_r
 
 ### Routing after triage
 
-`.pack/pack.yaml` declares three run-ended bindings: `rcf-triage` ending with `deliver` starts `rcf-deliver`, `bench` starts `rcf-bench` and `analyze` starts `rcf-analyze` (Archon docs: *Workflow Language, Pack bindings* and *Workflow Triggers, Start a stage when a run on an item ends*). Each starts on the same item (`issue-<n>`) and passes `issue: { input: issue }`, the triage run's own input. The started run reads the issue again in its own intake gate. It accepts `archon-triage` in place of its own label, with the same history checks against the add event of that label. When both labels are on the issue, the workflow's own label counts. The started run keeps every owner approval of its workflow.
+- `.pack/pack.yaml` declares three run-ended bindings: `rcf-triage` ending with `deliver` starts `rcf-deliver`, `bench` starts `rcf-bench` and `analyze` starts `rcf-analyze` (Archon docs: *Workflow Language, Pack bindings* and *Workflow Triggers, Start a stage when a run on an item ends*).
+- Each starts on the same item (`issue-<n>`) and passes `issue: { input: issue }`, the triage run's own input.
+- The started run reads the issue again in its own intake gate.
+- It accepts `archon-triage` in place of its own label, with the same history checks against the add event of that label.
+- When both labels are on the issue, the workflow's own label counts.
+- The started run keeps every owner approval of its workflow.
 
-`owner` starts nothing. Archon lists the item as `stopped` in `archon workflow attention`, with the reason code as the summary. `archon validate workflows rcf-triage` warns about this on purpose. The owner then adds a `factory:*` label, or edits the issue and removes and adds `archon-triage` again: the new add event is the new approval.
+`owner` starts nothing. Archon lists the item as `stopped` in `archon workflow attention`, with the reason code as the summary. `archon validate workflows rcf-triage` warns about this on purpose. The owner then adds one of the direct start labels, or edits the issue and removes and adds `archon-triage` again: the new add event is the new approval.
 
 A classifier that returns no schema-valid answer fails its node, and Archon fails the run: the run has no outcome and starts nothing. `issue-unclassified` posts the owner comment with `classifier_failed`; a failed comment does not change how the run ends. The gate's `unclear` rule covers an answer that reaches it but does not parse.
 
@@ -153,7 +221,7 @@ The comment gate (`issue_comment`, event `triaged`) takes the route and the reas
 
 ### Setup
 
-Run the setup above. `archon pack bindings` writes the label binding `triage-from-label` and the three run-ended bindings `deliver-after-triage`, `bench-after-triage` and `analyze-after-triage` beside the `factory:*` bindings. Register all of them.
+Run the setup above. `archon pack bindings` writes the label binding `triage-from-label` and the three run-ended bindings `deliver-after-triage`, `bench-after-triage` and `analyze-after-triage` beside the `factory:*` bindings. In an oracle repository, register all of them.
 
 - Remove an SDLC intake binding on `archon-triage` from a repository before you bind `rcf-triage` there. Two bindings on one label would start both.
 - A label that is already on an issue when a binding first observes the repository starts nothing. Remove and add the label again to start the run.
@@ -185,17 +253,28 @@ waiting:  rcf-<w> run <id> waits for an owner decision.
 ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <code>...]][, open questions <n>]].
 ```
 
-`<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case. The comment never holds agent text, a plan, an artifact, a path, a reason sentence or the text of the issue. The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions. The wait comment carries no attention text: the owner finds the batch or the specification in Archon.
+- `<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case.
+- The comment never holds agent text, a plan, an artifact, a path, a reason sentence or the text of the issue.
+- The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions.
+- The wait comment carries no attention text: the owner finds the batch or the specification in Archon.
 
 `<STATUS>` and the codes after it come from the `result` gate of the run. Each must be in the gate's own allow-list, which the comment gate checks again when it writes the comment; anything else is dropped. A status outside the list drops the whole `, result ...` part, and the comment reads `ended: <status>.`
 
-- `rcf-analyze`: `<STATUS>` is `PREFLIGHT`, `COMMITTED`, `OPEN`, `UNCONFIRMED`, `REFUSED` or `INCOMPLETE` (`analyze_gates.END_STATUSES`). For `REFUSED` the reasons are the codes of the result check's rules (`empty`, `scope`, `test`, `facts`, `notes`, `generated`, `new_id`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`). For `UNCONFIRMED` they are the failing check ids: ids of the checkout policy's `analyze.checks`, and `coverage`. A failed commit leaves `UNCONFIRMED` without a reason. For `OPEN`, `open questions <n>` gives the number of open questions.
+- `rcf-analyze`: `<STATUS>` is `PREFLIGHT`, `COMMITTED`, `OPEN`, `UNCONFIRMED`, `REFUSED` or `INCOMPLETE` (`analyze_gates.END_STATUSES`).
+  - For `REFUSED` the reasons are the codes of the result check's rules (`empty`, `scope`, `test`, `facts`, `notes`, `generated`, `new_id`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`).
+  - For `UNCONFIRMED` they are the failing check ids: ids of the checkout policy's `analyze.checks`, and `coverage`.
+  - A failed commit leaves `UNCONFIRMED` without a reason.
+  - For `OPEN`, `open questions <n>` gives the number of open questions.
 - `rcf-bench`: `<STATUS>` is the status of `result`: `DONE`, `STOPPED`, `REJECTED`, `INCOMPLETE`, `FAILED`, `EXPIRED` or `UNANALYSED` (`bench_gates.END_STATUSES`). No reason codes.
 - `rcf-deliver`: `issue-end` posts the result gate's verdict word (`READY` for a ready candidate, otherwise `ESCALATED`), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
 
 For deliver, `completed` means the candidate is ready. `publish` runs beside the comment, not after it, so a comment never blocks the PR. A later publish failure is not posted; the run fails in Archon.
 
-The gate (`issue_comment`, `.shared/intake.py`) runs `gh issue comment <n> --body-file -` in the run's checkout, with the body on standard input. `gh` therefore writes to the target's own repository, with the automation account's token when the machine sets one. A failed comment never fails or blocks the run. The node's output then reads `posted: false` with the reason `issue_comment_failed`, and the run goes on. A run without an issue reads `not_from_issue`.
+- The gate (`issue_comment`, `.shared/intake.py`) runs `gh issue comment <n> --body-file -` in the run's checkout, with the body on standard input.
+- `gh` therefore writes to the target's own repository, with the automation account's token when the machine sets one.
+- A failed comment never fails or blocks the run.
+- The node's output then reads `posted: false` with the reason `issue_comment_failed`, and the run goes on.
+- A run without an issue reads `not_from_issue`.
 
 ### Ends that cannot post
 
@@ -216,3 +295,13 @@ The time waits of the bench queue and of the VM job (`queue-pause`, `vm-pause`) 
 
 - `gh` reads the repository from the checkout's remote. A fork checkout may read the wrong repository.
 - A delivery from an issue does not stack on the open PR stack; it builds on `target_branch`. Its PR base is another branch only when `target_ref` names one. Such a PR carries the `Fixes` line too, but GitHub closes an issue only when the PR merges into the default branch.
+
+## See also
+
+- [Issue labels](labels.md)
+- [Deliver a change](deliver.md)
+- [Bench](bench.md)
+- [Analysis](analyze.md)
+- [Setup](setup.md)
+- [Project policy: triage](policy.md#triage)
+- [Glossary](glossary.md)
