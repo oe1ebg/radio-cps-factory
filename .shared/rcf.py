@@ -3254,8 +3254,8 @@ class Gates:
         method, and otherwise why that was not confirmed. Only a STACKED run names a parent PR. The answer must match
         the parent: its number, base and head branch, a head revision that holds the parent commits this run has, and
         a merge commit in the target branch (main, already fetched). A failed call, an unreadable answer, one that
-        does not match, or a head revision this checkout never fetched is not merged. A confirmed answer is final for
-        the run: it is kept in parent_head and in the run state."""
+        does not match, or a head revision this checkout never fetched is not merged. A confirmed answer is kept in
+        parent_head, and in the run state once this action writes it (put_state)."""
         parent, target_branch = self.context().get("stack_parent") or {}, self.policy().get("target_branch", "main")
         if parent.get("status") != "STACKED":
             return False, ""
