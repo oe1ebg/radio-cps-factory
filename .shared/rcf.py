@@ -1682,13 +1682,13 @@ def check_outcome(entry: Any) -> tuple[str, str]:
 
 def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, require_checks: bool = True) -> dict[str, Any]:
     """The one rule that marks a PR ready for review (issue #203). A PR is ready only when its base is the target
-    branch, it is on a factory run branch and not from a fork, it has no factory:conflict label, its head is the commit the caller expects (without
-    one, the head that this same read shows), GitHub reports no conflict with the base, and every check of that head
-    has finished without failure, with at least one check. require_checks=False (policy ci_checks: false) skips the
-    last point only. `pr` is the JSON of `gh pr view --json` with PR_FIELDS. Anything that cannot be read keeps the
-    draft. Returns {ready, state, reasons, failed, unfinished}: state is GREEN, RED (a check failed, a conflict or
-    the label: waiting does not help), PENDING (waiting may help), UNREADABLE or SKIPPED (this PR is not for the pack to mark);
-    reasons are codes; failed and unfinished name checks."""
+    branch, it is on a factory run branch and not from a fork, it does not carry CONFLICT_LABEL, its head is the commit
+    the caller expects (without one, the head that this same read shows), GitHub reports no conflict with the base, and
+    every check of that head has finished without failure, with at least one check. require_checks=False (policy
+    ci_checks: false) skips the last point only. `pr` is the JSON of `gh pr view --json` with PR_FIELDS. Anything that
+    cannot be read keeps the draft. Returns {ready, state, reasons, failed, unfinished}: state is GREEN, RED (a check
+    failed, a conflict or the label: waiting does not help), PENDING (waiting may help), UNREADABLE or SKIPPED (this PR
+    is not for the pack to mark); reasons are codes; failed and unfinished name checks."""
     out: dict[str, Any] = {"ready": False, "state": "UNREADABLE", "reasons": [], "failed": [], "unfinished": []}
     if not isinstance(pr, dict):
         out["reasons"] = ["unreadable"]

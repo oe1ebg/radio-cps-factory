@@ -88,8 +88,8 @@ def conflict_comment(target_branch: str, problem: str, items: list[str], policy:
     what, heading = (("merging `" + target_branch + "` into this branch conflicts", "Conflicting files")
                      if problem == "conflict" else
                      ("checks fail on the merge of `" + target_branch + "` into this branch", "Failed checks"))
-    after = ("Nothing was pushed. Resolve this on the branch, then remove the label `" + rcf.CONFLICT_LABEL + "`. The factory "
-             "refreshes only a branch whose own commits carry its signature, so it leaves a branch with a commit of "
+    after = ("Nothing was pushed. Resolve this on the branch, then remove the label `" + rcf.CONFLICT_LABEL + "`. The "
+             "factory refreshes only a branch whose own commits carry its signature, so it leaves a branch with a commit of "
              "yours alone.")
     bare = "The factory could not bring this PR up to date.\n\n" + after
 
