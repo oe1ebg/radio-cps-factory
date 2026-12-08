@@ -13,7 +13,10 @@ is signed with the automation identity (FACTORY_SIGNING_CONFIG, needed for the d
 clean and the checks of the target's policy pass on it. A conflict or a failed check pushes nothing: with --apply the PR
 gets the label factory:conflict and a comment, and is left alone until the label is removed. The dry run runs no check
 and changes nothing. If FACTORY_GH_TOKEN is set, every gh call, fetch and push uses that token and no other credential;
-the remote must then be an HTTPS URL. It exits with 1 when an error occurred.
+the remote must then be an HTTPS URL. These variables, the policy's deny-list variables (deny_list_env, also an
+oracle's own) and, for analysis PRs, the data folder variable come from the shell's environment, not from
+~/.archon/.env. Without the deny-list variables the comment names no file or check. It exits with 1 when an error
+occurred.
 """
 from __future__ import annotations
 

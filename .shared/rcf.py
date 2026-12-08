@@ -4761,9 +4761,10 @@ class Gates:
     def ci(self, data: dict[str, Any]) -> dict[str, Any]:
         """Wait for the project's checks of the published commit, then mark the PR ready only when pr_ready says so
         (issue #203). It reads the PR every CI_POLL_SECONDS until the PR is green, a check failed, the PR conflicts
-        or is not the pack's to mark, or ci_wait_seconds have passed; 0 reads once. Anything else leaves the PR a
-        draft, and puts a ready PR back to draft. The node passes in every case: a red CI is the project's news, not
-        a failed run. publication.json and the run state get the outcome; one notice names the checks."""
+        or carries CONFLICT_LABEL, or is not the pack's to mark, or ci_wait_seconds have passed; 0 reads once.
+        Anything else leaves the PR a draft, and puts a ready PR back to draft. The node passes in every case: a red CI
+        is the project's news, not a failed run. publication.json and the run state get the outcome; one notice names
+        the checks."""
         policy = self.policy()
         target, require = policy.get("target_branch", "main"), policy.get("ci_checks", True)
         wait = policy.get("ci_wait_seconds", CI_WAIT_DEFAULT)
@@ -4812,7 +4813,8 @@ class Gates:
             self.save("publication.json", saved)
             _, state = self.state.get()
             self.update(publication={**(state.get("publication") or {}), "draft": draft, "ci": ci})
-        words = {"GREEN": "Checks passed, PR marked ready: ", "RED": "Checks failed, PR stays a draft: ",
+        failed = "Checks failed, " if "checks-failed" in ci["reasons"] else ""  # RED also means conflict or label
+        words = {"GREEN": "Checks passed, PR marked ready: ", "RED": failed + "PR stays a draft: ",
                  "PENDING": "Checks not finished after " + str(wait) + " s, PR stays a draft: ",
                  "UNREADABLE": "Checks could not be read, PR stays a draft: ",
                  "SKIPPED": "Checks not read, PR stays a draft: "}
@@ -4822,6 +4824,8 @@ class Gates:
                 text += ". " + label + ": " + ", ".join(items)
         if "conflict" in ci["reasons"]:
             text += ". The PR conflicts with " + target
+        if "conflict-label" in ci["reasons"]:
+            text += ". The PR has the label " + CONFLICT_LABEL + ": resolve what its comment names, then remove it"
         self.notice("ci", text, stage="ci", status=ci["status"].lower())
         return {"status": ci["status"], "draft": draft, "failed": ci["failed"], "unfinished": ci["unfinished"],
                 "reasons": ci["reasons"]}

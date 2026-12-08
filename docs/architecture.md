@@ -517,7 +517,7 @@ The rule returns ready yes or no, reason codes, and the names of the checks that
 
 - Node `ci`, after `publish`.
 - It runs only when `publish` reports a PR to `target_branch` (`ci_due`).
-- It reads the PR every 30 seconds until the rule says ready, a check failed, the PR conflicts, or `ci_wait_seconds` have passed (`0` reads once).
+- It reads the PR every 30 seconds until the rule says ready, a check failed, the PR conflicts or carries `factory:conflict`, or `ci_wait_seconds` have passed (`0` reads once).
 - A PR without checks yet counts as not finished, so the gate keeps waiting.
 - When the rule says ready, it runs `gh pr ready`; otherwise the PR stays a draft, and a PR that is ready goes back to draft.
 - The node passes in every case: a red CI does not fail the run.
@@ -889,7 +889,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 ### `tools/rcf_refresh.py`
 
 - `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check.
-- It reads `FACTORY_SIGNING_CONFIG`, `FACTORY_GH_TOKEN` and, for analysis PRs, the data folder variable from the shell's environment, not from `~/.archon/.env`.
+- It reads `FACTORY_SIGNING_CONFIG`, `FACTORY_GH_TOKEN`, every deny-list variable the policy names (`deny_list_env`, also an oracle's own) and, for analysis PRs, the data folder variable from the shell's environment, not from `~/.archon/.env`. Without the deny-list variables, the comment on a PR names no file or check.
 - Give it the checkout that the project's runs start from. The live-run skip sees only that clone's worktrees, and its lock is per clone: a second refresh on the same clone does nothing, one on another clone runs beside it.
 
 ## Layout

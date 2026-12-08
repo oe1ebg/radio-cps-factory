@@ -328,6 +328,17 @@ class RefreshTests(RefreshRepo):
         pushed = next(i for i, a in enumerate(self.calls) if a[0] == "git" and "push" in a)
         self.assertLess(self.calls.index(["gh", "pr", "ready", URL, "--undo"]), pushed)
 
+    def test_a_refused_push_is_an_error_and_not_a_refresh(self):
+        before = self.remote_head()
+        self.advance_main()
+        hook = self.root / "origin.git" / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        found = self.refresh([self.pr(isDraft=False)])
+        self.assertEqual((found["refreshed"], found["drafted"], self.remote_head()), ([], [URL], before))
+        self.assertEqual(len(found["errors"]), 1)
+        self.assertIn("put back to draft", found["errors"][0])
+
     def test_a_merge_queue_takes_a_clean_pr_and_a_conflicting_one_is_still_labelled(self):
         before = self.remote_head()
         self.advance_main()

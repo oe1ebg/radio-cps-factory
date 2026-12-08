@@ -236,6 +236,12 @@ class CiGateTests(T.Repo):
         self.assertEqual((found["status"], self.fake.naps, self.fake.readied()), ("RED", [], []))
         self.assertIn("conflicts with main", self.notices[0])
 
+    def test_a_conflict_label_alone_is_named_and_no_failed_check_is_claimed(self):
+        found = self.run_ci([view(labels=[{"name": rcf.CONFLICT_LABEL}])])
+        self.assertEqual((found["status"], found["reasons"], self.fake.naps), ("RED", ["conflict-label"], []))
+        self.assertIn(rcf.CONFLICT_LABEL, self.notices[0])
+        self.assertNotIn("Checks failed", self.notices[0])
+
     def test_an_unknown_mergeable_value_is_polled_again(self):
         found = self.run_ci([view(mergeable="UNKNOWN"), view()])
         self.assertEqual((found["status"], self.fake.naps), ("GREEN", [30]))
