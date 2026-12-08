@@ -360,15 +360,19 @@ class ReadyAndRefreshTests(T.Repo):
 
     def test_refresh_fetches_and_pushes_with_the_token_and_asks_no_other_helper(self):
         before, prs = self.prepare_refresh()
-        recorder = RefreshRecorder(lambda argv: answer(argv, "[]" if argv[1] == "api" else json.dumps(prs)))
+        recorder = RefreshRecorder(lambda argv: answer(argv, F.LOGIN if argv[1:3] == ["api", "user"]
+                                                       else "[]" if argv[1] == "api" else json.dumps(prs)))
+        refresh.rcf.FORGE_MEMO.clear()
+        forge = F.Forge(recorder)
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": TOKEN}), \
                 patch.object(refresh.rcf, "forge_remote_problem", return_value=("github.com", None)), \
                 patch.object(refresh.rcf, "live_run_paths", return_value=set()), \
-                patch.object(refresh.rcf, "execute", recorder):
+                patch.object(refresh.rcf, "execute", forge):
             found = refresh.refresh_prs(self.repo)
         self.assertEqual((found["refreshed"], found["errors"]), ([URL], []))
         self.assertEqual(len(recorder.of("git", "push")), 1)
         self.assertEqual(len(recorder.of("git", "fetch")), 2)  # the target, then the PR branches
+        self.assertEqual([op for op, _ in forge.writes()], ["pr.draft"])
         for argv, kwargs in recorder.of("gh") + recorder.git_network():
             self.assertEqual(kwargs["env"], {"GH_TOKEN": TOKEN} if argv[0] == "gh" else GIT_ENV, argv)
             self.assertNotIn(TOKEN, " ".join(argv))

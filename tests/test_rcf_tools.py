@@ -447,7 +447,7 @@ class RefreshTests(unittest.TestCase):
         (self.root / "prs.json").write_text(json.dumps(prs))
         self.assertEqual(self.refresh("--apply").stdout, "merged main into: https://example.invalid/pull/9\n"
                          "put back to draft before the push: https://example.invalid/pull/9\n")
-        self.assertIn("pr ready https://example.invalid/pull/9 --undo", (self.root / "gh.log").read_text())
+        self.assertIn("forge pr.draft 9\n", (self.root / "gh.log").read_text())
 
     def test_a_failed_check_is_reported_and_an_error_exits_with_1(self):
         (self.project / "FAIL").write_text("x\n")
