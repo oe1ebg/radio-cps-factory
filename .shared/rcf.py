@@ -1908,6 +1908,9 @@ class Gates:
         # Values read once per gate action (one action is one process): see gate_action() and cached().
         self._cache: dict[str, Any] = {}
         self._depth = 0
+        # The head of a stack parent that the forge reported merged (merged_stack_parent). The own-commit gates
+        # exclude it: after a squash or rebase merge the parent's commits are not in the target branch.
+        self.parent_head: str | None = None
 
     def cached(self, key: str, read: Callable[[], Any]) -> Any:
         """read() once per gate action. Outside an action (a direct call) it reads every time. Never across actions."""
@@ -3208,9 +3211,10 @@ class Gates:
             tip = git(self.cwd, "rev-parse", "--verify", found + "^{commit}")
             # A branch whose tip is in the target branch was merged (or has nothing of its own): the run continues
             # on the target branch, as when a merged branch is deleted. A repository that keeps merged branches would
-            # otherwise get a PR to a branch that was already merged. Like the deleted case, this relies on merge
-            # commits: a squash-merged parent keeps its own commits and is not seen as merged.
-            if execute(["git", "merge-base", "--is-ancestor", tip, main_tip], self.cwd)["exit_code"] != 0:
+            # otherwise get a PR to a branch that was already merged. A squash or rebase merge puts new commits on the
+            # target branch: for a stack parent the forge's record of its PR decides (merged_stack_parent).
+            if (execute(["git", "merge-base", "--is-ancestor", tip, main_tip], self.cwd)["exit_code"] != 0
+                    and not self.merged_stack_parent(tracking)):
                 return found, tip
             return tracking, main_tip
         if ref:
@@ -3221,16 +3225,54 @@ class Gates:
         """The branch this run builds on (a stack parent or a published target_ref) is gone from the remote. When its
         PR was merged, its commits are in the target branch and the run continues there. Otherwise the candidate
         would carry them to the target branch without the owner's approval: stop. Its commits are the commit the run
-        started from and, while the local ref exists, the last commit fetched from it."""
+        started from and, while the local ref exists, the last commit fetched from it. A stack parent whose PR the
+        forge reports merged, with any merge method, counts as merged too (merged_stack_parent)."""
         policy = self.policy()
-        last = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
-        commits = [self.context()["base_sha"]] + ([last["stdout"].strip()] if last["exit_code"] == 0 else [])
-        if any(execute(["git", "merge-base", "--is-ancestor", c, main], self.cwd)["exit_code"] != 0 for c in commits):
+        if any(execute(["git", "merge-base", "--is-ancestor", c, main], self.cwd)["exit_code"] != 0
+               for c in self.parent_commits(ref)) and not self.merged_stack_parent(main):
             remote = policy.get("target_remote", "origin")
             raise ValueError("The branch " + branch + " that this run builds on is no longer on " + remote
                              + ", and its commits are not in " + policy.get("target_branch", "main") + ". Nothing was "
                              "pushed. Restore the branch on " + remote + " and resume this run, or start a new run "
                              "with target_ref set to this run's branch")
+
+    def parent_commits(self, ref: str) -> list[str]:
+        """The commits of the branch this run builds on that the run has: the commit it started from and, while the
+        local ref exists, the last commit fetched from it."""
+        last = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
+        return [self.context()["base_sha"]] + ([last["stdout"].strip()] if last["exit_code"] == 0 else [])
+
+    def merged_stack_parent(self, main: str) -> bool:
+        """Whether the forge reports the PR of this run's stack parent merged into the target branch, with any merge
+        method. Only a STACKED run names a parent PR. The answer must match the parent: its number, base and head
+        branch, a head revision that holds the parent commits this run has, and a merge commit in the target branch
+        (main, already fetched). A failed call, an unreadable answer or one that does not match is not merged. When
+        it is merged, the parent's head is recorded in parent_head."""
+        parent, target_branch = self.context().get("stack_parent") or {}, self.policy().get("target_branch", "main")
+        if parent.get("status") != "STACKED":
+            return False
+        viewed = self.cached("stack parent pr", lambda: forge_execute(
+            ["gh", "pr", "view", str(parent["number"]), "--json",
+             "number,state,baseRefName,headRefName,headRefOid,mergeCommit,isCrossRepository"], self.cwd, timeout=120))
+        try:
+            pr = json.loads(viewed["stdout"]) if viewed["exit_code"] == 0 else None
+        except ValueError:
+            pr = None
+        if not isinstance(pr, dict):
+            return False
+        head, merged = pr.get("headRefOid"), pr.get("mergeCommit")
+        merge = merged.get("oid") if isinstance(merged, dict) else None
+        sha = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+        if not (pr.get("number") == parent["number"] and pr.get("state") == "MERGED"
+                and pr.get("baseRefName") == target_branch and pr.get("headRefName") == parent["branch"]
+                and pr.get("isCrossRepository") is False
+                and isinstance(head, str) and sha.fullmatch(head) and isinstance(merge, str) and sha.fullmatch(merge)):
+            return False
+        pairs = [(c, head) for c in self.parent_commits(parent["ref"])] + [(merge, main)]
+        if any(execute(["git", "merge-base", "--is-ancestor", a, b], self.cwd)["exit_code"] != 0 for a, b in pairs):
+            return False
+        self.parent_head = head
+        return True
 
     def sync(self) -> dict[str, Any]:
         """Merge the latest target into the candidate (never a rebase). Conflicts go to the implementer."""
@@ -3360,11 +3402,12 @@ class Gates:
     def unverified(self, target: str) -> list[str]:
         """The run's own commits without a good signature of the automation key. Own means: made after the run's
         base (base_sha) and not part of the target. That includes the run's merge commits. Commits of the target,
-        of a stack parent or of a carried branch are older than the base or come from the target; they are not judged."""
+        of a stack parent or of a carried branch are older than the base or come from the target; they are not judged.
+        Nor are those of a stack parent merged by squash or rebase (parent_head)."""
         public = self.context()["identity_public"]
         fingerprint = key_fingerprint(public["public_key"])
         log = git(self.cwd, "-c", "gpg.ssh.allowedSignersFile=" + public["allowed_signers"], "log", "--format=%H %G? %GK",
-                  "HEAD", "^" + self.context()["base_sha"], "^" + target)
+                  "HEAD", "^" + self.context()["base_sha"], "^" + target, *self.not_parent())
         return [line.split()[0] for line in log.splitlines() if line.split()[1:] != ["G", fingerprint]]
 
     def checkpoint(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -4543,8 +4586,10 @@ class Gates:
         merges the two parents again, without a checkout. The merge commit changed every file in which it differs
         from that plain merge, and every file that the plain merge leaves in conflict. A file that only the target
         changed is the same in both and does not count; the files of a stacked parent or a carried branch are older
-        than base_sha. Fails closed when the plain merge cannot be computed."""
-        log = git(self.cwd, "log", "--format=%H %P", "HEAD", "^" + self.context()["base_sha"], "^" + target)
+        than base_sha, and those of a stack parent merged by squash or rebase are excluded (parent_head). Fails closed
+        when the plain merge cannot be computed."""
+        log = git(self.cwd, "log", "--format=%H %P", "HEAD", "^" + self.context()["base_sha"], "^" + target,
+                  *self.not_parent())
         names: set[str] = set()
         for commit, *parents in (line.split() for line in log.splitlines() if line.strip()):
             if len(parents) == 2:
@@ -4810,11 +4855,16 @@ class Gates:
     def ahead(self, base: str) -> int:
         """The candidate's commits that the base does not have. A merge commit does not count by itself: a merge of
         the target brings nothing of the run's own. When no other commit exists, a candidate whose tree differs from
-        the merge base still has work, such as a conflict resolution inside a merge commit."""
-        own = int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD"))
+        the merge base still has work, such as a conflict resolution inside a merge commit. The commits of a stack
+        parent merged by squash or rebase (parent_head) are not the run's."""
+        own = int(git(self.cwd, "rev-list", "--count", "--no-merges", base + "..HEAD", *self.not_parent()))
         if own:
             return own
         return int(execute(["git", "diff", "--quiet", base + "...HEAD"], self.cwd)["exit_code"] != 0)
+
+    def not_parent(self) -> list[str]:
+        """The git revision arguments that leave out a stack parent the forge reported merged."""
+        return ["^" + self.parent_head] if self.parent_head else []
 
     def publication_base(self, target: str) -> str:
         """The commit a publication compares the candidate with: the target, or the freshly fetched target branch
@@ -4895,9 +4945,11 @@ class Gates:
                       + carried["branch"] + "` (an earlier run that this run continued). The leak filter scanned every "
                       "commit since `" + base + "`, and the checks and QA above cover the whole candidate."]
         parent = context.get("stack_parent") or {}
-        if parent.get("status") == "STACKED" and base == parent.get("branch"):
-            lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with a merge commit."]
         target_branch = self.policy().get("target_branch", "main")
+        if parent.get("status") == "STACKED" and base == parent.get("branch"):
+            lines += ["", "Stacked on #" + str(parent["number"]) + ". Merge that PR first, with any merge method. After a "
+                      "squash or rebase merge this PR still lists the commits of #" + str(parent["number"]) + "; once `"
+                      + target_branch + "` is merged into it, its diff holds only its own changes."]
         until = ("its checks have passed" if self.policy().get("ci_checks", True)
                  else "it has no conflict with `" + target_branch + "`")
         if base != target_branch:
