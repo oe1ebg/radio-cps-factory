@@ -3959,6 +3959,13 @@ class RoundTests(Repo):
             self.assertEqual((done["posted"], sent), (False, []))
             self.assertEqual(done["reason"], rcf.intake.NOT_FROM_ISSUE)
 
+    def test_a_refused_intake_posts_nothing_even_with_an_input_issue(self):
+        nodes = [("preflight", "completed", ""), ("init", "completed", ""), ("request", "failed", "refused"),
+                 ("result", "failed", "Node request failed")]
+        done, sent = self.run_issue_failed(nodes, issue=None, data={"issue": "7"})
+        self.assertEqual((done["posted"], sent), (False, []))
+        self.assertEqual(done["reason"], rcf.intake.NOT_FROM_ISSUE)
+
     def test_an_input_issue_that_is_no_positive_whole_number_posts_nothing(self):
         for value in ("0", "-3", "7.5", "abc", "07", "12345678901", 0, 7.5, True, ["7"]):
             with self.subTest(value=value):

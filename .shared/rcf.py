@@ -6085,13 +6085,18 @@ def unexcused(failing: list[dict[str, Any]], allowed: set[str]) -> list[dict[str
 
 def failed_issue(data: dict[str, Any], gates: Gates) -> int | None:
     """The issue to comment on: the one `request` recorded, or for a run that failed before it (preflight, init,
-    denials) the run's input `issue`. An input that is no positive whole number names no issue."""
+    denials) the run's input `issue`. A refused intake (`request` failed) names no issue, and an input that is no
+    positive whole number names none either."""
     try:
         recorded = (gates.state.get()[1].get("intake") or {}).get("issue")
     except ValueError:  # a run that failed at preflight may have no state document yet
         recorded = None
+    if recorded:
+        return recorded
+    if any(n.get("node_id") == "request" and n.get("state") == "failed" for n in node_outcomes()):
+        return None
     try:
-        return recorded or intake.issue_number(data.get("issue"))
+        return intake.issue_number(data.get("issue"))
     except ValueError:
         return None
 
