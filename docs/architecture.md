@@ -162,6 +162,7 @@ Each path is written as given and resolved.
 - The request gate (node `request`, no agent) runs before the baseline: a run from an issue records the check IDs of the issue's `Baseline failing:` line ([Failing baseline checks](intake.md#failing-baseline-checks)).
 - A failing check that the line does not name, or a named check that gave no result (for example an oracle check that could not run), fails the node, which names each such check ID with its log, like a preflight problem.
 - A timeout is a failure of the check.
+- A run adopted onto an open PR runs the failing checks again on the merge of the current target into the checkout (on the target tip when that merge conflicts), in a state it undoes. A check that passes there is not a failure: `baseline.json` and the node's output list it under `fixed_on_target` with the branch head and the target commit, and the sync merge brings the fix in. A check that fails there too stops the run as above. A fresh run never runs its checks twice.
 
 **Going on with a failing baseline**
 

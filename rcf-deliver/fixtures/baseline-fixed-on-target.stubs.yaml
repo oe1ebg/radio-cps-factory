@@ -1,0 +1,29 @@
+# An adopted run's check fails on its branch head and passes on the merged target (issue #318): the baseline records it
+# under fixed_on_target and the run goes on. The run reaches the specification review, which waits for the owner.
+fixture:
+  expect: paused
+  inputs: {issue: "7"}
+  reached: [request, baseline, issue-start, issue-spec-ask]
+  resolved-text-contains:
+    spec-review: REVIEW-TEXT
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
+request: {request: "# Update a dependency\n\nNothing else.", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+baseline: {status: PASS, failing: [], failed: [], allowed_failing: [], fixed_on_target: [{id: unit, commit: aaaaaaaaaaaa, target: bbbbbbbbbbbb}]}
+issue-start: {posted: true, reason: ""}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Update a dependency
+  commit_message: "fix: update a dependency"
+  summary: The failing check passes again.
+  requirements:
+    - {id: REQ-1, spec_refs: [new], statement: The unit check passes., acceptance: [The check exits 0.], verification: "check:unit"}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: []
+  questions: []
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-check: {status: READY, approval_required: true, owner: true, review: REVIEW-TEXT}
+issue-spec-ask: {posted: true, reason: ""}

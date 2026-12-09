@@ -2599,7 +2599,8 @@ class Gates:
         repairs the target: the checks named in the issue (status ALLOWED; the owner approves them with the
         specification; any other failing check, and a named check that gave no result, still stops the run), or the input `baseline: continue` (every
         failing check). The run state records the failing check ids and every round's brief names them. A reused
-        specification must have shown every named check that fails. A pass is stored in the project's state document, keyed by the base commit, the
+        specification must have shown every named check that fails. An adopted run's failing check that passes once the
+        target is merged in is no failure (fixed_on_target). A pass is stored in the project's state document, keyed by the base commit, the
         policy digest and the fixture digest, so a later run with the same key runs nothing. A failure is never stored
         or reused. The checks run as the checkpoint runs them (self.run: no device access, no factory secrets). No
         generate, QA setup or radio command runs. What the checks leave is undone as after a checkpoint."""
@@ -2615,13 +2616,14 @@ class Gates:
         if isinstance(earlier, dict) and earlier.get("key") and (earlier["status"] in ("PASS", "ALLOWED")
                                                                   or mode == "continue"):
             # a resumed node
-            return {k: earlier.get(k) for k in ("status", "failing", "failed", "allowed_failing", "reused_from", "ran")}
+            return {k: earlier.get(k) for k in ("status", "failing", "failed", "allowed_failing", "reused_from", "ran",
+                                                          "fixed_on_target")}
         commit = self.head()
         key = sha({"commit": commit, "policy": sha(policy), "fixtures": sha(self.fixture_digest(policy))})
         passed = self.baseline_passes()
         if key in passed:
             result = {"status": "PASS", "failing": [], "failed": [], "allowed_failing": [],
-                      "reused_from": passed[key].get("run"), "ran": []}
+                      "reused_from": passed[key].get("run"), "ran": [], "fixed_on_target": []}
         else:
             before = set(changed(self.cwd))
             try:
@@ -2642,8 +2644,15 @@ class Gates:
             failed = [c["id"] for c in failing if c["exit_code"] is not None or c["timed_out"]]
             excepted = [i for i in failed if i in allowed]
             blocked = [c for c in failing if c["id"] not in excepted]
+            fixed = self.fixed_on_target(commit, [c["id"] for c in blocked if c["id"] in failed]) \
+                if blocked and mode != "continue" and (self.context().get("stack_parent") or {}).get("status") == "CONTINUES" \
+                else []
+            fixed_ids = {f["id"] for f in fixed}
+            failing = [c for c in failing if c["id"] not in fixed_ids]
+            failed = [i for i in failed if i not in fixed_ids]
+            blocked = [c for c in blocked if c["id"] not in fixed_ids]
             self.save("baseline/baseline.json", {"commit": commit, "key": key, "checks": stored, "cleaned": cleaned,
-                                                 "allowed": sorted(allowed),
+                                                 "allowed": sorted(allowed), "fixed_on_target": fixed,
                                                  "continued": bool(failing) and mode == "continue"})
             if blocked and mode != "continue":
                 raise ValueError("Baseline failed: these checks fail or cannot run on the base commit, before any change: "
@@ -2655,8 +2664,8 @@ class Gates:
                       "failing": [c["id"] for c in failing],
                       "failed": failed,
                       "allowed_failing": excepted,
-                      "reused_from": None, "ran": [c["id"] for c in stored]}
-            if not failing:
+                      "reused_from": None, "ran": [c["id"] for c in stored], "fixed_on_target": fixed}
+            if not failing and not fixed:
                 self.baseline_remember(key, commit, result["ran"])
         # Only reuse_spec approves a specification before the baseline. That approval covers only what it showed.
         if result["allowed_failing"] and state.get("approved_spec_digest"):
@@ -2669,6 +2678,39 @@ class Gates:
         state["baseline"] = {**result, "key": key}
         self.put_state(revision, state)
         return result
+
+    def fixed_on_target(self, commit: str, ids: list[str]) -> list[dict[str, str]]:
+        """An adopted run's checks that fail on its branch head and pass once the current target is merged in: the sync
+        merge brings that fix, so they are no baseline failure. The checks run again on the merge of the target into
+        the checkout (or on the target tip when the merge conflicts), in a temporary state that is undone, also when a
+        check raises. Returns each fixed check with the branch head and the target commit."""
+        if not ids:
+            return []
+        _, target = self.target()
+        if execute(["git", "merge-base", "--is-ancestor", target, commit], self.cwd)["exit_code"] == 0:
+            return []  # the checkout already holds the target: nothing it could fix
+        policy = self.policy()
+        branch = execute(["git", "symbolic-ref", "-q", "--short", "HEAD"], self.cwd)["stdout"].strip() or commit
+        merged = execute(["git", "--attr-source=" + target, "merge", "--no-ff", "--no-commit", target], self.cwd)
+        results: list[dict[str, Any]] = []
+        try:
+            if merged["exit_code"] != 0:
+                if self.merging():
+                    execute(["git", "merge", "--abort"], self.cwd)
+                git(self.cwd, "checkout", "-q", "--detach", target)
+            before = set(changed(self.cwd))
+            try:
+                results = [self.run(c) for c in policy["checks"] if c["id"] in ids] \
+                    + [self.run_oracle_check(c) for c in oracle_checks(policy) if c["id"] in ids]
+            finally:
+                self.remove_check_output(before)
+        finally:
+            if self.merging():
+                execute(["git", "merge", "--abort"], self.cwd)
+            git(self.cwd, "checkout", "-q", branch)
+            if self.head() != commit or changed(self.cwd):
+                raise ValueError("The checkout is not back at " + commit[:12] + " after the checks on the target")
+        return [{"id": c["id"], "commit": commit, "target": target} for c in results if c["exit_code"] == 0]
 
     def baseline_passes(self) -> dict[str, Any]:
         """The stored passes, by key. A store that cannot be read or has an odd shape holds none: the checks run."""
