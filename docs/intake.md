@@ -272,6 +272,7 @@ failed:   rcf-deliver run <id> ended: failed, node <node>[, failing checks <id>,
 - `rcf-deliver`: `issue-end` posts the result gate's verdict word (`READY` for a ready candidate, otherwise `ESCALATED`), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
 
 - `rcf-deliver`, a run in which a node failed: `issue-failed` posts the `failed` comment instead of `issue-end`, which needs the output of `result`, and `result` fails with the run. It runs after `result` also when it failed and binds no node output; it reads Archon's node outcomes, the run state and the baseline record.
+  - The issue is the one `request` recorded. A run that failed before `request` (`preflight`, `init`, `denials`) has none, so the node takes the run's input `issue` (its only `with:` value). The gate accepts a positive whole number; any other value, or no input, posts nothing (`not_from_issue`). The comment is the same fixed words. For `preflight` the advice is to start the run again, after fixing the problem that `archon workflow attention` names. A run that failed before `init` has no policy, so the leak filter has no terms and only the fixed words are posted.
   - The comment holds the failed node's id and fixed advice: resume the run, or start it again when no node completed (as `result`'s own error says). For a failed `baseline` it also holds the failing check ids and the base commit, and the three ways on: repair the base, name the checks in the issue's `Baseline failing:` line, or start the run with `baseline: continue`.
   - It never holds error text, log text or a path. A check id is posted only when it is a check of the policy or an oracle, the commit only when it is a full commit hash.
   - The outbound leak filter scans the text. When it finds something in the check ids or the commit, they are withheld whole and the comment says so. More than 20 failing checks, or an id over 64 characters, are not listed (the comment says so and keeps the base commit); when it still finds something, nothing is posted (`comment_withheld`).
@@ -290,7 +291,6 @@ For deliver, `completed` means the candidate is ready. `publish` runs beside the
 - A run that the owner or the engine cancels or abandons while a node runs. No node runs after it.
 - A run that fails in `request` (the intake refused the issue): no issue is known, and no refusal comment is posted. The refusal is in the run's error.
 - `rcf-bench` and `rcf-analyze`, a run in which `result` itself fails: `issue-end` needs its output. `rcf-deliver` posts through `issue-failed`.
-- `rcf-deliver` failing at `preflight`, `init` or `denials`: only `request` records the issue, so no issue is known and `issue-failed` posts nothing.
 - A run stopped only by a provider usage limit: Archon resumes it, so no comment.
 - The delivery run's `spec-stopped` end posts through `issue-spec-stopped`; its other `cancel` end (`escalated-stop`) follows `issue-end`, so it posts. The bench and analyze `stopped` ends follow `issue-end` too.
 

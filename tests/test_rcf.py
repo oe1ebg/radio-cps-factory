@@ -3925,7 +3925,7 @@ class RoundTests(Repo):
         self.assertIn("start the run again. Nothing completed, so it cannot be resumed", str(caught.exception))
         self.assertNotIn("workflow resume", str(caught.exception))
 
-    def run_issue_failed(self, nodes, issue=7, code=0, post=None):
+    def run_issue_failed(self, nodes, issue=7, code=0, post=None, data=None):
         """issue_failed with Archon's node outcomes `nodes` (id, state, error); returns its output and the comments."""
         path = self.repo.parent / "outcomes.json"
         path.write_text(json.dumps({"run_id": "run1", "nodes": [
@@ -3937,7 +3937,40 @@ class RoundTests(Repo):
             sent.append((argv, stdin))
             return {"exit_code": code, "stdout": "", "stderr": ""}
         with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path)}):
-            return rcf.issue_failed({}, fake, self.gates), sent
+            return rcf.issue_failed(data or {}, fake, self.gates), sent
+
+    PREFLIGHT_FAILED = [("preflight", "failed", "Preflight failed: Signing identity: not set in /Users/someone/x"),
+                        ("init", "skipped", ""), ("result", "failed", "Node preflight failed")]
+
+    def test_a_run_that_failed_at_preflight_comments_on_its_input_issue(self):
+        done, sent = self.run_issue_failed(self.PREFLIGHT_FAILED, issue=None, data={"issue": "7"})
+        self.assertEqual(done, {"posted": True, "reason": ""})
+        self.assertEqual(len(sent), 1)
+        argv, text = sent[0]
+        self.assertEqual(argv[:4], ["gh", "issue", "comment", "7"])
+        self.assertIn("ended: failed, node preflight", text)
+        self.assertIn("archon workflow attention", text)
+        for leak in ("Signing identity", "/Users"):
+            self.assertNotIn(leak, text)
+
+    def test_a_run_that_failed_at_preflight_without_the_input_issue_posts_nothing(self):
+        for data in ({}, {"issue": ""}):
+            done, sent = self.run_issue_failed(self.PREFLIGHT_FAILED, issue=None, data=data)
+            self.assertEqual((done["posted"], sent), (False, []))
+            self.assertEqual(done["reason"], rcf.intake.NOT_FROM_ISSUE)
+
+    def test_a_refused_intake_posts_nothing_even_with_an_input_issue(self):
+        nodes = [("preflight", "completed", ""), ("init", "completed", ""), ("request", "failed", "refused"),
+                 ("result", "failed", "Node request failed")]
+        done, sent = self.run_issue_failed(nodes, issue=None, data={"issue": "7"})
+        self.assertEqual((done["posted"], sent), (False, []))
+        self.assertEqual(done["reason"], rcf.intake.NOT_FROM_ISSUE)
+
+    def test_an_input_issue_that_is_no_positive_whole_number_posts_nothing(self):
+        for value in ("0", "-3", "7.5", "abc", "07", "12345678901", 0, 7.5, True, ["7"]):
+            with self.subTest(value=value):
+                done, sent = self.run_issue_failed(self.PREFLIGHT_FAILED, issue=None, data={"issue": value})
+                self.assertEqual((done["posted"], sent), (False, []))
 
     def failing_baseline(self, check="unit"):
         self.start(checks=[{"id": check, "argv": [PY, "-c", "raise SystemExit(1)"], "timeout_seconds": 60}])

@@ -6083,11 +6083,29 @@ def unexcused(failing: list[dict[str, Any]], allowed: set[str]) -> list[dict[str
             and not (c["id"] in allowed and (c["exit_code"] is not None or c["timed_out"]))]
 
 
+def failed_issue(data: dict[str, Any], gates: Gates) -> int | None:
+    """The issue to comment on: the one `request` recorded, or for a run that failed before it (preflight, init,
+    denials) the run's input `issue`. A refused intake (`request` failed) names no issue, and an input that is no
+    positive whole number names none either."""
+    try:
+        recorded = (gates.state.get()[1].get("intake") or {}).get("issue")
+    except ValueError:  # a run that failed at preflight may have no state document yet
+        recorded = None
+    if recorded:
+        return recorded
+    if any(n.get("node_id") == "request" and n.get("state") == "failed" for n in node_outcomes()):
+        return None
+    try:
+        return intake.issue_number(data.get("issue"))
+    except ValueError:
+        return None
+
+
 def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None,
                  gates: Gates | None = None) -> dict[str, Any]:
     """Comment on the issue that the run ended failed. It runs after result also when result failed, and reads no node
     output, because Archon never passes a failed node's output on: it reads Archon's node outcomes, the run state and the
-    baseline record. A normal end (issue-end posts it) and a stop at a provider usage limit (Archon resumes the run)
+    baseline record, and the run's input `issue` for a run that failed before `request`. A normal end (issue-end posts it) and a stop at a provider usage limit (Archon resumes the run)
     post nothing. The text is fixed words and allow-listed ids, scanned by the outbound leak filter; ids that it finds
     something in are withheld whole. It never raises (docs/intake.md)."""
     if not any(n.get("node_id") == "result" and n.get("state") == "failed" for n in node_outcomes()):
@@ -6097,7 +6115,7 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
         return {"posted": False, "reason": PROVIDER_LIMIT}
     try:
         gates = gates or Gates()
-        number = (gates.state.get()[1].get("intake") or {}).get("issue")
+        number = failed_issue(data, gates)
         if not number:
             return {"posted": False, "reason": intake.NOT_FROM_ISSUE}
         node = str(failed[0]["node_id"]) if failed else "result"
