@@ -467,7 +467,7 @@ class ReadOnlyNodeTests(unittest.TestCase):
                  # The code review: its agents and gates write only artifacts and state.
                  *REVIEW_AGENTS, "review-start", "review-findings", "review-gate",
                  # The intake request and the comments on the issue touch the tracker and the run state, never the checkout.
-                 "request", "issue-start", "issue-spec-ask", "issue-spec-stopped", "issue-path-ask", "issue-radio-ask", "issue-end"}
+                 "request", "issue-start", "issue-spec-ask", "issue-spec-stopped", "issue-path-ask", "issue-radio-ask", "issue-end", "issue-failed"}
     WRITES = {"init", "denials", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
               "finish", "publish"}
 

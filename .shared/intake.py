@@ -198,6 +198,40 @@ TEMPLATES = {
 OPEN_COUNT = re.compile(r"[0-9]{1,6}")
 OPEN_LIMIT = 100000
 
+# A run in which a node failed (rcf-deliver, issue-failed): the node's id and fixed advice; for a failed baseline also the
+# failing check ids and the base commit. No error text, log text or path.
+FAILED_TEMPLATE = "rcf-{workflow} run {run_id} ended: failed, node {node}{fields}.\n\n{advice}"
+FAILED_ADVICE = {
+    "baseline": ("Checks fail on the base commit, before any change. To go on, repair the base and start a new run, name "
+                 "the checks in this issue's `Baseline failing:` line, or start the run with the input `baseline: continue`."),
+    "resume": ("Fix the cause, then resume the run: `archon workflow resume {run_id}`. Or end it: "
+               "`archon workflow abandon {run_id}`. The reason is in `archon workflow attention`."),
+    "restart": ("Nothing completed, so the run cannot be resumed. Fix the cause, then start the run again. The reason is "
+                "in `archon workflow attention`."),
+}
+FAILED_OMITTED = {
+    "withheld": " The leak filter withheld the check ids; `archon workflow attention` names them.",
+    "unlisted": " Too many checks fail, or an id is too long, to list here; `archon workflow attention` names them.",
+}
+NODE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+CHECK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+CHECKS_LIMIT = 20
+
+
+def failed_text(workflow: str, run_id: str, node: str, advice: str, checks: tuple[str, ...] = (), commit: str = "",
+                omitted: str = "") -> str:
+    """The comment of a run in which a node failed. Checks, commit and omitted (a key of FAILED_OMITTED) belong to the baseline advice only."""
+    if (workflow not in LABELS or not RUN_ID.fullmatch(run_id) or not NODE_ID.fullmatch(node) or advice not in FAILED_ADVICE
+            or len(checks) > CHECKS_LIMIT or not all(CHECK_ID.fullmatch(c) for c in checks)
+            or (commit and not COMMIT.fullmatch(commit)) or omitted not in ("", *FAILED_OMITTED)
+            or ((checks or commit or omitted) and advice != "baseline")):
+        raise ValueError("Not a comment of this pack")
+    fields = (", failing checks " + ", ".join(checks) if checks else "") + (", base commit " + commit if commit else "")
+    text = FAILED_TEMPLATE.format(workflow=workflow, run_id=run_id, node=node, fields=fields,
+                                  advice=FAILED_ADVICE[advice].format(run_id=run_id))
+    return text + FAILED_OMITTED.get(omitted, "")
+
 
 def end_allowed(workflow: str, status: str, cwd: Path | None) -> tuple[tuple[str, ...], set[str]]:
     """The gate's allow-lists for an ended comment: its status words, and the reason codes it may name for status."""
@@ -248,6 +282,20 @@ def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: 
                                    fields=fields)
 
 
+def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post text as one comment on the issue, from the checkout. A failure is the reason code issue_comment_failed."""
+    if execute is None:
+        import rcf
+        execute = rcf.forge_execute
+    try:
+        got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"posted": False, "reason": COMMENT_FAILED}
+    if got.get("exit_code") != 0:
+        return {"posted": False, "reason": COMMENT_FAILED}
+    return {"posted": True, "reason": ""}
+
+
 def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
             execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
@@ -263,15 +311,9 @@ def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
             raise ValueError("No issue")
         text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"),
                             status=data.get("status"), codes=data.get("codes"), count=data.get("open"), cwd=cwd)
-        if execute is None:
-            import rcf
-            execute = rcf.forge_execute
-        got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
-        if got.get("exit_code") != 0:
-            raise ValueError("gh failed")
+        return post(number, text, cwd, execute)
     except (ValueError, OSError, subprocess.SubprocessError):
         return {"posted": False, "reason": COMMENT_FAILED}
-    return {"posted": True, "reason": ""}
 
 
 def run_comment(data: dict[str, Any]) -> dict[str, Any]:

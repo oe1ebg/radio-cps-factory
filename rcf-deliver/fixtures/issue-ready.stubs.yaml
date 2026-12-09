@@ -52,3 +52,4 @@ ci: {status: GREEN, draft: false}
 request: {request: "# Add a tone field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
 issue-start: {posted: true, reason: ""}
 issue-end: {posted: true, reason: ""}
+issue-failed: {posted: false, reason: not_failed}
