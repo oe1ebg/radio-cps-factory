@@ -3977,9 +3977,39 @@ class RoundTests(Repo):
         self.assertIn("ended: failed, node rounds", text)
         self.assertIn("archon workflow resume run1", text)
         self.assertNotIn("/Users", text + "".join(sent[0][0]))
-        _, sent = self.run_issue_failed([("preflight", "failed", "boom"), ("result", "failed", "x")])
-        self.assertIn("cannot be resumed", sent[0][1])
-        self.assertNotIn("workflow resume", sent[0][1])
+
+    def baseline_record(self, checks, allowed=(), fixed=()):
+        """A baseline record of this checkout with `checks` as (id, exit_code, timed_out), and a failing-baseline run."""
+        self.start(checks=[{"id": i, "argv": [PY, "-c", "pass"], "timeout_seconds": 60} for i, _, _ in checks])
+        self.gates.save("baseline/baseline.json", {"commit": self.gates.head(), "continued": False, "allowed": list(allowed),
+                                                   "fixed_on_target": [{"id": i} for i in fixed],
+                                                   "checks": [{"id": i, "exit_code": c, "timed_out": t} for i, c, t in checks]})
+        self.gates.update(intake={"issue": 7})
+        return [("preflight", "completed", ""), ("baseline", "failed", "x"), ("result", "failed", "x")]
+
+    def test_the_comment_names_exactly_the_checks_the_baseline_stopped_on(self):
+        for label, checks, allowed, fixed, want in (
+                ("allowed check beside a blocker", [("named", 1, False), ("other", 1, False)], ["named"], [], "failing checks other,"),
+                ("fixed on the target beside a blocker", [("healed", 1, False), ("other", 1, False)], [], ["healed"], "failing checks other,"),
+                ("named check with no result", [("named", None, False)], ["named"], [], "failing checks named,")):
+            with self.subTest(label):
+                nodes = self.baseline_record(checks, allowed, fixed)
+                self.assertEqual(self.gates.baseline_blocked()[0], [want.split()[2].rstrip(",")])
+                _, sent = self.run_issue_failed(nodes)
+                self.assertIn(want.rstrip(","), sent[0][1])
+                self.assertEqual(len(sent[0][1].split("failing checks ")[1].split(", base commit")[0].split(", ")), 1)
+
+    def withheld_comment(self, ids):
+        done, sent = self.run_issue_failed(self.baseline_record([(i, 1, False) for i in ids]))
+        self.assertEqual(done, {"posted": True, "reason": ""})
+        self.assertIn("leak filter withheld the check ids", sent[0][1])
+        self.assertNotIn(ids[0], sent[0][1])
+
+    def test_a_check_id_too_long_to_list_is_withheld_and_the_comment_still_posts(self):
+        self.withheld_comment(["a" * 65])
+
+    def test_more_failing_checks_than_the_comment_lists_are_withheld_and_the_comment_still_posts(self):
+        self.withheld_comment(["c%d" % i for i in range(21)])
 
     def test_a_baseline_failure_without_a_record_falls_back_to_the_resume_advice(self):
         _, sent = self.run_issue_failed([("preflight", "completed", ""), ("baseline", "failed", "x"), ("result", "failed", "x")])

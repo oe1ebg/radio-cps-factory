@@ -290,6 +290,7 @@ For deliver, `completed` means the candidate is ready. `publish` runs beside the
 - A run that the owner or the engine cancels or abandons while a node runs. No node runs after it.
 - A run that fails in `request` (the intake refused the issue): no issue is known, and no refusal comment is posted. The refusal is in the run's error.
 - `rcf-bench` and `rcf-analyze`, a run in which `result` itself fails: `issue-end` needs its output. `rcf-deliver` posts through `issue-failed`.
+- `rcf-deliver` failing at `preflight`, `init` or `denials`: only `request` records the issue, so no issue is known and `issue-failed` posts nothing.
 - A run stopped only by a provider usage limit: Archon resumes it, so no comment.
 - The delivery run's `spec-stopped` end posts through `issue-spec-stopped`; its other `cancel` end (`escalated-stop`) follows `issue-end`, so it posts. The bench and analyze `stopped` ends follow `issue-end` too.
 

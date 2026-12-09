@@ -2691,8 +2691,9 @@ class Gates:
             policy = self.policy()
             known = {c["id"] for c in [*policy["checks"], *oracle_checks(policy)]}
             fixed = {f["id"] for f in record["fixed_on_target"]}
-            ids = [c["id"] for c in record["checks"] if c["exit_code"] != 0 and c["id"] not in record["allowed"]
-                   and c["id"] not in fixed and c["id"] in known]
+            # the rule of baseline(): only a check that ran is excused by the issue's line; one with no result still blocks
+            ids = [c["id"] for c in record["checks"] if c["exit_code"] != 0 and c["id"] in known and c["id"] not in fixed
+                   and not (c["id"] in record["allowed"] and (c["exit_code"] is not None or c["timed_out"]))]
         except (OSError, ValueError, KeyError, TypeError):
             return [], ""
         return ids, commit
@@ -6098,6 +6099,8 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
         checks, commit = gates.baseline_blocked() if node == "baseline" else ([], "")
         advice = "baseline" if checks else "resume" if completed_nodes() else "restart"
 
+        postable = len(checks) <= intake.CHECKS_LIMIT and all(intake.CHECK_ID.fullmatch(c) for c in checks)
+
         def text(withheld: bool) -> str:
             return intake.failed_text("deliver", gates.order_id, node, advice, () if withheld else tuple(checks),
                                       "" if withheld else commit, withheld and bool(checks))
@@ -6109,8 +6112,8 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
 
         def clean(body: str) -> bool:
             return terms is not None and not leakguard.scan_outbound({"comment": body}, terms, allow, literals)
-        body = text(False)
-        if checks and not clean(body):
+        body = text(not postable)
+        if postable and checks and not clean(body):
             body = text(True)
         if terms is not None and not clean(body):
             return {"posted": False, "reason": COMMENT_WITHHELD}
