@@ -209,7 +209,10 @@ FAILED_ADVICE = {
     "restart": ("Nothing completed, so the run cannot be resumed. Fix the cause, then start the run again. The reason is "
                 "in `archon workflow attention`."),
 }
-FAILED_WITHHELD = " The leak filter withheld the check ids; `archon workflow attention` names them."
+FAILED_OMITTED = {
+    "withheld": " The leak filter withheld the check ids; `archon workflow attention` names them.",
+    "unlisted": " Too many checks fail, or an id is too long, to list here; `archon workflow attention` names them.",
+}
 NODE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 CHECK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -217,16 +220,17 @@ CHECKS_LIMIT = 20
 
 
 def failed_text(workflow: str, run_id: str, node: str, advice: str, checks: tuple[str, ...] = (), commit: str = "",
-                withheld: bool = False) -> str:
-    """The comment of a run in which a node failed. Checks, commit and withheld belong to the baseline advice only."""
+                omitted: str = "") -> str:
+    """The comment of a run in which a node failed. Checks, commit and omitted (a key of FAILED_OMITTED) belong to the baseline advice only."""
     if (workflow not in LABELS or not RUN_ID.fullmatch(run_id) or not NODE_ID.fullmatch(node) or advice not in FAILED_ADVICE
             or len(checks) > CHECKS_LIMIT or not all(CHECK_ID.fullmatch(c) for c in checks)
-            or (commit and not COMMIT.fullmatch(commit)) or ((checks or commit or withheld) and advice != "baseline")):
+            or (commit and not COMMIT.fullmatch(commit)) or omitted not in ("", *FAILED_OMITTED)
+            or ((checks or commit or omitted) and advice != "baseline")):
         raise ValueError("Not a comment of this pack")
     fields = (", failing checks " + ", ".join(checks) if checks else "") + (", base commit " + commit if commit else "")
     text = FAILED_TEMPLATE.format(workflow=workflow, run_id=run_id, node=node, fields=fields,
                                   advice=FAILED_ADVICE[advice].format(run_id=run_id))
-    return text + (FAILED_WITHHELD if withheld else "")
+    return text + FAILED_OMITTED.get(omitted, "")
 
 
 def end_allowed(workflow: str, status: str, cwd: Path | None) -> tuple[tuple[str, ...], set[str]]:

@@ -4002,13 +4002,15 @@ class RoundTests(Repo):
     def withheld_comment(self, ids):
         done, sent = self.run_issue_failed(self.baseline_record([(i, 1, False) for i in ids]))
         self.assertEqual(done, {"posted": True, "reason": ""})
-        self.assertIn("leak filter withheld the check ids", sent[0][1])
+        self.assertIn("to list here", sent[0][1])
+        self.assertNotIn("leak filter", sent[0][1])
+        self.assertIn("base commit " + self.gates.head(), sent[0][1])
         self.assertNotIn(ids[0], sent[0][1])
 
-    def test_a_check_id_too_long_to_list_is_withheld_and_the_comment_still_posts(self):
+    def test_a_check_id_too_long_to_list_is_left_unlisted_and_the_comment_still_posts(self):
         self.withheld_comment(["a" * 65])
 
-    def test_more_failing_checks_than_the_comment_lists_are_withheld_and_the_comment_still_posts(self):
+    def test_more_failing_checks_than_the_comment_lists_are_unlisted_and_the_comment_still_posts(self):
         self.withheld_comment(["c%d" % i for i in range(21)])
 
     def test_a_baseline_failure_without_a_record_falls_back_to_the_resume_advice(self):

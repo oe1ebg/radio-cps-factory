@@ -621,7 +621,8 @@ class FailedTextTests(unittest.TestCase):
         self.assertIn("`Baseline failing:`", text)
         self.assertIn("archon workflow resume run1", intake.failed_text("deliver", self.RUN, "rounds", "resume"))
         self.assertIn("cannot be resumed", intake.failed_text("deliver", self.RUN, "rounds", "restart"))
-        self.assertIn("withheld", intake.failed_text("deliver", self.RUN, "baseline", "baseline", withheld=True))
+        self.assertIn("withheld", intake.failed_text("deliver", self.RUN, "baseline", "baseline", omitted="withheld"))
+        self.assertIn("too long", intake.failed_text("deliver", self.RUN, "baseline", "baseline", commit=self.COMMIT, omitted="unlisted"))
 
     def test_anything_else_is_refused(self):
         for args in (("deliver", "run1", "Bad Node", "resume"), ("deliver", "run1", "rounds", "unknown"),
@@ -629,6 +630,7 @@ class FailedTextTests(unittest.TestCase):
                      ("deliver", "run1", "baseline", "baseline", ("unit",), "ABC"),
                      ("deliver", "run1", "baseline", "baseline", ("unit",), "a" * 40 + "\n"),
                      ("deliver", "run1", "rounds", "resume", ("unit",)), ("deliver", "run1", "rounds", "resume", (), self.COMMIT),
+                     ("deliver", "run1", "baseline", "baseline", (), "", "other"),
                      ("other", "run1", "rounds", "resume"), ("deliver", "run 1", "rounds", "resume")):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 intake.failed_text(*args)

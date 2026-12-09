@@ -2643,7 +2643,7 @@ class Gates:
             # `failing` also holds the checks that gave no result; `failed` only those that ran and failed or timed out.
             failed = [c["id"] for c in failing if c["exit_code"] is not None or c["timed_out"]]
             excepted = [i for i in failed if i in allowed]
-            blocked = [c for c in failing if c["id"] not in excepted]
+            blocked = unexcused(failing, allowed)
             fixed = self.fixed_on_target(commit, [c["id"] for c in blocked if c["id"] in failed]) \
                 if blocked and mode != "continue" and (self.context().get("stack_parent") or {}).get("status") == "CONTINUES" \
                 else []
@@ -2691,9 +2691,7 @@ class Gates:
             policy = self.policy()
             known = {c["id"] for c in [*policy["checks"], *oracle_checks(policy)]}
             fixed = {f["id"] for f in record["fixed_on_target"]}
-            # the rule of baseline(): only a check that ran is excused by the issue's line; one with no result still blocks
-            ids = [c["id"] for c in record["checks"] if c["exit_code"] != 0 and c["id"] in known and c["id"] not in fixed
-                   and not (c["id"] in record["allowed"] and (c["exit_code"] is not None or c["timed_out"]))]
+            ids = [c["id"] for c in unexcused(record["checks"], set(record["allowed"])) if c["id"] in known and c["id"] not in fixed]
         except (OSError, ValueError, KeyError, TypeError):
             return [], ""
         return ids, commit
@@ -6078,6 +6076,13 @@ PROVIDER_LIMIT = "provider_limit"
 COMMENT_WITHHELD = "comment_withheld"
 
 
+def unexcused(failing: list[dict[str, Any]], allowed: set[str]) -> list[dict[str, Any]]:
+    """The failing check records that stop the baseline: only a check that ran and failed is excused by the issue's
+    `Baseline failing:` line; one that gave no result still blocks."""
+    return [c for c in failing if c["exit_code"] != 0
+            and not (c["id"] in allowed and (c["exit_code"] is not None or c["timed_out"]))]
+
+
 def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None,
                  gates: Gates | None = None) -> dict[str, Any]:
     """Comment on the issue that the run ended failed. It runs after result also when result failed, and reads no node
@@ -6101,9 +6106,10 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
 
         postable = len(checks) <= intake.CHECKS_LIMIT and all(intake.CHECK_ID.fullmatch(c) for c in checks)
 
-        def text(withheld: bool) -> str:
-            return intake.failed_text("deliver", gates.order_id, node, advice, () if withheld else tuple(checks),
-                                      "" if withheld else commit, withheld and bool(checks))
+        def text(omitted: str) -> str:
+            leaked = omitted == "withheld"
+            return intake.failed_text("deliver", gates.order_id, node, advice, () if omitted else tuple(checks),
+                                      "" if leaked else commit, omitted if checks else "")
 
         try:
             terms, allow, literals = gates.terms(), gates.allow(), gates.literals()
@@ -6112,9 +6118,9 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
 
         def clean(body: str) -> bool:
             return terms is not None and not leakguard.scan_outbound({"comment": body}, terms, allow, literals)
-        body = text(not postable)
+        body = text("" if postable else "unlisted")
         if postable and checks and not clean(body):
-            body = text(True)
+            body = text("withheld")
         if terms is not None and not clean(body):
             return {"posted": False, "reason": COMMENT_WITHHELD}
         return intake.post(int(number), body, gates.cwd, execute)
