@@ -1802,7 +1802,8 @@ nodes:
         if_skipped: 0
       source:
         from: $request.output.source
-        if_skipped: message
+        if_skipped: skipped
+      input_issue: $INPUTS.issue
       ok:
         from: $result.output.ok
         if_skipped: false

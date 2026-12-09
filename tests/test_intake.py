@@ -567,6 +567,13 @@ class CommentTests(IntakeCase):
             self.assertEqual(self.post(data), {"posted": False, "reason": "not_from_issue"})
         self.assertEqual(self.calls(), [])
 
+    def test_a_run_that_stops_at_preflight_comments_on_its_input_issue(self):
+        data = {"event": "ended", "issue": 0, "source": "skipped", "input_issue": "7", "ok": False, "status": "PREFLIGHT"}
+        self.assertEqual(self.post(data, "analyze"), {"posted": True, "reason": ""})
+        self.assertEqual(self.posted()[-1]["body"], "rcf-analyze run abcd1234efgh ended: stopped, result PREFLIGHT.")
+        for other in ({**data, "status": "REFUSED"}, {**data, "input_issue": ""}, {**data, "source": "message"}):
+            self.assertEqual(self.post(other), {"posted": False, "reason": "not_from_issue" if other["source"] == "message" or other["status"] == "REFUSED" else "issue_comment_failed"})
+
     def test_a_failing_gh_is_a_reason_code_and_never_an_error(self):
         os.environ["GH_FAIL"] = "1"
         self.assertEqual(self.post({"issue": 7, "source": "issue", "event": "started"}), {"posted": False, "reason": "issue_comment_failed"})
@@ -661,7 +668,7 @@ class CommentWiringTests(unittest.TestCase):
                     self.assertIn("$request.output." + key, value if isinstance(value, str) else value["from"], ident)
                 self.assertTrue(node["display"]["label"] and node["display"]["text"], ident)
                 self.assertNotIn("command", node)  # no agent
-                self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok", "status", "codes", "open"}, set(), ident)  # nothing else reaches the gate
+                self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok", "status", "codes", "open", "input_issue"}, set(), ident)  # nothing else reaches the gate
 
     def test_the_failed_comment_runs_after_result_also_when_it_failed_and_binds_nothing(self):
         for name in self.NAMES:
@@ -709,7 +716,9 @@ class CommentWiringTests(unittest.TestCase):
             self.assertEqual(end["with"]["ok"]["from"], ok[name])
             self.assertEqual(end["with"]["status"]["from"], status[name])
             # A skipped producer (a run that stopped before the request) reads as no issue, not as a failed node.
-            self.assertEqual(end["with"]["source"]["if_skipped"], "message")
+            self.assertEqual(end["with"]["source"]["if_skipped"], "skipped" if name == "rcf-analyze" else "message")
+            if name == "rcf-analyze":
+                self.assertEqual(end["with"]["input_issue"], "$INPUTS.issue")
             self.assertEqual(end["with"]["issue"]["if_skipped"], 0)
             # A comment never gates publishing: publish waits for the result only.
             if name == "rcf-analyze":

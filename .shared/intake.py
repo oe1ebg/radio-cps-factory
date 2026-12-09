@@ -189,6 +189,7 @@ END_WORDS = ("completed", "stopped")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 COMMENT_FAILED = "issue_comment_failed"
 NOT_FROM_ISSUE = "not_from_issue"
+REQUEST_SKIPPED = "skipped"  # the `source` an ended comment gets when `request` never ran
 TEMPLATES = {
     "started": "rcf-{workflow} run {run_id} started for this issue.",
     "waiting": ("rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: `archon workflow approve {run_id}`\n"
@@ -299,14 +300,16 @@ def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any
 def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
             execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
-    repository. data: event, issue and source (the request node's output), ok, status, codes and open (event ended, the
+    repository. data: event, issue and source (the request node's output), input_issue (the run's input, used only when
+    `request` never ran and the result is PREFLIGHT: a run from an issue that stops at preflight still says so), ok, status, codes and open (event ended, the
     result gate's output), route and reason (event triaged, the route gate's output). Posts nothing for a run that
     did not start from an issue. It never raises and never blocks the run: a failure is the reason code
     issue_comment_failed in the output."""
-    if data.get("source") != "issue":
+    stopped_early = data.get("source") == REQUEST_SKIPPED and data.get("status") == "PREFLIGHT"
+    if data.get("source") != "issue" and not stopped_early:
         return {"posted": False, "reason": NOT_FROM_ISSUE}
     try:
-        number = issue_number(data.get("issue"))
+        number = issue_number(data.get("input_issue") if stopped_early else data.get("issue"))
         if number is None:
             raise ValueError("No issue")
         text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"),

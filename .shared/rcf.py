@@ -6110,7 +6110,7 @@ def policy_scan(gates: Gates | None, cwd: Path) -> tuple[list[str], list[str], l
     """The outbound leak filter's deny terms, allow list and literals; None when the run has no policy yet, so the
     comment holds fixed words only. rcf-deliver reads them from its run context; a context it cannot read counts as no
     policy. The other workflows read the project's policy file, which has the same keys: an absent file is no policy,
-    one that is present and invalid (validate_policy) raises ValueError, so the caller does not post unscanned."""
+    one that is present and invalid (validate_policy) raises ValueError, which the caller also counts as no policy."""
     if gates:
         try:
             return gates.terms(), gates.allow(), gates.literals()
@@ -6132,7 +6132,7 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
     on: it reads Archon's node outcomes, the run's input `issue`, and for rcf-deliver the run state and the baseline
     record. A normal end (issue-end posts it) and a stop at a provider usage limit (Archon resumes the run)
     post nothing. The text is fixed words and allow-listed ids, scanned by the outbound leak filter; ids that it finds
-    something in are withheld whole. It never raises (docs/intake.md)."""
+    something in are withheld whole; a run with no readable policy posts fixed words without a scan. It never raises (docs/intake.md)."""
     if not any(n.get("node_id") == "result" and n.get("state") == "failed" for n in node_outcomes()):
         return {"posted": False, "reason": NOT_FAILED}
     failed = failed_nodes()
@@ -6161,9 +6161,9 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
                                       "" if leaked else commit, omitted if checks else "")
 
         try:
-            scan = policy_scan(gates, cwd)  # None: a run that failed before init has no policy, fixed words only
-        except ValueError:
-            return {"posted": False, "reason": COMMENT_WITHHELD}
+            scan = policy_scan(gates, cwd)
+        except ValueError:  # a policy that cannot be read is the same as none: the comment is fixed words only
+            scan = None
 
         def clean(body: str) -> bool:
             return scan is not None and not leakguard.scan_outbound({"comment": body}, *scan)

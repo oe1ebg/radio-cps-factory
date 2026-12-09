@@ -4123,16 +4123,20 @@ class RoundTests(Repo):
                     for leak in ("boom", "/Users", "Signing identity"):
                         self.assertNotIn(leak, text)
 
-    def test_bench_and_analyze_post_nothing_when_the_leak_filter_finds_something_or_the_policy_is_invalid(self):
+    def test_bench_and_analyze_post_nothing_when_the_leak_filter_finds_something(self):
+        for workflow in ("bench", "analyze"):
+            with self.subTest(workflow=workflow):
+                done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, deny="run1")
+                self.assertEqual((done, sent), ({"posted": False, "reason": "comment_withheld"}, []))
+
+    def test_bench_and_analyze_post_the_fixed_words_when_the_policy_cannot_be_read(self):
         bad = json.dumps({**policy(), "oracles": [{"deny_list_env": ["RCF_TEST_DENY"]}]})
         for workflow in ("bench", "analyze"):
-            for label, kwargs in (("deny term in the comment", {"deny": "run1"}),
-                                  ("invalid policy", {"policy_text": bad}),
-                                  ("policy value of the wrong type", {"policy_text": json.dumps({**policy(), "deny_list_env": "RCF_TEST_DENY"})}),
-                                  ("policy that is no JSON", {"policy_text": "{"})):
+            for label, text in (("invalid policy", bad), ("policy value of the wrong type", json.dumps({**policy(), "deny_list_env": "RCF_TEST_DENY"})),
+                                ("policy that is no JSON", "{")):
                 with self.subTest(workflow=workflow, case=label):
-                    done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, **kwargs)
-                    self.assertEqual((done, sent), ({"posted": False, "reason": "comment_withheld"}, []))
+                    done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, policy_text=text)
+                    self.assertEqual((done, len(sent)), ({"posted": True, "reason": ""}, 1))
 
     def test_bench_and_analyze_post_the_fixed_words_when_the_project_has_no_policy_file(self):
         for workflow in ("bench", "analyze"):
