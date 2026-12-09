@@ -4074,12 +4074,16 @@ class RoundTests(Repo):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(json.loads(done.stdout)["posted"])
 
-    def run_other_issue_failed(self, workflow, nodes, data=None, deny="secretvendortool"):
+    def run_other_issue_failed(self, workflow, nodes, data=None, deny="secretvendortool", policy_text=None, drop_policy=False):
         """issue_failed for rcf-bench or rcf-analyze: no run state, the project's policy file for the leak filter."""
         path = self.repo.parent / "outcomes.json"
         path.write_text(json.dumps({"run_id": "run1", "nodes": [
             {"node_id": n, "state": st, **({"error": e} if e else {})} for n, st, e in nodes]}), encoding="utf-8")
         self.start()
+        if policy_text is not None:
+            self.write(".archon/radio-cps-factory.json", policy_text)
+        if drop_policy:
+            (self.repo / ".archon" / "radio-cps-factory.json").unlink()
         sent = []
 
         def fake(argv, cwd, timeout=None, host=None, stdin=None):
@@ -4109,6 +4113,22 @@ class RoundTests(Repo):
                     self.assertIn(advice, text)
                     for leak in ("boom", "/Users", "Signing identity"):
                         self.assertNotIn(leak, text)
+
+    def test_bench_and_analyze_post_nothing_when_the_leak_filter_finds_something_or_the_policy_is_invalid(self):
+        bad = json.dumps({**policy(), "oracles": [{"deny_list_env": ["RCF_TEST_DENY"]}]})
+        for workflow in ("bench", "analyze"):
+            for label, kwargs in (("deny term in the comment", {"deny": "run1"}),
+                                  ("invalid policy", {"policy_text": bad}),
+                                  ("policy that is no JSON", {"policy_text": "{"})):
+                with self.subTest(workflow=workflow, case=label):
+                    done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, **kwargs)
+                    self.assertEqual((done, sent), ({"posted": False, "reason": "comment_withheld"}, []))
+
+    def test_bench_and_analyze_post_the_fixed_words_when_the_project_has_no_policy_file(self):
+        for workflow in ("bench", "analyze"):
+            with self.subTest(workflow=workflow):
+                done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, policy_text=None, drop_policy=True)
+                self.assertEqual((done, len(sent)), ({"posted": True, "reason": ""}, 1))
 
     def test_bench_and_analyze_post_nothing_without_an_issue_for_a_limit_a_refused_intake_or_a_normal_end(self):
         for nodes, data, reason in (

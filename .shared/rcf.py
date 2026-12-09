@@ -6108,16 +6108,23 @@ def failed_issue(data: dict[str, Any], gates: Gates | None) -> int | None:
 
 def policy_scan(gates: Gates | None, cwd: Path) -> tuple[list[str], list[str], list[str]] | None:
     """The outbound leak filter's deny terms, allow list and literals; None when the run has no policy yet, so the
-    comment holds fixed words only. rcf-deliver reads them from its run context. The other workflows read the project's
-    policy file, which has the same keys."""
-    try:
-        if gates:
+    comment holds fixed words only. rcf-deliver reads them from its run context; a context it cannot read counts as no
+    policy. The other workflows read the project's policy file, which has the same keys: an absent file is no policy,
+    one that is present and invalid raises ValueError, so the caller does not post unscanned."""
+    if gates:
+        try:
             return gates.terms(), gates.allow(), gates.literals()
+        except (ValueError, KeyError, TypeError):
+            return None
+    try:
         policy = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    try:
         return (leakguard.deny_terms(deny_envs(policy)), list(policy.get("leak_allow") or []),
                 list(policy.get("leak_allow_literals") or []))
-    except (ValueError, KeyError, TypeError, OSError):
-        return None
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("policy file is invalid") from error
 
 
 def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None,
@@ -6155,14 +6162,17 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
             return intake.failed_text(workflow, run_id, node, advice, () if omitted else tuple(checks),
                                       "" if leaked else commit, omitted if checks else "")
 
-        scan = policy_scan(gates, cwd)  # a run that failed before init has no policy: fixed words only, so nothing to scan
+        try:
+            scan = policy_scan(gates, cwd)  # None: a run that failed before init has no policy, fixed words only
+        except ValueError:
+            return {"posted": False, "reason": COMMENT_WITHHELD}
 
         def clean(body: str) -> bool:
-            return scan is None or not leakguard.scan_outbound({"comment": body}, *scan)
+            return scan is not None and not leakguard.scan_outbound({"comment": body}, *scan)
         body = text("" if postable else "unlisted")
         if postable and checks and not clean(body):
             body = text("withheld")
-        if not clean(body):
+        if scan is not None and not clean(body):
             return {"posted": False, "reason": COMMENT_WITHHELD}
         return intake.post(int(number), body, cwd, execute)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
