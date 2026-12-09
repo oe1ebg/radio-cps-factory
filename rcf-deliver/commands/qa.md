@@ -10,6 +10,8 @@ $start.output.brief
 
 - For each requirement with `verification: test`, write at least one test file under `.factory-qa/` that checks its acceptance criteria through the project's public interfaces. Use the project's real test tools.
 - When the approved specification has `owner_decision`, that is the owner's text at approval. It settles the specification's `decisions`: test the behavior it decides.
+- When the brief has `owner_answer`, it is the owner's text from the last question. It applies to your tests as well as to the implementer: test the behavior it decides.
+- The brief's `reference_commit` is the commit that "unchanged" and "identical" refer to: what the candidate has from the target after the latest merge. A test that checks content as unchanged or identical takes its expected content or hash from that commit while you write the test (`git show <reference_commit>:<path>`), never from the run's base or from an earlier round. When `reference_moved` is true, the target was merged since the last round: write such tests again from the new reference. A problem in `previous.qa_problems` that says `stale_after_sync` names an earlier test that failed only because of files the target merge changed: write it again from `reference_commit`.
 - Run your tests yourself while you write them. Fix your tests, never the product. A test that fails because the product is wrong stays failing: report the defect.
 - The gate already runs the project's own checks and test suites. Do not list them as your tests.
 - A failing test fails every requirement in its `requirement_ids`, and the next round names each of them as failing. Give each requirement its own test where you can; name several requirements in one test only when they must pass or fail together.
