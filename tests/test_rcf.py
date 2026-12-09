@@ -838,15 +838,16 @@ class SpecificationTests(Repo):
         self.assertEqual(self.gates.approve({"decision": None})["status"], "PASS")
         self.assertEqual(self.gates.approved()["owner_answers"], ["16 bits"])
 
-    def test_a_withheld_answer_refuses_a_gate_approval_and_the_message_names_it(self):
+    def test_a_withheld_answer_stops_a_gate_approval_instead_of_dropping_it(self):
         self.start()
         self.spec(status="QUESTIONS", questions=["Where?"])
         self.gates.approve({"decision": {"decision": "approve", "text": "see /Users/x/notes"}})
         self.spec()
-        refused = self.gates.approve({"decision": None})
-        self.assertEqual((refused["status"], refused["specify"]), ("REWORK", True))
+        stopped = self.gates.approve({"decision": None})
+        self.assertEqual(stopped["status"], "STOPPED")
+        self.assertIn("leak filter (path)", stopped["reason"])
+        self.assertNotIn("/Users/x", stopped["reason"])
         self.assertFalse((self.gates.artifacts / "approved-spec.json").exists())
-        self.assertIn("An earlier answer was not used", json.loads(refused["brief"])["owner_text_refused"])
 
     def test_the_first_iteration_opens_round_1(self):
         self.start()
