@@ -4011,7 +4011,7 @@ class RoundTests(Repo):
         self.withheld_comment(["a" * 65])
 
     def test_more_failing_checks_than_the_comment_lists_are_unlisted_and_the_comment_still_posts(self):
-        self.withheld_comment(["c%d" % i for i in range(21)])
+        self.withheld_comment(["zc%d" % i for i in range(21)])
 
     def test_a_baseline_failure_without_a_record_falls_back_to_the_resume_advice(self):
         _, sent = self.run_issue_failed([("preflight", "completed", ""), ("baseline", "failed", "x"), ("result", "failed", "x")])
