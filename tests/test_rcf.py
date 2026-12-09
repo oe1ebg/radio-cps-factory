@@ -789,9 +789,46 @@ class SpecificationTests(Repo):
         check = self.spec(decisions=["Width 8 or 16?"])
         self.gates.approve({"check": check, "decision": {"decision": "approve", "text": ""}})
         self.assertNotIn("owner_decision", self.gates.approved())
+        self.assertNotIn("owner_answers", self.gates.approved())
         self.start()
         self.gates.approve({"check": self.spec(), "decision": None})
         self.assertNotIn("owner_decision", self.gates.approved())
+        self.assertNotIn("owner_answers", self.gates.approved())
+
+    def test_a_rejection_text_stays_in_the_approved_specification(self):
+        self.start()
+        self.spec(decisions=["Width 8 or 16?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "reject", "text": "Cover width 0"}})["status"], "REWORK")
+        self.spec(decisions=["Width 8 or 16?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": ""}})["status"], "PASS")
+        approved = self.gates.approved()
+        self.assertEqual(approved["owner_answers"], ["Cover width 0"])
+        self.assertNotIn("owner_decision", approved)
+
+    def test_answers_and_approval_text_are_both_kept_in_order(self):
+        self.start()
+        self.spec(status="QUESTIONS", questions=["8 or 16 bits?"])
+        self.gates.approve({"decision": {"decision": "approve", "text": "16 bits"}})
+        self.spec(decisions=["Signed?"])
+        self.gates.approve({"decision": {"decision": "reject", "text": "Unsigned"}})
+        self.spec(decisions=["Signed?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "Use 16."}})["status"], "PASS")
+        approved = self.gates.approved()
+        self.assertEqual((approved["owner_answers"], approved["owner_decision"]), (["16 bits", "Unsigned"], "Use 16."))
+
+    def test_a_withheld_answer_text_refuses_the_approval_and_is_not_used(self):
+        self.start()
+        self.spec(status="QUESTIONS", questions=["Where?"])
+        self.gates.approve({"decision": {"decision": "approve", "text": "see /Users/x/notes"}})
+        self.spec(decisions=["Width 8 or 16?"])
+        refused = self.gates.approve({"decision": {"decision": "approve", "text": "Use 16."}})
+        self.assertEqual((refused["status"], refused["specify"]), ("REWORK", True))
+        self.assertIn("leak filter (path)", refused["reason"])
+        self.assertNotIn("/Users/x", refused["brief"])
+        self.assertFalse((self.gates.artifacts / "approved-spec.json").exists())
+        self.spec(decisions=["Width 8 or 16?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "Use 16."}})["status"], "PASS")
+        self.assertNotIn("owner_answers", self.gates.approved())  # the withheld text was dropped
 
     def test_the_first_iteration_opens_round_1(self):
         self.start()
@@ -1067,6 +1104,17 @@ class ReuseSpecTests(Repo):
         with self.assertRaisesRegex(ValueError, "reuse_spec run1 was not approved .*unit"):
             self.second_gates.baseline({})
         self.assertNotIn("baseline", self.second_gates.state.value)
+
+    def test_a_reused_specification_keeps_its_owner_answers(self):
+        self.start()
+        self.spec(decisions=["Width 8 or 16?"])
+        self.gates.approve({"decision": {"decision": "reject", "text": "Cover width 0"}})
+        self.spec(decisions=["Width 8 or 16?"])
+        self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": ""}})["status"], "PASS")
+        earlier = self.publish_earlier("run1")
+        self.second()
+        self.assertEqual(self.second_gates.approved(), earlier)
+        self.assertEqual(self.second_gates.approved()["owner_answers"], ["Cover width 0"])
 
     def test_reuse_keeps_the_specification_trailers(self):
         """Issue #187: the trailers are part of the approved specification."""
