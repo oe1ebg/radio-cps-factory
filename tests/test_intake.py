@@ -664,17 +664,21 @@ class CommentWiringTests(unittest.TestCase):
                 self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok", "status", "codes", "open"}, set(), ident)  # nothing else reaches the gate
 
     def test_the_failed_comment_runs_after_result_also_when_it_failed_and_binds_nothing(self):
-        nodes = self.by_id("rcf-deliver")
-        node = nodes["issue-failed"]
-        self.assertEqual((node["depends_on"], node["trigger_rule"], node["script"]), (["result"], "all_done", "issue-failed"))
-        self.assertEqual(node["with"], {"issue": "$INPUTS.issue"})  # Archon fails a node that binds the output of a failed producer
-        self.assertFalse(node.get("mutates_checkout", False))
-        self.assertEqual(sorted(node["output_format"]["properties"]), ["posted", "reason"])
-        self.assertTrue(all("issue-failed" not in n.get("depends_on", []) for n in nodes.values()))
-        script = (ROOT / "rcf-deliver" / "scripts" / "issue-failed.ts").read_text(encoding="utf-8")
-        self.assertIn('run("issue_failed")', script)
-        self.assertEqual(nodes["issue-end"]["depends_on"], ["result"])
-        self.assertNotIn("trigger_rule", nodes["issue-end"])
+        for name in self.NAMES:
+            nodes = self.by_id(name)
+            node = nodes["issue-failed"]
+            self.assertEqual((node["depends_on"], node["trigger_rule"], node["script"]), (["result"], "all_done", "issue-failed"), name)
+            self.assertEqual(node["with"], {"issue": "$INPUTS.issue"}, name)  # Archon fails a node that binds the output of a failed producer
+            self.assertFalse(node.get("mutates_checkout", False), name)
+            self.assertEqual(sorted(node["output_format"]["properties"]), ["posted", "reason"], name)
+            self.assertTrue(all("issue-failed" not in n.get("depends_on", []) for n in nodes.values()), name)
+            self.assertEqual(nodes["issue-end"]["depends_on"], ["result"], name)
+            self.assertNotIn("trigger_rule", nodes["issue-end"], name)
+
+    def test_the_three_workflows_build_the_failed_comment_with_the_same_gate_action(self):
+        for name in self.NAMES:
+            script = (ROOT / name / "scripts" / "issue-failed.ts").read_text(encoding="utf-8")
+            self.assertIn('run("issue_failed", { workflow: "' + name.removeprefix("rcf-") + '" })', script, name)
 
     def test_the_start_comment_follows_the_request_gate(self):
         for name in self.NAMES:

@@ -4074,6 +4074,54 @@ class RoundTests(Repo):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(json.loads(done.stdout)["posted"])
 
+    def run_other_issue_failed(self, workflow, nodes, data=None, deny="secretvendortool"):
+        """issue_failed for rcf-bench or rcf-analyze: no run state, the project's policy file for the leak filter."""
+        path = self.repo.parent / "outcomes.json"
+        path.write_text(json.dumps({"run_id": "run1", "nodes": [
+            {"node_id": n, "state": st, **({"error": e} if e else {})} for n, st, e in nodes]}), encoding="utf-8")
+        self.start()
+        sent = []
+
+        def fake(argv, cwd, timeout=None, host=None, stdin=None):
+            sent.append((argv, stdin))
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+        before = Path.cwd()
+        os.chdir(self.repo)
+        try:
+            with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path), "WORKFLOW_ID": "run1", "RCF_TEST_DENY": deny}):
+                return rcf.issue_failed({"workflow": workflow, **(data or {})}, fake), sent
+        finally:
+            os.chdir(before)
+
+    def test_bench_and_analyze_comment_the_failed_node_on_the_input_issue(self):
+        after_request = [("preflight", "completed", ""), ("request", "completed", ""), ("queue-check", "failed", "boom in /Users/x"),
+                         ("result", "failed", "Node queue-check failed")]
+        for workflow in ("bench", "analyze"):
+            for nodes, node, advice in ((after_request, "queue-check", "workflow resume run1"),
+                                        (self.PREFLIGHT_FAILED, "preflight", "start the run again")):
+                with self.subTest(workflow=workflow, node=node):
+                    done, sent = self.run_other_issue_failed(workflow, nodes, {"issue": "7"})
+                    self.assertEqual(done, {"posted": True, "reason": ""})
+                    self.assertEqual(len(sent), 1)
+                    argv, text = sent[0]
+                    self.assertEqual(argv[:4], ["gh", "issue", "comment", "7"])
+                    self.assertIn("rcf-" + workflow + " run run1 ended: failed, node " + node, text)
+                    self.assertIn(advice, text)
+                    for leak in ("boom", "/Users", "Signing identity"):
+                        self.assertNotIn(leak, text)
+
+    def test_bench_and_analyze_post_nothing_without_an_issue_for_a_limit_a_refused_intake_or_a_normal_end(self):
+        for nodes, data, reason in (
+                (self.PREFLIGHT_FAILED, {}, "not_from_issue"),
+                (self.PREFLIGHT_FAILED, {"issue": ""}, "not_from_issue"),
+                ([("preflight", "completed", ""), ("request", "failed", "refused"), ("result", "failed", "x")], {"issue": "7"}, "not_from_issue"),
+                ([("preflight", "failed", self.LIMIT), ("result", "failed", "x")], {"issue": "7"}, "provider_limit"),
+                ([("preflight", "completed", ""), ("result", "completed", "")], {"issue": "7"}, "not_failed")):
+            for workflow in ("bench", "analyze"):
+                with self.subTest(workflow=workflow, reason=reason, data=data):
+                    done, sent = self.run_other_issue_failed(workflow, nodes, data)
+                    self.assertEqual((done, sent), ({"posted": False, "reason": reason}, []))
+
     def test_without_a_failed_node_result_routes_to_the_escalation(self):
         self.approved()
         self.gates.round_start({})

@@ -666,7 +666,7 @@ class BenchWorkflowTests(unittest.TestCase):
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
         self.assertEqual(sorted("bench_" + n.replace("-", "_") for n in
-                                [p.stem for p in (ROOT / "rcf-bench" / "scripts").glob("*.ts") if p.stem != "issue-comment"]), sorted(gates.ACTIONS))
+                                [p.stem for p in (ROOT / "rcf-bench" / "scripts").glob("*.ts") if p.stem not in ("issue-comment", "issue-failed")]), sorted(gates.ACTIONS))
 
     def test_the_vm_loop_ends_with_a_durable_wait_until_the_next_check(self):
         loop = {n["id"]: n for n in self.doc()["nodes"]}["vm-wait"]
@@ -796,7 +796,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(by_id["result-write"]["tools"]["run_check"]["timeout"],
                          gates.NODE_TIMEOUT_SECONDS["result-check"] * 1000)
         self.assertEqual(sorted("analyze_" + n.replace("-", "_") for n in
-                                [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts") if p.stem != "issue-comment"]), sorted(gates.ACTIONS))
+                                [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts") if p.stem not in ("issue-comment", "issue-failed")]), sorted(gates.ACTIONS))
 
     def test_the_owners_answer_ends_the_loop_body_and_the_next_loop_reads_it(self):
         gates = self.gates()
@@ -826,7 +826,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
     def test_finish_follows_every_node_and_the_result_decides(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual(top["finish"]["trigger_rule"], "all_done")
-        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "publish", "result", "stopped", "issue-end"})
+        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "publish", "result", "stopped", "issue-end", "issue-failed"})
         # publish reads the run state after finish, also after a failure; the result reads what publish recorded.
         self.assertEqual((top["publish"]["depends_on"], top["publish"]["trigger_rule"]), (["finish"], "all_done"))
         self.assertNotIn("when", top["publish"])

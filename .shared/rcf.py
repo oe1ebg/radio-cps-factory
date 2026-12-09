@@ -6083,17 +6083,22 @@ def unexcused(failing: list[dict[str, Any]], allowed: set[str]) -> list[dict[str
             and not (c["id"] in allowed and (c["exit_code"] is not None or c["timed_out"]))]
 
 
-def failed_issue(data: dict[str, Any], gates: Gates) -> int | None:
-    """The issue to comment on: the one `request` recorded, or for a run that failed before it (preflight, init,
-    denials) the run's input `issue`. A refused intake (`request` failed) names no issue, and an input that is no
-    positive whole number names none either."""
+def request_failed() -> bool:
+    return any(n.get("node_id") == "request" and n.get("state") == "failed" for n in node_outcomes())
+
+
+def failed_issue(data: dict[str, Any], gates: Gates | None) -> int | None:
+    """The issue to comment on: for rcf-deliver the one `request` recorded; otherwise, and for a run that failed before
+    it (preflight, init, denials), the run's input `issue`. A refused intake (`request` failed) names no issue, and an
+    input that is no positive whole number names none either. rcf-bench and rcf-analyze pass no gates: their `request`
+    accepts exactly the input issue, so it is the issue."""
     try:
-        recorded = (gates.state.get()[1].get("intake") or {}).get("issue")
+        recorded = (gates.state.get()[1].get("intake") or {}).get("issue") if gates else None
     except ValueError:  # a run that failed at preflight may have no state document yet
         recorded = None
     if recorded:
         return recorded
-    if any(n.get("node_id") == "request" and n.get("state") == "failed" for n in node_outcomes()):
+    if request_failed():
         return None
     try:
         return intake.issue_number(data.get("issue"))
@@ -6101,11 +6106,26 @@ def failed_issue(data: dict[str, Any], gates: Gates) -> int | None:
         return None
 
 
+def policy_scan(gates: Gates | None, cwd: Path) -> tuple[list[str], list[str], list[str]] | None:
+    """The outbound leak filter's deny terms, allow list and literals; None when the run has no policy yet, so the
+    comment holds fixed words only. rcf-deliver reads them from its run context. The other workflows read the project's
+    policy file, which has the same keys."""
+    try:
+        if gates:
+            return gates.terms(), gates.allow(), gates.literals()
+        policy = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
+        return (leakguard.deny_terms(deny_envs(policy)), list(policy.get("leak_allow") or []),
+                list(policy.get("leak_allow_literals") or []))
+    except (ValueError, KeyError, TypeError, OSError):
+        return None
+
+
 def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None,
                  gates: Gates | None = None) -> dict[str, Any]:
-    """Comment on the issue that the run ended failed. It runs after result also when result failed, and reads no node
-    output, because Archon never passes a failed node's output on: it reads Archon's node outcomes, the run state and the
-    baseline record, and the run's input `issue` for a run that failed before `request`. A normal end (issue-end posts it) and a stop at a provider usage limit (Archon resumes the run)
+    """Comment on the issue that the run ended failed (all three workflows: data["workflow"], default deliver). It runs
+    after result also when result failed, and reads no node output, because Archon never passes a failed node's output
+    on: it reads Archon's node outcomes, the run's input `issue`, and for rcf-deliver the run state and the baseline
+    record. A normal end (issue-end posts it) and a stop at a provider usage limit (Archon resumes the run)
     post nothing. The text is fixed words and allow-listed ids, scanned by the outbound leak filter; ids that it finds
     something in are withheld whole. It never raises (docs/intake.md)."""
     if not any(n.get("node_id") == "result" and n.get("state") == "failed" for n in node_outcomes()):
@@ -6113,35 +6133,38 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
     failed = failed_nodes()
     if provider_limit_only(failed):
         return {"posted": False, "reason": PROVIDER_LIMIT}
+    workflow = str(data.get("workflow") or "deliver")
     try:
-        gates = gates or Gates()
+        if workflow == "deliver":
+            gates = gates or Gates()
+            cwd, run_id = gates.cwd, gates.order_id
+        else:
+            gates, run_id = None, os.environ.get("WORKFLOW_ID", "")
+            cwd = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
         number = failed_issue(data, gates)
         if not number:
             return {"posted": False, "reason": intake.NOT_FROM_ISSUE}
         node = str(failed[0]["node_id"]) if failed else "result"
-        checks, commit = gates.baseline_blocked() if node == "baseline" else ([], "")
+        checks, commit = gates.baseline_blocked() if gates and node == "baseline" else ([], "")
         advice = "baseline" if checks else "resume" if completed_nodes() else "restart"
 
         postable = len(checks) <= intake.CHECKS_LIMIT and all(intake.CHECK_ID.fullmatch(c) for c in checks)
 
         def text(omitted: str) -> str:
             leaked = omitted == "withheld"
-            return intake.failed_text("deliver", gates.order_id, node, advice, () if omitted else tuple(checks),
+            return intake.failed_text(workflow, run_id, node, advice, () if omitted else tuple(checks),
                                       "" if leaked else commit, omitted if checks else "")
 
-        try:
-            terms, allow, literals = gates.terms(), gates.allow(), gates.literals()
-        except (ValueError, KeyError, TypeError):
-            terms = None  # a run that failed before init has no policy: fixed words only, so nothing to scan
+        scan = policy_scan(gates, cwd)  # a run that failed before init has no policy: fixed words only, so nothing to scan
 
         def clean(body: str) -> bool:
-            return terms is not None and not leakguard.scan_outbound({"comment": body}, terms, allow, literals)
+            return scan is None or not leakguard.scan_outbound({"comment": body}, *scan)
         body = text("" if postable else "unlisted")
         if postable and checks and not clean(body):
             body = text("withheld")
-        if terms is not None and not clean(body):
+        if not clean(body):
             return {"posted": False, "reason": COMMENT_WITHHELD}
-        return intake.post(int(number), body, gates.cwd, execute)
+        return intake.post(int(number), body, cwd, execute)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return {"posted": False, "reason": intake.COMMENT_FAILED}
 
@@ -6183,7 +6206,7 @@ def main() -> int:
         elif action == "issue_comment":
             result = intake.run_comment(data)  # all three workflows; never fails the run (docs/intake.md)
         elif action == "issue_failed":
-            result = issue_failed(data)  # rcf-deliver only; never fails the run (docs/intake.md)
+            result = issue_failed(data)  # all three workflows; never fails the run (docs/intake.md)
         elif action.startswith("bench_"):
             import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
             result = bench_gates.run_action(action, data)

@@ -40,3 +40,4 @@ publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE, codes: "", open: 1}
 issue-start: {posted: true, reason: ""}
 issue-end: {posted: true, reason: ""}
+issue-failed: {posted: false, reason: not_failed}

@@ -1,0 +1,12 @@
+# A node before `request` fails (issue #325): `request` is skipped, and `issue-failed` still runs after `result` with the
+# run's input `issue`. A dry run does not run the scripts or check `with:` values, so the gate and the binding are
+# tested in tests/; this fixture shows that the node is reached when `request` is not.
+fixture:
+  expect: failed
+  fail-node: preflight
+  inputs: {issue: "7"}
+  reached: [issue-failed]
+issue-failed: {posted: true, reason: ""}
+issue-end: {posted: false, reason: not_from_issue}
+finish: {}
+result: {ok: true, status: INCOMPLETE, reason: The analysis did not complete, report: REPORT-FILE}

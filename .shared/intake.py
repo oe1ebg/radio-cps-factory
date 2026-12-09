@@ -198,7 +198,7 @@ TEMPLATES = {
 OPEN_COUNT = re.compile(r"[0-9]{1,6}")
 OPEN_LIMIT = 100000
 
-# A run in which a node failed (rcf-deliver, issue-failed): the node's id and fixed advice; for a failed baseline also the
+# A run in which a node failed (issue-failed): the node's id and fixed advice; for a failed baseline also the
 # failing check ids and the base commit. No error text, log text or path.
 FAILED_TEMPLATE = "rcf-{workflow} run {run_id} ended: failed, node {node}{fields}.\n\n{advice}"
 FAILED_ADVICE = {

@@ -21,3 +21,4 @@ finish: {}
 result: {ok: false, status: STOPPED, reason: STOP-REASON}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}
+issue-failed: {posted: false, reason: not_failed}
