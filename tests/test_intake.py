@@ -667,7 +667,7 @@ class CommentWiringTests(unittest.TestCase):
         nodes = self.by_id("rcf-deliver")
         node = nodes["issue-failed"]
         self.assertEqual((node["depends_on"], node["trigger_rule"], node["script"]), (["result"], "all_done", "issue-failed"))
-        self.assertNotIn("with", node)  # Archon fails a node that binds the output of a failed producer
+        self.assertEqual(node["with"], {"issue": "$INPUTS.issue"})  # Archon fails a node that binds the output of a failed producer
         self.assertFalse(node.get("mutates_checkout", False))
         self.assertEqual(sorted(node["output_format"]["properties"]), ["posted", "reason"])
         self.assertTrue(all("issue-failed" not in n.get("depends_on", []) for n in nodes.values()))

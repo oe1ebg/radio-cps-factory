@@ -503,7 +503,7 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 - The run ends failed.
 - Fix the cause and `archon workflow resume <run>` runs the failed node again, then `finish` and `result`; or `archon workflow abandon <run>`.
 - The escalation is only for rounds that ended with a verdict that is not ready.
-- A run from an issue posts the failed comment on it (`issue-failed`, see [intake.md](intake.md)), except at a provider usage limit, or when the failed node ran before `request` (`preflight`, `init`, `denials`) and no issue is known yet.
+- A run from an issue posts the failed comment on it (`issue-failed`, see [intake.md](intake.md)), except at a provider usage limit. A run that failed before `request` (`preflight`, `init`, `denials`) comments on the run's input `issue`, and posts nothing without it.
 
 #### Escalation
 
