@@ -830,6 +830,24 @@ class SpecificationTests(Repo):
         self.assertEqual(self.gates.approve({"decision": {"decision": "approve", "text": "Use 16."}})["status"], "PASS")
         self.assertNotIn("owner_answers", self.gates.approved())  # the withheld text was dropped
 
+    def test_a_gate_approved_specification_keeps_the_owner_answers(self):
+        self.start()
+        self.spec(status="QUESTIONS", questions=["8 or 16 bits?"])
+        self.gates.approve({"decision": {"decision": "approve", "text": "16 bits"}})
+        self.spec()
+        self.assertEqual(self.gates.approve({"decision": None})["status"], "PASS")
+        self.assertEqual(self.gates.approved()["owner_answers"], ["16 bits"])
+
+    def test_a_withheld_answer_refuses_a_gate_approval_and_the_message_names_it(self):
+        self.start()
+        self.spec(status="QUESTIONS", questions=["Where?"])
+        self.gates.approve({"decision": {"decision": "approve", "text": "see /Users/x/notes"}})
+        self.spec()
+        refused = self.gates.approve({"decision": None})
+        self.assertEqual((refused["status"], refused["specify"]), ("REWORK", True))
+        self.assertFalse((self.gates.artifacts / "approved-spec.json").exists())
+        self.assertIn("An earlier answer was not used", json.loads(refused["brief"])["owner_text_refused"])
+
     def test_the_first_iteration_opens_round_1(self):
         self.start()
         first = self.gates.approve({"decision": ""})
@@ -1115,6 +1133,16 @@ class ReuseSpecTests(Repo):
         self.second()
         self.assertEqual(self.second_gates.approved(), earlier)
         self.assertEqual(self.second_gates.approved()["owner_answers"], ["Cover width 0"])
+
+    def test_a_reused_specification_whose_owner_answer_leaks_is_refused(self):
+        self.start()
+        self.spec(decisions=["Width 8 or 16?"])
+        self.gates.approve({"decision": {"decision": "reject", "text": "Cover width 0"}})
+        self.spec(decisions=["Width 8 or 16?"])
+        self.gates.approve({"decision": {"decision": "approve", "text": ""}})
+        self.publish_earlier("run1", extra={"owner_answers": ["see /Users/x/notes"]})
+        with self.assertRaisesRegex(ValueError, "leak filter"):
+            self.second()
 
     def test_reuse_keeps_the_specification_trailers(self):
         """Issue #187: the trailers are part of the approved specification."""
