@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository, or per topic with the policy's lock topic."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), reviewers that did not write the result check it against the hypotheses, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository, or per topic with the policy's lock topic."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Analysis
   short: Analyze
-  blurb: "One analysis question in an oracle repository: lanes propose typed hypotheses, gates check them, a bench session covers open bench work (capture or bench_change), and a gate commits docs and a data-free test. It stays local, or opens a draft PR if the policy says so."
+  blurb: "One analysis question in an oracle repository: lanes propose hypotheses, gates check them, a bench session covers open bench work, reviewers check the result, and a gate commits docs and a data-free test. It stays local, or opens a draft PR if the policy says so."
   phases:
     - label: "Preflight"
       cards:
@@ -114,7 +114,34 @@ display:
           icon: document
           kind: agent
           covers:
-            - result-write
+            - review.result-write
+        - title: "Review"
+          text: "Reviewers read the result diff through focused lenses, and three verifiers judge each blocking finding."
+          icon: search
+          kind: agent
+          covers:
+            - review
+            - review.review-start
+            - review.review-diff
+            - review.review-route
+            - review.review-lenses
+            - review.review-evidence
+            - review.review-completeness
+            - review.review-consistency
+            - review.review-code
+            - review.review-findings
+            - review.review-verify-1
+            - review.review-verify-2
+            - review.review-verify-3
+            - review.review-gate
+            - review-end
+        - title: "Owner decision"
+          text: "Only when findings are still kept after the rewrite: the owner approves or withholds the result."
+          icon: person
+          kind: owner
+          covers:
+            - review-ask
+            - review-owner
         - title: "Result gate"
           text: "Checks the scope and the leak filter, runs the checks and the coverage with the change, and commits locally."
           icon: check
@@ -1013,70 +1040,663 @@ nodes:
       required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new, generated_paths, new_id]
       additionalProperties: false
 
-  - id: result-write
+  # One round: the result agent writes, reviewers that did not write it read the diff, and verifiers judge each
+  # blocking finding. The review gate ends the rounds; max_iterations only bounds them.
+  - id: review
     display:
-      label: "Result"
-      text: "An agent writes the docs with grade markers, the notes and one data-free test on synthetic bytes, and can run the policy's checks."
+      label: "Result and review"
+      text: "The result is written and reviewed; kept blocking findings send it back once."
     depends_on: [settle]
     when: "$settle.output.write == true"
-    command: result-write
-    model: opus
-    context: fresh
-    settingSources: [project]
-    allowed_tools: [Read, Grep, Glob, Write, Edit]
-    idle_timeout: 900000
-    maxBudgetUsd: 6
-    tools:
-      run_check:
-        description: "Run one of the analyze policy's checks by its id on the checkout as it is now, through the gate: without device access, with the data folder variable set. Use it to see whether your test passes. It refuses a change outside docs_paths and test_paths or with a leak finding. Files the check writes that the project does not ignore are removed afterwards. result-check runs every check again and decides."
-        script: run-check
-        input_schema:
-          type: object
-          properties:
-            id:
-              type: string
-              description: "The id of a check in the policy's analyze.checks"
-          required: [id]
-          additionalProperties: false
-        output_schema:
-          type: object
-          properties:
-            id:
-              type: string
-            exit_code:
-              type: integer
-            timed_out:
-              type: boolean
-            tail:
-              type: string
-            log:
-              type: string
-          required: [id, exit_code, timed_out, tail, log]
-        timeout: 7200000
+    loop_group:
+      max_iterations: 2  # REVIEW_ROUNDS in .shared/analyze_gates.py
+      on_exhausted: complete
+      fresh_context: true
+      until_bash: "go=$review-gate.output.rewrite; test \"$go\" != \"true\""
+      nodes:
+        - id: review-start
+          display:
+            label: "Review round"
+            text: "Opens a round: after the first, with the kept findings as the brief. Gives the hypotheses their IDs."
+          mutates_checkout: false
+          script: review-start
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              round:
+                type: integer
+              brief:
+                type: string
+              hypotheses:
+                type: string
+              consistency:
+                type: boolean
+              code:
+                type: boolean
+            required: [round, brief, hypotheses, consistency, code]
+            additionalProperties: false
+
+        - id: result-write
+          display:
+            label: "Result"
+            text: "An agent writes the docs with grade markers, the notes and one data-free test on synthetic bytes, and can run the policy's checks."
+          depends_on: [review-start]
+          command: result-write
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob, Write, Edit]
+          idle_timeout: 900000
+          maxBudgetUsd: 6
+          tools:
+            run_check:
+              description: "Run one of the analyze policy's checks by its id on the checkout as it is now, through the gate: without device access, with the data folder variable set. Use it to see whether your test passes. It refuses a change outside docs_paths and test_paths or with a leak finding. Files the check writes that the project does not ignore are removed afterwards. result-check runs every check again and decides."
+              script: run-check
+              input_schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: "The id of a check in the policy's analyze.checks"
+                required: [id]
+                additionalProperties: false
+              output_schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  exit_code:
+                    type: integer
+                  timed_out:
+                    type: boolean
+                  tail:
+                    type: string
+                  log:
+                    type: string
+                required: [id, exit_code, timed_out, tail, log]
+              timeout: 7200000
+          output_format:
+            type: object
+            properties:
+              summary:
+                type: string
+                maxLength: 2000
+              files:
+                type: array
+                maxItems: 20
+                items:
+                  type: string
+            required: [summary, files]
+            additionalProperties: false
+
+        - id: review-diff
+          display:
+            label: "Review diff"
+            text: "Writes the diff of the result, the lines a finding may name and the hash that the result gate compares."
+          depends_on: [result-write]
+          script: review-diff
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              review:
+                type: boolean
+              diff:
+                type: string
+              index:
+                type: string
+              files:
+                type: integer
+              code:
+                type: boolean
+            required: [review, diff, index, files, code]
+            additionalProperties: false
+
+        - id: review-route
+          display:
+            label: "Review route"
+            text: "A small model decides whether the consistency lens runs; the gate decides the other lenses."
+          mutates_checkout: false
+          depends_on: [review-diff]
+          when: "$review-diff.output.review == true"
+          command: review-route
+          model: haiku
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 300000
+          maxBudgetUsd: 0.5
+          output_format:
+            type: object
+            properties:
+              consistency:
+                type: boolean
+              reason:
+                type: string
+                pattern: "\\S"
+                maxLength: 300
+            required: [consistency, reason]
+            additionalProperties: false
+
+        - id: review-lenses
+          display:
+            label: "Lenses"
+            text: "Selects the lenses: evidence and completeness always, code when the result changes code."
+          mutates_checkout: false
+          depends_on: [review-diff, review-route]
+          trigger_rule: all_done
+          with:
+            route:
+              from: "$review-route.output"
+              if_skipped: ""
+          script: review-lenses
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              evidence:
+                type: boolean
+              completeness:
+                type: boolean
+              consistency:
+                type: boolean
+              code:
+                type: boolean
+            required: [evidence, completeness, consistency, code]
+            additionalProperties: false
+
+        - id: review-evidence
+          display:
+            label: "Evidence lens"
+            text: "Reads the diff: each claim matches the grade and evidence of a hypothesis."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.evidence == true"
+          command: review-lens
+          with:
+            lens: evidence
+          model: sonnet
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30  # FINDINGS_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    kind:
+                      type: string
+                      enum: [overclaim, unsupported]
+                    hypothesis:
+                      type: string
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    text:
+                      type: string
+                      maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
+                  required: [file, line, kind, hypothesis, severity, text]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-completeness
+          display:
+            label: "Completeness lens"
+            text: "Reads the diff: every candidate and selected open question appears."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.completeness == true"
+          command: review-lens
+          with:
+            lens: completeness
+          model: sonnet
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30  # FINDINGS_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    kind:
+                      type: string
+                      enum: [missing]
+                    hypothesis:
+                      type: string
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    text:
+                      type: string
+                      maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
+                  required: [file, line, kind, hypothesis, severity, text]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-consistency
+          display:
+            label: "Consistency lens"
+            text: "Reads the diff against the docs: no contradiction, correct new IDs and links."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.consistency == true"
+          command: review-lens
+          with:
+            lens: consistency
+          model: sonnet
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30  # FINDINGS_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    kind:
+                      type: string
+                      enum: [contradiction]
+                    hypothesis:
+                      type: string
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    text:
+                      type: string
+                      maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
+                  required: [file, line, kind, hypothesis, severity, text]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-code
+          display:
+            label: "Code lens"
+            text: "Reads the code part of the diff, the data-free test, for proved defects."
+          mutates_checkout: false
+          depends_on: [review-lenses]
+          when: "$review-lenses.output.code == true"
+          command: review-lens
+          with:
+            lens: code
+          model: sonnet
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 900000
+          maxBudgetUsd: 3
+          output_format:
+            type: object
+            properties:
+              findings:
+                type: array
+                maxItems: 30  # FINDINGS_MAX in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    file:
+                      type: string
+                    line:
+                      type: integer
+                    kind:
+                      type: string
+                      enum: [code]
+                    hypothesis:
+                      type: string
+                    severity:
+                      type: string
+                      enum: [blocking, note]
+                    text:
+                      type: string
+                      maxLength: 300  # FINDING_TEXT_MAX in .shared/analyze.py
+                  required: [file, line, kind, hypothesis, severity, text]
+                  additionalProperties: false
+              resolved:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, reason]
+                  additionalProperties: false
+            required: [findings, resolved]
+            additionalProperties: false
+
+        - id: review-findings
+          display:
+            label: "Findings"
+            text: "Refuses a finding without a line of the diff or with an unknown hypothesis ID, and numbers the rest."
+          mutates_checkout: false
+          depends_on: [review-lenses, review-evidence, review-completeness, review-consistency, review-code]
+          trigger_rule: all_done
+          with:
+            evidence:
+              from: "$review-evidence.output"
+              if_skipped: ""
+            completeness:
+              from: "$review-completeness.output"
+              if_skipped: ""
+            consistency:
+              from: "$review-consistency.output"
+              if_skipped: ""
+            code:
+              from: "$review-code.output"
+              if_skipped: ""
+          script: review-findings
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              verify:
+                type: boolean
+              blocking:
+                type: integer
+              notes:
+                type: integer
+              refused:
+                type: integer
+              findings:
+                type: string
+            required: [verify, blocking, notes, refused, findings]
+            additionalProperties: false
+
+        - id: review-verify-1
+          display:
+            label: "Verifier 1"
+            text: "An independent agent judges each blocking finding against the diff and the hypotheses."
+          mutates_checkout: false
+          depends_on: [review-findings]
+          when: "$review-findings.output.verify == true"
+          command: review-verify
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 600000
+          maxBudgetUsd: 2
+          output_format:
+            type: object
+            properties:
+              votes:
+                type: array
+                maxItems: 120  # FINDINGS_MAX per lens of LENSES in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    real:
+                      type: boolean
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, real, reason]
+                  additionalProperties: false
+            required: [votes]
+            additionalProperties: false
+
+        - id: review-verify-2
+          display:
+            label: "Verifier 2"
+            text: "An independent agent judges each blocking finding against the diff and the hypotheses."
+          mutates_checkout: false
+          depends_on: [review-findings]
+          when: "$review-findings.output.verify == true"
+          command: review-verify
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 600000
+          maxBudgetUsd: 2
+          output_format:
+            type: object
+            properties:
+              votes:
+                type: array
+                maxItems: 120  # FINDINGS_MAX per lens of LENSES in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    real:
+                      type: boolean
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, real, reason]
+                  additionalProperties: false
+            required: [votes]
+            additionalProperties: false
+
+        - id: review-verify-3
+          display:
+            label: "Verifier 3"
+            text: "An independent agent judges each blocking finding against the diff and the hypotheses."
+          mutates_checkout: false
+          depends_on: [review-findings]
+          when: "$review-findings.output.verify == true"
+          command: review-verify
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 600000
+          maxBudgetUsd: 2
+          output_format:
+            type: object
+            properties:
+              votes:
+                type: array
+                maxItems: 120  # FINDINGS_MAX per lens of LENSES in .shared/analyze.py
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    real:
+                      type: boolean
+                    reason:
+                      type: string
+                      maxLength: 300
+                  required: [id, real, reason]
+                  additionalProperties: false
+            required: [votes]
+            additionalProperties: false
+
+        - id: review-gate
+          display:
+            label: "Review gate"
+            text: "A finding that two verifiers reject becomes a note. Kept findings send the result back once, then to the owner."
+          mutates_checkout: false
+          depends_on: [review-findings, review-verify-1, review-verify-2, review-verify-3]
+          trigger_rule: all_done
+          with:
+            votes1:
+              from: "$review-verify-1.output"
+              if_skipped: ""
+            votes2:
+              from: "$review-verify-2.output"
+              if_skipped: ""
+            votes3:
+              from: "$review-verify-3.output"
+              if_skipped: ""
+          script: review-gate
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              rewrite:
+                type: boolean
+              ask:
+                type: boolean
+              kept:
+                type: integer
+              demoted:
+                type: integer
+              notes:
+                type: integer
+              resolved:
+                type: integer
+              carried:
+                type: integer
+              reason:
+                type: string
+            required: [rewrite, ask, kept, demoted, notes, resolved, carried, reason]
+            additionalProperties: false
+
+  - id: review-end
+    display:
+      label: "Review result"
+      text: "Says whether the owner decides; its text has counts, no findings."
+    mutates_checkout: false
+    depends_on: [review]
+    script: review-end
+    runtime: bun
+    timeout: 120000
     output_format:
       type: object
       properties:
-        summary:
+        ask:
+          type: boolean
+        attention:
           type: string
-          maxLength: 2000
-        files:
-          type: array
-          maxItems: 20
-          items:
-            type: string
-      required: [summary, files]
+        kept:
+          type: integer
+        reason:
+          type: string
+      required: [ask, attention, kept, reason]
       additionalProperties: false
+
+  - id: review-ask
+    display:
+      label: "Comment: waiting"
+      text: "Posts a fixed comment on the issue that the run waits for an owner decision. A failed comment never stops the run."
+    mutates_checkout: false
+    depends_on: [review-end]
+    when: "$review-end.output.ask == true"
+    script: issue-comment
+    runtime: bun
+    timeout: 120000
+    with:
+      event: waiting
+      issue: $request.output.issue
+      source: $request.output.source
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
+  - id: review-owner
+    display:
+      label: "Owner decides"
+      text: "Blocking findings are still kept after the rewrite: approve to run the result gate, reject to withhold the change."
+    depends_on: [review-end, review-ask]
+    when: "$review-end.output.ask == true"
+    wait:
+      attention: "$review-end.output.attention"
+      form: approval
 
   - id: result-check
     display:
       label: "Result gate"
-      text: "Checks paths, item IDs, grade markers, notes, the test and the leak filter, runs checks and coverage with the change, and commits locally."
-    depends_on: [result-write]
+      text: "Checks the review, paths, item IDs, grade markers, notes, the test and the leak filter, runs checks and coverage with the change, and commits locally."
+    depends_on: [review-end, review-owner]
+    trigger_rule: none_failed_min_one_success
     script: result-check
     runtime: bun
     timeout: 7200000  # NODE_TIMEOUT_SECONDS["result-check"] in .shared/analyze_gates.py
     with:
-      report: $result-write.output
+      decision:
+        from: "$review-owner.output"
+        if_skipped: ""
     output_format:
       type: object
       properties:
@@ -1107,7 +1727,7 @@ nodes:
     display:
       label: "Finish"
       text: "Runs after success and failure: ends open sessions, releases the bench lock, removes the run's volume, the MCP configuration and the denials."
-    depends_on: [preflight, denials, request, issue-start, intake, survey, lock, loops, settle, result-write, result-check]
+    depends_on: [preflight, denials, request, issue-start, intake, survey, lock, loops, settle, review, review-end, review-ask, review-owner, result-check]
     trigger_rule: all_done
     script: finish
     runtime: bun

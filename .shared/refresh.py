@@ -189,7 +189,8 @@ class Refresh:
 
     def open_prs(self) -> list[dict[str, Any]]:
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--base", self.branch, "--limit", "100",
-                                    "--json", "number,url,headRefName,headRefOid,isCrossRepository,isDraft,labels"],
+                                    "--json", "number,url,headRefName,headRefOid,isCrossRepository,isDraft,labels",
+                                    *rcf.gh_repo(self.cwd, self.remote)],
                                    self.cwd, timeout=120)
         try:
             prs = json.loads(listed["stdout"]) if listed["exit_code"] == 0 else None
@@ -235,6 +236,9 @@ class Refresh:
         if not prs:
             return
         self.read_identity()
+        if self.apply:
+            # Before the first write of any kind, labels and pushes too (issue #201).
+            rcf.check_forge_actor(self.cwd, rcf.forge_repository(self.cwd, self.remote))
         live = live_branches(self.cwd)
         for pr in prs:
             try:
@@ -245,7 +249,7 @@ class Refresh:
     def merge_queued(self) -> bool:
         """Issue #191: with a merge queue on the target, a PR that merges cleanly is the queue's."""
         if not self.queue_read:
-            self.queue_read, self.queue = True, rcf.merge_queue(self.cwd, self.branch)
+            self.queue_read, self.queue = True, rcf.merge_queue(self.cwd, self.remote, self.branch)
             if self.queue is None:
                 self.error("The rules of " + self.branch + " could not be read; PRs that are only behind are refreshed "
                            "as without a merge queue")
@@ -346,13 +350,13 @@ class Refresh:
             # A push starts the checks again, so a ready delivery PR goes back to draft first; pr_ready marks it ready
             # again once they pass (issue #203). The ready rule admits no other branch: an analysis PR that went back
             # to draft would stay one. A failure here is recorded and never blocks the merge.
-            undone = rcf.forge_execute(["gh", "pr", "ready", url, "--undo"], self.cwd, timeout=120)
-            if undone["exit_code"] == 0:
+            try:
+                rcf.set_pr_draft(self.cwd, rcf.pr_ref_from_url(self.cwd, url), True)
                 self.found["drafted"].append(url)
                 drafted = " (the PR was put back to draft)"
-            else:
+            except ValueError as exc:
                 self.found["draft_errors"].append("PR #" + str(pr["number"]) + " could not be put back to draft: "
-                                                  + undone["stderr"].strip()[:200])
+                                                  + str(exc)[:200])
         pushed = rcf.forge_execute(["git", "push", "--quiet", self.remote, commit + ":" + ref], self.cwd, timeout=300,
                                    host=self.host)
         if pushed["exit_code"] != 0:
@@ -369,15 +373,19 @@ class Refresh:
         if added["exit_code"] != 0:
             # The repository may not have the label yet. No --force: an existing label keeps its colour.
             rcf.forge_execute(["gh", "label", "create", rcf.CONFLICT_LABEL, "--color", LABEL_COLOR, "--description",
-                               LABEL_DESCRIPTION], self.cwd, timeout=120)
+                               LABEL_DESCRIPTION, *rcf.gh_repo(self.cwd, self.remote)], self.cwd, timeout=120)
             added = rcf.forge_execute(add, self.cwd, timeout=120)
         if added["exit_code"] != 0:
             raise ValueError("the label " + rcf.CONFLICT_LABEL + " could not be added: " + added["stderr"].strip()[:200])
         self.found["labelled"].append(url)
-        posted = rcf.forge_execute(["gh", "pr", "comment", url, "--body-file", "-"], self.cwd, timeout=120,
-                                   stdin=conflict_comment(self.branch, problem, items, self.policy))
-        if posted["exit_code"] != 0:
-            raise ValueError("labelled, but the comment could not be posted: " + posted["stderr"].strip()[:200])
+        marker = "<!-- rcf-refresh " + self.target + " -->"  # a newer target gets a comment of its own
+        try:
+            ref = rcf.pr_ref_from_url(self.cwd, url)
+            rcf.forge_call(self.cwd, ref["repo"], "comment.upsert", {
+                "ref": ref, "marker": marker,
+                "body": marker + "\n\n" + conflict_comment(self.branch, problem, items, self.policy)})
+        except ValueError as exc:
+            raise ValueError("labelled, but the comment could not be posted: " + str(exc)[:200]) from None
 
 
 def refresh_prs(cwd: Path, apply: bool = True, require_opt_in: bool = False, deadline: float | None = None,

@@ -1,0 +1,65 @@
+# The second round of the review: result-write gets the brief of the kept findings, the lenses get the same
+# file, and the verifiers reject what is left, so the result gate runs. A dry run runs a loop group once, so the
+# stubs stand for round 2. No stub for review-owner: nothing asks the owner.
+fixture:
+  expect: completed
+  reached: [settle, review-start, result-write, review-diff, review-route, review-lenses, review-evidence, review-completeness, review-consistency, review-code, review-findings, review-verify-1, review-verify-2, review-verify-3, review-gate, review-end, result-check, finish, publish, result]
+  resolved-text-contains:
+    result-write: BRIEF-FILE
+    review-evidence: BRIEF-FILE
+    review-completeness: BRIEF-FILE
+    review-consistency: BRIEF-FILE
+    review-code: BRIEF-FILE
+    review-verify-1: FINDINGS-FILE
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  subjects: []
+  summary: The repository documents the header block.
+  hypotheses: []
+  scope: []
+  scope_note: The survey could not tell which files apply.
+lock: {ready: true, problems: [], mode: none, entries: 0}
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE}
+session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+static:
+  notes: []
+  hypotheses:
+    - subject: Header block
+      property: length
+      value: "16"
+      grade: C
+      location: HeaderReader.Read, offset 0
+      evidence:
+        - {file: sample-a.bin, sha256: aaaa}
+compare:
+  notes: []
+  hypotheses: []
+verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: ""}
+result-write:
+  summary: Documented the header length; the test builds a header in memory.
+  files: [docs/header.md, tests/test_header.py]
+review-start: {round: 2, brief: "BRIEF-FILE", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false}
+review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: true}
+review-route: {consistency: true, reason: The change adds a docs file only}
+review-lenses: {evidence: true, completeness: true, consistency: true, code: true}
+review-evidence: {findings: [], resolved: []}
+review-completeness: {findings: [], resolved: []}
+review-consistency: {findings: [], resolved: []}
+review-code: {findings: [], resolved: []}
+review-findings: {verify: true, blocking: 1, notes: 0, refused: 0, findings: FINDINGS-FILE}
+review-verify-1: {votes: [{id: R2, real: false, reason: The line states the candidate as graded}]}
+review-verify-2: {votes: [{id: R2, real: false, reason: The line states the candidate as graded}]}
+review-verify-3: {votes: [{id: R2, real: false, reason: The line states the candidate as graded}]}
+review-gate: {rewrite: false, ask: false, kept: 0, demoted: 1, notes: 0, resolved: 0, carried: 0, reason: Reviewed}
+review-end: {ask: false, attention: "", kept: 0, reason: Reviewed}
+result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
+finish: {}
+publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch}
+result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}

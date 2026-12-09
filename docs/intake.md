@@ -23,7 +23,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 - A label on an issue of the target repository starts `rcf-deliver`, `rcf-bench` or `rcf-analyze`.
 - In an oracle repository, the label `archon-triage` starts `rcf-triage`, which routes the issue to one of them or to the owner (see [Triage with archon-triage](#triage-with-archon-triage)).
 - The label only starts the run.
-- Every approval stays in Archon: the specification review, the path review and the radio session of a delivery, the bench batch approval and the analysis bench sessions.
+- Every approval stays in Archon: the specification review, the path review and the radio session of a delivery, the bench batch approval, the analysis bench sessions and the [stop of an analysis review](analyze.md#review).
 - A run that started from an issue comments on that issue at fixed points (see [Comments on the issue](#comments-on-the-issue)).
 
 ## What the pack gives
@@ -238,7 +238,7 @@ A run that started from an issue (`source` is `issue`) posts fixed comments on t
 | Event | When | Workflow nodes |
 | --- | --- | --- |
 | `started` | after the request node passed; in `rcf-deliver`, after the baseline too | `issue-start` (all three) |
-| `waiting` | before each owner approval wait | `issue-spec-ask`, `issue-path-ask`, `issue-radio-ask` (deliver); `issue-ask` (bench, analyze) |
+| `waiting` | before each owner approval wait | `issue-spec-ask`, `issue-path-ask`, `issue-radio-ask` (deliver); `issue-ask` (bench, analyze); `review-ask` (analyze) |
 | `ended` | after `result`, before the node that stops; `publish` does not wait for it | `issue-end` (all three); `issue-spec-stopped` (deliver, a specification that did not pass) |
 | `triaged` | after the route gate of `rcf-triage` | `issue-triaged` (triage only; see Triage with archon-triage) |
 
@@ -256,12 +256,12 @@ ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <
 - `<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case.
 - The comment never holds agent text, a plan, an artifact, a path, a reason sentence or the text of the issue.
 - The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions.
-- The wait comment carries no attention text: the owner finds the batch or the specification in Archon.
+- The wait comment carries no attention text: the owner finds in Archon what waits: the batch, the specification or the [review findings](analyze.md#review).
 
 `<STATUS>` and the codes after it come from the `result` gate of the run. Each must be in the gate's own allow-list, which the comment gate checks again when it writes the comment; anything else is dropped. A status outside the list drops the whole `, result ...` part, and the comment reads `ended: <status>.`
 
 - `rcf-analyze`: `<STATUS>` is `PREFLIGHT`, `COMMITTED`, `OPEN`, `UNCONFIRMED`, `REFUSED`, `INCOMPLETE` or `LOCKED` (`analyze_gates.END_STATUSES`).
-  - For `REFUSED` the reasons are the codes of the result check's rules (`empty`, `scope`, `test`, `facts`, `notes`, `generated`, `new_id`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`).
+  - For `REFUSED` the reasons are the codes of the result check's rules (`review`, `empty`, `scope`, `test`, `facts`, `notes`, `generated`, `new_id`; see [analyze.md](analyze.md)) and the leak filter's codes (`analyze_gates.REFUSED_CODES`).
   - For `UNCONFIRMED` they are the failing check ids: ids of the checkout policy's `analyze.checks`, and `coverage`.
   - A failed commit leaves `UNCONFIRMED` without a reason.
   - For `OPEN`, `open questions <n>` gives the number of open questions.

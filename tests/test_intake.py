@@ -644,10 +644,10 @@ class CommentWiringTests(unittest.TestCase):
             self.assertEqual((node["depends_on"], node["with"]["event"]), (after, "started"), name)
 
     def test_every_owner_approval_has_a_waiting_comment_before_it(self):
-        waits = {"rcf-deliver": {"spec-review", "path-review", "radio-session"}, "rcf-bench": {"approve"}, "rcf-analyze": {"approve"}}
+        waits = {"rcf-deliver": {"spec-review", "path-review", "radio-session"}, "rcf-bench": {"approve"}, "rcf-analyze": {"approve", "review-owner"}}
         for name, expected in waits.items():
             nodes = self.by_id(name)
-            found = {i for i, n in nodes.items() if (n.get("wait") or {}).get("form") == "approval"}
+            found = {i for i, n in nodes.items() if (n.get("wait") or {}).get("form") in ("approval", "select")}
             self.assertEqual(found, expected, name)
             for ident in found:
                 before = [nodes[d] for d in nodes[ident]["depends_on"] if nodes.get(d, {}).get("script") == "issue-comment"]

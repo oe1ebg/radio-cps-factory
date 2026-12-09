@@ -21,6 +21,7 @@ This page describes its nodes, its gates, its result and its publication.
 - [Sessions](#sessions)
 - [No bench](#no-bench)
 - [Result](#result)
+- [Review](#review)
 - [Generated files](#generated-files)
 - [Item IDs](#item-ids)
 - [Fresh base](#fresh-base)
@@ -49,7 +50,7 @@ The `analyze` key, with every setting, its default and its limits, is in [Projec
 - `podman`, with the rea-container image pulled by its digest.
 - The automation identity (`FACTORY_SIGNING_CONFIG`), as for `rcf-deliver`: the result commit is signed with it.
 - With `bench: true`: the bench variables of [bench.md](bench.md).
-- With `publication: "pull-request"`: `gh` and push access to `target_remote`, as for `rcf-deliver` (`FACTORY_GH_TOKEN` when the machine sets it).
+- With `publication: "pull-request"`: `gh` and push access to `target_remote`, as for `rcf-deliver` (`FACTORY_GH_TOKEN` when the machine sets it), and [Archon's forge config](setup.md#machine-setup) (setup step 7).
 
 ## Data folder layout
 
@@ -84,9 +85,11 @@ In an oracle repository whose policy has an `analyze` key, with the data folder 
 archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-analyze "The question"   # installed
 archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"                         # linked
 archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
+archon workflow approve RUN_ID          # or review findings still kept (review-owner); reject withholds the result
 archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, logs, report
 ```
 
+- The run has two kinds of wait. The attention text says which one: a bench session, or the [review](#review) of the result.
 - The run commits the docs and one data-free test on its branch only when every check passes with them.
 - With the default `publication: "local"` it never pushes; with `"pull-request"` a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository (or, with `lock: "topic"`, per topic).
 - What stays open is in the run's artifacts as `open-questions.json`.
@@ -117,8 +120,16 @@ flowchart TD
   end
   approve -->|"next loop"| loopstart
   planresult -->|"no more loops"| settle["settle gate: candidates, open questions, fresh base"]
-  settle -->|"candidates"| write["result-write agent"]
-  write --> check["result-check gate: paths, markers, leak filter, checks, commit"]
+  settle -->|"candidates"| write
+  subgraph review["review: at most two rounds"]
+    write["result-write agent"] --> lenses["route agent, lens agents"]
+    lenses --> verifiers["three verifiers per blocking finding"]
+    verifiers --> reviewgate["review-gate: pass, rewrite or ask"]
+  end
+  reviewgate -->|"rewrite, once"| write
+  reviewgate -->|"pass"| check["result-check gate: review, paths, markers, leak filter, checks, commit"]
+  reviewgate -->|"still kept"| owner["review-owner: approve or reject"]
+  owner --> check
   check --> finish["finish"]
   settle -->|"nothing confirmed"| finish
   finish --> publish["publish gate: pull-request mode pushes and opens a draft PR, local mode keeps it"]
@@ -145,9 +156,12 @@ flowchart TD
    - `plan-result`: the batch as plain text for the owner, or the end of the loops. A plan with a VM step also ends the loops when the [job signing key](bench.md#job-signing-key) is not set or cannot sign; the run's end reason names the key. A loop whose `static` or `compare` node failed stays open and does not count toward `max_loops` ([Interrupted loop](#interrupted-loop)).
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
 7. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
-8. `result-write` (agent, only with candidates): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
-9. `result-check` (gate): paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
-10. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
+8. `review` (only with candidates, at most two rounds). Each round:
+   - `result-write` (agent): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
+   - the review of that change by agents that did not write it, and the `review-gate` ([Review](#review)).
+9. `review-end` (gate), then, only when blocking findings are still kept, `review-ask` (issue comment) and `review-owner` (wait, approval form).
+10. `result-check` (gate): the review, paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
+11. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
 The run state is the native state document `rcf/analyze/<run id>`; each loop's bench records are in `rcf/analyze/<run id>/bench/<loop>`.
 
@@ -304,6 +318,8 @@ The `capture` and `bench_change` entries are the operator's session at the radio
 
 `result-write` documents every candidate in `docs_paths` with its grade marker, records each in the notes file, and writes one test in `test_paths` that exercises code on synthetic bytes, without the data folder. It states each fact once in the docs, preferably in one table per section or subject with the subject in every row and the marker in the last column.
 
+For each selected open question (`open-questions.json`) that the docs do not mark yet, it adds one `[?]` line at its subject, which names the subject and the property and states no value. Conflicting values stay out of the docs. Open entries that were not selected stay in `hypotheses.json` only.
+
 The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay.
 
 It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 7). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate.
@@ -357,9 +373,65 @@ Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) an
 
 A run with nothing confirmed ends `OPEN`, without a commit (`INCOMPLETE` when no loop was verified, see [Interrupted loop](#interrupted-loop)).
 
-A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3, the markers and the candidate lines), `notes` (rule 3, the `notes_dir` rule), `generated` (rule 5), `new_id` (rule 6), and the leak filter's codes (rule 7).
+Before these rules, `result-check` checks the [review](#review): it commits only a change that the review read, with the review passed or approved by the owner. Otherwise the result is `REFUSED` with `review`.
+
+A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `review` (no finished review, the owner did not approve, or the change is not the reviewed one), `empty` (nothing changed), `scope` (rule 1, a file outside the paths), `test` (rule 1, no test, or rule 4), `facts` (rules 2 and 3, the markers and the candidate lines), `notes` (rule 3, the `notes_dir` rule), `generated` (rule 5), `new_id` (rule 6), and the leak filter's codes (rule 7).
 
 The ended comment on the issue posts them ([intake.md](intake.md)).
+
+## Review
+
+`result-check` cannot tell whether the text says what the evidence supports. The `review` group does that before it, one round per write. The four lenses share one prompt (`review-lens`), and each node names its lens. None of its agents wrote the result. Each runs in a fresh session with `Read`, `Grep` and `Glob` only, under the workflow's sandbox: no network, no device, no write access, and it posts nothing.
+
+```text
+review-start -> result-write -> review-diff -> review-route -> review-lenses -> lenses
+             -> review-findings -> review-verify-1..3 -> review-gate
+```
+
+**Hypothesis IDs.** `H<n>` is the position of an entry in the merged `hypotheses.json`, counted from 1. A merge never reorders or drops an entry, so the ID holds across loops. `review-start` writes the IDs once, to `review/hypotheses.json`, with `expected` per entry: `fact` (a candidate), `open` (a selected open question) or `none`.
+
+**Lenses.** The gate (`review-lenses`) selects them:
+
+| Lens | Checks | Kinds | Runs |
+|---|---|---|---|
+| `evidence` | each claim matches the grade and evidence of a hypothesis | `overclaim`, `unsupported` | always |
+| `completeness` | every `fact` and `open` entry appears | `missing` | always |
+| `consistency` | no contradiction with the docs; new IDs and cross-links | `contradiction` | when the route agent (small model) asks for it |
+| `code` | the code part of the diff, with the evidence bar of a code review: proved defects only | `code` | when the result changes code |
+
+A result changes code when a changed file matches `test_paths`, or does not match `docs_paths`. So the data-free test counts.
+
+**What the review never asks for.** There is no refuted hypothesis: what a lane ruled out is a [search note](#hypotheses), which is not a finding and stays out of the docs. The review asks for no value of an open point, none of the values of a conflict, and nothing for an entry with `expected: none`. The lens and verifier prompts say so.
+
+**Findings.** Each names a file and a line, a kind, `blocking` or `note`, one line of text (at most 300 characters) and a hypothesis ID where one applies. `review-findings` refuses a finding, and records its codes without its text, when:
+
+| Code | Reason |
+|---|---|
+| `anchor` | the line is not a line of the new file inside a hunk of the diff |
+| `hypothesis` | the hypothesis ID does not exist |
+| `needs_hypothesis` | an `overclaim` or `missing` finding names no ID |
+| `kind` | the kind is not one of the lens |
+| `text` | empty, more than one line, or too long |
+| `shape` | any other malformed finding |
+
+**Votes.** Three verifiers judge each valid blocking finding. A finding that two or more reject becomes a note. A missing vote upholds it.
+
+**Decision** (`review-gate`):
+
+- No kept blocking finding: the review passes.
+- Kept findings after round 1: `result-write` runs once more, with `review/1/brief.json` as its brief.
+- Kept findings after round 2: the owner decides.
+
+**Round 2** checks each finding that round 1 kept. Its lens runs again and resolves it when it is fixed. A finding that its lens does not resolve stays kept, without a second vote, with the file and line of round 1. A new finding, also a note, closes no earlier one.
+
+**The owner's stop.** `review-owner` waits; nothing is committed or published meanwhile. The findings are in `review/report.md`.
+
+- **Approve:** `result-check` runs on the change as written, with all its rules. A draft PR lists the accepted findings.
+- **Reject:** `result-check` withholds the change (a copy stays in `result/withheld/`): `REFUSED` with `review`.
+- Without an answer of the owner, `result-check` fails and the change stays in the checkout; a resume asks again.
+- The owner's text is written to `report.md`. Nothing executes it, and it goes into no PR.
+
+**Failure.** A failed review agent fails the `review` group, and the run fails through `finish` and `result`. The round stays open. A resume repeats it: `result-write` continues from its own change.
 
 ## Generated files
 
@@ -426,10 +498,11 @@ With `publication: "pull-request"`:
   - It pushes only a `COMMITTED` result, and only when the commit is HEAD, the checkout has no tracked change, the base was fresh, the target has not moved past the commit the fast-forward recorded (it fetches again), every commit after the target carries the automation signature, and the branch is a result branch (`archon/task-rcf-analyze-…`), neither the target branch nor a detached HEAD.
   - A moved target ends as `NOT_PUBLISHED` ("the target moved; the result stays local"): start a new run.
 - **Title and body.** The title is the commit subject.
-  - The body has fixed fields, built by the gate: the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
+  - The gate builds the body. Its fixed fields are the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
+  - With a review: its counts (also the refused findings), the notes of every round and, after the owner's approval, the accepted findings, in a code block. Each line names its round; its file line is the one of that round. Each line passes the outbound leak filter alone. A line with a finding is left out whole, and the body says how many were left out, with reason codes only.
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
   - The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
-- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then `gh pr create --draft --base <target_branch> --head <branch>`. Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
+- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then a draft PR to `target_branch` with the typed forge call `pr.create`. Before the push, the run's repository must be the one the remote pushes to and, when `FACTORY_GH_TOKEN` is set, the forge's account must be the token's ([Forge credentials](architecture.md#forge-credentials)). Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
 - **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. With a topic, `publication.json` also has `topic_lock` (the release) and, when the run pushed or tried to, `scope_record`. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
 
 ### One analysis per topic
@@ -456,7 +529,7 @@ With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; 
 
 ## Evidence and outputs
 
-- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the search notes and how many were left out).
+- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `review/` (hypothesis IDs, per round the diff, findings and brief, and `report.md`), `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the notes of every review round, the refused count, the owner's text, the search notes and how many were left out). With `publication: "local"` the review's notes stay in these files.
 - Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
 
 ## Check the result commit's signature

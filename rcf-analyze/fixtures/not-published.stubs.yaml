@@ -2,7 +2,7 @@
 # nothing, the result is not ok and the run is cancelled with the reason; the commit stays on the local branch.
 fixture:
   expect: cancelled
-  reached: [settle, result-write, result-check, finish, publish, result, issue-end, stopped]
+  reached: [settle, review-start, result-write, review-diff, review-route, review-lenses, review-evidence, review-completeness, review-code, review-findings, review-gate, review-end, result-check, finish, publish, result, issue-end, stopped]
   resolved-text-contains:
     static: MANIFEST-FILE
     result-write: CANDIDATES-FILE
@@ -38,6 +38,16 @@ settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, quest
 result-write:
   summary: Documented the header length; the test builds a header in memory.
   files: [docs/header.md, tests/test_header.py]
+review-start: {round: 1, brief: "none: this is the first round", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false}
+review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: true}
+review-route: {consistency: false, reason: The change adds a docs file only}
+review-lenses: {evidence: true, completeness: true, consistency: false, code: true}
+review-evidence: {findings: [], resolved: []}
+review-completeness: {findings: [], resolved: []}
+review-code: {findings: [], resolved: []}
+review-findings: {verify: false, blocking: 0, notes: 0, refused: 0, findings: FINDINGS-FILE}
+review-gate: {rewrite: false, ask: false, kept: 0, demoted: 0, notes: 0, resolved: 0, carried: 0, reason: Reviewed}
+review-end: {ask: false, attention: "", kept: 0, reason: Reviewed}
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
 finish: {}
 publish: {status: NOT_PUBLISHED, pr_url: "", reason: the target moved; the result stays local}

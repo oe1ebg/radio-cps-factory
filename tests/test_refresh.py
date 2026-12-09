@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
 import test_rcf as T  # noqa: E402
 import refresh  # noqa: E402
 
@@ -91,11 +92,12 @@ class RefreshRepo(T.Repo):
         base.update(changes)
         return base
 
-    def fake(self, prs, rules=(), codes=None):
-        """rcf.execute with a gh that records its calls. codes: exit codes per gh subcommand ("pr edit", ...), each a
-        list used up call by call."""
+    def fake(self, prs, rules=(), codes=None, fail=(), login=F.LOGIN):
+        """rcf.execute with a gh that records its calls, and a forge. codes: exit codes per gh subcommand ("pr edit",
+        ...), each a list used up call by call. fail: forge operations that are refused. login: the forge's account."""
         real, codes = rcf.execute, {k: list(v) for k, v in (codes or {}).items()}
-        self.calls, self.options, self.comments = [], [], []
+        self.calls, self.options = [], []
+        rcf.FORGE_MEMO.clear()
 
         def run(argv, *args, **kwargs):
             self.calls.append(argv)
@@ -106,21 +108,23 @@ class RefreshRepo(T.Repo):
             code = codes[name].pop(0) if codes.get(name) else 0
             if argv[1] == "api":
                 return answer(argv, "" if rules is None else json.dumps(list(rules)), 1 if rules is None else 0)
-            if name == "pr comment":
-                self.comments.append(kwargs["stdin"])
             return answer(argv, json.dumps(prs) if name == "pr list" else "", code, "gh: refused" if code else "")
-        return patch.object(rcf, "execute", run)
+        self.forge = F.Forge(run, fail=fail, login=login)
+        return patch.object(rcf, "execute", self.forge)
 
-    def refresh(self, prs=None, rules=(), codes=None, **options):
-        with self.fake([self.pr()] if prs is None else prs, rules, codes):
+    def refresh(self, prs=None, rules=(), codes=None, fail=(), login=F.LOGIN, **options):
+        with self.fake([self.pr()] if prs is None else prs, rules, codes, fail, login):
             return refresh.refresh_prs(self.repo, logs=self.logs, **options)
+
+    def comments(self):
+        return [request["body"] for request in self.forge.of("comment.upsert")]
 
     def gh(self, *words):
         return [a for a in self.calls if a[0] == "gh" and a[1:1 + len(words)] == list(words)]
 
     def assert_untouched(self, before):
         self.assertEqual(self.remote_head(), before)
-        self.assertEqual((self.gh("pr", "edit"), self.gh("pr", "comment"), self.gh("pr", "ready")), ([], [], []))
+        self.assertEqual((self.gh("pr", "edit"), self.forge.writes()), ([], []))
 
 
 class RefreshTests(RefreshRepo):
@@ -157,8 +161,11 @@ class RefreshTests(RefreshRepo):
         self.assertEqual((found["refreshed"], found["labelled"], found["errors"]), ([], [URL], []))
         self.assertEqual(self.remote_head(), before)
         self.assertEqual(self.gh("pr", "edit"), [["gh", "pr", "edit", URL, "--add-label", "factory:conflict"]])
-        self.assertEqual(len(self.comments), 1)
-        self.assertIn("docs/notes.md", self.comments[0])
+        comment, = self.forge.of("comment.upsert")
+        marker = "<!-- rcf-refresh " + self.remote_head("main") + " -->"  # the target it conflicts with
+        self.assertEqual((comment["ref"], comment["marker"]), ({"repo": F.REPO, "number": 7}, marker))
+        self.assertEqual(comment["body"].split("\n")[0], marker)
+        self.assertIn("docs/notes.md", comment["body"])
 
     def test_failing_checks_label_the_pr_and_push_nothing(self):
         before = self.remote_head()
@@ -166,9 +173,9 @@ class RefreshTests(RefreshRepo):
         found = self.refresh([self.pr(isDraft=False)])
         self.assertEqual(found["check_failures"], [{"pr": URL, "checks": ["unit"]}])
         self.assertEqual((found["refreshed"], found["labelled"], found["errors"]), ([], [URL], []))
-        self.assertEqual((self.remote_head(), self.gh("pr", "ready")), (before, []))
-        self.assertIn("    unit", self.comments[0])
-        self.assertNotIn("ran in", self.comments[0])  # check output stays on the machine
+        self.assertEqual((self.remote_head(), self.forge.of("pr.draft")), (before, []))
+        self.assertIn("    unit", self.comments()[0])
+        self.assertNotIn("ran in", self.comments()[0])  # check output stays on the machine
 
     def assert_foreign(self, commit):
         """commit() adds one commit to the branch; the refresh must then leave the branch alone."""
@@ -316,17 +323,47 @@ class RefreshTests(RefreshRepo):
         self.advance_main({"docs/notes.md": "other\n", ".gitattributes": ""})
         self.assertEqual(self.refresh(apply=False)["conflicts"][0]["files"], ["docs/notes.md"])
         self.assert_untouched(before)
+        self.assertEqual([op for op, _ in self.forge.calls], ["resolve"])  # which repository gh lists
 
     def test_a_ready_pr_goes_back_to_draft_before_the_push_and_a_refused_undo_never_blocks_it(self):
         self.advance_main()
-        found = self.refresh([self.pr(isDraft=False)], codes={"pr ready": [1]})
+        found = self.refresh([self.pr(isDraft=False)], fail={"pr.draft"})
         self.assertEqual((found["refreshed"], found["drafted"], found["errors"]), ([URL], [], []))
         self.assertIn("could not be put back to draft", found["draft_errors"][0])
         self.advance_main({"docs/other.md": "x\n"})
         found = self.refresh([self.pr(isDraft=False)])
         self.assertEqual((found["refreshed"], found["drafted"]), ([URL], [URL]))
-        pushed = next(i for i, a in enumerate(self.calls) if a[0] == "git" and "push" in a)
-        self.assertLess(self.calls.index(["gh", "pr", "ready", URL, "--undo"]), pushed)
+        self.assertEqual(self.forge.of("pr.draft"), [{"ref": {"repo": F.REPO, "number": 7}}])
+
+    def test_the_draft_is_restored_before_the_push(self):
+        self.advance_main()
+        order = []
+        with self.fake([self.pr(isDraft=False)]):
+            forge = rcf.execute
+
+            def watched(argv, *args, **kwargs):
+                order.extend(word for word in ("pr.draft", "push") if word in argv)
+                return forge(argv, *args, **kwargs)
+            with patch.object(rcf, "execute", watched):
+                refresh.refresh_prs(self.repo, logs=self.logs)
+        self.assertEqual(order, ["pr.draft", "push"])
+
+    def test_another_account_labels_pushes_and_comments_nothing(self):
+        before = self.remote_head()
+        self.advance_main(attributes=False)
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok-invented"}), \
+                patch.object(rcf, "token_login", return_value=F.LOGIN), \
+                patch.object(rcf, "forge_remote_problem", return_value=(None, None)):
+            found = self.refresh([self.pr(isDraft=False)], login="owner")
+        self.assertIn("acts as owner", found["errors"][0])
+        self.assertEqual((found["labelled"], found["refreshed"]), ([], []))
+        self.assert_untouched(before)
+
+    def test_a_comment_that_cannot_be_posted_is_an_error_after_the_label(self):
+        self.advance_main(attributes=False)
+        found = self.refresh(fail={"comment.upsert"})
+        self.assertEqual(found["labelled"], [URL])
+        self.assertIn("labelled, but the comment could not be posted", found["errors"][0])
 
     def test_a_refused_push_is_an_error_and_not_a_refresh(self):
         before = self.remote_head()
@@ -348,6 +385,13 @@ class RefreshTests(RefreshRepo):
         self.advance_main({"docs/notes.md": "other\n", ".gitattributes": ""})
         self.assertEqual(self.refresh(rules=QUEUE)["labelled"], [URL])
 
+    def test_gh_is_told_the_repository_that_the_typed_calls_use(self):
+        self.advance_main()
+        self.refresh(rules=QUEUE)
+        listed, rules = self.gh("pr", "list")[0], self.gh("api")[0]
+        self.assertEqual(listed[listed.index("--repo") + 1], "example.invalid/owner/project")
+        self.assertEqual(rules[2:5], ["repos/owner/project/rules/branches/main", "--hostname", "example.invalid"])
+
     def test_unreadable_branch_rules_refresh_and_say_so(self):
         self.advance_main()
         found = self.refresh(rules=None)
@@ -366,11 +410,13 @@ class RefreshTests(RefreshRepo):
     def test_a_missing_label_is_created_and_without_a_label_there_is_no_comment(self):
         self.advance_main(attributes=False)
         found = self.refresh(codes={"pr edit": [1]})
-        self.assertEqual((found["labelled"], len(self.comments)), ([URL], 1))
-        self.assertEqual(len(self.gh("label", "create")), 1)
-        self.assertNotIn("--force", self.gh("label", "create")[0])
+        self.assertEqual((found["labelled"], len(self.comments())), ([URL], 1))
+        created = self.gh("label", "create")
+        self.assertEqual(len(created), 1)
+        self.assertNotIn("--force", created[0])
+        self.assertEqual(created[0][created[0].index("--repo") + 1], "example.invalid/owner/project")
         found = self.refresh(codes={"pr edit": [1, 1]})
-        self.assertEqual((found["labelled"], self.comments), ([], []))
+        self.assertEqual((found["labelled"], self.comments()), ([], []))
         self.assertIn("could not be added", found["errors"][0])
 
     def test_a_pr_whose_checks_may_not_fit_the_time_left_is_deferred(self):
@@ -400,7 +446,8 @@ class RefreshTests(RefreshRepo):
         before = self.remote_head()
         gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", T.MemoryState())
         cli = [T.PY, "-c", "print('Archon CLI v0.18.0')"]
-        with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
+        with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), \
+                patch.object(rcf, "execute", F.Forge(rcf.execute)):
             gates.preflight({})
         self.assertEqual([a for a in self.gh("pr", "list") if "--draft" not in a], [])
         self.assertEqual([a for a in self.calls if a[0] == "git" and "push" in a], [])
@@ -461,7 +508,7 @@ class AnalysisRefreshTests(RefreshRepo):
         self.advance_main()
         found = self.refresh([self.pr(isDraft=False)])
         self.assertEqual((found["refreshed"], found["errors"]), ([URL], []))
-        self.assertEqual(self.gh("pr", "ready"), [])  # nothing would mark an analysis PR ready again
+        self.assertEqual(self.forge.writes(), [])  # nothing would mark an analysis PR ready again
         self.assertEqual(sorted(p.name for p in (self.logs / "7").iterdir()), ["coverage.log", "facts.log"])
         before = self.remote_head()
         self.advance_main({"coverage.json": "not a count"})

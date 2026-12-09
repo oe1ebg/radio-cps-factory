@@ -986,6 +986,18 @@ class AnalyzeCase(unittest.TestCase):
         planned = self.gates.analyze_plan_result({})
         return start, end, verified, planned
 
+    def reviewed(self, findings=None, votes=(), resolved=None, route=""):
+        """One round of the review on the checkout as it is: findings and resolved per lens, votes per verifier.
+        Without them the review passes."""
+        self.gates.analyze_review_start({})
+        self.gates.analyze_review_diff({})
+        lenses = self.gates.analyze_review_lenses({"route": route})
+        outputs = {lens: {"findings": (findings or {}).get(lens, []), "resolved": (resolved or {}).get(lens, [])}
+                   for lens in analyze.LENSES if lenses[lens]}
+        found = self.gates.analyze_review_findings(outputs)
+        gate = self.gates.analyze_review_gate({"votes" + str(n): {"votes": v} for n, v in enumerate(votes, 1)})
+        return lenses, found, gate
+
 
 class PreflightTests(AnalyzeCase):
     def test_preflight_passes_and_records_the_context_without_machine_values(self):
@@ -1176,6 +1188,7 @@ class LoopTests(AnalyzeCase):
         self.write("docs/header.md", "The header block is 16 bytes long [E].\n")
         self.write("docs/notes.md", notes_line(grade="E"))
         self.write("tests/test_header.py", TEST_SOURCE)
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual((result["status"], result["confirmed"]), ("COMMITTED", 1), result["reason"])
 
@@ -1398,6 +1411,7 @@ class ResultTests(AnalyzeCase):
     def test_a_good_change_is_committed_signed_and_the_run_ends_ok(self):
         self.ready_to_write()
         self.write_result()
+        self.reviewed()
         result = self.gates.analyze_result_check({"report": {"summary": "x", "files": []}})
         self.assertEqual(conforms("result-check", result), [])
         self.assertEqual((result["status"], result["confirmed"], result["files"]), ("COMMITTED", 1, 3), result["reason"])
@@ -1423,6 +1437,7 @@ class ResultTests(AnalyzeCase):
         self.write("docs/header.md", "WRONG\n")
         self.assertEqual(self.gates.analyze_run_check({"id": "decode"})["exit_code"], 1)
         self.write_result()
+        self.reviewed()
         self.assertEqual(self.gates.analyze_result_check({})["status"], "COMMITTED")
         with self.assertRaisesRegex(ValueError, "only while the result is written"):
             self.gates.analyze_run_check({"id": "decode"})
@@ -1456,6 +1471,7 @@ class ResultTests(AnalyzeCase):
         # The gate reads the whole file: the marker on the paragraph's last line counts for the first (#251).
         self.ready_to_write()
         self.write_result(docs="# Header\n\nThe header block is 16 bytes long; the reader\nconfirms it [C].\n")
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
 
@@ -1467,6 +1483,7 @@ class ResultTests(AnalyzeCase):
         self.git("commit", "-q", "-m", "docs")
         self.ready_to_write()
         self.write_result(docs="# Header\n\nThe header block is 16 bytes long\nis described below [C].\n")
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
 
@@ -1483,6 +1500,7 @@ class ResultTests(AnalyzeCase):
                 self.setUp()
                 self.ready_to_write()
                 self.write_result(**parts)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual((result["status"], result["commit"], result["confirmed"]), ("REFUSED", "", 0))
                 self.assertIn(reason, result["reason"])
@@ -1500,6 +1518,7 @@ class ResultTests(AnalyzeCase):
                 self.ready_to_write()
                 for path, text in files.items():
                     self.write(path, text)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual((result["status"], result["commit"], result["confirmed"]), ("REFUSED", "", 0))
                 self.assertEqual(self.artifact("result-check.json")["codes"], code)
@@ -1523,6 +1542,7 @@ class ResultTests(AnalyzeCase):
                 self.ready_to_write()
                 for path, text in files.items():
                     self.write(path, text)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual(result["status"], "REFUSED", name)
                 self.assertIn("leak filter", result["reason"])
@@ -1543,6 +1563,7 @@ class ResultTests(AnalyzeCase):
                 (self.data / "clone" / ".git" / "config").write_text("[core]\n", encoding="utf-8")
                 self.ready_to_write()
                 self.write_result(test=TEST_SOURCE + line)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual(result["status"], status, result["reason"])
                 leaks = self.artifact("result-check.json").get("leaks", [])
@@ -1563,6 +1584,7 @@ class ResultTests(AnalyzeCase):
                 (self.data / deep).write_text("class ChannelEditorFragment {}\n", encoding="utf-8")
                 self.ready_to_write()
                 self.write_result(notes=notes_line() + "- See also " + named + "." + extra + "\n")
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual(result["status"], status, result["reason"])
                 leaks = self.artifact("result-check.json").get("leaks", [])
@@ -1586,6 +1608,7 @@ class ResultTests(AnalyzeCase):
                 self.ready_to_write()
                 self.write_result()
                 self.write(path, text)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual(result["status"], status, result["reason"])
                 saved = self.artifact("result-check.json")
@@ -1597,6 +1620,7 @@ class ResultTests(AnalyzeCase):
     def test_a_failing_check_leaves_everything_open(self):
         self.ready_to_write()
         self.write_result(docs="WRONG\n")
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual((result["status"], result["failing"], result["commit"]), ("UNCONFIRMED", ["decode"], ""))
         self.assertEqual(rcf.changed(self.repo), [])
@@ -1638,6 +1662,7 @@ class ResultTests(AnalyzeCase):
                     (self.repo / path).unlink()
                 else:
                     self.write(path, text)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""), result["reason"])
                 self.assertEqual(self.artifact("result-check.json")["codes"], [code])
@@ -1651,12 +1676,14 @@ class ResultTests(AnalyzeCase):
         self.write("docs/items.md", "# Items\n\n## U7 Tone, revised\n\n## U-12a Header\n")
         self.write("docs/items/U-12b-header.md", "## U-12b Header\n")
         self.write("docs/items/U6-squelch.md", "Squelch, revised\n")
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
 
     def test_a_heading_may_name_an_item_of_an_unchanged_file(self):
         self.with_item_rules()
         self.write_result(docs="## U7 and the header\n\nThe header block is 16 bytes long [C].\n")
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual(result["status"], "COMMITTED", result["reason"])
 
@@ -1688,6 +1715,215 @@ class ResultTests(AnalyzeCase):
             with self.assertRaises(ValueError):
                 self.gates.analyze_result({})
         self.assertFalse((self.repo / analyze_gates.MCP_DIR).exists())  # cleaned up before it failed
+
+
+def finding(file="docs/header.md", line=3, kind="overclaim", hypothesis="H1", severity="blocking",
+            text="The length is not confirmed."):
+    return {"file": file, "line": line, "kind": kind, "hypothesis": hypothesis, "severity": severity, "text": text}
+
+
+def votes(finding_id, *real):
+    """One verifier's votes per value of real."""
+    return [[{"id": finding_id, "real": value, "reason": "x"}] for value in real]
+
+
+class ReviewRuleTests(unittest.TestCase):
+    def test_hypothesis_ids_follow_the_merged_order_and_stay_when_a_later_loop_adds_an_entry(self):
+        def entry(subject, grade, lane="static", loop=1):
+            return {"subject": subject, "property": "length", "value": "4", "grade": grade, "evidence": [],
+                    "lane": lane, "loop": loop}
+        first = analyze.merge([entry("Head", "?"), entry("Tail", "C"), entry("Mode", "?")])
+        later = analyze.merge(first + [entry("Extra", "C", loop=2), entry("Head", "C", loop=2)])
+        questions = [{"subject": "mode", "property": "length", "unknown": "The length is not known."}]
+        records = analyze.hypothesis_ids(later, questions)
+        self.assertEqual([(r["id"], r["subject"], r["expected"]) for r in records],
+                         [("H1", "Head", "fact"), ("H2", "Tail", "fact"), ("H3", "Mode", "open"), ("H4", "Extra", "fact")])
+        self.assertEqual(records[2]["unknown"], "The length is not known.")
+        self.assertEqual([r["expected"] for r in analyze.hypothesis_ids(first, [])], ["none", "fact", "none"])
+
+    def test_a_finding_names_a_line_of_the_new_file_inside_a_hunk(self):
+        old = "".join("line " + str(n) + "\n" for n in range(1, 21)).encode()
+        changed = old.replace(b"line 10\n", b"new 10\n")
+        self.assertEqual(analyze.diff_hunks("a.md", old, changed)[1], [[7, 13]])
+        self.assertEqual(analyze.diff_hunks("a.md", b"", b"one\ntwo\n")[1], [[1, 2]])
+        self.assertEqual(analyze.diff_hunks("a.md", old, b"")[1], [])
+
+    def test_two_rejections_demote_and_a_missing_vote_upholds(self):
+        found = [{"id": "R1", "severity": "blocking"}]
+        cases = ((votes("R1", False, False, True), "demoted"), (votes("R1", False, True, True), "kept"),
+                 (votes("R1", False) + [None, None], "kept"),
+                 ([votes("R1", False)[0] * 2, None, None], "kept"))  # one voter counts once
+        for voters, status in cases:
+            with self.subTest(voters=voters):
+                self.assertEqual(analyze.apply_votes(found, voters)[0]["status"], status)
+
+
+class ReviewTests(AnalyzeCase):
+    ready_to_write = ResultTests.ready_to_write
+    write_result = ResultTests.write_result
+
+    def written(self):
+        self.ready_to_write()
+        self.write_result()
+
+    def check(self, decision=""):
+        return self.gates.analyze_result_check({"decision": decision})
+
+    def test_a_matching_result_passes_to_the_result_gate_and_keeps_its_notes(self):
+        self.written()
+        note = finding(severity="note", kind="unsupported", hypothesis="", text="The title could be shorter.")
+        _, found, gate = self.reviewed({"evidence": [note]})
+        self.assertEqual(conforms("review-findings", found), [])
+        self.assertEqual(conforms("review-gate", gate), [])
+        self.assertEqual((found["verify"], gate["rewrite"], gate["ask"], gate["notes"]), (False, False, False, 1))
+        end = self.gates.analyze_review_end({})
+        self.assertEqual((conforms("review-end", end), end["ask"]), ([], False))
+        self.assertEqual(self.check()["status"], "COMMITTED")
+        self.assertIn("The title could be shorter.",
+                      (self.root / "artifacts" / "review" / "report.md").read_text(encoding="utf-8"))
+        self.gates.analyze_result({})
+        self.assertIn("The title could be shorter.", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_a_kept_overclaim_sends_the_result_back_with_the_finding_as_its_brief(self):
+        self.written()
+        _, found, gate = self.reviewed({"evidence": [finding()]}, votes("R1", True, True, False))
+        self.assertEqual((found["verify"], gate["rewrite"], gate["ask"], gate["kept"]), (True, True, False, 1))
+        start = self.gates.analyze_review_start({})
+        self.assertEqual((conforms("review-start", start), start["round"]), ([], 2))
+        brief = json.loads(Path(start["brief"]).read_text(encoding="utf-8"))["findings"]
+        self.assertEqual([(f["id"], f["lens"], f["file"], f["line"], f["hypothesis"], f["text"]) for f in brief],
+                         [("R1", "evidence", "docs/header.md", 3, "H1", "The length is not confirmed.")])
+        self.assertEqual(self.gates.analyze_review_start({}), start)  # a resumed round
+        with self.assertRaisesRegex(ValueError, "no result"):
+            self.gates.analyze_review_end({})
+
+    def test_a_blocking_finding_the_verifiers_reject_is_a_note_and_nothing_is_rewritten(self):
+        self.written()
+        _, _, gate = self.reviewed({"evidence": [finding()]}, votes("R1", False, False, True))
+        self.assertEqual((gate["rewrite"], gate["ask"], gate["kept"], gate["demoted"]), (False, False, 0, 1))
+        self.assertEqual(self.check()["status"], "COMMITTED")
+        self.assertEqual([f["id"] for f in self.gates.review_findings_for_owner(self.state.value)[0]], ["R1"])
+
+    def kept_after_the_rewrite(self):
+        self.written()
+        self.reviewed({"evidence": [finding()]})
+        _, _, gate = self.reviewed()
+        self.assertEqual((gate["rewrite"], gate["ask"], gate["kept"]), (False, True, 1))
+        end = self.gates.analyze_review_end({})
+        self.assertEqual((end["ask"], end["kept"]), (True, 1))
+        self.assertNotIn("not confirmed", end["attention"])
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
+
+    def test_a_rejection_after_the_second_review_withholds_the_change(self):
+        self.kept_after_the_rewrite()
+        with self.assertRaisesRegex(ValueError, "no answer"):
+            self.check("")
+        self.assertNotIn("decision", self.state.value["review"])
+        self.assertNotEqual(rcf.changed(self.repo), [])
+        result = self.check(json.dumps({"decision": "reject", "text": "The length is wrong."}))
+        self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
+        self.assertEqual(self.artifact("result-check.json")["codes"], ["review"])
+        self.assertTrue((self.root / "artifacts" / "result" / "withheld" / "docs" / "header.md").is_file())
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual(self.gates.analyze_result({})["codes"], "review")
+        self.assertIn("The length is wrong.", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_an_approval_after_the_second_review_runs_the_result_gate_with_all_its_rules(self):
+        self.kept_after_the_rewrite()
+        self.assertEqual(self.check({"decision": "approve", "text": ""})["status"], "COMMITTED")
+        self.assertEqual(self.state.value["review"]["decision"], "approve")
+        self.setUp()
+        self.ready_to_write()
+        self.write_result(docs="# Header\n\nThe header block is 16 bytes long.\n")  # no grade marker
+        self.reviewed({"evidence": [finding()]})
+        self.reviewed()
+        self.assertEqual(self.check({"decision": "approve"})["status"], "REFUSED")
+        self.assertEqual(self.artifact("result-check.json")["codes"], ["facts"])
+
+    def test_a_mode_change_after_the_owner_was_asked_is_not_committed(self):
+        self.kept_after_the_rewrite()
+        (self.repo / "tests" / "test_header.py").chmod(0o755)
+        self.assertEqual(self.check({"decision": "approve"})["status"], "REFUSED")
+        self.assertEqual(self.artifact("result-check.json")["codes"], ["review"])
+
+    def test_the_second_review_answers_each_earlier_finding_or_it_stays_kept(self):
+        two = [finding(), finding(kind="unsupported", hypothesis="")]
+        self.written()
+        self.reviewed({"evidence": two})
+        _, _, gate = self.reviewed(resolved={"evidence": [{"id": "R1", "reason": "Removed."}],
+                                             "completeness": [{"id": "R2", "reason": "Not its finding."}]})
+        self.assertEqual((gate["resolved"], gate["carried"], gate["kept"], gate["ask"]), (1, 1, 1, True))
+        self.assertEqual([f["id"] for f in self.state.value["review"]["kept"]], ["R2"])
+
+    def test_a_note_in_the_second_review_closes_no_kept_finding(self):
+        self.written()
+        self.reviewed({"evidence": [finding()]})
+        _, _, gate = self.reviewed({"evidence": [finding(severity="note", text="The length is still not confirmed.")]})
+        self.assertEqual((gate["kept"], gate["ask"]), (1, True))
+
+    def test_a_lens_that_kept_a_finding_runs_again(self):
+        self.written()
+        self.reviewed({"consistency": [finding(kind="contradiction", hypothesis="")]},
+                      route={"consistency": True, "reason": "A link changed."})
+        lenses, _, _ = self.reviewed(route={"consistency": False, "reason": "Nothing to compare."})
+        self.assertTrue(lenses["consistency"])
+
+    def test_the_route_decides_consistency_only(self):
+        def lenses(route):
+            self.gates.analyze_review_start({})
+            diff = self.gates.analyze_review_diff({})
+            self.assertEqual(conforms("review-diff", diff), [])
+            result = self.gates.analyze_review_lenses({"route": route})
+            self.assertEqual(conforms("review-lenses", result), [])
+            return tuple(result[lens] for lens in analyze.LENSES)
+        self.ready_to_write()
+        self.write("docs/header.md", "# Header\n")
+        without = {"consistency": False, "evidence": False, "completeness": False, "code": True, "reason": "x"}
+        self.assertEqual(lenses(without), (True, True, False, False))  # no code changed
+        self.assertEqual(lenses({**without, "consistency": True}), (True, True, True, False))
+        self.write("tests/test_header.py", TEST_SOURCE)
+        self.assertEqual(lenses({**without, "code": False}), (True, True, False, True))
+
+    def test_a_finding_outside_the_diff_or_with_an_unknown_id_is_refused_and_not_verified(self):
+        self.written()
+        wrong = [finding(file="check.py", line=1), finding(line=99), finding(hypothesis="H99"),
+                 finding(hypothesis=""), finding(kind="missing"), finding(text="a\nb"),
+                 finding(line=True)]
+        _, found, gate = self.reviewed({"evidence": wrong})
+        self.assertEqual((found["verify"], found["blocking"], found["refused"], gate["kept"]), (False, 0, 7, 0))
+        refused = self.artifact("review/1/findings.json")["refused"]
+        self.assertEqual([r["codes"] for r in refused], [["anchor"], ["anchor"], ["hypothesis"], ["needs_hypothesis"],
+                                                         ["kind"], ["text"], ["anchor"]])
+        self.assertNotIn("confirmed", json.dumps(refused))
+
+    def test_a_missing_lens_answer_or_a_failed_node_leaves_the_round_open(self):
+        self.written()
+        self.gates.analyze_review_start({})
+        self.gates.analyze_review_diff({})
+        self.gates.analyze_review_lenses({"route": ""})
+        with self.assertRaisesRegex(ValueError, "evidence lens"):
+            self.gates.analyze_review_findings({"evidence": ""})
+        with self.assertRaisesRegex(ValueError, "has no"):
+            self.gates.analyze_review_gate({})
+        self.gates.analyze_review_findings({lens: {"findings": [], "resolved": []} for lens in analyze.LENSES})
+        with patch.object(rcf, "node_outcomes", return_value=[{"node_id": "review.review-verify-1", "state": "failed"}]):
+            with self.assertRaisesRegex(ValueError, "resume"):
+                self.gates.analyze_review_gate({})
+        self.gates.analyze_review_start({})  # the resume repeats the round, and its steps count again
+        with self.assertRaisesRegex(ValueError, "has no"):
+            self.gates.analyze_review_gate({})
+
+    def test_the_result_gate_commits_only_the_reviewed_change(self):
+        for case in ("changed", "unreviewed"):
+            with self.subTest(case):
+                self.setUp()
+                self.written()
+                if case == "changed":
+                    self.reviewed()
+                    self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C]. More.\n")
+                self.assertEqual(self.check()["status"], "REFUSED")
+                self.assertEqual(self.artifact("result-check.json")["codes"], ["review"])
+                self.assertEqual(rcf.changed(self.repo), [])
 
 
 class NotesDirResultTests(AnalyzeCase):
@@ -1726,6 +1962,7 @@ class NotesDirResultTests(AnalyzeCase):
                 self.assertEqual(conforms("settle", settled), [])
                 self.assertEqual((settled["notes_path"], settled["notes_new"]), (name, True))
                 self.write_result(name)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual(result["status"], "COMMITTED", result["reason"])
                 self.assertIn(name, self.git("show", "--name-only", "--format=", "HEAD").splitlines())
@@ -1736,6 +1973,7 @@ class NotesDirResultTests(AnalyzeCase):
         self.git("commit", "-qam", "docs anywhere")
         self.write_result(self.settled()["notes_path"])
         self.write("tests/test_header.py", TEST_SOURCE + "\nFOLDER = 'docs/notes'\n")
+        self.reviewed()
         result = self.gates.analyze_result_check({})
         self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
         self.assertEqual(self.artifact("result-check.json")["codes"], ["test"])
@@ -1759,6 +1997,7 @@ class NotesDirResultTests(AnalyzeCase):
                 own = self.settled()["notes_path"]
                 self.write_result(own)
                 change(own)
+                self.reviewed()
                 result = self.gates.analyze_result_check({})
                 self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
                 self.assertEqual(self.artifact("result-check.json")["codes"], codes)
