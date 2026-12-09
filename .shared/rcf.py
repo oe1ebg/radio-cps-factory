@@ -4276,6 +4276,8 @@ class Gates:
             try:
                 source, commit = oracle_checkout(parse_oracle_source(os.environ.get(str(entry["source_env"]), "")),
                                                  allowed=oracle_repos(self.policy()))
+            except OracleRefused as exc:
+                return oracle_refusal(check, "The oracle " + check["oracle"] + ": " + str(exc))
             except ValueError:
                 return oracle_refusal(check, "The oracle " + check["oracle"] + " is not available on this machine")
             result, copy = self.run_in_oracle_copy({**check, "argv": argv}, source, commit)
@@ -6162,6 +6164,10 @@ def oracle_copy(source: Path, commit: str, target: Path) -> None:
             raise ValueError("Copying the oracle failed")
 
 
+class OracleRefused(ValueError):
+    """An oracle repository App mode will not read; the text names the setting to change and nothing of the oracle."""
+
+
 def oracle_refusal(check: dict[str, Any], reason: str) -> dict[str, Any]:
     """The record of an oracle check that could not run."""
     return {"id": check["id"], "oracle": check["oracle"], "argv": check["argv"], "isolated": True, "started_at": now(),
@@ -6269,10 +6275,15 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None, allowed: 
     key = hashlib.sha256((url + "\0" + ref).encode()).hexdigest()[:16]
     target = (cache or home / "radio-cps-factory" / "oracles") / key
     target.parent.mkdir(parents=True, exist_ok=True)
-    named = github_repo_of(repo) if forge_mode() == "app" else None
-    if named and named.casefold() not in (allowed or set()):
-        raise ValueError("The oracle repository " + named + " is not named by any oracle source variable of the project "
-                         "policy; set it as the value of an oracle's source_env variable in ~/.archon/.env")
+    named = None
+    if forge_mode() == "app":
+        named = github_repo_of(repo)
+        if not named:
+            raise OracleRefused("In App mode an oracle repository must be a GitHub owner/repo or an https://github.com "
+                                "URL; change the oracle's source_env variable in ~/.archon/.env")
+        if named.casefold() not in (allowed or set()):
+            raise OracleRefused("The oracle repository is not named by any oracle source variable of the project "
+                                "policy; set it as the value of an oracle's source_env variable in ~/.archon/.env")
     # Runs on the same reference take turns while the clone is cloned, fetched and checked out.
     with open(target.with_name(target.name + ".lock"), "w") as lock:
         if not wait_for_flock(lock, ORACLE_CLONE_WAIT, 1):

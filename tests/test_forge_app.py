@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -346,6 +347,28 @@ class OracleTests(AppCase):
         with self.assertRaises(ValueError):
             self.checkout({"owner/other"})
         self.assertEqual(self.api, [])
+
+    def test_a_reference_that_is_no_named_github_repository_is_refused_in_app_mode(self):
+        for source in ("git@github.com:owner/oracle.git", "ssh://git@github.com/owner/oracle.git",
+                       "https://github.com/owner/oracle/tree/main.git", "file:///tmp/oracle.git"):
+            with self.subTest(source):
+                recorder = I.Recorder()
+                with patch.object(rcf, "github_api", self.api_call), patch.object(rcf, "execute", recorder), \
+                        self.assertRaises(rcf.OracleRefused) as caught:
+                    rcf.oracle_checkout(rcf.parse_oracle_source(source), self.root / "cache", allowed={"owner/oracle"})
+                self.assertIn("source_env", str(caught.exception))
+                self.assertEqual((self.api, recorder.calls), ([], []))
+
+    def test_a_refused_oracle_check_names_the_setting_to_change(self):
+        refusal = rcf.OracleRefused("set it as the value of an oracle's source_env variable")
+        check = {"id": "c", "oracle": "o", "argv": ["tool", "{oracle}"]}
+        policy = T.policy(oracles=[{"id": "o", "source_env": "RCF_ORACLE", "fixtures": [], "checks": [check]}])
+        holder = types.SimpleNamespace(policy=lambda: policy)
+        with patch.dict(os.environ, {"RCF_ORACLE": "git@github.com:o/r.git"}), \
+                patch.object(rcf, "oracle_checkout", side_effect=refusal):
+            record = rcf.Gates.run_oracle_check(holder, check)
+        self.assertIn("source_env", record["stderr"])
+        self.assertIsNone(record["exit_code"])
 
     def test_the_names_come_from_the_policy(self):
         policy = T.policy(oracles=[{"id": "o", "source_env": "RCF_ORACLE", "fixtures": [], "checks": []}])
