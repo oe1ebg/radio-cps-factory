@@ -3309,6 +3309,27 @@ class RoundTests(Repo):
         self.assertEqual((qa["status"], qa["stale_after_sync"]), ("FAIL", []))
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_a_failure_that_needs_the_merge_and_the_runs_change_together_is_a_product_defect(self):
+        """Issue #313: the test passes with the old upstream and without the run's change, and fails only with both."""
+        def report(expected=8):
+            qa = RoundTests.qa_report(self)
+            self.write(".factory-qa/test_both.py", "import os\nassert not (os.path.exists('docs/notes.md') and "
+                       "'uses notes' in open('src/channels.py').read())\n")
+            qa["tests"].append({"id": "both", "argv": [PY, ".factory-qa/test_both.py"], "requirement_ids": ["REQ-1"]})
+            return qa
+        self.qa_report = report
+        self.approved()
+        self.assertTrue(self.round()[2]["ready"])
+        self.advance_target()
+        self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    # uses notes\n    return 8\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
+        qa = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+        self.assertEqual((qa["status"], qa["stale_after_sync"]), ("FAIL", []))
+        self.assertEqual([t["id"] for t in qa["tests"] if t["exit_code"] != 0], ["both"])
+
     def test_a_qa_test_that_fails_on_a_file_the_run_changed_is_still_a_product_defect(self):
         _, qa = self.pinned_round_two(own_change=True)
         self.assertEqual((qa["status"], qa["stale_after_sync"]), ("FAIL", []))
