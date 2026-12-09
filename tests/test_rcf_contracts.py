@@ -15,6 +15,9 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# The agents of rcf-deliver's code review: the route, one lens each, and the verifiers.
+REVIEW_AGENTS = ["review-route", *("review-" + lens for lens in ("seams", "code", "tests", "errors", "docs", "ux")),
+                 "review-verify-1", "review-verify-2", "review-verify-3"]
 REF = re.compile(r"\$([a-z][a-z0-9-]*)\.output\.([a-z_][a-z0-9_]*)")
 KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?")
 NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
@@ -456,6 +459,8 @@ class ReadOnlyNodeTests(unittest.TestCase):
     write nothing but artifacts and state may declare it; a node that writes the checkout would fail every run."""
     READ_ONLY = {"oracle-questions", "specification", "questions", "answers", "spec-decide", "spec-check",
                  "spec-result", "verdict", "result", "radio-plan", "ci",
+                 # The code review: its agents and gates write only artifacts and state.
+                 *REVIEW_AGENTS, "review-start", "review-findings", "review-gate",
                  # The intake request and the comments on the issue touch the tracker and the run state, never the checkout.
                  "request", "issue-start", "issue-spec-ask", "issue-spec-stopped", "issue-path-ask", "issue-radio-ask", "issue-end"}
     WRITES = {"init", "denials", "baseline", "start", "implement", "implement-opus", "checkpoint", "qa-prepare", "qa", "qa-run", "radio",
@@ -501,7 +506,8 @@ class AgentSettingsTests(unittest.TestCase):
         doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
         agents = [n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n]
         self.assertEqual(sorted(n["id"] for n in agents),
-                         ["implement", "implement-opus", "oracle-questions", "qa", "specification"])
+                         sorted(["implement", "implement-opus", "oracle-questions", "qa", "specification",
+                                 *REVIEW_AGENTS]))
         for node in agents:
             self.assertEqual(node.get("settingSources"), ["project"], node["id"])
         self.assertNotIn("settingSources", doc)
@@ -525,6 +531,78 @@ class AgentSettingsTests(unittest.TestCase):
             expected = [n["id"] for n in nodes(doc["nodes"])
                         if ("command" in n or "prompt" in n) and n.get("settingSources") != ["project"]]
             self.assertEqual(rcf.unprojected_agent_nodes(workflow.read_text(encoding="utf-8")), expected)
+
+
+class CodeReviewTests(unittest.TestCase):
+    """Issue #308: reviewers only read, the review posts nothing, and the loop has room for every bounded round."""
+    @staticmethod
+    def by_id():
+        return {n["id"]: n for n in nodes(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")["nodes"])}
+
+    def test_review_agents_only_read_files(self):
+        by_id = self.by_id()
+        for name in REVIEW_AGENTS:
+            node = by_id[name]
+            self.assertEqual((node["allowed_tools"], node["mutates_checkout"], node["context"]),
+                             (["Read", "Grep", "Glob"], False, "fresh"), name)
+            self.assertFalse({"tools", "agents", "mcp"} & set(node), name)
+
+    def test_no_node_runs_archon_review(self):
+        """Its publish node posts on the branch's open PR from inside the child, past the leak filter."""
+        self.assertFalse([i for i, n in self.by_id().items() if n.get("workflow") == "archon-review"])
+
+    def test_a_failed_reviewer_skips_the_gates_after_it(self):
+        by_id = self.by_id()
+        for name in ("review-findings", "review-gate"):
+            self.assertEqual(by_id[name]["trigger_rule"], "none_failed_min_one_success", name)
+
+    def test_the_gates_get_every_reviewers_output(self):
+        """A dry run does not check `with:` values."""
+        by_id = self.by_id()
+        sources = {name: {k: v["from"] for k, v in by_id[name]["with"].items()}
+                   for name in ("review-findings", "review-gate")}
+        self.assertEqual(sources["review-findings"], {name: "$review-%s.output" % name for name in
+                                                      ("route", "seams", "code", "tests", "errors", "docs", "ux")})
+        self.assertEqual(sources["review-gate"], {"votes%d" % n: "$review-verify-%d.output" % n for n in (1, 2, 3)})
+
+    def test_a_lens_runs_when_the_gate_forces_it_or_the_route_picks_it(self):
+        """The finding gate expects a report from exactly these lenses."""
+        by_id = self.by_id()
+        for lens in ("seams", "tests", "errors", "docs", "ux"):
+            self.assertEqual(by_id["review-" + lens]["when"],
+                             "$review-start.output.%s == true || $review-route.output.%s == true" % (lens, lens))
+        self.assertEqual(by_id["review-code"]["when"], "$review-start.output.review == true")
+
+    def test_the_lens_schemas_match_the_finding_gate(self):
+        """A value the schema allows and the gate does not would drop a finding without blocking."""
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        by_id = self.by_id()
+        for lens in rcf.REVIEW_LENSES:
+            listed = by_id["review-" + lens]["output_format"]["properties"]["findings"]
+            item = listed["items"]
+            self.assertEqual((listed["maxItems"], set(item["required"]), set(item["properties"]),
+                              tuple(item["properties"]["severity"]["enum"]), item["properties"]["text"]["maxLength"]),
+                             (rcf.REVIEW_LENS_FINDINGS, set(rcf.REVIEW_FINDING_KEYS), set(rcf.REVIEW_FINDING_KEYS),
+                              rcf.REVIEW_SEVERITIES, rcf.REVIEW_TEXT_MAX), lens)
+        self.assertEqual(len([i for i in by_id if i.startswith("review-verify-")]), rcf.REVIEW_VERIFIERS)
+
+    def test_the_answer_schemas_match_the_review_gates(self):
+        """A key the gate does not read would let no verifier demote a finding, and no lens close one."""
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        by_id = self.by_id()
+        for names, field, keys in ((["review-" + lens for lens in rcf.REVIEW_LENSES], "resolved", rcf.REVIEW_RESOLVED_KEYS),
+                                   (["review-verify-" + str(n) for n in range(1, rcf.REVIEW_VERIFIERS + 1)], "votes",
+                                    rcf.REVIEW_VOTE_KEYS)):
+            for name in names:
+                item = by_id[name]["output_format"]["properties"][field]["items"]
+                self.assertEqual((set(item["required"]), set(item["properties"])), (set(keys), set(keys)), name)
+
+    def test_the_loop_bound_matches_the_gates(self):
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        self.assertEqual(self.by_id()["rounds"]["loop_group"]["max_iterations"], rcf.ROUND_ITERATIONS)
 
 
 class BenchWorkflowTests(unittest.TestCase):

@@ -35,6 +35,7 @@ qa:
     - {id: T1, argv: [python3, .factory-qa/test_tone.py], requirement_ids: [REQ-1]}
   defects: []
 qa-run: {status: PASS}
+review-start: {review: false, reason: Reviewed at this commit in round 1}
 verdict: {ready: false, stop: false, ask: true, reason: needs the owner's approval, paths_review: PATHS-REVIEW-TEXT}
 request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 issue-start: {posted: false, reason: not_from_issue}

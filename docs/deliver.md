@@ -90,7 +90,7 @@ archon workflow reject RUN_ID "what to change"
 
 The specification review and the path review declare the two decisions `approve` and `reject`, each with what it does.
 
-At most 3 reworks. The full rules are in [the specification step](architecture.md#6-specification). Later in the run the owner may also be asked for [more paths](architecture.md#blocked-implementer) or for the [radio session](architecture.md#physical-radio).
+At most 3 reworks. The full rules are in [the specification step](architecture.md#6-specification). Later in the run the owner may also be asked for [more paths](architecture.md#blocked-implementer), about [kept code review findings](architecture.md#code-review) or for the [radio session](architecture.md#physical-radio).
 
 ## Follow a run
 
@@ -112,7 +112,7 @@ A resumed node does not repeat a notice, and a notice that cannot be sent never 
 - A ready candidate is published as the policy key `publication` says: by default as a draft PR; with `push` the branch is pushed without a PR; with `none` it stays local. When a PR leaves draft is in [Publish](architecture.md#10-publish).
 - Otherwise the run sends an escalation notice with the reason and ends cancelled; nothing is pushed ([Escalation](architecture.md#escalation)).
 
-Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, verdict), `pr-body.md`, `publication.json`.
+Evidence is in the run's artifacts: `00-specification.md`, `approved-spec.json`, `oracle/`, `rounds/<n>/` (brief, checkpoint, check logs, QA tests and results, `review/` with the reviewed diff, findings and report, verdict), `pr-body.md`, `publication.json`.
 
 Read them with `archon workflow artifacts RUN_ID`. Archon removes them after a time: see [retention](setup.md#update-archon-or-the-pack).
 
@@ -128,6 +128,7 @@ Read them with `archon workflow artifacts RUN_ID`. Archon removes them after a t
 - If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths.
 - The specification review then asks for approval and says so, and the PR body names the branch and the number of carried commits.
 - The leak filter scans every commit the PR carries.
+- The [code review](architecture.md#code-review) reads only what the new run changes. It does not read the earlier run's commits or its findings: name each finding to repair in the request.
 
 ### Reuse an approved specification
 
