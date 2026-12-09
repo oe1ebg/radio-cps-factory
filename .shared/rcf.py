@@ -3321,8 +3321,8 @@ class Gates:
         # merges nothing new (DEFERRED, an open merge) keeps the earlier one.
         earlier_reference = state.get("reference_commit")
         reference = merge.get("target_sha") or earlier_reference
-        moved = (opened["reference_moved"] if reopened and "reference_moved" in opened
-                 else bool(earlier_reference) and earlier_reference != reference)
+        moved = bool(earlier_reference) and earlier_reference != reference or bool(
+            reopened and opened.get("reference_moved"))
         state.update(round=number, stage="IMPLEMENTING", sync=merge, reference_commit=reference,
                      round_base={"round": number, "files": base, "modes": modes, "approval": approval, "answer": answer,
                                   "reference_moved": moved})
@@ -4452,8 +4452,10 @@ class Gates:
         passed. A test that pins content of the run's base ("file X is unchanged") fails after a merge of a target that
         changed X, though the run changed nothing there, and the implementer cannot fix a QA test. Each failing re-run
         runs once more with those files put back to the version where the test passed; it is stale when it passes
-        there. A failure that involves a file the run itself changed stays a product failure. The files go back to
-        the committed version in every case, or the gate raises: it never leaves the target's files reverted. A test
+        there, passes there too with the run's own files at the target's version (it does not need the run's
+        change), and fails with only the target's merge (the merge alone breaks it). A test of the run's feature, or
+        a run file that depends on a target file, fails one of these and stays a product failure. The files go back
+        to the committed version in every case, or the gate raises: it never leaves them reverted. A test
         without time left in the qa-run node keeps its failure."""
         earlier = (state.get("qa_passed") or {}).get("commit")
         reference = state.get("reference_commit")
@@ -4469,33 +4471,52 @@ class Gates:
         files = sorted(n for n in upstream - own if not n.startswith(QA_DIR + "/"))
         if not files:
             return []
-        versions = {}
-        for name in files:
-            entry = execute(["git", "--literal-pathspecs", "ls-tree", earlier, "--", name], self.cwd)["stdout"].split()
-            if entry and entry[1] != "blob":
-                return []  # a submodule: nothing to put back
-            versions[name] = (entry[2], entry[0]) if entry else (None, "100644")
+        own_files = sorted(n for n in own if not n.startswith(QA_DIR + "/"))
+
+        def versions_at(commit_id: str, names: list[str]) -> dict[str, tuple[str | None, str]] | None:
+            found_versions = {}
+            for name in names:
+                entry = execute(["git", "--literal-pathspecs", "ls-tree", commit_id, "--", name],
+                                self.cwd)["stdout"].split()
+                if entry and entry[1] != "blob":
+                    return None  # a submodule: nothing to put back
+                found_versions[name] = (entry[2], entry[0]) if entry else (None, "100644")
+            return found_versions
+
+        versions, own_versions = versions_at(earlier, files), versions_at(reference, own_files)
+        if versions is None or own_versions is None:
+            return []
         left = NODE_TIMEOUT_SECONDS["qa-run"] - GATE_MARGIN_SECONDS - sum(t.get("timeout_seconds", 300) for t in results)
         probes = []
         for test in failing:
-            if test.get("timeout_seconds", 300) > left:
+            if 3 * test.get("timeout_seconds", 300) > left:
                 break
-            left -= test.get("timeout_seconds", 300)
+            left -= 3 * test.get("timeout_seconds", 300)
             probes.append(test)
+
+        def passes(test: dict[str, Any]) -> bool:
+            again = self.run({"id": test["id"], "argv": test["argv"], "timeout_seconds": test["timeout_seconds"]},
+                             self.cwd / test["cwd"])
+            return again["exit_code"] == 0
+
         stale = []
         try:
             for name, (blob, mode) in versions.items():
                 self.put_version(name, blob, mode)
-            for test in probes:
-                again = self.run({"id": test["id"], "argv": test["argv"], "timeout_seconds": test["timeout_seconds"]},
-                                 self.cwd / test["cwd"])
-                if again["exit_code"] == 0:
+            passing = [t for t in probes if passes(t)]
+            for name, (blob, mode) in own_versions.items():
+                self.put_version(name, blob, mode)
+            passing = [t for t in passing if passes(t)]
+            for name in files:
+                self.restore(name)
+            for test in passing:
+                if not passes(test):
                     stale.append({"id": test["id"], "requirement_ids": test["requirement_ids"], "files": files,
                                   "output": test["output"]})
         finally:
-            for name in files:
+            for name in files + own_files:
                 self.restore(name)
-        dirty = sorted(set(files) & set(changed(self.cwd)))
+        dirty = sorted(set(files + own_files) & set(changed(self.cwd)))
         if dirty:
             raise ValueError("The target's files are not back at their committed version: " + ", ".join(dirty[:10]))
         return stale

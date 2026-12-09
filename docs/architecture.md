@@ -297,7 +297,7 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 - With conflicts, or a merge commit that a project hook rejects, the implementer works and the round counts against `max_rounds`.
 - When the previous round also reported files in `outside_scope`, the implementer runs in that retry round, so it can revert them or return `BLOCKED` with them in `needed_paths`; the round still counts as a QA retry and not against `max_rounds`.
 - The same holds for a refused QA test, unless a valid QA test failed or QA reported a defect: then the implementer repairs first, and QA fixes its tests in the next round.
-- An earlier test that fails at a new commit only because of files the target merge changed (the gate runs it once more with those files at the version where it passed) is `stale_after_sync` in `qa.json`: it goes back to QA as a QA retry, not to the implementer. A failure that involves a file the run changed stays a product failure.
+- An earlier test that fails at a new commit only because of files the target merge changed (the gate runs it again with those files at the version where it passed, again with the run's own files at the target's version, and once more with only the merge; it is stale when it passes the first two and fails the third) is `stale_after_sync` in `qa.json`: it goes back to QA as a QA retry, not to the implementer. A test of the run's feature, or a run file that depends on a changed target file, stays a product failure.
 - A QA change outside `.factory-qa/` always makes QA run again, because its tests ran on a changed tree.
 
 **Earlier tests**
