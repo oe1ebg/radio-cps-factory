@@ -54,7 +54,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Describe the change" \
 
 ### Failing baseline
 
-Before any agent starts, the baseline gate runs the project's checks on the untouched base commit. When a check already fails there, the run stops and names the check and its log.
+Before any agent starts, the baseline gate runs the project's checks on the untouched base commit. When a check already fails there, the run stops and names the check and its log. An adopted run first runs the failing checks again on the merge of the target; a check that passes there is recorded as `fixed_on_target` and does not stop the run ([baseline](architecture.md#4-baseline)).
 
 For an order that repairs the target from an issue, name the failing checks in a line of the issue body ([Failing baseline checks](intake.md#failing-baseline-checks)):
 

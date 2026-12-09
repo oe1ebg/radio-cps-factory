@@ -308,20 +308,16 @@ class RepairTests(T.Repo):
         self.assertIn(self.gates.context()["base_sha"][:12], line)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FixedOnTargetTests(BaselineCase):
     """An adopted run whose check fails on its branch only because the target has fixed the fault since."""
     TEST = ("import unittest\n\n\nclass D(unittest.TestCase):\n    def test_dep(self):\n"
             "        self.assertEqual(open('dep.txt').read(), '2\\n')\n")
 
-    def adopted(self, target_fixes=True, branch_edits_dep=False):
+    def adopted(self, target_fixes=True, branch_edits_dep=False, **policy):
         self.write("dep.txt", "1\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "dep")
-        self.start()
+        self.start(**policy)
         self.git("branch", "-f", "main", "HEAD")
         self.git("switch", "-q", "-c", "archon/adopted")
         self.write("tests/test_dep.py", self.TEST)
@@ -368,6 +364,31 @@ class FixedOnTargetTests(BaselineCase):
         self.assert_restored(head)
         self.assertNotIn("baseline", self.gates.state.value)
 
+    def test_a_check_still_failing_stops_the_run_naming_only_it(self):
+        head = self.adopted(oracle_checks=[{"id": "conformance", "argv": [T.PY, "-c", "raise SystemExit(3)"],
+                                            "timeout_seconds": 60}])
+        with self.assertRaises(ValueError) as caught:
+            self.gates.baseline({})
+        self.assertIn("conformance (log ", str(caught.exception))
+        self.assertNotIn("unit (log", str(caught.exception))
+        self.assert_restored(head)
+        record = json.loads((self.gates.artifacts / "baseline" / "baseline.json").read_text())
+        self.assertEqual([f["id"] for f in record["fixed_on_target"]], ["unit"])
+
+    def test_a_check_that_rewrites_a_file_the_merge_staged_leaves_the_checkout_clean(self):
+        head = self.adopted()
+        original, calls = self.gates.run, []
+
+        def run(item, cwd=None):
+            calls.append(item["id"])
+            if len(calls) > 2:  # the checks on the target, after the two at the branch head
+                self.write("dep.txt", "rewritten\n")
+                raise RuntimeError("boom")
+            return original(item, cwd)
+        with patch.object(self.gates, "run", run), self.assertRaisesRegex(RuntimeError, "boom"):
+            self.gates.baseline({})
+        self.assert_restored(head)
+
     def test_a_fresh_run_does_not_run_the_checks_again(self):
         self.adopted()
         patch.stopall()
@@ -389,3 +410,7 @@ class FixedOnTargetTests(BaselineCase):
         with patch.object(self.gates, "run", run), self.assertRaisesRegex(RuntimeError, "boom"):
             self.gates.baseline({})
         self.assert_restored(head)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2705,8 +2705,7 @@ class Gates:
             finally:
                 self.remove_check_output(before)
         finally:
-            if self.merging():
-                execute(["git", "merge", "--abort"], self.cwd)
+            git(self.cwd, "reset", "-q", "--hard")  # the checkout was clean on entry; this also ends the merge and drops a rewrite of a staged file
             git(self.cwd, "checkout", "-q", branch)
             if self.head() != commit or changed(self.cwd):
                 raise ValueError("The checkout is not back at " + commit[:12] + " after the checks on the target")
