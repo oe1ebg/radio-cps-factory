@@ -50,7 +50,8 @@ PUBLICATIONS = ("local", "pull-request")
 LOCKS = ("repository", "topic")
 # The variables a data folder variable must never be: the factory's own secrets and the bench variables.
 RESERVED_ENVS = {"FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY",
-                 "SSH_AUTH_SOCK", "HOME", "PATH"}
+                 "SSH_AUTH_SOCK", "HOME", "PATH", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH",
+                 "ARCHON_GITHUB_APP_REPO", "ARCHON_PORT"}
 # Files the result commit may never touch, whatever docs_paths and test_paths say.
 NEVER_IN_RESULT = (".archon/radio-cps-factory.json", ".claude/settings.json", ".rcf-analyze/rea-mcp.json")
 

@@ -20,7 +20,7 @@ flowchart TD
   subgraph host["Archon host"]
     serve["archon serve"]
     wake["wake watcher"]
-    env["~/.archon/.env: FACTORY_SIGNING_CONFIG, FACTORY_GH_TOKEN, FACTORY_BENCH_*, deny lists, oracle and data folder variables"]
+    env["~/.archon/.env: FACTORY_SIGNING_CONFIG, FACTORY_GH_TOKEN or GitHub App settings, FACTORY_BENCH_*, deny lists, oracle and data folder variables"]
     keys["automation signing key and FACTORY_BENCH_JOB_KEY file"]
     pack["pack: installed plugin or linked checkout"]
   end
@@ -37,7 +37,7 @@ flowchart TD
   env --> wake
   pack --> serve
   keys --> serve
-  serve <-->|"gh and git, FACTORY_GH_TOKEN"| github
+  serve <-->|"gh and git: App tokens from Archon's helper, or FACTORY_GH_TOKEN"| github
   serve -->|"SSH key login"| jobs
   serve -->|"SSH"| radio
   jobs <-->|"share"| agent
@@ -57,7 +57,25 @@ flowchart TD
 
 4. [ ] **Make an automation signing identity,** separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
 5. [ ] **Write the machine settings.** In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable, each oracle source variable and each oracle runner variable your project policies name.
-6. [ ] **Add the token of the automation account** (optional).
+6. [ ] **Choose the gates' GitHub credential:** a GitHub App (recommended), or the token of an automation account. Set one of the two, never both: with both set, preflight stops and says to keep one.
+
+   **GitHub App (recommended).** Archon 0.18 gets a short-lived installation token for each run's repository; the gates take a fresh one from Archon's credential helper before every call, so a node that runs for hours never uses an expired token. PRs and comments show as `<slug>[bot]`.
+
+   - Create one App for the machine, with no webhook, and these permissions: Contents, Pull requests, Issues and Workflows read and write; Checks, Commit statuses and Actions read.
+   - Install it on every repository the gates act on, and on each oracle repository that an oracle source variable names. Set it to install on any account: a second GitHub account installs the same App, and both act as the same `<slug>[bot]`.
+   - One App per machine: the App that `archon serve` loads from `~/.archon/.env`. An App set in a project's `.archon/.env` is not supported for pack runs in Archon 0.18.
+   - Keep the App's private key in a file with mode 0600 outside every project. In `~/.archon/.env` set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH=<key file>` (or `GITHUB_APP_PRIVATE_KEY`), `GITHUB_APP_SLUG=<slug>`, `WEBHOOK_SECRET=<a random value>` (`archon serve` needs it even without a webhook) and `HOST=127.0.0.1`. The pack does not assume Archon's default slug, so `GITHUB_APP_SLUG` must be set.
+   - Leave `FACTORY_GH_TOKEN` unset.
+   - Start runs from `archon serve` (a binding or the Console). A CLI run needs `ARCHON_PORT` exported with the server's port; without it preflight stops and says so, and no other credential is tried.
+   - The remote must be an HTTPS URL on `github.com`: Archon's helper answers only there.
+   - A machine git config must not override Archon's credential helper on run branches: no `url.*.insteadOf` rewrite to SSH and no credential settings in a project's local git config.
+   - Preflight records the App's login as `forge_login` (`<slug>[bot]`) and reports a forge that acts as another account. It reads the login through GraphQL, because an installation token cannot read the user endpoint.
+   - Commits stay signed by the automation identity (`FACTORY_SIGNING_CONFIG`): an App holds no signing key, and merge queues refuse unverified commits.
+   - Other repositories: seeds and data folders are local and need no token. An oracle source given as a repository reference gets a read-only token for exactly that repository, taken only for that fetch, and only when an oracle `source_env` variable names the repository. In App mode the reference must be `owner/repo` or an `https://github.com` URL; an SSH or other git URL is refused. Any other repository gets no token, and the run stops with a reason that names the setting to add.
+   - Archon gives every node the installation token, the server's port and the App settings. The gates remove `GH_TOKEN`, `GITHUB_TOKEN`, `ARCHON_PORT`, `ARCHON_GITHUB_APP_REPO` and the App key variables from every command they run, and blank them in the agents' settings; the key file is denied to agents and checks.
+   - Known limit until network isolation: Archon's credential endpoint listens on the loopback interface without authentication, so a local process that finds the server's port can still ask it for a token. The pack adds no network isolation.
+
+   **Automation account token** (optional).
 
    - `FACTORY_GH_TOKEN=<token of the automation account>`.
    - Without it, the gate pushes and calls `gh` with the credential that the machine's git and gh find first, which can be a person's login. Typed forge calls use the credential of Archon's forge (next step), and the two accounts are not compared.
@@ -71,7 +89,7 @@ flowchart TD
 7. [ ] **Set up Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`.
 
    - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.18.0`. Without it, preflight fails.
-   - With the token above, name it in `~/.archon/config.yaml`:
+   - With the automation account's token, name it in `~/.archon/config.yaml`:
 
      ```yaml
      forge:
@@ -81,7 +99,7 @@ flowchart TD
            token_env: FACTORY_GH_TOKEN
      ```
 
-   - Without that token, leave out this entry: the plugin then finds a credential itself, for example the login of `gh`.
+   - Without that token, and with App mode, leave out this entry (Archon ignores it for App tokens): the plugin then finds a credential itself, for example the login of `gh`.
    - Check it: `archon forge check --data '{"operations":["actor.self","pr.create"],"host":"github.com"}'`. The answer names the credential's source as `credentialSource`.
 8. [ ] **Restart after every change.** After a change to `~/.archon/.env` or to the providers (`archon provider add …`), restart `archon serve` and the wake watcher (`archon workflow wake --watch`), while no run is active. A running server reads that file only when it starts, and approved runs continue in the server.
 9. [ ] **For the bench** (only for `rcf-bench`, bench sessions and remote radio checks): set the [bench machine settings](bench.md#machine-settings-archonenv), make the [job signing key](bench.md#job-signing-key) and [set up the VM](bench-agent.md#set-up-the-vm-once).
@@ -98,7 +116,7 @@ An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver`; a linked ch
 
 ### Where machine settings go
 
-- Machine settings go in `~/.archon/.env` (steps 5 and 6 of [Machine setup](#machine-setup)).
+- Machine settings, the App's settings included, go in `~/.archon/.env` (steps 5 and 6 of [Machine setup](#machine-setup)).
 - Agents and the commands the gate runs cannot read that file.
 - For a repository reference, the oracle desk keeps one clone per oracle under `~/.archon/radio-cps-factory/oracles/`, fetches it before each run and checks out the reference detached.
 - That clone is outside every project repository and is reused, so it leaves nothing behind.
