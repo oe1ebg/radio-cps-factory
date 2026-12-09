@@ -2679,6 +2679,24 @@ class Gates:
         self.put_state(revision, state)
         return result
 
+    def baseline_blocked(self) -> tuple[list[str], str]:
+        """The check ids that stopped the baseline and the base commit, from the baseline record; ([], "") when the
+        record is missing, is not of this checkout's commit, or the run went on (`baseline: continue`). Only the policy's
+        and the oracles' check ids are kept."""
+        try:
+            record = self.read("baseline/baseline.json")
+            commit = record["commit"]
+            if record["continued"] or commit != self.head() or not intake.COMMIT.fullmatch(commit):
+                return [], ""
+            policy = self.policy()
+            known = {c["id"] for c in [*policy["checks"], *oracle_checks(policy)]}
+            fixed = {f["id"] for f in record["fixed_on_target"]}
+            ids = [c["id"] for c in record["checks"] if c["exit_code"] != 0 and c["id"] not in record["allowed"]
+                   and c["id"] not in fixed and c["id"] in known]
+        except (OSError, ValueError, KeyError, TypeError):
+            return [], ""
+        return ids, commit
+
     def fixed_on_target(self, commit: str, ids: list[str]) -> list[dict[str, str]]:
         """An adopted run's checks that fail on its branch head and pass once the current target is merged in: the sync
         merge brings that fix, so they are no baseline failure. The checks run again on the merge of the target into
@@ -5808,7 +5826,7 @@ class Gates:
         failed = failed_nodes()
         if not failed:
             return
-        if all(any(text in str(n.get("error", "")) for text in PROVIDER_LIMIT_ERRORS) for n in failed):
+        if provider_limit_only(failed):
             raise ValueError("Round " + str(state.get("round", 0)) + " stopped at the agent provider's usage limit ("
                              + str(failed[0].get("node_id")) + "). Archon resumes this run when the limit resets. If it "
                              "does not, resume it: archon workflow resume " + self.order_id)
@@ -5833,6 +5851,11 @@ def node_outcomes() -> list[dict[str, Any]]:
 def completed_nodes() -> list[str]:
     return [str(n.get("node_id")) for n in node_outcomes() if n.get("state") == "completed"
             and n.get("node_id") not in ("finish", "result")]
+
+
+def provider_limit_only(failed: list[dict[str, Any]]) -> bool:
+    """True when every failed node stopped at the agent provider's usage limit, which Archon resumes itself."""
+    return bool(failed) and all(any(text in str(n.get("error", "")) for text in PROVIDER_LIMIT_ERRORS) for n in failed)
 
 
 def failed_nodes() -> list[dict[str, Any]]:
@@ -6049,6 +6072,53 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
     return {**result, "oracle": located.get("oracle")}
 
 
+NOT_FAILED = "not_failed"
+PROVIDER_LIMIT = "provider_limit"
+COMMENT_WITHHELD = "comment_withheld"
+
+
+def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None,
+                 gates: Gates | None = None) -> dict[str, Any]:
+    """Comment on the issue that the run ended failed. It runs after result also when result failed, and reads no node
+    output, because Archon never passes a failed node's output on: it reads Archon's node outcomes, the run state and the
+    baseline record. A normal end (issue-end posts it) and a stop at a provider usage limit (Archon resumes the run)
+    post nothing. The text is fixed words and allow-listed ids, scanned by the outbound leak filter; ids that it finds
+    something in are withheld whole. It never raises (docs/intake.md)."""
+    if not any(n.get("node_id") == "result" and n.get("state") == "failed" for n in node_outcomes()):
+        return {"posted": False, "reason": NOT_FAILED}
+    failed = failed_nodes()
+    if provider_limit_only(failed):
+        return {"posted": False, "reason": PROVIDER_LIMIT}
+    try:
+        gates = gates or Gates()
+        number = (gates.state.get()[1].get("intake") or {}).get("issue")
+        if not number:
+            return {"posted": False, "reason": intake.NOT_FROM_ISSUE}
+        node = str(failed[0]["node_id"]) if failed else "result"
+        checks, commit = gates.baseline_blocked() if node == "baseline" else ([], "")
+        advice = "baseline" if checks else "resume" if completed_nodes() else "restart"
+
+        def text(withheld: bool) -> str:
+            return intake.failed_text("deliver", gates.order_id, node, advice, () if withheld else tuple(checks),
+                                      "" if withheld else commit, withheld and bool(checks))
+
+        try:
+            terms, allow, literals = gates.terms(), gates.allow(), gates.literals()
+        except (ValueError, KeyError, TypeError):
+            terms = None  # a run that failed before init has no policy: fixed words only, so nothing to scan
+
+        def clean(body: str) -> bool:
+            return terms is not None and not leakguard.scan_outbound({"comment": body}, terms, allow, literals)
+        body = text(False)
+        if checks and not clean(body):
+            body = text(True)
+        if terms is not None and not clean(body):
+            return {"posted": False, "reason": COMMENT_WITHHELD}
+        return intake.post(int(number), body, gates.cwd, execute)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return {"posted": False, "reason": intake.COMMENT_FAILED}
+
+
 ACTIONS = ("preflight", "init", "denials", "baseline", "request", "oracle_questions", "oracle_answers", "spec", "approve", "spec_result", "round_start",
            "co_changes", "run_check", "handoff", "checkpoint", "qa_prepare", "qa_check", "qa",
            "review_start", "review_findings", "review_gate", "radio_plan", "radio", "verdict", "result", "publish", "ci", "finish")
@@ -6085,6 +6155,8 @@ def main() -> int:
             result = oracle_locate(data)
         elif action == "issue_comment":
             result = intake.run_comment(data)  # all three workflows; never fails the run (docs/intake.md)
+        elif action == "issue_failed":
+            result = issue_failed(data)  # rcf-deliver only; never fails the run (docs/intake.md)
         elif action.startswith("bench_"):
             import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
             result = bench_gates.run_action(action, data)

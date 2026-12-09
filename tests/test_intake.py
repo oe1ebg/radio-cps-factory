@@ -610,6 +610,30 @@ class CommentTests(IntakeCase):
         self.assertEqual(seen, [(["gh", "issue", "comment", "7", "--body-file", "-"], self.root, "rcf-analyze run abcd1234efgh started for this issue.")])
 
 
+class FailedTextTests(unittest.TestCase):
+    RUN = "run1"
+    COMMIT = "a" * 40
+
+    def test_the_failed_comment_is_fixed_words_and_validated_ids(self):
+        text = intake.failed_text("deliver", self.RUN, "baseline", "baseline", ("unit", "radio-check"), self.COMMIT)
+        self.assertTrue(text.startswith("rcf-deliver run run1 ended: failed, node baseline, failing checks unit, radio-check, "
+                                        "base commit " + self.COMMIT + ".\n\n"), text)
+        self.assertIn("`Baseline failing:`", text)
+        self.assertIn("archon workflow resume run1", intake.failed_text("deliver", self.RUN, "rounds", "resume"))
+        self.assertIn("cannot be resumed", intake.failed_text("deliver", self.RUN, "rounds", "restart"))
+        self.assertIn("withheld", intake.failed_text("deliver", self.RUN, "baseline", "baseline", withheld=True))
+
+    def test_anything_else_is_refused(self):
+        for args in (("deliver", "run1", "Bad Node", "resume"), ("deliver", "run1", "rounds", "unknown"),
+                     ("deliver", "run1", "baseline", "baseline", ("a/b",)), ("deliver", "run1", "baseline", "baseline", ("a b",)),
+                     ("deliver", "run1", "baseline", "baseline", ("unit",), "ABC"),
+                     ("deliver", "run1", "baseline", "baseline", ("unit",), "a" * 40 + "\n"),
+                     ("deliver", "run1", "rounds", "resume", ("unit",)), ("deliver", "run1", "rounds", "resume", (), self.COMMIT),
+                     ("other", "run1", "rounds", "resume"), ("deliver", "run 1", "rounds", "resume")):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                intake.failed_text(*args)
+
+
 class CommentWiringTests(unittest.TestCase):
     """Where the comments post: after the request gate, before every owner approval, and before the run's end."""
     NAMES = {"rcf-deliver": "deliver", "rcf-bench": "bench", "rcf-analyze": "analyze"}
@@ -636,6 +660,19 @@ class CommentWiringTests(unittest.TestCase):
                 self.assertTrue(node["display"]["label"] and node["display"]["text"], ident)
                 self.assertNotIn("command", node)  # no agent
                 self.assertEqual(set(node["with"]) - {"event", "issue", "source", "ok", "status", "codes", "open"}, set(), ident)  # nothing else reaches the gate
+
+    def test_the_failed_comment_runs_after_result_also_when_it_failed_and_binds_nothing(self):
+        nodes = self.by_id("rcf-deliver")
+        node = nodes["issue-failed"]
+        self.assertEqual((node["depends_on"], node["trigger_rule"], node["script"]), (["result"], "all_done", "issue-failed"))
+        self.assertNotIn("with", node)  # Archon fails a node that binds the output of a failed producer
+        self.assertFalse(node.get("mutates_checkout", False))
+        self.assertEqual(sorted(node["output_format"]["properties"]), ["posted", "reason"])
+        self.assertTrue(all("issue-failed" not in n.get("depends_on", []) for n in nodes.values()))
+        script = (ROOT / "rcf-deliver" / "scripts" / "issue-failed.ts").read_text(encoding="utf-8")
+        self.assertIn('run("issue_failed")', script)
+        self.assertEqual(nodes["issue-end"]["depends_on"], ["result"])
+        self.assertNotIn("trigger_rule", nodes["issue-end"])
 
     def test_the_start_comment_follows_the_request_gate(self):
         for name in self.NAMES:

@@ -239,7 +239,7 @@ A run that started from an issue (`source` is `issue`) posts fixed comments on t
 | --- | --- | --- |
 | `started` | after the request node passed; in `rcf-deliver`, after the baseline too | `issue-start` (all three) |
 | `waiting` | before each owner approval wait | `issue-spec-ask`, `issue-path-ask`, `issue-radio-ask` (deliver); `issue-ask` (bench, analyze); `review-ask` (analyze) |
-| `ended` | after `result`, before the node that stops; `publish` does not wait for it | `issue-end` (all three); `issue-spec-stopped` (deliver, a specification that did not pass) |
+| `ended` | after `result`, before the node that stops; `publish` does not wait for it | `issue-end` (all three); `issue-spec-stopped` (deliver, a specification that did not pass); `issue-failed` (deliver, a run in which a node failed) |
 | `triaged` | after the route gate of `rcf-triage` | `issue-triaged` (triage only; see Triage with archon-triage) |
 
 The text is a fixed template per event. `<w>` is `deliver`, `bench` or `analyze`, and `<id>` is the run ID.
@@ -251,6 +251,9 @@ waiting:  rcf-<w> run <id> waits for an owner decision.
           Approve: `archon workflow approve <id>`
           Reject: `archon workflow reject <id>`
 ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <code>...]][, open questions <n>]].
+failed:   rcf-deliver run <id> ended: failed, node <node>[, failing checks <id>, <id>..., base commit <sha>].
+
+          <fixed advice: resume or start again; for a failed baseline, the three ways on>
 ```
 
 - `<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case.
@@ -268,6 +271,12 @@ ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <
 - `rcf-bench`: `<STATUS>` is the status of `result`: `DONE`, `STOPPED`, `REJECTED`, `INCOMPLETE`, `FAILED`, `EXPIRED` or `UNANALYSED` (`bench_gates.END_STATUSES`). No reason codes.
 - `rcf-deliver`: `issue-end` posts the result gate's verdict word (`READY` for a ready candidate, otherwise `ESCALATED`), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
 
+- `rcf-deliver`, a run in which a node failed: `issue-failed` posts the `failed` comment instead of `issue-end`, which needs the output of `result`, and `result` fails with the run. It runs after `result` also when it failed and binds no node output; it reads Archon's node outcomes, the run state and the baseline record.
+  - The comment holds the failed node's id and fixed advice: resume the run, or start it again when no node completed (as `result`'s own error says). For a failed `baseline` it also holds the failing check ids and the base commit, and the three ways on: repair the base, name the checks in the issue's `Baseline failing:` line, or start the run with `baseline: continue`.
+  - It never holds error text, log text or a path. A check id is posted only when it is a check of the policy or an oracle, the commit only when it is a full commit hash.
+  - The outbound leak filter scans the text. When it finds something in the check ids or the commit, they are withheld whole and the comment says so; when it still finds something, nothing is posted (`comment_withheld`).
+  - A run stopped only by a provider usage limit posts nothing (`provider_limit`): Archon resumes it. A run that ends normally posts nothing here (`not_failed`): `issue-end` posts.
+
 For deliver, `completed` means the candidate is ready. `publish` runs beside the comment, not after it, so a comment never blocks the PR. A later publish failure is not posted; the run fails in Archon.
 
 - The gate (`issue_comment`, `.shared/intake.py`) runs `gh issue comment <n> --body-file -` in the run's checkout, with the body on standard input.
@@ -280,7 +289,8 @@ For deliver, `completed` means the candidate is ready. `publish` runs beside the
 
 - A run that the owner or the engine cancels or abandons while a node runs. No node runs after it.
 - A run that fails in `request` (the intake refused the issue): no issue is known, and no refusal comment is posted. The refusal is in the run's error.
-- A run in which `result` itself fails: `issue-end` needs its output.
+- `rcf-bench` and `rcf-analyze`, a run in which `result` itself fails: `issue-end` needs its output. `rcf-deliver` posts through `issue-failed`.
+- A run stopped only by a provider usage limit: Archon resumes it, so no comment.
 - The delivery run's `spec-stopped` end posts through `issue-spec-stopped`; its other `cancel` end (`escalated-stop`) follows `issue-end`, so it posts. The bench and analyze `stopped` ends follow `issue-end` too.
 
 The time waits of the bench queue and of the VM job (`queue-pause`, `vm-pause`) are not owner decisions and post nothing.

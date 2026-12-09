@@ -191,6 +191,7 @@ display:
             - publish
             - ci
             - issue-end
+            - issue-failed
         - title: "Escalation"
           text: "A run without a ready candidate ends; its notice tells the owner."
           icon: stop
@@ -1986,6 +1987,28 @@ nodes:
       status:
         from: $result.output.status
         if_skipped: ""
+    output_format:
+      type: object
+      properties:
+        posted:
+          type: boolean
+        reason:
+          type: string
+      required: [posted, reason]
+      additionalProperties: false
+
+  # Archon fails a node that binds the output of a failed producer, so this node binds nothing. issue-end keeps the
+  # normal end; this one posts only when result failed.
+  - id: issue-failed
+    display:
+      label: "Comment: failed"
+      text: "When a node of the run failed, posts a fixed comment with that node and what to do next. A usage limit posts nothing."
+    mutates_checkout: false
+    depends_on: [result]
+    trigger_rule: all_done
+    script: issue-failed
+    runtime: bun
+    timeout: 120000
     output_format:
       type: object
       properties:

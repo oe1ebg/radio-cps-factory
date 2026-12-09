@@ -3925,6 +3925,90 @@ class RoundTests(Repo):
         self.assertIn("start the run again. Nothing completed, so it cannot be resumed", str(caught.exception))
         self.assertNotIn("workflow resume", str(caught.exception))
 
+    def run_issue_failed(self, nodes, issue=7, code=0, post=None):
+        """issue_failed with Archon's node outcomes `nodes` (id, state, error); returns its output and the comments."""
+        path = self.repo.parent / "outcomes.json"
+        path.write_text(json.dumps({"run_id": "run1", "nodes": [
+            {"node_id": n, "state": st, **({"error": e} if e else {})} for n, st, e in nodes]}), encoding="utf-8")
+        self.gates.update(intake={"issue": issue} if issue else {})
+        sent = []
+
+        def fake(argv, cwd, timeout=None, host=None, stdin=None):
+            sent.append((argv, stdin))
+            return {"exit_code": code, "stdout": "", "stderr": ""}
+        with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path)}):
+            return rcf.issue_failed({}, fake, self.gates), sent
+
+    def failing_baseline(self, check="unit"):
+        self.start(checks=[{"id": check, "argv": [PY, "-c", "raise SystemExit(1)"], "timeout_seconds": 60}])
+        self.gates.update(intake={"issue": 7})
+        with self.assertRaisesRegex(ValueError, "Baseline failed"):
+            self.gates.baseline({})
+        return [("preflight", "completed", ""), ("baseline", "failed", "Baseline failed: Repair the base first (log /tmp/x/unit.log)"),
+                ("result", "failed", "Node baseline failed")]
+
+    def test_a_failed_baseline_comments_the_node_the_check_ids_and_the_base_commit(self):
+        done, sent = self.run_issue_failed(self.failing_baseline())
+        self.assertEqual(done, {"posted": True, "reason": ""})
+        self.assertEqual(len(sent), 1)
+        argv, text = sent[0]
+        self.assertEqual(argv[:4], ["gh", "issue", "comment", "7"])
+        for want in ("ended: failed, node baseline", "failing checks unit", "base commit " + self.gates.head(),
+                     "`Baseline failing:`", "`baseline: continue`"):
+            self.assertIn(want, text)
+        for leak in ("/", ".log", "Repair the base first", "Node baseline failed"):
+            self.assertNotIn(leak, text.replace("`archon workflow attention`", ""))
+
+    def test_a_check_id_that_the_leak_filter_finds_is_withheld_and_the_comment_still_posts(self):
+        done, sent = self.run_issue_failed(self.failing_baseline("secretvendortool-unit"))
+        self.assertEqual(done, {"posted": True, "reason": ""})
+        text = sent[0][1]
+        self.assertNotIn("secretvendortool", text)
+        self.assertNotIn(self.gates.head(), text)
+        self.assertIn("ended: failed, node baseline", text)
+        self.assertIn("leak filter withheld the check ids", text)
+
+    def test_another_failed_node_comments_its_id_and_resume_or_restart_advice(self):
+        error = "Node rounds failed: exit code 1 in /Users/someone/work/rounds.log"
+        done, sent = self.run_issue_failed([("preflight", "completed", ""), ("rounds", "failed", error),
+                                            ("result", "failed", "x")])
+        self.assertTrue(done["posted"])
+        text = sent[0][1]
+        self.assertIn("ended: failed, node rounds", text)
+        self.assertIn("archon workflow resume run1", text)
+        self.assertNotIn("/Users", text + "".join(sent[0][0]))
+        _, sent = self.run_issue_failed([("preflight", "failed", "boom"), ("result", "failed", "x")])
+        self.assertIn("cannot be resumed", sent[0][1])
+        self.assertNotIn("workflow resume", sent[0][1])
+
+    def test_a_baseline_failure_without_a_record_falls_back_to_the_resume_advice(self):
+        _, sent = self.run_issue_failed([("preflight", "completed", ""), ("baseline", "failed", "x"), ("result", "failed", "x")])
+        self.assertIn("node baseline", sent[0][1])
+        self.assertNotIn("failing checks", sent[0][1])
+        self.assertIn("archon workflow resume run1", sent[0][1])
+
+    def test_nothing_is_posted_for_a_provider_limit_a_normal_end_or_a_run_without_an_issue(self):
+        for nodes, issue, reason in (
+                ([("rounds", "failed", self.LIMIT), ("result", "failed", "x")], 7, "provider_limit"),
+                ([("rounds", "completed", ""), ("result", "completed", "")], 7, "not_failed"),
+                ([("rounds", "failed", "boom"), ("result", "failed", "x")], 0, "not_from_issue")):
+            with self.subTest(reason=reason):
+                done, sent = self.run_issue_failed(nodes, issue)
+                self.assertEqual((done, sent), ({"posted": False, "reason": reason}, []))
+        with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(self.repo.parent / "missing.json")}):
+            self.assertEqual(rcf.issue_failed({}, None, self.gates)["reason"], "not_failed")
+
+    def test_a_failed_comment_never_fails_the_action(self):
+        done, _ = self.run_issue_failed([("rounds", "failed", "boom"), ("result", "failed", "x")], code=1)
+        self.assertEqual(done, {"posted": False, "reason": "issue_comment_failed"})
+        path = self.repo.parent / "outcomes.json"
+        env = {**os.environ, "NODE_OUTCOMES_FILE": str(path), "WORKFLOW_ID": "run1", "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("ARTIFACTS_DIR", None)
+        done = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve().parent.parent / ".shared" / "rcf.py"), "issue_failed"], cwd=self.repo, env=env,
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(json.loads(done.stdout)["posted"])
+
     def test_without_a_failed_node_result_routes_to_the_escalation(self):
         self.approved()
         self.gates.round_start({})
