@@ -6110,21 +6110,19 @@ def policy_scan(gates: Gates | None, cwd: Path) -> tuple[list[str], list[str], l
     """The outbound leak filter's deny terms, allow list and literals; None when the run has no policy yet, so the
     comment holds fixed words only. rcf-deliver reads them from its run context; a context it cannot read counts as no
     policy. The other workflows read the project's policy file, which has the same keys: an absent file is no policy,
-    one that is present and invalid raises ValueError, so the caller does not post unscanned."""
+    one that is present and invalid (validate_policy) raises ValueError, so the caller does not post unscanned."""
     if gates:
         try:
             return gates.terms(), gates.allow(), gates.literals()
         except (ValueError, KeyError, TypeError):
             return None
     try:
-        policy = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
+        raw = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    try:
-        return (leakguard.deny_terms(deny_envs(policy)), list(policy.get("leak_allow") or []),
-                list(policy.get("leak_allow_literals") or []))
-    except (KeyError, TypeError, AttributeError) as error:
-        raise ValueError("policy file is invalid") from error
+    policy = validate_policy(raw)
+    return (leakguard.deny_terms(deny_envs(policy)), list(policy.get("leak_allow") or []),
+            list(policy.get("leak_allow_literals") or []))
 
 
 def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None,

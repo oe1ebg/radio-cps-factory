@@ -4040,6 +4040,15 @@ class RoundTests(Repo):
         self.assertIn("base commit " + self.gates.head(), sent[0][1])
         self.assertNotIn(ids[0], sent[0][1])
 
+    def test_a_deliver_run_whose_leak_terms_cannot_be_read_withholds_the_check_ids_and_the_commit(self):
+        nodes = self.baseline_record([("unit", 1, False)])
+        with patch.object(rcf.Gates, "terms", side_effect=ValueError("unreadable")):
+            done, sent = self.run_issue_failed(nodes)
+        self.assertEqual(done, {"posted": True, "reason": ""})
+        self.assertIn("leak filter withheld the check ids", sent[0][1])
+        self.assertNotIn("unit,", sent[0][1])
+        self.assertNotIn(self.gates.head(), sent[0][1])
+
     def test_a_check_id_too_long_to_list_is_left_unlisted_and_the_comment_still_posts(self):
         self.withheld_comment(["a" * 65])
 
@@ -4119,6 +4128,7 @@ class RoundTests(Repo):
         for workflow in ("bench", "analyze"):
             for label, kwargs in (("deny term in the comment", {"deny": "run1"}),
                                   ("invalid policy", {"policy_text": bad}),
+                                  ("policy value of the wrong type", {"policy_text": json.dumps({**policy(), "deny_list_env": "RCF_TEST_DENY"})}),
                                   ("policy that is no JSON", {"policy_text": "{"})):
                 with self.subTest(workflow=workflow, case=label):
                     done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, **kwargs)
