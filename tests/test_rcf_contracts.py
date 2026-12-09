@@ -289,6 +289,11 @@ class PromptReferenceTests(unittest.TestCase):
             for name, node, field, ok in found:
                 self.assertTrue(ok, name + " uses $" + node + ".output." + field)
 
+    def test_qa_reads_the_brief_with_the_owner_answer_and_the_reference_commit(self):
+        text = (ROOT / "rcf-deliver" / "commands" / "qa.md").read_text(encoding="utf-8")
+        for word in ("$start.output.brief", "owner_answer", "reference_commit", "stale_after_sync"):
+            self.assertIn(word, text)
+
     def test_an_undeclared_reference_is_found(self):
         declared = declared_fields(load(ROOT / "rcf-deliver" / "rcf-deliver.yaml"))
         text = "Round $start.output.round, then $start.output.bogus and $elsewhere.output.anything."

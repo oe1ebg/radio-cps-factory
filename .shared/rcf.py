@@ -3340,10 +3340,19 @@ class Gates:
         # A round that starts again with leftover edits keeps the base of its first start (sync() merges nothing
         # into a checkout with changes). A file the failed attempt created is not in that base; its base is HEAD.
         base, modes = (opened["files"], opened.get("modes") or {}) if leftover else self.snapshot()
-        state.update(round=number, stage="IMPLEMENTING", sync=merge,
-                     round_base={"round": number, "files": base, "modes": modes, "approval": approval, "answer": answer})
+        # The target tip this round's candidate has merged: what "unchanged" in a QA test refers to. A round that
+        # merges nothing new (DEFERRED, an open merge) keeps the earlier one.
+        earlier_reference = state.get("reference_commit")
+        reference = merge.get("target_sha") or earlier_reference
+        moved = bool(earlier_reference) and earlier_reference != reference or bool(
+            reopened and opened.get("reference_moved"))
+        state.update(round=number, stage="IMPLEMENTING", sync=merge, reference_commit=reference,
+                     round_base={"round": number, "files": base, "modes": modes, "approval": approval, "answer": answer,
+                                  "reference_moved": moved})
         # The owner's text comes first and is never cut: it settles what the blocked implementer asked.
         brief = {**({"owner_answer": answer["text"]} if answer.get("text") else {}),
+                 **({"reference_commit": reference,
+                     "reference_moved": moved} if reference else {}),
                  "round": number, "of": limit, "conflicts": merge.get("conflicts", []),
                  # Checks that failed before the run's first change (named in the issue, or baseline=continue).
                  **({"baseline_failing": (state.get("baseline") or {}).get("failing")}
@@ -4208,7 +4217,7 @@ class Gates:
             requirements = {r["id"]: r for r in spec["requirements"]}
             stray = [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/")]
             tests, results, defects = report.get("tests", []), [], report.get("defects", [])
-            problems = []
+            problems, stale = [], []
             # An earlier passing test that QA lists again unchanged, without writing its files again, still counts:
             # it is carried or run again from its saved files, not refused (issue #114).
             passed_before = {str(t.get("id")): t for t in (state.get("qa_passed") or {}).get("tests", [])
@@ -4238,6 +4247,13 @@ class Gates:
             if not refused:
                 results += self.rerun_qa(state, commit, {str(t.get("id")) for t in tests if isinstance(t, dict)}
                                          - restated, requirements)
+                stale = self.stale_after_sync(state, commit, results)
+                gone = {t["id"] for t in stale}
+                results = [t for t in results if t["id"] not in gone]
+                problems += [t["id"] + ": stale_after_sync: it passed at " + str(state["qa_passed"]["commit"])[:12]
+                             + " and fails now only because the target merge changed " + ", ".join(t["files"][:10])
+                             + ". Compare with reference_commit " + str(state["reference_commit"])[:12]
+                             + " and write it again" for t in stale]
             stray += [n for n in changed(self.cwd) if not n.startswith(QA_DIR + "/") and n not in stray]
             saved = self.artifacts / "rounds" / str(number) / "qa-tests"
             if (self.cwd / QA_DIR).is_dir():
@@ -4289,7 +4305,8 @@ class Gates:
         result = {"round": number, "commit": commit, "status": status, "coverage": coverage, "tests": results,
                   "carried_tests": [{"id": t["id"], "round": t["round"], "requirement_ids": t["requirement_ids"]} for t in carried],
                   "defects": defects, "problems": problems, "stray": stray, "observations": report.get("observations", []),
-                  "blocked_reason": report.get("blocked_reason"), "setup_failed": setup_failed}
+                  "blocked_reason": report.get("blocked_reason"), "setup_failed": setup_failed,
+                  "stale_after_sync": [{k: t[k] for k in ("id", "requirement_ids", "files", "output")} for t in stale]}
         self.save("rounds/" + str(number) + "/qa.json", result)
         state.update(qa={"round": number, "status": status, "uncovered": sorted(k for k, v in coverage.items() if v != "PASS")},
                      qa_passed={"commit": commit, "tests": carried + [
@@ -4447,6 +4464,85 @@ class Gates:
                             "argv": argv, "cwd": folder, "timeout_seconds": test.get("timeout_seconds", 300),
                             "rerun": True})
         return results
+
+    def names_between(self, old: str, new: str) -> set[str]:
+        """The files that differ between two commits."""
+        out = git(self.cwd, "diff", "--name-only", "--no-renames", "-z", old, new)
+        return {n for n in out.split("\0") if n}
+
+    def stale_after_sync(self, state: dict[str, Any], commit: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The earlier QA tests that fail at this commit only because of files the target merge changed since they
+        passed. A test that pins content of the run's base ("file X is unchanged") fails after a merge of a target that
+        changed X, though the run changed nothing there, and the implementer cannot fix a QA test. Each failing re-run
+        runs once more with those files put back to the version where the test passed; it is stale when it passes
+        there, passes there too with the run's own files at the target's version (it does not need the run's
+        change), and fails with only the target's merge (the merge alone breaks it). A test of the run's feature, or
+        a run file that depends on a target file, fails one of these and stays a product failure. The files go back
+        to the committed version in every case, or the gate raises: it never leaves them reverted. A test
+        without time left in the qa-run node keeps its failure."""
+        earlier = (state.get("qa_passed") or {}).get("commit")
+        reference = state.get("reference_commit")
+        failing = [t for t in results if t.get("rerun") and t["exit_code"] != 0]
+        if not earlier or not reference or earlier == commit or not failing:
+            return []
+        found = execute(["git", "merge-base", earlier, reference], self.cwd)
+        if found["exit_code"] != 0:
+            return []
+        upstream = self.names_between(found["stdout"].strip(), reference)
+        # The run's own change at this commit; the merge of the target is not part of it.
+        own = self.names_between(reference, commit)
+        files = sorted(n for n in upstream - own if not n.startswith(QA_DIR + "/"))
+        if not files:
+            return []
+        own_files = sorted(n for n in own if not n.startswith(QA_DIR + "/"))
+
+        def versions_at(commit_id: str, names: list[str]) -> dict[str, tuple[str | None, str]] | None:
+            found_versions = {}
+            for name in names:
+                entry = execute(["git", "--literal-pathspecs", "ls-tree", commit_id, "--", name],
+                                self.cwd)["stdout"].split()
+                if entry and entry[1] != "blob":
+                    return None  # a submodule: nothing to put back
+                found_versions[name] = (entry[2], entry[0]) if entry else (None, "100644")
+            return found_versions
+
+        versions, own_versions = versions_at(earlier, files), versions_at(reference, own_files)
+        if versions is None or own_versions is None:
+            return []
+        left = NODE_TIMEOUT_SECONDS["qa-run"] - GATE_MARGIN_SECONDS - sum(t.get("timeout_seconds", 300) for t in results)
+        probes = []
+        for test in failing:
+            if 3 * test.get("timeout_seconds", 300) > left:
+                break
+            left -= 3 * test.get("timeout_seconds", 300)
+            probes.append(test)
+
+        def passes(test: dict[str, Any]) -> bool:
+            again = self.run({"id": test["id"], "argv": test["argv"], "timeout_seconds": test["timeout_seconds"]},
+                             self.cwd / test["cwd"])
+            return again["exit_code"] == 0
+
+        stale = []
+        try:
+            for name, (blob, mode) in versions.items():
+                self.put_version(name, blob, mode)
+            passing = [t for t in probes if passes(t)]
+            for name, (blob, mode) in own_versions.items():
+                self.put_version(name, blob, mode)
+            passing = [t for t in passing if passes(t)]
+            for name in files:
+                self.restore(name)
+            for test in passing:
+                if not passes(test):
+                    stale.append({"id": test["id"], "requirement_ids": test["requirement_ids"], "files": files,
+                                  "output": test["output"]})
+        finally:
+            for name in files + own_files:
+                self.restore(name)
+        dirty = sorted(set(files + own_files) & set(changed(self.cwd)))
+        if dirty:
+            raise ValueError("The target's files are not back at their committed version: " + ", ".join(dirty[:10]))
+        return stale
 
     def qa_cwd(self, test: dict[str, Any]) -> str:
         """The folder a QA test runs in, relative to the checkout: "" for the checkout itself. A test that names
@@ -5020,6 +5116,8 @@ class Gates:
                    "merges it and validates again") if moved else
                   ("QA retry limit exhausted" if qa_retry else "Round limit exhausted") if exhausted else
                   "QA did not test " + ", ".join(untested) + "; QA runs again without a new implementation" if only_untested else
+                  "QA tests went stale after the target merge (" + ", ".join(t["id"] for t in qa["stale_after_sync"])
+                  + "); QA runs again without a new implementation" if qa_retry and (qa or {}).get("stale_after_sync") else
                   "QA's own tests were invalid; QA runs again without a new implementation" if qa_retry else
                   REJECTED + ". The next round gets its message" if rejected else
                   "QA did not pass: qa_setup failed at this commit (" + ", ".join(qa["setup_failed"][:10]) + ")"

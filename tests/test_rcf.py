@@ -3309,6 +3309,111 @@ class RoundTests(Repo):
         self.assertEqual((start["implement"], state["sync"]["status"], state["qa_retries"]), (False, "MERGED", 1))
         self.assertNotEqual(self.git("rev-parse", "HEAD"), before)  # QA tests the merge commit, not the old one
 
+    BASE_SPEC = "# Spec\n\nR1 Read channels. R10 Never write without a backup.\n"
+
+    def pinning_report(self, name="SPEC.md", content=BASE_SPEC):
+        """QA's t1 plus a test that pins a file's content, as an earlier round wrote it."""
+        report = RoundTests.qa_report(self)
+        self.write(".factory-qa/test_pin.py", "assert open(%r).read() == %r\n" % (name, content))
+        report["tests"].append({"id": "pin", "argv": [PY, ".factory-qa/test_pin.py"], "requirement_ids": ["REQ-1"]})
+        return report
+
+    def pinned_round_two(self, own_change=False):
+        """Round 1 is ready with the pin test; the target changes a file; round 2 merges it and QA lists no test."""
+        pinned = "def width():\n    return 8\n"
+        self.qa_report = lambda expected=8: self.pinning_report(*(("src/channels.py", pinned) if own_change else ()))
+        self.approved()
+        self.assertTrue(self.round()[2]["ready"])
+        self.advance_target(*(("docs/notes.md", "note\n") if own_change else ("SPEC.md", "# Spec, changed upstream\n")))
+        start = self.gates.round_start({})
+        if own_change:
+            self.write("src/channels.py", "def width():\n    # round 2\n    return 8\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
+        return start, json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+
+    def test_the_brief_names_the_reference_commit_and_when_it_moved(self):
+        self.approved()
+        start, _, _ = self.round()
+        first = json.loads(start["brief"])
+        tip = self.git("rev-parse", "origin/main")
+        self.assertEqual((first["reference_commit"], first["reference_moved"]), (tip, False))
+        self.advance_target()
+        later = json.loads(self.gates.round_start({})["brief"])
+        self.assertEqual((later["reference_commit"] == tip, later["reference_moved"]), (False, True))
+        self.assertEqual(later["reference_commit"], self.git("ls-remote", "origin", "main").split()[0])
+
+    def test_a_test_that_pins_a_file_the_target_changed_goes_back_to_qa_not_to_the_implementer(self):
+        """Issue #313: the implementer cannot fix a QA test, and the failure came from the merge."""
+        _, qa = self.pinned_round_two()
+        self.assertEqual(qa["status"], "QA_DEFECT")
+        self.assertEqual([(t["id"], t["files"]) for t in qa["stale_after_sync"]], [("pin", ["SPEC.md"])])
+        self.assertNotIn("pin", [t["id"] for t in qa["tests"]])
+        self.assertEqual(qa["carried_tests"], [])  # t1 ran again on the new commit
+        self.assertEqual([(t["id"], t["rerun"]) for t in qa["tests"]], [("t1", True)])
+        self.assertEqual(self.git("status", "--porcelain"), "")  # the target's file is back at the commit
+        self.assertEqual((self.repo / "SPEC.md").read_text(), "# Spec, changed upstream\n")
+        verdict = self.gates.verdict({"start": {"round": 2}})
+        self.assertEqual((verdict["ready"], verdict["stop"]), (False, False))
+        self.assertIn("went stale after the target merge (pin)", verdict["reason"])
+        again = self.gates.round_start({})
+        brief = json.loads(again["brief"])
+        self.assertEqual((again["implement"], self.gates.state.get()[1]["qa_retries"]), (False, 1))
+        self.assertTrue(any("stale_after_sync" in p for p in brief["previous"]["qa_problems"]))
+        self.assertEqual(brief["reference_commit"], self.git("ls-remote", "origin", "main").split()[0])
+
+    def test_a_reopened_round_that_merges_a_newer_target_tip_says_the_reference_moved(self):
+        self.approved()
+        first = json.loads(self.gates.round_start({})["brief"])
+        self.advance_target()
+        again = json.loads(self.gates.round_start({})["brief"])
+        self.assertNotEqual(again["reference_commit"], first["reference_commit"])
+        self.assertTrue(again["reference_moved"])
+
+    def test_a_run_file_that_depends_on_a_file_the_target_changed_is_a_product_defect(self):
+        """Issue #313: the test passes with the old upstream, yet the merge broke the run's own change."""
+        self.approved()
+        self.assertTrue(self.round()[2]["ready"])
+        self.advance_target()
+        self.gates.round_start({})
+        self.write("src/channels.py", "import os\n\n\ndef width():\n    notes = 'docs/notes.md'\n"
+                   "    return 8 + (len(open(notes).read()) if os.path.exists(notes) else 0)\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
+        qa = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+        self.assertEqual((qa["status"], qa["stale_after_sync"]), ("FAIL", []))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_failure_that_needs_the_merge_and_the_runs_change_together_is_a_product_defect(self):
+        """Issue #313: the test passes with the old upstream and without the run's change, and fails only with both."""
+        def report(expected=8):
+            qa = RoundTests.qa_report(self)
+            self.write(".factory-qa/test_both.py", "import os\nassert not (os.path.exists('docs/notes.md') and "
+                       "'uses notes' in open('src/channels.py').read())\n")
+            qa["tests"].append({"id": "both", "argv": [PY, ".factory-qa/test_both.py"], "requirement_ids": ["REQ-1"]})
+            return qa
+        self.qa_report = report
+        self.approved()
+        self.assertTrue(self.round()[2]["ready"])
+        self.advance_target()
+        self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    # uses notes\n    return 8\n")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": {"status": "PASS", "tests": [], "defects": []}})
+        qa = json.loads((self.gates.artifacts / "rounds/2/qa.json").read_text())
+        self.assertEqual((qa["status"], qa["stale_after_sync"]), ("FAIL", []))
+        self.assertEqual([t["id"] for t in qa["tests"] if t["exit_code"] != 0], ["both"])
+
+    def test_a_qa_test_that_fails_on_a_file_the_run_changed_is_still_a_product_defect(self):
+        _, qa = self.pinned_round_two(own_change=True)
+        self.assertEqual((qa["status"], qa["stale_after_sync"]), ("FAIL", []))
+        self.assertEqual([t["id"] for t in qa["tests"] if t["exit_code"] != 0], ["pin"])
+        self.assertFalse(self.gates.verdict({"start": {"round": 2}})["ready"])
+        self.assertEqual(self.gates.round_start({})["implement"], True)
+
     def test_a_qa_retry_runs_the_implementer_when_the_merge_needs_it(self):
         for merge, implement, retries in (({"status": "CONFLICT", "conflicts": ["src/channels.py"]}, True, 0),
                                           ({"status": "REJECTED", "conflicts": []}, True, 0),

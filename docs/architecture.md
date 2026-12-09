@@ -297,6 +297,7 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 - With conflicts, or a merge commit that a project hook rejects, the implementer works and the round counts against `max_rounds`.
 - When the previous round also reported files in `outside_scope`, the implementer runs in that retry round, so it can revert them or return `BLOCKED` with them in `needed_paths`; the round still counts as a QA retry and not against `max_rounds`.
 - The same holds for a refused QA test, unless a valid QA test failed or QA reported a defect: then the implementer repairs first, and QA fixes its tests in the next round.
+- An earlier test that fails at a new commit only because of files the target merge changed (the gate runs it again with those files at the version where it passed, again with the run's own files at the target's version, and once more with only the merge; it is stale when it passes the first two and fails the third) is `stale_after_sync` in `qa.json`: it goes back to QA as a QA retry, not to the implementer. A test of the run's feature, or a run file that depends on a changed target file, stays a product failure.
 - A QA change outside `.factory-qa/` always makes QA run again, because its tests ran on a changed tree.
 
 **Earlier tests**
@@ -304,6 +305,7 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 - On a new commit, for example after a repair round, the gate runs the earlier passing QA tests again from their saved files, and they count when they pass at that commit.
 - QA writes tests for every other requirement; a test whose file QA writes again, or whose id it reuses, replaces the earlier one.
 - An earlier test that QA lists again unchanged (same id, argv and cwd) without writing its files is no replacement: it still counts.
+- The brief names `reference_commit`, the target tip the candidate has merged, and `reference_moved` when a sync moved it since the last round. A QA test of "unchanged" or "identical" content compares with that commit, never with the run's base.
 
 **Setup commands and time limits**
 
@@ -434,7 +436,7 @@ Every merge of the target (the round's merge, this recomputation and the PR refr
 - Approval text goes through the leak filter and the length limit of the specification approval (`OWNER_TEXT_MAX`); it is never cut.
 - A text that fails either is refused and the owner is asked again (at most three refusals per run).
 - The next round implements, and its brief carries the text as `owner_answer`.
-- The prompts tell the implementer to make every change it can inside `affected_paths` before it asks for paths, and that `owner_answer` answers the question without making the task smaller.
+- The prompts tell the implementer to make every change it can inside `affected_paths` before it asks for paths, and that `owner_answer` answers the question without making the task smaller. QA reads it too and tests the behavior it decides.
 - Approval without text continues with the approved paths; for a question without needed paths it is refused like a failing text and the owner is asked again, because a plain retry only repeated the same question.
 - A rejection or no answer stops the run.
 
