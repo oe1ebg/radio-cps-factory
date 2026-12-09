@@ -13,7 +13,7 @@ rcf = T.rcf
 FAILING_TEST = ("import unittest\n\n\nclass F(unittest.TestCase):\n    def test_fail(self):\n        self.fail('x')\n")
 
 
-class BaselineTests(T.Repo):
+class BaselineCase(T.Repo):
     def setUp(self):
         super().setUp()
         self.store = T.MemoryState()
@@ -45,6 +45,8 @@ class BaselineTests(T.Repo):
     def passes(self):
         return self.store.value.get("passes", {})
 
+
+class BaselineTests(BaselineCase):
     def test_a_passing_baseline_runs_every_check_and_stores_the_pass(self):
         self.start()
         ran, hook = self.counting(self.gates)
@@ -304,6 +306,110 @@ class RepairTests(T.Repo):
         self.assertIn("`unit`", line)
         self.assertNotIn("`conformance`", line)  # it gave no result at the base commit, so nothing was repaired
         self.assertIn(self.gates.context()["base_sha"][:12], line)
+
+
+class FixedOnTargetTests(BaselineCase):
+    """An adopted run whose check fails on its branch only because the target has fixed the fault since."""
+    TEST = ("import unittest\n\n\nclass D(unittest.TestCase):\n    def test_dep(self):\n"
+            "        self.assertEqual(open('dep.txt').read(), '2\\n')\n")
+
+    def adopted(self, target_fixes=True, branch_edits_dep=False, **policy):
+        self.write("dep.txt", "1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "dep")
+        self.start(**policy)
+        self.git("branch", "-f", "main", "HEAD")
+        self.git("switch", "-q", "-c", "archon/adopted")
+        self.write("tests/test_dep.py", self.TEST)
+        if branch_edits_dep:
+            self.write("dep.txt", "3\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "the PR")
+        self.git("switch", "-q", "main")
+        if target_fixes:
+            self.write("dep.txt", "2\n")
+            self.git("commit", "-q", "-am", "fix dep")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "archon/adopted")
+        adopted = {**self.gates.context(), "stack_parent": {"status": "CONTINUES"}}
+        patch.object(self.gates, "context", lambda: adopted).start()
+        self.addCleanup(patch.stopall)
+        return self.git("rev-parse", "HEAD")
+
+    def assert_restored(self, head):
+        self.assertEqual((self.git("rev-parse", "HEAD"), self.git("branch", "--show-current"), self.git("status", "--porcelain")),
+                         (head, "archon/adopted", ""))
+
+    def test_a_check_the_target_fixed_is_no_baseline_failure(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.tearDown()
+                self.setUp()
+                head = self.adopted(branch_edits_dep=conflict)
+                result = self.gates.baseline({})
+                target = self.git("rev-parse", "origin/main")
+                self.assertEqual((result["status"], result["failing"], result["fixed_on_target"]),
+                                 ("PASS", [], [{"id": "unit", "commit": head, "target": target}]))
+                self.assertEqual(T.conforms("baseline", result), [])
+                self.assert_restored(head)
+                record = json.loads((self.gates.artifacts / "baseline" / "baseline.json").read_text())
+                self.assertEqual(record["fixed_on_target"], result["fixed_on_target"])
+                self.assertEqual(self.passes(), {})  # the head itself failed: no pass is stored
+
+    def test_a_check_that_fails_on_the_target_too_stops_the_run(self):
+        head = self.adopted(target_fixes=False)
+        with self.assertRaisesRegex(ValueError, "Baseline failed: these checks fail or cannot run on the base commit, "
+                                                "before any change: unit \\(log "):
+            self.gates.baseline({})
+        self.assert_restored(head)
+        self.assertNotIn("baseline", self.gates.state.value)
+
+    def test_a_check_still_failing_stops_the_run_naming_only_it(self):
+        head = self.adopted(oracle_checks=[{"id": "conformance", "argv": [T.PY, "-c", "raise SystemExit(3)"],
+                                            "timeout_seconds": 60}])
+        with self.assertRaises(ValueError) as caught:
+            self.gates.baseline({})
+        self.assertIn("conformance (log ", str(caught.exception))
+        self.assertNotIn("unit (log", str(caught.exception))
+        self.assert_restored(head)
+        record = json.loads((self.gates.artifacts / "baseline" / "baseline.json").read_text())
+        self.assertEqual([f["id"] for f in record["fixed_on_target"]], ["unit"])
+
+    def test_a_check_that_rewrites_a_file_the_merge_staged_leaves_the_checkout_clean(self):
+        head = self.adopted()
+        original, calls = self.gates.run, []
+
+        def run(item, cwd=None):
+            calls.append(item["id"])
+            if len(calls) > 2:  # the checks on the target, after the two at the branch head
+                self.write("dep.txt", "rewritten\n")
+                raise RuntimeError("boom")
+            return original(item, cwd)
+        with patch.object(self.gates, "run", run), self.assertRaisesRegex(RuntimeError, "boom"):
+            self.gates.baseline({})
+        self.assert_restored(head)
+
+    def test_a_fresh_run_does_not_run_the_checks_again(self):
+        self.adopted()
+        patch.stopall()
+        ran, hook = self.counting(self.gates)
+        with hook, self.assertRaises(ValueError):
+            self.gates.baseline({})
+        self.assertEqual(ran, ["unit", "conformance"])
+
+    def test_the_checkout_is_restored_when_a_check_raises(self):
+        head = self.adopted()
+        original, calls = self.gates.run, []
+
+        def run(item, cwd=None):
+            calls.append(item["id"])
+            if len(calls) > 2:
+                self.write("junk.txt", "x")
+                raise RuntimeError("boom")
+            return original(item, cwd)
+        with patch.object(self.gates, "run", run), self.assertRaisesRegex(RuntimeError, "boom"):
+            self.gates.baseline({})
+        self.assert_restored(head)
 
 
 if __name__ == "__main__":
