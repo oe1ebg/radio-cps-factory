@@ -116,6 +116,11 @@ class ExecuteTests(AppCase):
         done = rcf.execute(["echo", "ghs_fresh-3 and ghs_fresh-1"], self.root)
         self.assertNotIn("ghs_fresh", done["stdout"])
 
+    def test_a_cached_token_from_the_helper_serves_every_call(self):
+        self.helper_script("cat >/dev/null; echo username=x-access-token; echo password=ghs_cached")
+        self.assertEqual([rcf.app_token(APP_REPO, self.root)[0] for _ in range(3)], ["ghs_cached"] * 3)
+        self.assertEqual(rcf.mask_forge_token("saw ghs_cached"), "saw ***")
+
     def test_no_token_means_no_gh_call_and_no_other_credential(self):
         silent = self.helper_script('echo "no installation" >&2')
         for label, change in (("empty helper", {}), ("no port", {"ARCHON_PORT": ""}), ("no repo", {"ARCHON_GITHUB_APP_REPO": ""})):

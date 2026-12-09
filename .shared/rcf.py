@@ -312,8 +312,8 @@ ARCHON_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
             isolate: bool | None = None, device: str | None = None, hooks: bool = False,
-            secrets: Secrets | None = None, stdin: str | None = None) -> dict[str, Any]:
-    """Run argv (never a shell string). stdin is text for the command's standard input; without it the command gets none. isolate=True denies device access except the one device given.
+            secrets: Secrets | None = None, stdin: str | None = None, mask: bool = True) -> dict[str, Any]:
+    """Run argv (never a shell string). mask=False leaves a forge token in the output, for the one caller that reads it. stdin is text for the command's standard input; without it the command gets none. isolate=True denies device access except the one device given.
     secrets takes variables out of the command's environment and denies it reading its paths, also without isolate;
     the record keeps the plain argv. A git command runs no project hooks unless hooks=True: hooks are code from
     the checkout, and only the gate's commit runs them, isolated like the checks."""
@@ -360,7 +360,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
             signal.signal(number, handler)
     return {"argv": argv, "isolated": bool(prefix), "started_at": started,
             "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
-            "stdout": mask_forge_token(stdout), "stderr": mask_forge_token(stderr)}
+            "stdout": mask_forge_token(stdout) if mask else stdout, "stderr": mask_forge_token(stderr)}
 
 
 # The automation account's token (issue #206). When the machine variable is set, every forge action of the gate
@@ -436,7 +436,7 @@ def app_token(repo: str, cwd: Path) -> tuple[str | None, str]:
     if not os.access(helper, os.X_OK):
         return None, "Archon's credential helper is missing at " + str(helper)
     asked = execute([str(helper), "get"], cwd, timeout=30, env={"ARCHON_PORT": os.environ["ARCHON_PORT"]},
-                    stdin="protocol=https\nhost=github.com\npath=" + repo + "\n\n")
+                    stdin="protocol=https\nhost=github.com\npath=" + repo + "\n\n", mask=False)
     token = next((line[9:] for line in asked["stdout"].splitlines() if line.startswith("password=")), "")
     if not token:
         return None, "Archon's credential helper gave no token: " + (asked["stderr"].strip()[:300] or "no answer")

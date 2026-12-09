@@ -895,6 +895,7 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 
 ### `tools/rcf_ready.py`
 
+- In App mode, export the App settings and `ARCHON_PORT` as for a CLI run ([setup](setup.md#machine-setup)).
 - `tools/rcf_ready.py <project>` lists the project's open factory draft PRs with base `target_branch` that pass the ready rule (see [Publish](#10-publish)), and says why each other draft stays a draft; with `--apply` it marks the green ones ready.
 - It uses the same rule as preflight and merges nothing.
 - It reads `FACTORY_GH_TOKEN` from the environment and follows the same rule as the gate.
@@ -970,6 +971,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 
 ### `tools/rcf_refresh.py`
 
+- In App mode, export the App settings and `ARCHON_PORT` as for a CLI run ([setup](setup.md#machine-setup)).
 - `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check.
 - It needs `gh`, `archon` and [Archon's forge config](setup.md#machine-setup) (setup step 7), without `--apply` too.
 - It reads `FACTORY_SIGNING_CONFIG`, `FACTORY_GH_TOKEN`, every deny-list variable the policy names (`deny_list_env`, also an oracle's own) and, for analysis PRs, the data folder variable from the shell's environment, not from `~/.archon/.env`. Without the deny-list variables, the comment on a PR names no file or check.

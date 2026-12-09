@@ -88,13 +88,13 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 1. [ ] Archon, the pack and the automation signing identity are installed ([Machine setup](setup.md#machine-setup)).
 2. [ ] `~/.archon/.env` holds the variables below. Their values never go into a repository.
    - `FACTORY_SIGNING_CONFIG`.
-   - `FACTORY_GH_TOKEN`, optional: the token of the automation account. [Machine setup](setup.md#machine-setup) gives its scopes and the remote URL it needs.
+   - `FACTORY_GH_TOKEN`, optional: the token of the automation account (or the GitHub App settings of [Machine setup](setup.md#machine-setup), step 6). [Machine setup](setup.md#machine-setup) gives its scopes and the remote URL it needs.
    - Each variable the policy names.
    - For the bench: the [bench variables](bench.md#machine-settings-archonenv).
 3. [ ] `archon serve` and the wake watcher (`archon workflow wake --watch`) were restarted after the last change of that file.
 4. [ ] For `rcf-analyze`: `podman` is installed ([Machine](analyze.md#machine)).
 5. [ ] The triggers and bindings of [Labels and bindings](#labels-and-bindings) are registered, and `archon trigger check` passes.
-6. [ ] The automation account is a collaborator of the repository with write access, for labels, pushes and pull requests.
+6. [ ] The automation account is a collaborator of the repository with write access (or the App is installed on it), for labels, pushes and pull requests.
 7. [ ] With `publication: "pull-request"`: Archon's forge is configured ([Machine setup](setup.md#machine-setup), step 7).
 
 ## Check
