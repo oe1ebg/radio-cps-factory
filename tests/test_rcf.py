@@ -4040,6 +4040,15 @@ class RoundTests(Repo):
         self.assertIn("base commit " + self.gates.head(), sent[0][1])
         self.assertNotIn(ids[0], sent[0][1])
 
+    def test_a_deliver_run_whose_leak_terms_cannot_be_read_withholds_the_check_ids_and_the_commit(self):
+        nodes = self.baseline_record([("unit", 1, False)])
+        with patch.object(rcf.Gates, "terms", side_effect=ValueError("unreadable")):
+            done, sent = self.run_issue_failed(nodes)
+        self.assertEqual(done, {"posted": True, "reason": ""})
+        self.assertIn("leak filter withheld the check ids", sent[0][1])
+        self.assertNotIn("unit,", sent[0][1])
+        self.assertNotIn(self.gates.head(), sent[0][1])
+
     def test_a_check_id_too_long_to_list_is_left_unlisted_and_the_comment_still_posts(self):
         self.withheld_comment(["a" * 65])
 
@@ -4073,6 +4082,79 @@ class RoundTests(Repo):
                               capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(json.loads(done.stdout)["posted"])
+
+    def run_other_issue_failed(self, workflow, nodes, data=None, deny="secretvendortool", policy_text=None, drop_policy=False):
+        """issue_failed for rcf-bench or rcf-analyze: no run state, the project's policy file for the leak filter."""
+        path = self.repo.parent / "outcomes.json"
+        path.write_text(json.dumps({"run_id": "run1", "nodes": [
+            {"node_id": n, "state": st, **({"error": e} if e else {})} for n, st, e in nodes]}), encoding="utf-8")
+        self.start()
+        if policy_text is not None:
+            self.write(".archon/radio-cps-factory.json", policy_text)
+        if drop_policy:
+            (self.repo / ".archon" / "radio-cps-factory.json").unlink()
+        sent = []
+
+        def fake(argv, cwd, timeout=None, host=None, stdin=None):
+            sent.append((argv, stdin))
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+        before = Path.cwd()
+        os.chdir(self.repo)
+        try:
+            with patch.dict(os.environ, {"NODE_OUTCOMES_FILE": str(path), "WORKFLOW_ID": "run1", "RCF_TEST_DENY": deny}):
+                return rcf.issue_failed({"workflow": workflow, **(data or {})}, fake), sent
+        finally:
+            os.chdir(before)
+
+    def test_bench_and_analyze_comment_the_failed_node_on_the_input_issue(self):
+        after_request = [("preflight", "completed", ""), ("request", "completed", ""), ("queue-check", "failed", "boom in /Users/x"),
+                         ("result", "failed", "Node queue-check failed")]
+        for workflow in ("bench", "analyze"):
+            for nodes, node, advice in ((after_request, "queue-check", "workflow resume run1"),
+                                        (self.PREFLIGHT_FAILED, "preflight", "start the run again")):
+                with self.subTest(workflow=workflow, node=node):
+                    done, sent = self.run_other_issue_failed(workflow, nodes, {"issue": "7"})
+                    self.assertEqual(done, {"posted": True, "reason": ""})
+                    self.assertEqual(len(sent), 1)
+                    argv, text = sent[0]
+                    self.assertEqual(argv[:4], ["gh", "issue", "comment", "7"])
+                    self.assertIn("rcf-" + workflow + " run run1 ended: failed, node " + node, text)
+                    self.assertIn(advice, text)
+                    for leak in ("boom", "/Users", "Signing identity"):
+                        self.assertNotIn(leak, text)
+
+    def test_bench_and_analyze_post_nothing_when_the_leak_filter_finds_something(self):
+        for workflow in ("bench", "analyze"):
+            with self.subTest(workflow=workflow):
+                done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, deny="run1")
+                self.assertEqual((done, sent), ({"posted": False, "reason": "comment_withheld"}, []))
+
+    def test_bench_and_analyze_post_the_fixed_words_when_the_policy_cannot_be_read(self):
+        bad = json.dumps({**policy(), "oracles": [{"deny_list_env": ["RCF_TEST_DENY"]}]})
+        for workflow in ("bench", "analyze"):
+            for label, text in (("invalid policy", bad), ("policy value of the wrong type", json.dumps({**policy(), "deny_list_env": "RCF_TEST_DENY"})),
+                                ("policy that is no JSON", "{")):
+                with self.subTest(workflow=workflow, case=label):
+                    done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, policy_text=text)
+                    self.assertEqual((done, len(sent)), ({"posted": True, "reason": ""}, 1))
+
+    def test_bench_and_analyze_post_the_fixed_words_when_the_project_has_no_policy_file(self):
+        for workflow in ("bench", "analyze"):
+            with self.subTest(workflow=workflow):
+                done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, policy_text=None, drop_policy=True)
+                self.assertEqual((done, len(sent)), ({"posted": True, "reason": ""}, 1))
+
+    def test_bench_and_analyze_post_nothing_without_an_issue_for_a_limit_a_refused_intake_or_a_normal_end(self):
+        for nodes, data, reason in (
+                (self.PREFLIGHT_FAILED, {}, "not_from_issue"),
+                (self.PREFLIGHT_FAILED, {"issue": ""}, "not_from_issue"),
+                ([("preflight", "completed", ""), ("request", "failed", "refused"), ("result", "failed", "x")], {"issue": "7"}, "not_from_issue"),
+                ([("preflight", "failed", self.LIMIT), ("result", "failed", "x")], {"issue": "7"}, "provider_limit"),
+                ([("preflight", "completed", ""), ("result", "completed", "")], {"issue": "7"}, "not_failed")):
+            for workflow in ("bench", "analyze"):
+                with self.subTest(workflow=workflow, reason=reason, data=data):
+                    done, sent = self.run_other_issue_failed(workflow, nodes, data)
+                    self.assertEqual((done, sent), ({"posted": False, "reason": reason}, []))
 
     def test_without_a_failed_node_result_routes_to_the_escalation(self):
         self.approved()

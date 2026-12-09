@@ -7,3 +7,4 @@ finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: false, status: PREFLIGHT, reason: "Preflight: the rea-container image is not on this machine", report: REPORT-FILE}
 issue-end: {posted: false, reason: not_from_issue}
+issue-failed: {posted: false, reason: not_failed}
