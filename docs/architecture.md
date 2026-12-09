@@ -209,7 +209,7 @@ Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, wit
 - The owner is always asked when checks named in the issue fail on the base commit: the gate puts them into the specification as `baseline_failing_allowed`, inside its digest, and the owner approves or rejects them.
 - To change them, reject the specification without text (a rejection with text reworks it with the same checks), edit the issue line, then remove the label and add it again. With the pack's binding, adding the label starts the new run; start it by hand only without a binding.
 - The owner's text at approval becomes `owner_decision` in the approved specification, inside its digest, and the implementer and QA follow it.
-- The leak filter checks that text first.
+- The owner texts that caused a rework (answers and feedback), in order, become `owner_answers` (a list) in the same specification. The leak filter checks all of them first; a withheld text is not used and the owner is asked again; when the specification needs no owner approval nobody can be asked, and the run stops with the reason codes. Later text wins over earlier text.
 
 #### Companions
 

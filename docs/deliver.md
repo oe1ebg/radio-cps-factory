@@ -153,7 +153,7 @@ Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:
 3. The specification gate runs again on it with the current policy and spec file: spec IDs, protected paths, safety rules, size limits, the leak filter, and the owner's text. The derived `safety` and `radio_checks` must equal the approved ones. Paths the owner approved later must not be protected now.
 4. Every reason for owner approval that the gate gives now must be among the reasons the earlier run recorded in its `spec_check` state. The PR-carry reason is excluded: the owner chose it with `target_ref`. A new reason stops the run; the owner starts it again without `reuse_spec`. A reuse never opens an approval wait and never replaces a decision.
 
-- On success the gate writes the same `approved-spec.json` (same digest, with `owner_decision` and `path_approvals`), records `approval.reused_from` and the PASS decision, and adds a note to `00-specification.md`.
+- On success the gate writes the same `approved-spec.json` (same digest, with `owner_decision`, `owner_answers` and `path_approvals`), records `approval.reused_from` and the PASS decision, and adds a note to `00-specification.md`.
 - `spec-decide` then returns PASS in the first iteration, so the `specification`, `spec-check` and `spec-review` nodes are skipped by their existing `when` and dependencies.
 - Any refusal of these checks fails the `init` node with its reason.
 - One more check follows after the checks ran, at the `baseline` node: when a check named in the issue fails on the base commit and the reused specification did not show it (`baseline_failing_allowed`), that node stops the run.

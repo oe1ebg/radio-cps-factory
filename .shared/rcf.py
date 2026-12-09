@@ -3134,14 +3134,15 @@ class Gates:
             paths = entry.get("paths") if isinstance(entry, dict) else None
             if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
                 raise fail("paths the owner approved later are malformed or protected in the current policy")
-        leaks = leakguard.scan_text(str(approved.get("owner_decision") or ""), self.terms(), leakguard.OUTBOUND_CODES,
+        owner_texts = [str(approved.get("owner_decision") or ""), *map(str, approved.get("owner_answers") or [])]
+        leaks = leakguard.scan_text("\n".join(owner_texts), self.terms(), leakguard.OUTBOUND_CODES,
                                    self.allow(), self.literals())
         if leaks:
             raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
         check = self.spec({"report": {**report, "status": "READY", "questions": []}})
         if check["status"] != "READY":
             raise fail("the current policy or spec file does not accept it: " + "; ".join(check["problems"])[:600])
-        extras = ("owner_decision", "path_approvals", "baseline_failing_allowed")
+        extras = ("owner_decision", "owner_answers", "path_approvals", "baseline_failing_allowed")
         if self.read("spec.json") != {k: v for k, v in approved.items() if k not in extras}:
             raise fail("the current policy derives other safety or radio settings for it")
         spec_check = earlier.get("spec_check") if isinstance(earlier.get("spec_check"), dict) else {}
@@ -3232,10 +3233,16 @@ class Gates:
         approved_by_owner = answer.get("decision") == "approve"
         problems, questions = check.get("problems", []), check.get("questions", [])
 
-        def rework(feedback: dict[str, Any], why: str) -> dict[str, Any]:
+        kept_texts = list(state.get("owner_texts") or [])
+
+        def rework(feedback: dict[str, Any], why: str, texts: list[str] | None = None) -> dict[str, Any]:
+            """texts: the owner texts to keep for the approved specification; by default the earlier ones plus this
+            round's answer or feedback."""
             if state.get("spec_round", 1) > SPEC_REWORKS:
                 return {"status": "STOPPED", "reason": "Rework limit reached: " + why}
-            self.update(spec_round=state.get("spec_round", 1) + 1, spec_rework=feedback)
+            if texts is None:
+                texts = kept_texts + ([text] if text and ("owner_answers" in feedback or "owner_feedback" in feedback) else [])
+            self.update(spec_round=state.get("spec_round", 1) + 1, spec_rework=feedback, owner_texts=texts)
             return {"status": "REWORK", "reason": why}
 
         if len(text) > OWNER_TEXT_MAX:
@@ -3253,21 +3260,37 @@ class Gates:
                 return rework({"problems": problems, "questions": questions, "owner_answers": text},
                               "the owner answered the questions" if questions else "the gate found problems")
             return {"status": "STOPPED", "reason": "Stopped at the specification: " + "; ".join(problems)[:600]}
-        if check.get("approval_required"):
-            if not approved_by_owner:
-                if text:
-                    return rework({"owner_feedback": text}, "the owner asked for changes")
-                return {"status": "REJECTED", "reason": "Specification rejected by the owner"}
-            # The owner's text settles the specification's decisions, so it becomes part of the approved
-            # specification (and its digest), where the implementer and QA read it. The leak filter withholds it like
-            # any other text; then the owner is asked again, with the reason codes.
-            leaks = leakguard.scan_text(text, self.terms(), leakguard.OUTBOUND_CODES, self.allow(), self.literals())
-            if leaks:
-                return rework({"withheld_owner_text": leaks, "owner_text_refused": "Your last text was not used: the "
-                               "leak filter withheld it (" + ", ".join(leaks) + "). Send it again without that content.",
-                               "keep": "Return the same specification unchanged: the "
-                               "owner's approval text failed the leak filter and the owner is asked again"},
-                              "the approval text failed the leak filter (" + ", ".join(leaks) + ")")
+        owner_path = bool(check.get("approval_required"))
+        if owner_path and not approved_by_owner:
+            if text:
+                return rework({"owner_feedback": text}, "the owner asked for changes")
+            return {"status": "REJECTED", "reason": "Specification rejected by the owner"}
+        # The owner's texts settle the specification's decisions, so they become part of the approved specification
+        # (and its digest), where the implementer and QA read them, whichever way it is approved. The leak filter
+        # withholds them like any other text; then the owner is asked again, with the reason codes.
+        def scan(t: str) -> list[str]:
+            return leakguard.scan_text(t, self.terms(), leakguard.OUTBOUND_CODES, self.allow(), self.literals())
+        scanned = [scan(t) for t in kept_texts]
+        usable = [t for t, found in zip(kept_texts, scanned) if not found]
+        last = scan(text) if owner_path else []
+        leaks = sorted({c for found in scanned for c in found} | set(last))
+        if leaks and not owner_path:
+            # Nothing asks the owner on this path, so a rework would approve the next round without the text.
+            return {"status": "STOPPED", "reason": "An earlier owner text was withheld by the leak filter ("
+                    + ", ".join(leaks) + ") and the specification needs no owner approval, so no one can send it again"}
+        if leaks:
+            earlier = len(usable) < len(kept_texts)
+            who = ("An earlier answer" + (" and your last text were" if last else " was") if earlier
+                   else "Your last text was")
+            # A withheld text is not used: only the clean earlier texts stay for the next approval.
+            return rework({"withheld_owner_text": leaks, "owner_text_refused": who + " not used: the leak filter "
+                           "withheld it (" + ", ".join(leaks) + "). Send it again without that content.",
+                           "keep": "Return the same specification unchanged: the "
+                           "owner's text failed the leak filter and the owner is asked again"},
+                          "the owner's text failed the leak filter (" + ", ".join(leaks) + ")", usable)
+        if kept_texts:
+            spec = {**spec, "owner_answers": kept_texts}
+        if owner_path:
             if text:
                 spec = {**spec, "owner_decision": text}
             provenance = {"by": "owner", "text": text}
