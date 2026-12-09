@@ -3274,6 +3274,10 @@ class Gates:
         usable = [t for t, found in zip(kept_texts, scanned) if not found]
         last = scan(text) if owner_path else []
         leaks = sorted({c for found in scanned for c in found} | set(last))
+        if leaks and not owner_path:
+            # Nothing asks the owner on this path, so a rework would approve the next round without the text.
+            return {"status": "STOPPED", "reason": "An earlier owner text was withheld by the leak filter ("
+                    + ", ".join(leaks) + ") and the specification needs no owner approval, so no one can send it again"}
         if leaks:
             earlier = len(usable) < len(kept_texts)
             who = ("An earlier answer" + (" and your last text were" if last else " was") if earlier
