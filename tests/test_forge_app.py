@@ -1,0 +1,361 @@
+"""Issue #323: GitHub App mode. With GITHUB_APP_ID and a key set and no FACTORY_GH_TOKEN, gh gets a token taken fresh
+from Archon's credential helper before each call, git uses that helper, and no other credential is tried. Tokens
+here are invented; the helper is a script that counts its calls, gh is faked, git and the remotes are real."""
+import base64
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
+import test_forge_identity as I  # noqa: E402
+import test_rcf as T  # noqa: E402
+import analyze  # noqa: E402
+
+rcf = T.rcf
+APP_REPO = "owner/project"
+REPO = {"host": "github.com", "path": APP_REPO}
+BOT = "rcf-test[bot]"
+KEY_NAMES = ("GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH")
+
+
+class AppCase(unittest.TestCase):
+    """An Archon home with a counting helper, a key file and an App-mode environment."""
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = tempfile.TemporaryDirectory(prefix="rcf-app-key-")
+        cls.key = Path(cls.keys.name) / "app.pem"
+        subprocess.run(["openssl", "genrsa", "-out", str(cls.key), "2048"], check=True, capture_output=True)
+        cls.key.chmod(0o600)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.keys.cleanup()
+
+    def setUp(self):
+        rcf.FORGE_MEMO.clear()
+        rcf.APP_TOKENS.clear()
+        self.temp = tempfile.TemporaryDirectory(prefix="rcf-app-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.home = self.root / "home"
+        self.count = self.root / "count"
+        self.helper = self.helper_script('n=$(($(cat "%s" 2>/dev/null || echo 0)+1)); echo $n > "%s"; '
+                                         'cat > "%s.in"; echo username=x-access-token; echo password=ghs_fresh-$n' % (self.count, self.count, self.count))
+        env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_GH_TOKEN", *KEY_NAMES)}
+        env.update({"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY_PATH": str(self.key), "GITHUB_APP_SLUG": "rcf-test",
+                    "GH_TOKEN": "ghs_dispatch", "ARCHON_PORT": "4321", "ARCHON_GITHUB_APP_REPO": APP_REPO,
+                    "ARCHON_HOME": str(self.home)})
+        patcher = patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def helper_script(self, body):
+        helper = self.home / "bin" / "git-credential-archon"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+        return helper
+
+    def helper_calls(self):
+        return int(self.count.read_text()) if self.count.exists() else 0
+
+
+class ModeTests(AppCase):
+    def test_the_mode_follows_the_settings(self):
+        with patch.dict(os.environ, {"GITHUB_APP_PRIVATE_KEY_PATH": ""}):
+            self.assertEqual(rcf.forge_mode(), "none")
+            with patch.dict(os.environ, {"GITHUB_APP_PRIVATE_KEY": "inline"}):
+                self.assertEqual(rcf.forge_mode(), "app")
+        self.assertEqual(rcf.forge_mode(), "app")
+        with patch.dict(os.environ, {"GITHUB_APP_ID": " "}):
+            self.assertEqual(rcf.forge_mode(), "none")
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):
+            self.assertEqual(rcf.forge_mode(), "conflict")
+            self.assertIn("keep one", rcf.forge_mode_problem())
+            with self.assertRaises(ValueError):
+                rcf.forge_execute(["gh", "pr", "list"], self.root)
+        with patch.dict(os.environ, {"GITHUB_APP_ID": ""}), patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):
+            self.assertEqual(rcf.forge_mode(), "token")
+
+
+class ExecuteTests(AppCase):
+    def test_gh_gets_a_helper_token_and_git_the_archon_helper(self):
+        recorder = I.Recorder()
+        with patch.object(rcf, "execute", recorder):
+            rcf.forge_execute(["gh", "pr", "list"], self.root, timeout=120)
+            rcf.forge_execute(["git", "push", "origin", "a:b"], self.root, timeout=300)
+        gh, = recorder.of("gh")
+        self.assertEqual(gh[1]["env"]["GH_TOKEN"], "ghs_fresh-1")
+        self.assertNotIn("gh-shim", gh[1]["env"]["PATH"])
+        for name in ("ARCHON_PORT", "GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH"):
+            self.assertIn(name, gh[1]["secrets"].env)
+        self.assertEqual(self.helper_calls(), 1)
+        self.assertIn("path=" + APP_REPO, (self.root / "count.in").read_text())
+        argv, kwargs = recorder.of("git", "push")[0]
+        config = [argv[i + 1] for i in range(1, len(argv), 2) if argv[i] == "-c"]
+        self.assertEqual(config[:2], ["credential.helper=", "credential.https://github.com.helper="])
+        self.assertIn("credential.helper=!" + str(self.home / "bin" / "git-credential-archon"), config)
+        self.assertIn("credential.https://github.com.useHttpPath=true", config)
+        self.assertNotIn("RCF_FORGE_TOKEN", " ".join(argv))
+        self.assertEqual(kwargs["env"], {"GIT_SSH_COMMAND": "false", "ARCHON_PORT": "4321"})
+
+    def test_every_call_gets_a_fresh_token_and_no_output_holds_one(self):
+        recorder = I.Recorder(lambda argv: I.answer(argv, "saw ghs_fresh-2"))
+        with patch.object(rcf, "execute", recorder):
+            for _ in range(3):
+                rcf.forge_execute(["gh", "pr", "list"], self.root)
+        self.assertEqual([k["env"]["GH_TOKEN"] for _, k in recorder.of("gh")], ["ghs_fresh-1", "ghs_fresh-2", "ghs_fresh-3"])
+        self.assertEqual(self.helper_calls(), 3)
+        done = rcf.execute(["echo", "ghs_fresh-3 and ghs_fresh-1"], self.root)
+        self.assertNotIn("ghs_fresh", done["stdout"])
+
+    def test_no_token_means_no_gh_call_and_no_other_credential(self):
+        silent = self.helper_script('echo "no installation" >&2')
+        for label, change in (("empty helper", {}), ("no port", {"ARCHON_PORT": ""}), ("no repo", {"ARCHON_GITHUB_APP_REPO": ""})):
+            with self.subTest(label), patch.dict(os.environ, change):
+                recorder = I.Recorder()
+                with patch.object(rcf, "execute", recorder):
+                    done = rcf.forge_execute(["gh", "pr", "list"], self.root)
+                self.assertEqual(recorder.of("gh"), [])
+                self.assertEqual(done["exit_code"], 1)
+                self.assertTrue(done["stderr"])
+        silent.unlink()
+        recorder = I.Recorder()
+        with patch.object(rcf, "execute", recorder):
+            done = rcf.forge_execute(["gh", "pr", "list"], self.root)
+        self.assertEqual((recorder.of("gh"), done["exit_code"]), ([], 1))
+        self.assertIn("missing", done["stderr"])
+
+    def test_git_asks_only_archon_helper_by_path(self):
+        glob = self.root / "gitconfig"
+        marker = self.root / "asked"
+        ask = '!f() { touch ' + str(marker) + '; echo password=other; }; f'
+        glob.write_text('[credential]\n\thelper = ' + ask + '\n[credential "https://github.com"]\n\thelper = ' + ask + "\n")
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": str(glob), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+        done = subprocess.run(["git", *rcf.app_git_prefix(), "credential", "fill"], cwd=repo, env=env, capture_output=True,
+                              text=True, input="protocol=https\nhost=github.com\npath=owner/project.git\n\n", timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIn("password=ghs_fresh-1", done.stdout)
+        self.assertIn("path=owner/project.git", (self.root / "count.in").read_text())
+
+    def test_the_remote_must_be_https_on_github(self):
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        for name, url in (("web", "https://github.com/o/r.git"), ("other", "https://git.example.invalid/o/r.git"),
+                          ("ssh", "git@github.com:o/r.git")):
+            subprocess.run(["git", "remote", "add", name, url], cwd=repo, check=True)
+        self.assertEqual(rcf.forge_remote_problem(repo, "web"), ("github.com", None))
+        self.assertIn("github.com", rcf.forge_remote_problem(repo, "other")[1])
+        self.assertIn("not an HTTPS URL", rcf.forge_remote_problem(repo, "ssh")[1])
+
+
+class IdentityTests(AppCase):
+    def call(self, login=BOT, repo=REPO, **change):
+        forge = F.Forge(other=rcf.execute, login=login)
+        recorder = I.Recorder(lambda argv: I.answer(argv, login + "\n"))
+        recorder.real = forge
+        with patch.dict(os.environ, change), patch.object(rcf, "execute", recorder):
+            try:
+                return rcf.forge_call(self.root, repo, "pr.ready", {"ref": {"repo": repo, "number": 1}}), forge
+            except ValueError as exc:
+                self.failure = str(exc)
+                return None, forge
+
+    def test_the_bot_login_passes_without_actor_self(self):
+        done, forge = self.call()
+        self.assertIsNotNone(done)
+        self.assertEqual([op for op, _ in forge.calls], ["pr.ready"])
+
+    def test_another_actor_writes_nothing(self):
+        done, forge = self.call(login="other[bot]")
+        self.assertIsNone(done)
+        self.assertIn("not as " + BOT, self.failure)
+        self.assertEqual(forge.calls, [])
+
+    def test_the_helper_path_must_serve_the_typed_calls(self):
+        for label, kwargs in (("no port", {"change": {"ARCHON_PORT": ""}}), ("no ghs token", {"change": {"GH_TOKEN": "x"}}),
+                              ("another repository", {"repo": {"host": "github.com", "path": "owner/other"}}),
+                              ("no slug", {"change": {"GITHUB_APP_SLUG": " "}})):
+            with self.subTest(label):
+                rcf.FORGE_MEMO.clear()
+                done, forge = self.call(**kwargs.get("change", {}), **({"repo": kwargs["repo"]} if "repo" in kwargs else {}))
+                self.assertIsNone(done)
+                self.assertIn("nothing was written", self.failure)
+                self.assertEqual(forge.calls, [])
+
+
+class PreflightTests(AppCase, T.Repo):
+    preflight = I.PreflightTests.preflight
+
+    def setUp(self):
+        AppCase.setUp(self)
+        T.Repo.setUp(self)
+
+    def login(self, argv):
+        return I.answer(argv, BOT + "\n") if argv[1] == "api" else I.answer(argv, "[]")
+
+    def app_preflight(self, gh=None, **change):
+        with patch.dict(os.environ, change), patch.object(rcf, "forge_remote_problem", return_value=(None, None)), \
+                patch.object(rcf, "forge_repository", return_value=REPO):
+            return self.preflight(gh or self.login)
+
+    def test_the_bot_is_recorded_as_forge_login(self):
+        result, saved = self.app_preflight()
+        self.assertIsNotNone(result, saved["problems"])
+        self.assertEqual((saved["forge_login"], saved["forge_actor"]), (BOT, BOT))
+        self.assertIn("GitHub App mode", saved["forge_note"])
+        asked, = self.recorder.of("gh", "api")
+        self.assertIn(".data.viewer.login", asked[0])
+        self.assertNotIn("ghs_fresh", json.dumps(saved))
+
+    def test_both_settings_stop_preflight(self):
+        result, saved = self.app_preflight(FACTORY_GH_TOKEN="tok-invented")
+        self.assertIsNone(result)
+        self.assertEqual(saved["problems"], [rcf.FORGE_CONFLICT])
+
+    def test_another_actor_and_a_blank_slug_are_problems(self):
+        result, saved = self.app_preflight(lambda argv: I.answer(argv, "other[bot]\n"))
+        self.assertIsNone(result)
+        self.assertTrue(any("not as " + BOT in p for p in saved["problems"]), saved["problems"])
+        rcf.FORGE_MEMO.clear()
+        result, saved = self.app_preflight(GITHUB_APP_SLUG="")
+        self.assertIsNone(result)
+        self.assertTrue(any("GITHUB_APP_SLUG" in p for p in saved["problems"]), saved["problems"])
+
+    def test_a_missing_port_is_a_problem_with_the_hint(self):
+        result, saved = self.app_preflight(ARCHON_PORT="")
+        self.assertIsNone(result)
+        self.assertTrue(any("ARCHON_PORT" in p for p in saved["problems"]), saved["problems"])
+
+
+class SecretTests(AppCase, T.Repo):
+    def setUp(self):
+        AppCase.setUp(self)
+        T.Repo.setUp(self)
+
+    def test_checks_do_not_see_the_app_secrets(self):
+        probe = "import os\nfor name in sorted(os.environ):\n    print(name)\n"
+        self.start()
+        out = self.gates.run({"id": "env", "argv": [T.PY, "-c", probe]})["stdout"].split()
+        for name in (*KEY_NAMES, "GH_TOKEN", "GITHUB_TOKEN", "ARCHON_PORT", "ARCHON_GITHUB_APP_REPO"):
+            self.assertNotIn(name, out)
+        self.assertIn("PATH", out)
+        self.assertIn(str(self.key), rcf.secrets_for(self.gates.policy()).paths)
+
+    def test_agents_get_blanked_variables_and_cannot_read_the_key(self):
+        self.start()
+        settings = rcf.agent_settings(self.gates.policy(), self.gates.cwd)
+        self.assertEqual(settings["env"], {name: "" for name in rcf.AGENT_BLANK_ENVS})
+        self.assertIn("Read(/" + str(self.key) + ")", settings["permissions"]["deny"])
+        with patch.dict(os.environ, {"GITHUB_APP_ID": ""}):
+            self.assertEqual(list(rcf.agent_settings(self.gates.policy(), self.gates.cwd)), ["permissions"])
+
+    def test_a_data_folder_variable_cannot_be_an_app_secret(self):
+        for name in (*KEY_NAMES, "ARCHON_PORT", "ARCHON_GITHUB_APP_REPO"):
+            self.assertIn(name, analyze.RESERVED_ENVS)
+
+
+class OracleTests(AppCase):
+    def setUp(self):
+        super().setUp()
+        self.bare = self.root / "oracle.git"
+        work = self.root / "work"
+        for argv in (["git", "init", "-q", "-b", "main", str(work)], ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                     "commit", "-q", "--allow-empty", "-m", "one"], ["git", "-C", str(work), "tag", "v1"],
+                     ["git", "clone", "-q", "--bare", str(work), str(self.bare)]):
+            subprocess.run(argv, check=True, capture_output=True)
+        glob = self.root / "gitconfig"
+        glob.write_text('[url "' + str(self.bare) + '"]\n\tinsteadOf = https://github.com/owner/oracle.git\n')
+        patcher = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(glob), "GIT_CONFIG_NOSYSTEM": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.api = []
+        self.answers = {"installation": {"id": 7}, "token": {
+            "token": "ghs_read", "permissions": {"contents": "read", "metadata": "read"},
+            "repositories": [{"full_name": "owner/oracle"}]}}
+
+    def api_call(self, method, path, bearer, body=None):
+        self.api.append((method, path, bearer, body))
+        return self.answers["installation" if method == "GET" else "token"]
+
+    def checkout(self, allowed, source="owner/oracle@v1"):
+        recorder = I.Recorder()
+        with patch.object(rcf, "github_api", self.api_call), patch.object(rcf, "execute", recorder):
+            done = rcf.oracle_checkout(rcf.parse_oracle_source(source), self.root / "cache", allowed=allowed)
+        return done, recorder
+
+    def test_a_named_repository_is_fetched_with_a_read_token_for_it_alone(self):
+        (path, commit), recorder = self.checkout({"owner/oracle"})
+        self.assertTrue((path / ".git").is_dir() and commit)
+        self.assertEqual([(m, p) for m, p, _, _ in self.api],
+                         [("GET", "/repos/owner/oracle/installation"), ("POST", "/app/installations/7/access_tokens")])
+        self.assertEqual(self.api[1][3], {"repositories": ["oracle"], "permissions": {"contents": "read"}})
+        for argv, kwargs in [*recorder.of("git", "clone"), *recorder.of("git", "fetch")]:
+            self.assertEqual(kwargs["env"]["RCF_FORGE_TOKEN"], "ghs_read")
+            self.assertIn("credential.helper=", argv)
+        self.assertEqual(recorder.of("gh") + recorder.of("git", "push"), [])
+        header, payload, signature = self.api[0][2].split(".")
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+        self.assertEqual(claims["iss"], "123")
+        sig = self.root / "sig"
+        sig.write_bytes(base64.urlsafe_b64decode(signature + "=="))
+        public = subprocess.run(["openssl", "rsa", "-in", str(self.key), "-pubout"], capture_output=True, check=True).stdout
+        (self.root / "pub.pem").write_bytes(public)
+        verified = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(self.root / "pub.pem"), "-signature", str(sig)],
+                                  input=(header + "." + payload).encode(), capture_output=True)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_an_inline_key_signs_without_touching_disk(self):
+        inline = self.key.read_text().replace("\n", "\\n")
+        with patch.dict(os.environ, {"GITHUB_APP_PRIVATE_KEY_PATH": "", "GITHUB_APP_PRIVATE_KEY": inline}):
+            self.assertEqual(len(rcf.app_jwt().split(".")), 3)
+
+    def test_a_grant_wider_than_asked_is_refused_before_any_git_command(self):
+        for label, change in (("write", {"permissions": {"contents": "write"}}),
+                              ("other repository", {"repositories": [{"full_name": "owner/other"}]}),
+                              ("two repositories", {"repositories": [{"full_name": "owner/oracle"}, {"full_name": "owner/x"}]})):
+            with self.subTest(label):
+                self.answers["token"] = {**self.answers["token"], **change}
+                recorder = I.Recorder()
+                with patch.object(rcf, "github_api", self.api_call), patch.object(rcf, "execute", recorder), \
+                        self.assertRaises(ValueError) as caught:
+                    rcf.oracle_checkout(rcf.parse_oracle_source("owner/oracle@v1"), self.root / "cache", allowed={"owner/oracle"})
+                self.assertIn("read-only", str(caught.exception))
+                self.assertEqual(recorder.of("git", "clone") + recorder.of("git", "fetch"), [])
+
+    def test_a_repository_no_setting_names_gets_no_token(self):
+        with self.assertRaises(ValueError) as caught:
+            self.checkout(set())
+        self.assertEqual(self.api, [])
+        self.assertIn("source_env", str(caught.exception))
+        with self.assertRaises(ValueError):
+            self.checkout({"owner/other"})
+        self.assertEqual(self.api, [])
+
+    def test_the_names_come_from_the_policy(self):
+        policy = T.policy(oracles=[{"id": "o", "source_env": "RCF_ORACLE", "fixtures": [], "checks": []}])
+        with patch.dict(os.environ, {"RCF_ORACLE": "Owner/Oracle@v1"}):
+            self.assertEqual(rcf.oracle_repos(policy), {"owner/oracle"})
+        with patch.dict(os.environ, {"RCF_ORACLE": "ssh://host/o/r.git"}):
+            self.assertEqual(rcf.oracle_repos(policy), set())
+
+    def test_token_mode_still_clones_with_gh(self):
+        with patch.dict(os.environ, {"GITHUB_APP_ID": "", "FACTORY_GH_TOKEN": "tok-invented"}):
+            recorder = I.Recorder(lambda argv: I.answer(argv, "", 1, "stop here"))
+            with patch.object(rcf, "execute", recorder), self.assertRaises(ValueError):
+                rcf.oracle_checkout(rcf.parse_oracle_source("owner/oracle"), self.root / "cache")
+        self.assertEqual(len(recorder.of("gh", "repo", "clone")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

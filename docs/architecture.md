@@ -87,7 +87,7 @@ Preflight checks:
 - the automation signing identity (a test signature made with its key must verify against its allowed signers)
 - the deny lists
 - device isolation
-- `gh` when the policy publishes PRs, and the forge: the run's repository is the one `target_remote` pushes to, and the account of Archon's forge (recorded as `forge_actor`) is the automation account's when `FACTORY_GH_TOKEN` is set ([Forge credentials](#forge-credentials))
+- `gh` when the policy publishes PRs, and the forge: the run's repository is the one `target_remote` pushes to, and the account of Archon's forge (recorded as `forge_actor`) is the automation account's when `FACTORY_GH_TOKEN` is set, and the App's `<slug>[bot]` in App mode ([Forge credentials](#forge-credentials))
 - the oracle path
 - the agents' read denials (see [Read denials](#3-read-denials))
 - at least `min_free_gb` of free disk and at most `max_worktrees` worktrees
@@ -803,9 +803,9 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ### Secrets of the factory
 
-- Commands that the implementer wrote or influences (checks, oracle checks, `generate` commands, QA tests, `qa_setup`, the project's commit hooks during the gate's commit, radio checks) run without these environment variables: `FACTORY_SIGNING_CONFIG`, `FACTORY_BENCH_JOB_KEY`, `FACTORY_GH_TOKEN`, every deny-list variable, every oracle source and oracle runner variable, every radio port variable (a radio check keeps its own), every bench variable the policy names (`bench` and a radio's `host_env` and `checkouts_env`), and the credentials `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK` and `ANTHROPIC_API_KEY`.
+- Commands that the implementer wrote or influences (checks, oracle checks, `generate` commands, QA tests, `qa_setup`, the project's commit hooks during the gate's commit, radio checks) run without these environment variables: `FACTORY_SIGNING_CONFIG`, `FACTORY_BENCH_JOB_KEY`, `FACTORY_GH_TOKEN`, the GitHub App's `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_PRIVATE_KEY_PATH`, `ARCHON_GITHUB_APP_REPO` and `ARCHON_PORT`, every deny-list variable, every oracle source and oracle runner variable, every radio port variable (a radio check keeps its own), every bench variable the policy names (`bench` and a radio's `host_env` and `checkouts_env`), and the credentials `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK` and `ANTHROPIC_API_KEY`.
 - `PATH`, `HOME`, `LANG` and the rest stay, because builds need them.
-- The same sandbox also denies them read access to the folder of the automation private key (only the key file when that folder is the home directory or `/`), the identity file, the bench job signing key, and each file that a deny-list variable names.
+- The same sandbox also denies them read access to the folder of the automation private key (only the key file when that folder is the home directory or `/`), the identity file, the bench job signing key, the App's key file, and each file that a deny-list variable names.
 - Network access stays as it is.
 - This applies also with `allow_device_access: true`: the sandbox then denies only these reads, and preflight stops where no sandbox exists (macOS `sandbox-exec`, Linux `bwrap`).
 
@@ -822,13 +822,26 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 - Preflight reads the token's login once (`gh api user`), records only the login as `forge_login` in `preflight.json`, and reports a failing call as a problem.
 - Without the variable, `forge_login` is `null`, `gh` and git use the machine's own credential, and [typed forge calls](#forge-credentials) use the credential of Archon's forge; the two accounts are not compared. The note says so.
 - The gate masks the token's value in the output of every command it stores or raises.
-- Out of scope: the oracle repository's clone and fetch (it is another repository with its own source variable).
+- Out of scope in token mode: the oracle repository's clone and fetch (it is another repository with its own source variable). App mode gives it a scoped read token (below).
+
+**App mode** (GitHub App settings and no `FACTORY_GH_TOKEN`)
+
+- `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_PATH` or `GITHUB_APP_PRIVATE_KEY` select it, the same functions branch on it (`forge_mode`), and token mode runs the code it ran before. With both kinds of settings, preflight stops and `forge_execute` raises.
+- The App is the one `archon serve` loads from `~/.archon/.env`; a project's `.archon/.env` App is not supported. A CLI run needs `ARCHON_PORT`, or the run stops: there is no fallback credential.
+- Before each `gh` call the gate asks Archon's credential helper (`~/.archon/bin/git-credential-archon`) for a token of the run's repository (`ARCHON_GITHUB_APP_REPO`) and gives it to that call only, with Archon's `gh` shim off the `PATH`. It keeps no token, so a call late in a node gets a valid one. No token is a failed call and `gh` does not run.
+- git commands that talk to the remote reset every other credential helper and use Archon's helper by repository path; they need the server's port, which `gh` never gets. The remote must be an HTTPS URL on `github.com`.
+- The expected login is `<slug>[bot]` (`GITHUB_APP_SLUG`, which must be set). The gate reads the helper token's login through GraphQL (`viewer`), because an installation token cannot read `/user`, and records it as `forge_login`. Typed calls take the same token through Archon's refresh path; the gate checks its conditions (`ARCHON_PORT`, `ARCHON_GITHUB_APP_REPO`, a `ghs_` `GH_TOKEN`, the run's repository) and the login before every typed call, and writes nothing when one fails.
+- An oracle source given as a repository reference (`owner/repo` or an `https://github.com` URL) is fetched with a token the gate mints with the App's key (a JWT through `openssl`, then the installation token API) for that one repository with `contents: read`; a wider grant is refused. Only repositories that an oracle `source_env` variable of the policy names get one; any other stops the run with a reason naming that setting. Seeds and data folders are local and need no token.
+- Archon gives every node the installation token, the server's port and the App settings. Commands the gate runs do not get them (see [Secrets of the factory](#secrets-of-the-factory)), and the agents' settings blank `GH_TOKEN`, `GITHUB_TOKEN`, `ARCHON_PORT`, `ARCHON_GITHUB_APP_REPO` and the App key variables.
+- Known limit: Archon's credential endpoint is on the loopback interface without authentication, so a local process that finds the server's port can ask for a token. There is no network isolation.
+- Commit signing does not change: `FACTORY_SIGNING_CONFIG` signs every commit.
 
 **Typed forge calls**
 
 - The gate opens, reads by head branch, drafts, marks ready and comments on its own PRs with `archon forge` (`pr.create`, `pr.view`, `pr.draft`, `pr.ready`, `comment.upsert`), through `forge_call` in `.shared/rcf.py`.
 - These calls use the credential of the machine's Archon forge config (`forge.hosts.<host>.token_env` in `~/.archon/config.yaml`), not `GH_TOKEN`. Without a `token_env` there, the forge plugin finds a credential itself ([setup](setup.md#machine-setup), step 7).
 - With `FACTORY_GH_TOKEN` set, each gate process reads the forge's account (`actor.self`) before its first typed call and stops when it is not the token's account. Nothing is written then.
+- In App mode the account is the helper token's, read through GraphQL, and must be `<slug>[bot]`; `actor.self` is not called, because an installation token cannot read the user endpoint.
 - Without the variable there is no account to compare with: the gate records the forge's account and goes on.
 - The repository is the run's (`ARCHON_RUN_REPOSITORY`, as the engine's `repository()` reads it), or the push remote's outside a run; the two must name the same repository.
 - The `gh` calls that list PRs, create the label or read the branch rules name that repository too, so `gh` does not pick another remote of the checkout. When it cannot be decided, the call is not made. The issue calls of intake still use `gh`'s repository.
