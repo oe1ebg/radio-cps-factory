@@ -1257,10 +1257,18 @@ class ReuseSpecTests(Repo):
         self.second(approve_over_requirements=0)
         self.assertEqual(self.second_gates.state.value["approval"]["by"], "owner")
 
-    def test_reuse_needs_a_continuation_and_another_run(self):
+    def test_reuse_without_a_branch_starts_from_the_target_branch(self):
+        # The earlier run left no branch: the new run implements again from the target branch, with the approved spec.
+        earlier = self.earlier_run()
+        context = self.second(target_ref="")
+        self.assertEqual((context["target_ref"], context["pr_base"]), (None, {"branch": "main", "carried": None}))
+        decided = self.second_gates.approve({})
+        self.assertEqual((decided["status"], decided["specify"]), ("PASS", False))
+        self.assertEqual(self.second_gates.approved(), earlier)
+        self.assertEqual(self.second_gates.state.value["approval"]["reused_from"], "run1")
+
+    def test_reuse_needs_another_run(self):
         self.earlier_run()
-        with self.assertRaisesRegex(ValueError, "needs target_ref"):
-            self.second(target_ref="")
         with self.assertRaisesRegex(ValueError, "not of this run"):
             self.second("run2")
         with self.assertRaisesRegex(ValueError, "not of this run"):

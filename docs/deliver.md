@@ -132,14 +132,15 @@ Read them with `archon workflow artifacts RUN_ID`. Archon removes them after a t
 
 ### Reuse an approved specification
 
-By default the new run writes a new specification. When the request has not changed, reuse the earlier run's approved specification and save the specification agent (`reuse_spec=<run ID>`, with `target_ref`):
+By default the new run writes a new specification. When the request has not changed, reuse the earlier run's approved specification and save the specification agent (`reuse_spec=<run ID>`):
 
 ```sh
 archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" \
   --input target_ref=refs/heads/<branch> --input reuse_spec=<earlier run ID>
 ```
 
-- `reuse_spec` needs `target_ref`.
+- With `target_ref`, the run continues the earlier run's branch.
+- Without it, the run starts from `target_branch` like a new run and implements the approved specification again: use this when the earlier run left no branch.
 - When init or the baseline refuses the reuse (see below), start the run without `reuse_spec`.
 - A reused specification asks the owner nothing: the earlier approval, with the owner's text and path approvals, stands.
 - The run's `00-specification.md` says so.
