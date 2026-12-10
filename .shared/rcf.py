@@ -3557,11 +3557,11 @@ class Gates:
         # Edits that a failed attempt at this round left in the checkout. They are an implementer's work, never the
         # round base: the gates that undo an edit must still undo them.
         leftover = reopened and bool(changed(self.cwd))
-        handoff = state.get("handoff") or {}
-        if leftover and handoff.get("round") == number:
+        handoff = self.handoff_record({**state, "round": number}) if leftover else {}
+        if handoff:
             # The failed attempt got past the handoff, so opus may have worked. Its edits outside safety paths go
             # back to the version sonnet left; otherwise the next handoff would record them as sonnet's.
-            self.back_to_handoff(handoff["files"], self.policy().get("safety_paths", []), [])
+            self.back_to_handoff(handoff, self.policy().get("safety_paths", []), [])
         merge = self.sync()
         # The version of each file before the implementers work: with an open merge, that is the merge result, not
         # HEAD. Gates that undo an implementer's edit restore to it, so the target's changes stay in the candidate.
@@ -3960,9 +3960,9 @@ class Gates:
         # In a safety order opus works after sonnet and only in safety paths: every other file goes back to the
         # version sonnet left at the handoff. A sonnet edit in safety paths in an order without them is out of scope,
         # like any other, and the verdict stops the run.
-        handoff = state.get("handoff") or {}
-        if handoff.get("round") == number:
-            reverted += self.back_to_handoff(handoff["files"], policy.get("safety_paths", []), reverted)
+        handoff = self.handoff_record({**state, "round": number})
+        if handoff:
+            reverted += self.back_to_handoff(handoff, policy.get("safety_paths", []), reverted)
         generated = [] if report.get("status") == "BLOCKED" else self.generate(policy, names)
         # Against the round base: with an open merge that is the merge result, so the target's own lines are not
         # judged as the implementer's, and a withheld file goes back to it, keeping the target's change in the merge.
@@ -4237,15 +4237,30 @@ class Gates:
                 reverted.append(name)
         files, modes = self.snapshot()
         record = {"round": number, "reverted": reverted, "files": files, "modes": modes}
-        self.save("rounds/" + str(number) + "/handoff.json", record)
-        self.update(handoff=record)
+        # The record names every changed file; in a large order it exceeds the state document limit. The artifact
+        # holds it, and the state keeps its digest, so a changed or missing artifact fails the gates that read it.
+        name = "rounds/" + str(number) + "/handoff.json"
+        self.save(name, record)
+        self.update(handoff={"round": number, "reverted": reverted, "record": name, "digest": sha(record)})
         return {"round": number, "reverted": reverted, "files": sorted(files)}
 
-    def back_to_handoff(self, files: dict[str, Any], safety: list[str], skip: list[str]) -> list[str]:
+    def handoff_record(self, state: dict[str, Any]) -> dict[str, Any]:
+        """The handoff of the state's current round with its files and modes, or {} when the round has none."""
+        handoff = state.get("handoff") or {}
+        if handoff.get("round") != state.get("round"):
+            return {}
+        try:
+            record = self.read(str(handoff["record"]))
+        except (KeyError, OSError, ValueError) as exc:
+            raise ValueError("The handoff record of round " + str(handoff.get("round")) + " cannot be read") from exc
+        if sha(record) != handoff.get("digest") or record.get("round") != handoff.get("round"):
+            raise ValueError("The handoff record of round " + str(handoff.get("round")) + " does not match the run state")
+        return record
+
+    def back_to_handoff(self, handoff: dict[str, Any], safety: list[str], skip: list[str]) -> list[str]:
         """Restore every file outside safety paths that opus changed after the handoff. Returns those paths."""
         restored, base = [], self.base_files()
-        _, state = self.state.get()
-        modes = (state.get("handoff") or {}).get("modes") or {}
+        files, modes = handoff["files"], handoff.get("modes") or {}
         for name in sorted(set(changed(self.cwd)) | set(files)):
             if matches(name, safety) or name in skip:
                 continue

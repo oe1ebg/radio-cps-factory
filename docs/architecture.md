@@ -244,7 +244,7 @@ At most `max_rounds` implementation rounds, plus at most `max_qa_retries` QA-onl
 
 - The implementer works with a sandboxed shell and can start parallel read-only `explorer` subagents.
 - It runs on sonnet and leaves `safety_paths` alone.
-- When the specification touches safety paths, a second implementer on opus follows in the same round and changes only safety-path files; the handoff gate first undoes sonnet's edits there, and the checkpoint restores every other file opus changed to sonnet's version.
+- When the specification touches safety paths, a second implementer on opus follows in the same round and changes only safety-path files; the handoff gate first undoes sonnet's edits there, and the checkpoint restores every other file opus changed to sonnet's version. The handoff record (each changed file's version) stays in the round's artifacts; the run state keeps its digest, so a large order stays within the state limit and a changed record fails the gate.
 - Undone edits go back to the round's base: with an open merge, that is the merge result, so the target's changes and conflicts stay.
 
 #### Checkpoint gate

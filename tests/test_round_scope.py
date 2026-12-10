@@ -209,6 +209,41 @@ class ReopenedRoundTests(Rounds):
         handoff = self.gates.handoff({})  # sonnet changed nothing more; opus's safety edit goes back as well
         self.assertEqual((handoff["reverted"], handoff["files"]), (["src/write/backup.py"], ["src/channels.py"]))
 
+    def test_a_handoff_of_many_files_keeps_its_record_out_of_the_run_state(self):
+        self.safety_order()
+        self.gates.round_start({})
+        self.implement(8)
+        names = ["src/generated/declaring_document_with_a_long_name_%04d.json" % i for i in range(800)]
+        for name in names:
+            self.write(name, "{}\n")
+        handoff = self.gates.handoff({})
+        self.assertEqual(len(handoff["files"]), 801)
+        state = self.state()
+        self.assertLess(len(json.dumps(state)), 60000)
+        self.assertNotIn("files", state["handoff"])
+        record = json.loads((self.gates.artifacts / state["handoff"]["record"]).read_text())
+        self.assertEqual(len(record["files"]), 801)
+        # opus changes one of sonnet's files; the checkpoint still puts it back from the artifact
+        self.write(names[0], "{\"opus\": 1}\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}, "report_opus": {"status": "DONE", "summary": "s"}})
+        self.assertIn(names[0], point["reverted"])
+        self.assertEqual(self.git("show", "HEAD:" + names[0]), "{}")
+
+    def test_a_changed_handoff_record_fails_the_checkpoint(self):
+        self.safety_order()
+        self.gates.round_start({})
+        self.implement(8)
+        self.gates.handoff({})
+        path = self.gates.artifacts / self.state()["handoff"]["record"]
+        record = json.loads(path.read_text())
+        record["files"]["src/channels.py"] = None
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "does not match the run state"):
+            self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}, "report_opus": {"status": "DONE", "summary": "s"}})
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "cannot be read"):
+            self.gates.round_start({})
+
     def test_a_reopened_round_with_a_clean_checkout_takes_a_new_base(self):
         self.approved()
         self.git("push", "-q", "origin", "HEAD:main")
