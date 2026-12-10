@@ -207,7 +207,7 @@ inputs:
     description: "Optional full local branch ref to build on and integrate with. Empty: stack on the last PR of the open rcf-deliver PR stack (several independent stacks stop the run), or use the policy target."
   reuse_spec:
     default: ""
-    description: "Optional ID of an earlier run in this project whose approved specification this run reuses, without the specification agent. Needs target_ref (the earlier run's branch). The gate checks the earlier run's approved specification against its run state and the current policy, and stops the run with the reason when anything fails."
+    description: "Optional ID of an earlier run in this project whose approved specification this run reuses, without the specification agent. With target_ref (the earlier run's branch) the run continues that branch; without it the run starts like a new run and implements the specification again. The gate checks the earlier run's approved specification against its run state and the current policy, and stops the run with the reason when anything fails."
   baseline:
     default: ""
     description: "Empty: a check that already fails on the base commit stops the run before any agent starts. continue: go on with a failing baseline, for an order that repairs the target. The run state records the failing check ids and every round's brief names them (baseline_failing). The checkpoint still decides. A run from an issue names the checks in the issue's `Baseline failing:` line instead."

@@ -2718,8 +2718,6 @@ class Gates:
             parent = self.stack_parent(policy, bool(data.get("issue")))
             target_ref = parent.get("ref") if parent.get("status") in ("STACKED", "CONTINUES") else None
         reuse = str(data["reuse_spec"]).strip() if data.get("reuse_spec") else None
-        if reuse and not data.get("target_ref"):
-            raise ValueError("reuse_spec continues an earlier run's work: it needs target_ref, the earlier run's branch")
         pr_base = self.plan_base(policy, target_ref)
         if data.get("target_ref"):
             resolved = self.resolve_ref(policy, target_ref)
