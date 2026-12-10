@@ -571,8 +571,9 @@ class CommentTests(IntakeCase):
         data = {"event": "ended", "issue": 0, "source": "skipped", "input_issue": "7", "ok": False, "status": "PREFLIGHT"}
         self.assertEqual(self.post(data, "analyze"), {"posted": True, "reason": ""})
         self.assertEqual(self.posted()[-1]["body"], "rcf-analyze run abcd1234efgh ended: stopped, result PREFLIGHT.")
-        for other in ({**data, "status": "REFUSED"}, {**data, "input_issue": ""}, {**data, "source": "message"}):
-            self.assertEqual(self.post(other), {"posted": False, "reason": "not_from_issue" if other["source"] == "message" or other["status"] == "REFUSED" else "issue_comment_failed"})
+        for other in ({**data, "status": "REFUSED"}, {**data, "input_issue": ""}, {**data, "input_issue": None}, {**data, "source": "message"}):
+            self.assertEqual(self.post(other), {"posted": False, "reason": "not_from_issue"})
+        self.assertEqual(self.post({**data, "input_issue": "x"}), {"posted": False, "reason": "issue_comment_failed"})
 
     def test_a_failing_gh_is_a_reason_code_and_never_an_error(self):
         os.environ["GH_FAIL"] = "1"

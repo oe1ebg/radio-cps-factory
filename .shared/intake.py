@@ -311,6 +311,8 @@ def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
     try:
         number = issue_number(data.get("input_issue") if stopped_early else data.get("issue"))
         if number is None:
+            if stopped_early:
+                return {"posted": False, "reason": NOT_FROM_ISSUE}
             raise ValueError("No issue")
         text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"),
                             status=data.get("status"), codes=data.get("codes"), count=data.get("open"), cwd=cwd)
