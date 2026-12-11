@@ -1,6 +1,6 @@
-"""rcf-triage (issues #250 and #268, docs/intake.md): the intake with archon-triage, the route gate against the policy
+"""rcf-triage (issues #250 and #268, docs/intake.md): the intake with factory:triage, the route gate against the policy
 and its protected paths, the classifier-failure check, the reason table, the triaged comment, the rcf-* intake with
-archon-triage, and the wiring. gh is a fake script on PATH; titles and
+factory:triage, and the wiring. gh is a fake script on PATH; titles and
 bodies are invented."""
 import json
 import os
@@ -21,7 +21,7 @@ import test_intake as base  # noqa: E402  (the module: discovery would run its c
 import test_analyze as analyze_tests  # noqa: E402  (the module: its policy builders)
 import test_rcf_contracts as contracts  # noqa: E402  (the module: its YAML loader)
 
-TRIAGE = "archon-triage"
+TRIAGE = "factory:triage"
 ROUTE_ENUM = ["deliver", "bench", "analyze", "owner"]
 ALL = ["deliver", "bench", "analyze"]
 
@@ -57,7 +57,7 @@ def policy_shapes():
 
 
 class IntakeTests(base.IntakeCase):
-    """The intake gate with archon-triage: rcf-triage takes only that label; the rcf-* workflows take it in place of
+    """The intake gate with factory:triage: rcf-triage takes only that label; the rcf-* workflows take it in place of
     their own, with the same history checks against the add event of the label that is present."""
 
     def test_triage_takes_an_issue_with_archon_triage(self):
@@ -90,12 +90,12 @@ class IntakeTests(base.IntakeCase):
             self.answer(base.issue(labels=(TRIAGE,)))
             self.graphql(base.history(label=TRIAGE))
             self.assertEqual(self.get({"issue": 7}, workflow)["labeled_at"], "2026-01-02T00:00:00Z", workflow)
-            # The same history checks, against the archon-triage add event.
+            # The same history checks, against the factory:triage add event.
             self.graphql(base.history(label=TRIAGE, edited="2026-01-02T00:00:00Z"))
             self.refused("issue_edited_after_label", {"issue": 7}, workflow)
             self.graphql(base.history(label=TRIAGE, extra=[{**base.RENAME, "createdAt": "2026-01-03T00:00:00Z"}]))
             self.refused("issue_renamed_after_label", {"issue": 7}, workflow)
-            self.graphql(base.history(label="factory:" + workflow))  # the label present is archon-triage: its event counts
+            self.graphql(base.history(label="factory:" + workflow))  # the label present is factory:triage: its event counts
             self.refused("label_event_missing", {"issue": 7}, workflow)
 
     def test_with_both_labels_the_workflows_own_label_counts(self):
@@ -105,13 +105,13 @@ class IntakeTests(base.IntakeCase):
         self.graphql(base.history(label=TRIAGE, extra=[own], edited="2026-01-03T00:00:00Z"))
         got = self.get({"issue": 7}, "bench")
         self.assertEqual((got["label_actor"], got["labeled_at"]), ("second", "2026-01-05T00:00:00Z"))
-        # Only the archon-triage event exists: the own label is on the issue, so its missing event refuses.
+        # Only the factory:triage event exists: the own label is on the issue, so its missing event refuses.
         self.graphql(base.history(label=TRIAGE))
         self.refused("label_event_missing", {"issue": 7}, "bench")
 
     def test_with_neither_label_the_rcf_workflows_refuse(self):
         for workflow in ("deliver", "bench", "analyze"):
-            for labels in ((), ("bug",), ("archon-triage-ish",), ("Archon-Triage",)):
+            for labels in ((), ("bug",), ("factory:triage-ish",), ("Factory:Triage",)):
                 self.answer(base.issue(labels=labels))
                 self.refused("label_missing", {"issue": 7}, workflow)
 
@@ -298,7 +298,7 @@ class CommentTests(base.IntakeCase):
             self.post({**base_data, "route": "owner", "reason": reason})
             self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh needs an owner decision for this issue."
                              "\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nNext step: add factory:deliver, factory:bench"
-                             " or factory:analyze, or edit the issue, then remove and add archon-triage.")
+                             " or factory:analyze, or edit the issue, then remove and add factory:triage.")
 
     def test_the_comment_holds_no_agent_text(self):
         mark = "AGENT-MARKER-TEXT /srv/work/secret.bin"

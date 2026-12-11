@@ -40,7 +40,7 @@ bindings:
     item: { field: subject.number, prefix: issue- }
     inputs:
       issue: { event: subject.number }
-  # archon-triage: one label for every workflow. rcf-triage routes the issue; its outcome starts the next workflow on
+  # factory:triage: one label for every workflow. rcf-triage routes the issue; its outcome starts the next workflow on
   # the same item, with the same issue (docs/intake.md). The outcome owner starts nothing.
   triage-from-label:
     workflow: rcf-triage
@@ -51,7 +51,7 @@ bindings:
       actions: [added]
       predicates:
         - { field: subject.kind, equals: issue }
-        - { field: label.name, equals: "archon-triage" }
+        - { field: label.name, equals: "factory:triage" }
     item: { field: subject.number, prefix: issue- }
     inputs:
       issue: { event: subject.number }

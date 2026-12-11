@@ -16,7 +16,7 @@ A run that triage starts works in the repository of the issue. Only an oracle re
 ```mermaid
 flowchart TD
   owner["Owner"]
-  issue["issue with the label archon-triage"]
+  issue["issue with the label factory:triage"]
   triage["rcf-triage, in an oracle repository: routes the issue"]
   deliver["rcf-deliver, in a product repository or the issue's repository: one change"]
   oracle["rcf-oracle, child run: oracle desk"]
@@ -61,7 +61,7 @@ flowchart TD
 | Set up the machine | [Machine setup](docs/setup.md#machine-setup) |
 | Set up an oracle repository | [Set up an oracle repository](docs/oracle-repo-setup.md) |
 | Set up a product repository | [Product repository setup](docs/setup.md#product-repository-setup) |
-| Start work on an issue | Add a [start label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`archon-triage`](docs/intake.md#triage-with-archon-triage) routes the issue |
+| Start work on an issue | Add a [start label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`factory:triage`](docs/intake.md#triage-with-factorytriage) routes the issue |
 | Approve a plan or spec | [the specification](docs/deliver.md#approve-the-specification), [a bench batch](docs/bench.md#run-a-batch), [an analysis bench session](docs/analyze.md#run); decide on [kept findings of an analysis review](docs/analyze.md#review) |
 | Read a run's result | [delivery](docs/deliver.md#read-the-result), [analysis](docs/analyze.md#evidence-and-outputs), [bench batch](docs/bench.md#read-the-result) |
 | Publish analysis results as PRs | [Publication](docs/analyze.md#publication) |

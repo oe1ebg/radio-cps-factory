@@ -741,13 +741,13 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ### Triage
 
-- `rcf-triage` (entrypoint `rcf-triage`) routes one issue with the label `archon-triage`.
+- `rcf-triage` (entrypoint `rcf-triage`) routes one issue with the label `factory:triage`.
 - The intake gate reads the issue, a read-only agent proposes a route (`deliver`, `bench`, `analyze` or `owner`), a reason code and the paths the change would touch, and the route gate keeps the route only when the repository's policy allows it and no proposed path overlaps its `protected_paths`.
 - A failed agent ends the run failed with the owner comment.
 - The gate's route is the run's outcome (`returns.outcome`).
 - The pack's run-ended bindings start `rcf-deliver`, `rcf-bench` or `rcf-analyze` on the same issue; `owner` starts nothing.
 - The issue gets one comment with the route and the fixed text of the reason code.
-- Those workflows accept `archon-triage` in place of their own label.
+- Those workflows accept `factory:triage` in place of their own label.
 - See [Issue intake](intake.md).
 
 ## Analysis in an oracle repository
@@ -998,7 +998,7 @@ rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
 rcf-oracle/             entrypoint "rcf-oracle": oracle desk (child run, one per oracle)
 rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work in an oracle repository
 rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
-rcf-triage/             entrypoint "rcf-triage": routes an issue with the label archon-triage to one of the three workflows above, or to the owner
+rcf-triage/             entrypoint "rcf-triage": routes an issue with the label factory:triage to one of the three workflows above, or to the owner
 rcf-refresh/            entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)

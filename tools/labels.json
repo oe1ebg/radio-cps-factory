@@ -1,9 +1,17 @@
 [
  {
   "family": "Start",
-  "name": "archon-triage",
+  "name": "factory:triage",
   "color": "5319E7",
   "description": "Start rcf-triage: route this issue to a factory workflow or the owner",
+  "source": "Pack",
+  "everywhere": true
+ },
+ {
+  "family": "Start",
+  "name": "archon-triage",
+  "color": "7057FF",
+  "description": "Start Archon's SDLC intake on this item",
   "source": "Archon",
   "everywhere": true
  },

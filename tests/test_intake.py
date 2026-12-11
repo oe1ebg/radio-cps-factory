@@ -257,7 +257,7 @@ class RoutingTests(unittest.TestCase):
         text = (ROOT / ".pack" / "pack.yaml").read_text(encoding="utf-8")
         manifest = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))["entrypoints"]
         labelled = (("rcf-deliver", "factory:deliver"), ("rcf-bench", "factory:bench"), ("rcf-analyze", "factory:analyze"),
-                    ("rcf-triage", "archon-triage"))
+                    ("rcf-triage", "factory:triage"))
         for name, label in labelled:
             self.assertIn("workflow: " + name + "\n", text)
             self.assertIn(name, manifest)  # pack bindings refuse a workflow that no entrypoint names

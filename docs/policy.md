@@ -170,7 +170,7 @@ The checks and the coverage check together may take at most 6900 s (the `verify`
 
 ## Triage
 
-`rcf-triage` has no key of its own. The keys above decide which routes a repository allows ([how triage routes](intake.md#triage-with-archon-triage)):
+`rcf-triage` has no key of its own. The keys above decide which routes a repository allows ([how triage routes](intake.md#triage-with-factorytriage)):
 
 | Route | The policy has |
 | --- | --- |

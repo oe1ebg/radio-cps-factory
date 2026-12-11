@@ -22,7 +22,7 @@ ARCHON_LABELS = {
     "archon-size-l", "archon-needs-maintainer", "archon-triage",
 }
 # The pack labels. .shared/intake.py does not exist on this branch yet; when it does, compare with its LABELS.
-PACK_LABELS = {"factory:deliver", "factory:bench", "factory:analyze", "factory:conflict"}
+PACK_LABELS = {"factory:triage", "factory:deliver", "factory:bench", "factory:analyze", "factory:conflict"}
 
 STUB = r"""
 import os, sys
