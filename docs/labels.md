@@ -62,7 +62,7 @@ On a repository that already has Archon labels, run it once to set the palette c
 
 ## Change the palette
 
-Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every label Archon 0.18 declares and every pack label. A new Archon label or pack label needs an entry.
+Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every label Archon 0.19 declares and every pack label. A new Archon label or pack label needs an entry.
 
 ## See also
 

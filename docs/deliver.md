@@ -151,7 +151,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Same request as before" 
 Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:
 
 1. The run's state document `rcf/orders/<run ID>` exists in this project (state is per project) and records an `approved_spec_digest` and who approved (`approval`).
-2. `approved-spec.json` of that run, read with `archon workflow artifacts <run ID> approved-spec.json`, hashes to that digest. Archon 0.18 removes the artifacts of runs that ended more than `retention.days` ago (default 14), so only a run inside that window can be reused; an older one is refused with that reason.
+2. `approved-spec.json` of that run, read with `archon workflow artifacts <run ID> approved-spec.json`, hashes to that digest. Archon 0.19 removes the artifacts of runs that ended more than `retention.days` ago (default 14), so only a run inside that window can be reused; an older one is refused with that reason.
 3. The specification gate runs again on it with the current policy and spec file: spec IDs, protected paths, safety rules, size limits, the leak filter, and the owner's text. The derived `safety` and `radio_checks` must equal the approved ones. Paths the owner approved later must not be protected now.
 4. Every reason for owner approval that the gate gives now must be among the reasons the earlier run recorded in its `spec_check` state. The PR-carry reason is excluded: the owner chose it with `target_ref`. A new reason stops the run; the owner starts it again without `reuse_spec`. A reuse never opens an approval wait and never replaces a decision.
 

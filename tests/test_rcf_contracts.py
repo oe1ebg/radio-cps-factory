@@ -446,7 +446,7 @@ class DisplayTests(unittest.TestCase):
                 self.assertEqual(sorted(covered), sorted(step_ids(doc["nodes"])), workflow.name)
 
     def test_node_words_fit_archons_limit(self):
-        """Archon 0.18 ignores a node's display block, with only a warning, when its text is longer than 160
+        """Archon ignores a node's display block, with only a warning, when its text is longer than 160
         characters."""
         for workflow in workflows():
             for node in nodes(load(workflow)["nodes"]):

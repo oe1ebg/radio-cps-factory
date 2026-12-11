@@ -170,10 +170,11 @@ def bwrap_works(bwrap: str) -> str:
 # Variables a command the implementer wrote or influences must not see, besides those the policy names.
 SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", bench.JOB_KEY_ENV, "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH",
-               "ARCHON_GITHUB_APP_REPO", "ARCHON_PORT")
-# What an agent shell must not see in App mode. Archon gives every node the installation token, the server's port (the
-# gh shim and the helper need it to get a token) and the App settings; the agents' settings blank them.
-AGENT_BLANK_ENVS = ("GH_TOKEN", "GITHUB_TOKEN", "ARCHON_PORT", "ARCHON_GITHUB_APP_REPO", "GITHUB_APP_PRIVATE_KEY",
+               "ARCHON_GITHUB_APP_REPO", "ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT")
+# What an agent shell must not see in App mode. Archon gives every node the installation token, the run's credential
+# source and its secret (the gh shim and the helper need both to get a token) and the App settings; the agents'
+# settings blank them.
+AGENT_BLANK_ENVS = ("GH_TOKEN", "GITHUB_TOKEN", "ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT", "ARCHON_GITHUB_APP_REPO", "GITHUB_APP_PRIVATE_KEY",
                     "GITHUB_APP_PRIVATE_KEY_PATH")
 
 
@@ -382,11 +383,16 @@ APP_ID_ENV = "GITHUB_APP_ID"
 APP_KEY_ENVS = ("GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH")
 APP_SLUG_ENV = "GITHUB_APP_SLUG"
 APP_REPO_ENV = "ARCHON_GITHUB_APP_REPO"
+APP_URL_ENV = "ARCHON_GITHUB_APP_URL"
+CREDENTIAL_PORT_ENV = "ARCHON_GIT_CREDENTIAL_PORT"
+CREDENTIAL_ENV = "ARCHON_GIT_CREDENTIAL"
 FORGE_CONFLICT = "Both FACTORY_GH_TOKEN and GitHub App settings (GITHUB_APP_ID) are set; keep one"
-APP_PORT_HINT = ("App mode needs Archon's credential endpoint: start the run from archon serve (a binding or the "
-                 "Console), or export ARCHON_PORT with the server's port before `archon workflow run`")
+APP_PORT_HINT = ("App mode needs Archon's git credential source (ARCHON_GIT_CREDENTIAL_PORT): start the run from "
+                 "archon serve (a binding or the Console). A CLI run (`archon workflow run`) has none in App mode")
 # Installation tokens this process has seen, so that nothing it stores or raises holds one.
 APP_TOKENS: set[str] = set()
+# Outside a run, in App mode: the one-repository token a tool minted (issue #334); never in os.environ.
+TOOL_APP: dict[str, str] = {}
 
 
 def app_settings() -> bool:
@@ -427,15 +433,22 @@ def path_without_shim() -> str:
     return os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.realpath(p) != shim)
 
 
+def credential_source_env() -> dict[str, str]:
+    """What Archon's credential helper needs from the run: the loopback source and the run's secret."""
+    return {name: os.environ.get(name, "") for name in (CREDENTIAL_PORT_ENV, CREDENTIAL_ENV)}
+
+
 def app_token(repo: str, cwd: Path) -> tuple[str | None, str]:
     """(token, reason): a fresh installation token for repo from Archon's credential helper. Nothing is kept between
     calls; with no token the reason says why, and no other credential is tried."""
+    if TOOL_APP:
+        return TOOL_APP["token"], ""
     helper = archon_helper()
-    if not repo or not os.environ.get("ARCHON_PORT"):
+    if not repo or not os.environ.get(CREDENTIAL_PORT_ENV) or not os.environ.get(CREDENTIAL_ENV):
         return None, APP_PORT_HINT
     if not os.access(helper, os.X_OK):
         return None, "Archon's credential helper is missing at " + str(helper)
-    asked = execute([str(helper), "get"], cwd, timeout=30, env={"ARCHON_PORT": os.environ["ARCHON_PORT"]},
+    asked = execute([str(helper), "get"], cwd, timeout=30, env=credential_source_env(),
                     stdin="protocol=https\nhost=github.com\npath=" + repo + "\n\n", mask=False)
     token = next((line[9:] for line in asked["stdout"].splitlines() if line.startswith("password=")), "")
     if not token:
@@ -493,16 +506,19 @@ def forge_execute(argv: list[str], cwd: Path, timeout: int | None = None, host: 
 
 def app_execute(argv: list[str], cwd: Path, host: str | None, cut: Secrets, extra: dict[str, Any]) -> dict[str, Any]:
     """forge_execute in App mode. gh gets a token taken fresh from Archon's helper; git gets the helper itself and
-    the server's port, which gh never sees. A missing token is a failed result, and gh does not run."""
+    the run's credential source and secret, which gh never sees. A missing token is a failed result, and gh does not run."""
     if argv[0] == "gh":
         token, reason = app_token(os.environ.get(APP_REPO_ENV, ""), cwd)
         if token is None:
             return {"argv": argv, "isolated": False, "started_at": now(), "exit_code": 1, "timed_out": False,
                     "stdout": "", "stderr": reason}
         return execute(argv, cwd, env={"GH_TOKEN": token, "PATH": path_without_shim()}, secrets=cut, **extra)
+    if argv[0] == "git" and TOOL_APP:
+        return execute([argv[0], *forge_git_prefix(host), *argv[1:]], cwd,
+                       env={"RCF_FORGE_TOKEN": TOOL_APP["token"], "GIT_SSH_COMMAND": "false"}, secrets=cut, **extra)
     if argv[0] == "git":
         return execute([argv[0], *app_git_prefix(host), *argv[1:]], cwd,
-                       env={"GIT_SSH_COMMAND": "false", "ARCHON_PORT": os.environ.get("ARCHON_PORT", "")}, secrets=cut, **extra)
+                       env={"GIT_SSH_COMMAND": "false", **credential_source_env()}, secrets=cut, **extra)
     raise ValueError("Not a forge command: " + argv[0])
 
 
@@ -860,8 +876,8 @@ def ends(items: list[Any], limit: int) -> list[Any]:
 
 
 def archon_supported(version_text: str) -> bool:
-    """Archon 0.18.x; the CLI prints for example "Archon CLI v0.18.0"."""
-    return re.search(r"(?<![\d.])0\.18\.\d+(?![\d])", version_text) is not None
+    """Archon 0.19.x; the CLI prints for example "Archon CLI v0.19.0"."""
+    return re.search(r"(?<![\d.])0\.19\.\d+(?![\d])", version_text) is not None
 
 
 class CommitRejected(ValueError):
@@ -1673,7 +1689,7 @@ def archon_forge(cwd: Path, op: str, request: dict[str, Any]) -> Any:
         data.flush()
         try:
             ran = execute([*archon_command(), "forge", op, "--json", "--data-file", data.name], cwd,
-                          timeout=FORGE_SECONDS)
+                          timeout=FORGE_SECONDS, env=tool_forge_env())
         except OSError as exc:
             raise ValueError("forge " + op + ": the archon command did not run: " + type(exc).__name__) from None
     try:
@@ -1791,12 +1807,24 @@ def check_forge_actor(cwd: Path, repo: dict[str, str]) -> str:
     return actor_login
 
 
+def app_url_host() -> str | None:
+    try:
+        return urllib.parse.urlsplit(os.environ.get(APP_URL_ENV, "")).hostname
+    except ValueError:
+        return None
+
+
 def app_forge_problem(repo: dict[str, str]) -> str | None:
     """Why Archon's typed forge calls would not use the helper's installation token on repo. Archon takes that path
-    only when the token it hands out starts with ghs_, the port and the App's repository are set, and the call is
-    on github.com for that repository."""
+    (selectCredential) only when the token it hands out starts with ghs_, the credential source, the App's repository
+    and the App's URL are set, the URL is on github.com, and the call is on github.com for that repository."""
+    if TOOL_APP:
+        if repo.get("host") == FORGE_DEFAULT_HOST and repo.get("path", "").casefold() == TOOL_APP["repo"].casefold():
+            return None
+        return "This tool's token is for " + TOOL_APP["repo"] + ", not " + repo_name(repo)
     app_repo = os.environ.get(APP_REPO_ENV, "")
-    if not os.environ.get("ARCHON_PORT") or not app_repo or not os.environ.get("GH_TOKEN", "").startswith("ghs_"):
+    if (not os.environ.get(CREDENTIAL_PORT_ENV) or not app_repo or not os.environ.get("GH_TOKEN", "").startswith("ghs_")
+            or app_url_host() != FORGE_DEFAULT_HOST):
         return APP_PORT_HINT
     if repo.get("host") != FORGE_DEFAULT_HOST or repo.get("path", "").casefold() != app_repo.casefold():
         return "The run's repository is " + app_repo + ", not " + repo_name(repo)
@@ -2501,7 +2529,7 @@ class Gates:
         problems: list[str] = []
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
-            problems.append("Archon 0.18.x is required")
+            problems.append("Archon 0.19.x is required")
         # The scope check of a merge round runs `git merge-tree --write-tree` (git 2.38), and every merge of the target
         # reads the target's .gitattributes with `git --attr-source` (git 2.40).
         found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
@@ -2619,7 +2647,7 @@ class Gates:
             login = token_login(self.cwd)
             if login is None:
                 problems.append("The App's login could not be read through Archon's credential helper"
-                                + ("" if all(os.environ.get(n) for n in ("ARCHON_PORT", APP_REPO_ENV)) else ": " + APP_PORT_HINT))
+                                + ("" if all(os.environ.get(n) for n in (CREDENTIAL_PORT_ENV, CREDENTIAL_ENV, APP_REPO_ENV)) else ": " + APP_PORT_HINT))
             return login, problems
         login = token_login(self.cwd)
         if login is None:
@@ -3422,7 +3450,7 @@ class Gates:
         """An artifact of another run, as Archon prints it (Archon finds the run's artifacts directory)."""
         found = execute([*NativeState(self.cwd, run_id).command, "workflow", "artifacts", run_id, name], self.cwd, 60)
         if found["exit_code"] != 0 or not found["stdout"].strip():
-            # Archon 0.18 removes the artifacts of runs that ended more than retention.days ago (default 14).
+            # Archon 0.19 removes the artifacts of runs that ended more than retention.days ago (default 14).
             raise ValueError("Archon cannot read " + name + " of that run (Archon removes the files of runs that ended "
                              "more than retention.days ago, 14 by default): "
                              + (found["stderr"] or found["stdout"])[:200].strip())
@@ -6280,21 +6308,60 @@ def github_api(method: str, path: str, bearer: str, body: dict[str, Any] | None 
         raise ValueError("GitHub " + method + " " + path + " failed: " + type(exc).__name__) from None
 
 
-def repo_read_token(repo: str) -> str:
-    """A token for exactly one repository, read-only: minted with the App's key, never taken from Archon's endpoint,
-    which hands out the installation's whole write access. A grant that is wider than asked is refused."""
+def repo_token(repo: str, permissions: dict[str, str]) -> str:
+    """A token for exactly one repository with exactly these permissions: minted with the App's key, never taken from
+    Archon's credential source, which hands out the installation's whole access. A grant that is wider than asked is
+    refused (GitHub adds metadata: read to every installation token; that one is expected)."""
     jwt = app_jwt()
-    installation = github_api("GET", "/repos/" + repo + "/installation", jwt)
+    try:
+        installation = github_api("GET", "/repos/" + repo + "/installation", jwt)
+    except ValueError as exc:
+        if "answered 404" in str(exc):
+            raise ValueError("The GitHub App is not installed on " + repo) from None
+        raise
     granted = github_api("POST", "/app/installations/" + str(installation["id"]) + "/access_tokens", jwt,
-                         {"repositories": [repo.split("/")[1]], "permissions": {"contents": "read"}})
+                         {"repositories": [repo.split("/")[1]], "permissions": permissions})
     token = granted.get("token") if isinstance(granted, dict) else None
     if isinstance(token, str) and token:
         APP_TOKENS.add(token)
     names = [r.get("full_name", "").casefold() for r in granted.get("repositories") or [] if isinstance(r, dict)]
-    permissions = granted.get("permissions") if isinstance(granted.get("permissions"), dict) else {}
-    if not token or names != [repo.casefold()] or not permissions or any(v != "read" for v in permissions.values()):
-        raise ValueError("GitHub did not grant a read-only token for exactly " + repo)
+    given = granted.get("permissions") if isinstance(granted.get("permissions"), dict) else {}
+    given = {k: v for k, v in given.items() if (k, v) != ("metadata", "read")}
+    if not token or names != [repo.casefold()] or given != permissions:
+        raise ValueError("GitHub did not grant exactly " + ", ".join(f"{k}: {v}" for k, v in sorted(permissions.items()))
+                         + " for exactly " + repo)
     return token
+
+
+def repo_read_token(repo: str) -> str:
+    """A read-only token for exactly one repository (an oracle clone's)."""
+    return repo_token(repo, {"contents": "read"})
+
+
+def use_tool_app_token(cwd: Path, remote: str, permissions: dict[str, str]) -> None:
+    """For a tool that runs outside a run (tools/rcf_ready.py, tools/rcf_refresh.py): in App mode, mint a token for
+    the checkout's repository with these permissions, and use it for every gh, git and archon forge call the tool
+    makes. Archon serves tokens only to its own runs. In every other mode this does nothing. The token stays out of
+    os.environ, so no command the tool runs inherits it. Raises ValueError, before any forge call, when no token
+    can be minted."""
+    if forge_mode() != "app":
+        return
+    problem = forge_remote_problem(cwd, remote)[1]
+    if problem:
+        raise ValueError(problem)
+    got = execute(["git", "remote", "get-url", "--push", remote], cwd)
+    repo = github_repo_of(got["stdout"].strip()) if got["exit_code"] == 0 else None
+    if not repo:
+        raise ValueError("The remote " + remote + " is not a GitHub repository")
+    TOOL_APP.update({"repo": repo, "token": repo_token(repo, permissions)})
+
+
+def tool_forge_env() -> dict[str, str] | None:
+    """The environment of an `archon forge` call. Outside a run, Archon's forge takes GH_TOKEN from the call; the
+    run-identity flag keeps it over a GH_TOKEN in ~/.archon/.env (spike of issue #334)."""
+    if not TOOL_APP:
+        return None
+    return {"GH_TOKEN": TOOL_APP["token"], "GITHUB_TOKEN": "", "ARCHON_RUN_GITHUB_IDENTITY": "1"}
 
 
 def oracle_checkout(source: dict[str, str], cache: Path | None = None, allowed: set[str] | None = None) -> tuple[Path, str]:

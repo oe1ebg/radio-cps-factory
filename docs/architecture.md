@@ -23,7 +23,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 
 ## Overview
 
-- `radio-cps-factory` is an Archon 0.18 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
+- `radio-cps-factory` is an Archon 0.19 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
 - It delivers one change per run as a signed branch and, by default, a PR.
 - It never merges and never force-pushes.
 - Agents never access a device; the physical radio is used only in a radio session planned with the operator, after the candidate was validated against the project and the oracle.
@@ -81,7 +81,7 @@ The steps in detail follow.
 
 Preflight checks:
 
-- Archon 0.18.x
+- Archon 0.19.x
 - git 2.40 or newer
 - the project policy as it is now on `target_branch` (fetched from `target_remote`, not the run checkout's copy: an adopted old branch must not bring older rules; a difference is recorded and shown in the specification review)
 - the automation signing identity (a test signature made with its key must verify against its allowed signers)
@@ -665,7 +665,7 @@ How the pack keeps it out:
 - The Claude sandbox's `denyRead` restricts the shell, not the Read, Grep and Glob tools.
 - A permission deny rule `Read(//path/**)` blocks those three, and with the sandbox on, Claude Code also adds it to the shell's read denials.
 - So the delivery agents get such rules for the oracle clones and the local oracle sources, the signing files, the bench job signing key, the deny lists and Archon's environment files (see [Read denials](#3-read-denials) under What a run does).
-- A probe through an Archon 0.18 agent node on macOS found Read, Grep, Glob, the shell (also through an interpreter) and a symbolic link in the checkout into a denied folder all blocked, and the agent unable to edit, move or delete the settings file.
+- A probe through an Archon 0.18 agent node on macOS found Read, Grep, Glob, the shell (also through an interpreter) and a symbolic link in the checkout into a denied folder all blocked, and the agent unable to edit, move or delete the settings file (not repeated on 0.19).
 - Not verified: Linux.
 - The rules reach no artifact, so the prompts never name a path.
 - The oracle desk's own agent reads the oracle by design and loads no settings.

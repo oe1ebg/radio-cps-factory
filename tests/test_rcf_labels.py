@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "rcf_labels.py"
 PALETTE = json.loads((ROOT / "tools" / "labels.json").read_text(encoding="utf-8"))
 
-# The labels Archon 0.18 declares. Archon creates a missing label with its own colour and never recolours one,
+# The labels Archon 0.19 declares. Archon creates a missing label with its own colour and never recolours one,
 # so the palette must carry all of them to set the colours first.
 ARCHON_LABELS = {
     "archon-ready", "archon-plan", "archon-investigate", "archon-split", "archon-prd", "archon-needs-contract",

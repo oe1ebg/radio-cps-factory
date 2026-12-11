@@ -1,4 +1,4 @@
-# This repository's values for the SDLC pack bundled with Archon (0.18.0 or later).
+# This repository's values for the SDLC pack bundled with Archon (0.19.0 or later).
 # The pack's settings are documented in its README; policy additions are in .archon/sdlc/policy/.
 settings:
   # The merge gate trusts green GitHub checks (.github/workflows/ci.yml runs tools/ci.sh).

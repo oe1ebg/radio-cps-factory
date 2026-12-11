@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
+An [Archon](https://github.com/coleam00/Archon) 0.19 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
 One delivery run takes one request to a signed branch and, by default, a pull request. It never merges and never force-pushes.
 Further workflows work in the oracle repository: they run bench batches at the radios and analyse the vendor material.
 Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
@@ -88,7 +88,7 @@ flowchart TD
 
 ## Install
 
-Archon 0.18.x with the Claude provider, on macOS or Linux. Follow [Machine setup](docs/setup.md#machine-setup).
+Archon 0.19.x with the Claude provider, on macOS or Linux. Follow [Machine setup](docs/setup.md#machine-setup).
 
 ```sh
 archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:rcf-deliver

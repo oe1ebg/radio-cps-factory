@@ -44,7 +44,7 @@ flowchart TD
   signers --> agent
 ```
 
-1. [ ] **Install Archon.** Archon 0.18.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
+1. [ ] **Install Archon.** Archon 0.19.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
 2. [ ] **Check the platform.** macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 3. [ ] **Install the pack.** Install a release, or link a checkout for development:
 
@@ -59,11 +59,11 @@ flowchart TD
 5. [ ] **Write the machine settings.** In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable, each oracle source variable and each oracle runner variable your project policies name.
 6. [ ] **Choose the gates' GitHub credential:** a GitHub App (recommended), or the token of an automation account. Set one of the two, never both: with both set, preflight stops and says to keep one.
 
-   **GitHub App (recommended).** Archon 0.18 gets a short-lived installation token for each run's repository; the gates take a fresh one from Archon's credential helper before every call, so a node that runs for hours never uses an expired token. PRs and comments show as `<slug>[bot]`.
+   **GitHub App (recommended).** Archon 0.19 gets a short-lived installation token for each run's repository; the gates take a fresh one from Archon's credential helper before every call, so a node that runs for hours never uses an expired token. PRs and comments show as `<slug>[bot]`.
 
    - Create one App for the machine, with no webhook, and these permissions: Contents, Pull requests, Issues and Workflows read and write; Checks, Commit statuses and Actions read.
    - Install it on every repository the gates act on, and on each oracle repository that an oracle source variable names. Set it to install on any account: a second GitHub account installs the same App, and both act as the same `<slug>[bot]`.
-   - One App per machine: the App that `archon serve` loads from `~/.archon/.env`. An App set in a project's `.archon/.env` is not supported for pack runs in Archon 0.18.
+   - One App per machine: the App that `archon serve` loads from `~/.archon/.env`. An App set in a project's `.archon/.env` is not supported for pack runs in Archon 0.19.
    - Keep the App's private key in a file with mode 0600 outside every project. In `~/.archon/.env` set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH=<key file>` (or `GITHUB_APP_PRIVATE_KEY`), `GITHUB_APP_SLUG=<slug>`, `WEBHOOK_SECRET=<a random value>` (`archon serve` needs it even without a webhook) and `HOST=127.0.0.1`. The pack does not assume Archon's default slug, so `GITHUB_APP_SLUG` must be set.
    - Leave `FACTORY_GH_TOKEN` unset.
    - Start runs from `archon serve` (a binding or the Console). A CLI run needs `ARCHON_PORT` exported with the server's port; without it preflight stops and says so, and no other credential is tried.
@@ -88,7 +88,7 @@ flowchart TD
 
 7. [ ] **Set up Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`.
 
-   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.18.0`. Without it, preflight fails.
+   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.19.0`. Without it, preflight fails.
    - With the automation account's token, name it in `~/.archon/config.yaml`:
 
      ```yaml
@@ -156,7 +156,7 @@ git pull --ff-only                            # in a linked checkout, to update 
 archon hold lift                              # starts what the hold kept, in arrival order
 ```
 
-- Archon 0.18 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log.
+- Archon 0.19 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log.
 - The run row and its events stay.
 - `reuse_spec` can therefore only reuse a run that ended inside that window, and the run evidence on this machine lasts as long.
 - To keep more, set `retention.days` in the Archon config (`false` turns retention off); `archon workflow cleanup --retention` lists what the next pass would free.

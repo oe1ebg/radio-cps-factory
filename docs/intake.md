@@ -36,7 +36,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 | `rcf-analyze` | `factory:analyze` | `issue` (optional) |
 | `rcf-triage` | `archon-triage` | `issue` (required) |
 
-- `.pack/pack.yaml` declares one recommended label binding per workflow of this table: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.18 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
+- `.pack/pack.yaml` declares one recommended label binding per workflow of this table: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.19 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
 - The binding names the workflow by its YAML name. The entrypoints of `archon-plugin.json` carry the same names, because `archon pack bindings` and `archon validate` refuse a binding for a workflow that no entrypoint lists.
 - The `.shared/intake.py` gate (node `request`, after the read denials and before the first agent) turns the input into the request.
 
@@ -60,7 +60,7 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 ## Breaking change: entrypoint names
 
 - The keys under `entrypoints` in `archon-plugin.json` changed from `deliver`, `oracle`, `bench` and `analyze` to `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze`.
-- Archon 0.18 accepts a pack binding only for a workflow whose YAML name is an entrypoint key.
+- Archon 0.19 accepts a pack binding only for a workflow whose YAML name is an entrypoint key.
 - An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three.
 - A linked or project copy runs under the YAML name and does not change.
 

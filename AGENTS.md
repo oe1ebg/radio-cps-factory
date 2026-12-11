@@ -1,6 +1,6 @@
 # Agent instructions: radio-cps-factory
 
-This repository holds one Archon workflow pack (Archon 0.18): a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
+This repository holds one Archon workflow pack (Archon 0.19): a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
 
 ## Keep project, machine and oracle details out
 

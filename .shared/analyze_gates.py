@@ -357,7 +357,7 @@ class AnalyzeGates:
         problems: list[str] = []
         version = rcf.execute([*self.archon, "--version"], self.cwd) if self.archon else None
         if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
-            problems.append("Archon 0.18.x is required")
+            problems.append("Archon 0.19.x is required")
         whole: dict[str, Any] = {}
         policy: dict[str, Any] = {}
         try:

@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ARCHON_VERSION: "0.18.0"
+  ARCHON_VERSION: "0.19.0"
   BUN_VERSION: "1.4.5"
   DO_NOT_TRACK: "1"
 
@@ -39,12 +39,12 @@ jobs:
         include:
           - os: macos-15
             archon_asset: archon-darwin-arm64
-            archon_sha256: a2c75226174433490ac25897f488476c14bf07d1c4316f0c7a760479c4151388
+            archon_sha256: 0687d7b8c66ecd78decfaa726cbd916cffdc7080fbcacca0d7c5bacc130d1c71
             bun_asset: bun-darwin-aarch64
             bun_sha256: b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
           - os: ubuntu-24.04
             archon_asset: archon-linux-x64
-            archon_sha256: 42981268f7e1a1bcc5709a56b49fe7a537f0dfa6fd205a77c5c360fdf02479aa
+            archon_sha256: bb198d6ccfe8183c22ac26148f9d1b7c5927418c9bda7c9b5bcbb01f0ec4428e
             bun_asset: bun-linux-x64
             bun_sha256: 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
     steps:
