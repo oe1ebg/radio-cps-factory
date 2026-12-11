@@ -80,7 +80,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 ## Labels and bindings
 
 1. [ ] Create the labels with `tools/rcf_labels.py`, run from this pack's checkout ([Run it on a repository](labels.md#run-it-on-a-repository)).
-2. [ ] Write and register the bindings with the `archon pack bindings … --labellers` steps of [Setup for a target repository](intake.md#setup-for-a-target-repository).
+2. [ ] Write and register the delivery pack's bindings with the `archon pack bindings … --labellers` steps of [Setup for a target repository](intake.md#setup-for-a-target-repository).
 
 ## Machine setup (owner)
 

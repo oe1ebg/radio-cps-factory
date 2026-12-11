@@ -43,16 +43,22 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 ## Setup for a target repository
 
 1. Create the labels `factory:triage`, `factory:deliver`, `factory:bench` and `factory:analyze` in the repository (`tools/rcf_labels.py`, [Issue labels](labels.md)).
-2. Write the binding files for the repository. Give the logins that may start work by labelling:
+2. Write and register the delivery pack's bindings, in every repository. Give the logins that may start work by labelling. Start with `--dry-run`, which writes nothing:
 
    ```sh
-   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login>
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --dry-run
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --apply
    ```
 
-   The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. It also writes the three run-ended bindings of `rcf-triage`.
-3. Register each written file (the four triage bindings only in an oracle repository, see [Setup](#setup)) as the command prints: the label bindings in the GitHub source plugin's configuration, the run-ended bindings with `archon trigger add`. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+   The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way, without `--labellers` (Archon refuses that flag for a pack with no label binding):
 
-   The command also writes `refresh-after-merge` (an event binding) and `refresh-schedule` (a timer) of `rcf-refresh`. They are not part of the intake: register them only for a repository with `refresh_prs: true` ([Refresh of open PRs](architecture.md#refresh-of-open-prs)).
+   ```sh
+   archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --dry-run
+   archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --apply
+   ```
+
+   It holds `refresh-after-merge` (an event binding) and `refresh-schedule` (a timer) of `rcf-refresh`, in their own pack because a pack binding may name only its own pack's workflows ([Refresh of open PRs](architecture.md#refresh-of-open-prs)).
 4. Run `archon trigger check`.
 
 Without `issue`, the workflows behave as before: the run's message is the request.
@@ -60,7 +66,9 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 ## Breaking change: entrypoint names
 
 - The keys under `entrypoints` in `archon-plugin.json` changed from `deliver`, `oracle`, `bench` and `analyze` to `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze`.
-- Archon 0.19 accepts a pack binding only for a workflow whose YAML name is an entrypoint key.
+- Archon 0.19 accepts a pack binding only for a workflow that the same pack lists as an entrypoint, whose YAML name is the entrypoint key.
+- The label of `rcf-triage` is now `factory:triage`; it was `archon-triage`, which is the label of Archon's SDLC intake.
+- `rcf-refresh` moved into the `radio-cps-refresh` pack (`oe1ebg/radio-cps-refresh:rcf-refresh` when installed), with its two bindings.
 - An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three.
 - A linked or project copy runs under the YAML name and does not change.
 
