@@ -15,7 +15,7 @@ failure (at least one check exists; the policy key ci_checks: false skips this l
 a draft, and the tool says why. The tool reads PRs with `gh` in the project's checkout, marks them ready with
 `archon forge pr.ready`, and merges nothing. It needs `gh`, `archon` and Archon's forge config (docs/setup.md,
 machine setup step 7), without --apply too. If FACTORY_GH_TOKEN is set in the environment, every gh call uses that
-token, and Archon's forge credential must belong to the same account. It exits with 1 when gh or the forge failed.
+token, and Archon's forge credential must belong to the same account. In App mode (the App settings exported in the shell) the tool mints a token for exactly the project's repository with only the permissions of PERMISSIONS, and uses it for every gh, git and archon forge call; Archon serves tokens only to its own runs. Without App settings nothing changes. It exits with 1 when gh or the forge failed.
 """
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".shared"))
 import rcf  # noqa: E402
+
+# It lists and views PRs with their check rollup, and pr.ready is a pull request write.
+PERMISSIONS = {"pull_requests": "write", "checks": "read", "statuses": "read"}
 
 
 def main() -> int:
@@ -48,6 +51,10 @@ def main() -> int:
         _, remote, target = rcf.checkout_target(repo)
     except ValueError as exc:
         raise SystemExit(str(exc) + " in " + rcf.POLICY_FILE)
+    try:
+        rcf.use_tool_app_token(repo, remote, PERMISSIONS)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     found = rcf.ready_green_prs(repo, remote, target, apply=args.apply, require_checks=policy.get("ci_checks", True))
     for url in found["ready"] if args.apply else found["candidates"]:
         print(("ready: " if args.apply else "would mark ready: ") + url)

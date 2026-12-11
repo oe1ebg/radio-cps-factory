@@ -310,7 +310,8 @@ def stub_env(root):
         (bin_dir / name).write_text("#!" + sys.executable + "\n" + code)
         (bin_dir / name).chmod(0o755)
     env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(root)}
-    for name in ("ARCHON_CLI_COMMAND", "ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN"):
+    for name in ("ARCHON_CLI_COMMAND", "ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY",
+                 "GITHUB_APP_PRIVATE_KEY_PATH", "GH_TOKEN"):
         env.pop(name, None)
     return env
 
@@ -375,6 +376,14 @@ class ReadyTests(unittest.TestCase):
         (self.root / "gh.log").unlink()
         self.policy({"publication": "push"})
         self.assertIn("nothing to do", self.ready("--apply").stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_in_app_mode_without_the_app_key_nothing_is_called(self):
+        run("git", "-C", str(self.project), "remote", "set-url", "origin", "https://github.com/owner/project.git", env=self.env)
+        self.env.update({"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY_PATH": str(self.root / "missing.pem")})
+        failed = self.ready("--apply", check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("Signing the App's JWT failed", failed.stderr)
         self.assertEqual(self.calls(), [])
 
 
@@ -461,6 +470,15 @@ class RefreshTests(unittest.TestCase):
         self.env["FACTORY_SIGNING_CONFIG"] = str(self.root / "missing.json")
         failed = run(sys.executable, str(ROOT / "tools/rcf_refresh.py"), str(self.project), env=self.env, check=False)
         self.assertEqual(failed.returncode, 1)
+
+    def test_in_app_mode_without_the_app_key_nothing_is_pushed_or_called(self):
+        run("git", "-C", str(self.project), "remote", "set-url", "origin", "https://github.com/owner/project.git", env=self.env)
+        self.env.update({"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY_PATH": str(self.root / "missing.pem")})
+        failed = run(sys.executable, str(ROOT / "tools/rcf_refresh.py"), str(self.project), "--apply", env=self.env, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("Signing the App's JWT failed", failed.stderr)
+        self.assertFalse((self.root / "gh.log").exists())
+        self.assertEqual(self.remote("archon/task-rcf-deliver-9"), self.head)
 
 
 if __name__ == "__main__":
