@@ -268,8 +268,13 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 4)
         self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 4)
         self.assertEqual(text.count("issue: { event: subject.number }"), 4)
-        self.assertEqual(text.count("overlap: queue"), 8)  # and the after-merge binding of rcf-refresh
-        self.assertIn("rcf-refresh", manifest)
+        self.assertEqual(text.count("overlap: queue"), 7)
+        self.assertNotIn("rcf-refresh", text + " ".join(manifest))  # a binding names only its own pack's workflows
+        refresh = (ROOT / "packs" / "radio-cps-refresh" / ".pack" / "pack.yaml").read_text(encoding="utf-8")
+        self.assertEqual(refresh.count("workflow: rcf-refresh\n"), 2)
+        self.assertEqual(refresh.count("workflow: "), 2)
+        self.assertIn("kind: pr.lifecycle", refresh)
+        self.assertIn("schedule:", refresh)
         self.assertNotIn("label.actor", text)  # the operator adds the logins with --labellers
 
     def test_the_request_node_is_on_a_card(self):

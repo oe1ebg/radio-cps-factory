@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Point the global radio-cps-factory pack at this checkout, at a signed release, or show where it points.
+"""Point the global radio-cps-factory and radio-cps-refresh packs at this checkout, at a signed release, or show
+where they point.
 
     python3 tools/rcf_release.py --dev      # ~/.archon/workflows/radio-cps-factory -> this checkout
+                                            # ~/.archon/workflows/radio-cps-refresh -> its packs/radio-cps-refresh
     python3 tools/rcf_release.py v1.0.0     # -> tag v1.0.0, extracted with git archive (no worktree)
     python3 tools/rcf_release.py --show
 
-The repository root is the plugin root. A public repository installs the normal way instead:
-`archon plugin add oe1ebg/radio-cps-factory@v1.0.0`. Use this tool for development, or while the
+The repository root is the plugin root of the delivery pack, and packs/radio-cps-refresh is the plugin root of the
+refresh pack. A public repository installs them the normal way instead:
+`archon plugin add oe1ebg/radio-cps-factory@v1.0.0` and
+`archon plugin add oe1ebg/radio-cps-factory/packs/radio-cps-refresh@v1.0.0` (it runs as
+`oe1ebg/radio-cps-refresh:rcf-refresh`). Use this tool for development, or while the
 repository is private (`archon plugin add` cannot read a private repository). Runs freeze the pack
 they start with, so a change here affects only new runs. The tag must be signed and verify.
 """
@@ -20,6 +25,8 @@ import subprocess
 import sys
 import tarfile
 
+REFRESH_PACK = "packs/radio-cps-refresh"
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -29,9 +36,10 @@ def main() -> int:
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
     home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
-    link = home / "workflows" / "radio-cps-factory"
+    folders = [home / "workflows" / "radio-cps-factory", home / "workflows" / "radio-cps-refresh"]
     if args.show:
-        print(link, "->", os.readlink(link) if link.is_symlink() else "not linked")
+        for link in folders:
+            print(link, "->", os.readlink(link) if link.is_symlink() else "not linked")
         return 0
     if args.dev:
         target = repo
@@ -49,15 +57,18 @@ def main() -> int:
             staging.rename(target)
     else:
         parser.error("name a tag, --dev or --show")
-    if link.exists() and not link.is_symlink():
-        raise SystemExit(str(link) + " is not a symlink; move it away first")
-    link.parent.mkdir(parents=True, exist_ok=True)
-    temporary = link.with_name(link.name + ".new")
-    if temporary.is_symlink():
-        temporary.unlink()
-    temporary.symlink_to(target)
-    temporary.replace(link)
-    print(link, "->", target)
+    links = dict(zip(folders, [target, target / REFRESH_PACK]))
+    for link in links:
+        if link.exists() and not link.is_symlink():
+            raise SystemExit(str(link) + " is not a symlink; move it away first")
+    for link, destination in links.items():
+        link.parent.mkdir(parents=True, exist_ok=True)
+        temporary = link.with_name(link.name + ".new")
+        if temporary.is_symlink():
+            temporary.unlink()
+        temporary.symlink_to(destination)
+        temporary.replace(link)
+        print(link, "->", destination)
     return 0
 
 

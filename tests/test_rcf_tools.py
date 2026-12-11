@@ -238,8 +238,14 @@ class ReleaseTests(unittest.TestCase):
             link = Path(tmp) / "workflows" / "radio-cps-factory"
             self.assertTrue(link.is_symlink())
             self.assertEqual(Path(os.readlink(link)), ROOT)
-            self.assertIn("->", run(sys.executable, str(ROOT / "tools/rcf_release.py"), "--show", env=env).stdout)
+            self.assertEqual(Path(os.readlink(Path(tmp) / "workflows" / "radio-cps-refresh")), ROOT / "packs" / "radio-cps-refresh")
+            self.assertEqual(run(sys.executable, str(ROOT / "tools/rcf_release.py"), "--show", env=env).stdout.count("->"), 2)
             self.assertIn("radio-cps-factory", out)
+            link.unlink()
+            link.mkdir()
+            refused = run(sys.executable, str(ROOT / "tools/rcf_release.py"), "--dev", env=env, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("is not a symlink", refused.stderr)
 
     def test_unsigned_or_missing_tag_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

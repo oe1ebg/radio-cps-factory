@@ -1,0 +1,18 @@
+# Recommended trigger bindings of rcf-refresh (docs/intake.md). Register them only where the policy key refresh_prs
+# is true. `archon pack bindings` turns each one into a binding file for one repository.
+bindings:
+  # rcf-refresh keeps open factory PRs current (docs/architecture.md); it does something only with the policy key
+  # refresh_prs. The after-merge binding needs webhooks or `wake`; the schedule works on every install. Both share one
+  # resource: one refresh per repository at a time.
+  refresh-after-merge:
+    workflow: rcf-refresh
+    resource: refresh
+    overlap: queue
+    event:
+      kind: pr.lifecycle
+      actions: [merged]
+  refresh-schedule:
+    workflow: rcf-refresh
+    resource: refresh
+    overlap: skip
+    schedule: { interval_seconds: 1800 }

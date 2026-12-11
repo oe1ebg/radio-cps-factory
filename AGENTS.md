@@ -1,6 +1,6 @@
 # Agent instructions: radio-cps-factory
 
-This repository holds one Archon workflow pack (Archon 0.19): a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
+This repository holds two Archon workflow packs (Archon 0.19): a delivery process for radio programming software (CPS) built from reverse-engineering oracles. It is not a target project. Read [README.md](README.md) and [docs/architecture.md](docs/architecture.md) before you change behavior.
 
 ## Keep project, machine and oracle details out
 
@@ -11,7 +11,9 @@ This repository holds one Archon workflow pack (Archon 0.19): a delivery process
 
 ## Layout
 
-- The repository root is the plugin root, with `archon-plugin.json`. Each workflow lives in `<name>/<name>.yaml` with its `commands/` and `scripts/`; a folder with exactly one direct YAML file is a workflow, so keep YAML files out of `tests/`, `docs/` and `tools/`.
+- The repository holds two packs. The root is the delivery pack (delivery, oracle, bench, analysis, triage), with `archon-plugin.json`. `packs/radio-cps-refresh/` is the refresh pack (`rcf-refresh`), registered only where `refresh_prs` is true. A pack binding names only its own pack's entrypoints (Archon 0.19), so a workflow that a binding joins to another one stays in the same pack.
+- Each workflow lives in `<name>/<name>.yaml` with its `commands/` and `scripts/`; a folder with exactly one direct YAML file is a workflow, so keep YAML files out of `tests/`, `docs/` and `tools/`.
+- Each pack holds its own regular-file copy of `.shared`: a pack is installed and frozen alone, and plugin install refuses symlinks. The refresh pack's copy is generated; after every `.shared` change run `rsync -a --delete --exclude __pycache__ --exclude '*.pyc' .shared/ packs/radio-cps-refresh/.shared/` (`tests/test_rcf_contracts.py` checks it).
 - `.shared/rcf.py` holds every gate, `.shared/leakguard.py` the leak filter, `.shared/bridge.ts` runs a gate action from a script node.
 - `tools/` holds helpers that run outside workflows.
 
@@ -35,11 +37,12 @@ This repository holds one Archon workflow pack (Archon 0.19): a delivery process
 ```sh
 python3 tools/run_tests.py   # the tests of `python3 -m unittest discover -s tests`, one worker per CPU
 # Every workflow: each folder <name> with <name>/<name>.yaml. With this checkout linked (tools/rcf_release.py --dev):
-for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && archon validate workflows "$w"; done
+for f in */*.yaml packs/*/*/*.yaml; do w=$(basename "$f" .yaml); [ "$(basename "$(dirname "$f")")" = "$w" ] && archon validate workflows "$w"; done
 # Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml) of every workflow. Run them on a copy of the pack, not behind the --dev link.
 copy=$(mktemp -d) && git -C "$copy" init -q && mkdir -p "$copy/.archon/workflows/rcf" \
   && cp -R archon-plugin.json .pack .shared docs "$copy/.archon/workflows/rcf/" \
   && for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && cp -R "$w" "$copy/.archon/workflows/rcf/"; done \
+  && mkdir -p "$copy/.archon/workflows/rcf-refresh" && cp -R packs/radio-cps-refresh/. "$copy/.archon/workflows/rcf-refresh/" \
   && archon --cwd "$copy" workflow test; rm -rf "$copy"
 ```
 
