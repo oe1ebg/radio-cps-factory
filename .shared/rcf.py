@@ -2355,7 +2355,8 @@ class Gates:
             pass
 
     def context(self) -> dict[str, Any]:
-        # Only init writes the context (and the policy in it): an action reads it from the state once.
+        # Only init writes the context (and the policy in it), and the request gate its seed from an issue: an action
+        # reads it from the state once.
         context = self.cached("context", lambda: self.state.get()[1].get("context"))
         if not isinstance(context, dict):
             self._cache.pop("context", None)
@@ -2752,13 +2753,38 @@ class Gates:
         """The request of the run for the agents: the run's message, or the title and body of the issue the intake gate
         checked (.shared/intake.py). The agents read this output, never the issue tracker. A run from an issue records
         the issue number in the run state, and publish puts `Fixes #<n>` in the PR body from there, never from agent text.
-        The check IDs of the issue's `Baseline failing:` line go into the run state too; the baseline reads them there."""
+        The check IDs of the issue's `Baseline failing:` line go into the run state too; the baseline reads them there.
+        The issue's `Seed:` and `Seed paths:` lines are exported as the run inputs seed and seed_paths are at init, before
+        any agent starts, and the context records the seed."""
         got = intake.request(data, "deliver", self.cwd)
         if got["source"] == "issue":
             policy = self.policy()
             allowed = intake.baseline_line(got["request"], {c["id"] for c in [*policy["checks"], *oracle_checks(policy)]})
+            seed = intake.seed_lines(got["request"])
+            if seed:
+                self.seed_from_issue(policy, *seed)
             self.update(intake={"issue": got["issue"], **({"baseline_allowed": allowed} if allowed else {})})
         return got
+
+    def seed_from_issue(self, policy: dict[str, Any], seed: str, paths: str) -> None:
+        """The seed of the issue's lines, with the checks of the run inputs (export_seed). The body is the one the intake
+        gate read, last edited before the label was added. A run with the inputs too is refused: one source per run.
+        A repeated node with the same lines keeps the recorded seed."""
+        revision, state = self.state.get()
+        context = state["context"]
+        name, commit, patterns = parse_seed(seed, paths)
+        recorded = context.get("seed")
+        if recorded:
+            if (recorded.get("from") == "issue" and (recorded["commit"], recorded["patterns"]) == (commit, patterns)
+                    and self.resolve_project(name, self.registered_projects())[0] == recorded["project"]):
+                self.restore_seed(context)
+                return
+            raise ValueError("The run has the inputs seed and seed_paths and the issue has Seed lines: give one of them")
+        exported = self.export_seed(policy, seed, paths)
+        context = {**context, "seed": {**exported, "from": "issue"}}
+        self.save("context.json", context)
+        self.put_state(revision, {**state, "context": context})
+        self._cache.pop("context", None)
 
     def baseline(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the policy's checks and every oracle's checks on the untouched checkout, before any agent starts. A

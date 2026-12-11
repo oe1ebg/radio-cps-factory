@@ -49,6 +49,7 @@ archon --cwd /path/to/project workflow run rcf-deliver "Describe the change" \
 - `seed.json` records the project, the commit and a sha256 per file.
 - `finish` removes the copy, and so does a stop at the specification; `seed.json` stays.
 - Any other cancelled run skips `finish` and keeps the copy in its run artifacts.
+- A run from an issue names the seed in the issue's `Seed:` and `Seed paths:` lines instead ([Seed lines](intake.md#seed-lines)).
 - The agents take only radio-neutral code from a seed.
 - The diff leak filter and the deny lists apply as usual.
 

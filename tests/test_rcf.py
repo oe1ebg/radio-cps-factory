@@ -710,6 +710,59 @@ class SeedTests(Repo):
         self.assertIn("**Seed source:** 3 files at commit `" + self.commit[:12] + "`", body)
         self.assertNotIn(self.KEY, body)
 
+    # The issue's Seed lines: the same export as the run inputs, in the request gate, before any agent starts.
+    def from_issue(self, lines, source="issue"):
+        got = {"request": "# T\n\nBody\n\n" + lines, "issue": 7, "source": source, "label_actor": "o",
+               "labeled_at": "2026-01-01T00:00:00Z"}
+        with patch.object(rcf.intake, "request", return_value=got):
+            return self.gates.request({"issue": 7})
+
+    def lines(self, seed=None, paths="`shell/**`, schemas/*.json"):
+        return "Seed: " + (seed or self.KEY + "@" + self.commit) + "\nSeed paths: " + paths + "\n"
+
+    def test_the_issue_seed_lines_export_the_seed_and_the_context_records_it(self):
+        self.init(seed="")
+        self.from_issue(self.lines())
+        seed = self.gates.context()["seed"]
+        self.assertEqual((seed["project"], seed["commit"], seed["files"], seed["from"]), (self.KEY, self.commit, 3, "issue"))
+        self.assertEqual(self.gates.read("context.json")["seed"], seed)
+        self.assertEqual(self.gates.state.get()[1]["intake"], {"issue": 7})
+        self.assertEqual((self.gates.artifacts / "seed/shell/a.py").read_text(), "A = 1\n")
+        shutil.rmtree(self.gates.artifacts / "seed")
+        self.from_issue(self.lines())  # a repeated node keeps the recorded seed and restores its files
+        self.assertEqual(self.gates.context()["seed"], seed)
+        self.assertTrue((self.gates.artifacts / "seed/shell/a.py").is_file())
+
+    def test_an_issue_seed_that_is_not_allowed_or_not_exact_stops_and_records_nothing(self):
+        cases = {
+            "not in the policy's seed_sources": self.lines(seed="example/other@" + self.commit),
+            "full 40-character commit SHA": self.lines(seed=self.KEY + "@" + self.commit[:12]),
+            "match no file at": self.lines(paths="shell/**, docs/**"),
+            "without . or .. segments": self.lines(paths="shell/../README.md"),
+            "seed_line_invalid": "Seed: " + self.KEY + "@" + self.commit + "\n",
+        }
+        self.projects.append({"key": "example/other", "default_cwd": str(self.src)})
+        for message, lines in cases.items():
+            with self.subTest(message):
+                self.init(seed="")
+                with self.assertRaisesRegex(ValueError, message):
+                    self.from_issue(lines)
+                self.assertIsNone(self.gates.context()["seed"])
+                self.assertNotIn("intake", self.gates.state.get()[1])
+                self.assertFalse((self.gates.artifacts / "seed").exists())
+
+    def test_the_inputs_and_the_issue_lines_together_are_refused(self):
+        self.init()
+        recorded = self.gates.context()["seed"]
+        with self.assertRaisesRegex(ValueError, "give one of them"):
+            self.from_issue(self.lines())
+        self.assertEqual(self.gates.context()["seed"], recorded)
+
+    def test_a_typed_message_with_seed_lines_seeds_nothing(self):
+        self.init(seed="")
+        self.from_issue(self.lines(), source="message")
+        self.assertIsNone(self.gates.context()["seed"])
+
 
 class SpecificationTests(Repo):
     def test_routine_spec_needs_no_owner(self):

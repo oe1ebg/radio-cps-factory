@@ -11,6 +11,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 - [Breaking change: entrypoint names](#breaking-change-entrypoint-names)
 - [What the gate checks](#what-the-gate-checks)
 - [Failing baseline checks](#failing-baseline-checks)
+- [Seed lines](#seed-lines)
 - [Triage with archon-triage](#triage-with-archon-triage)
 - [The delivery PR closes the issue](#the-delivery-pr-closes-the-issue)
 - [Comments on the issue](#comments-on-the-issue)
@@ -80,6 +81,7 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `issue_renamed_after_label` | the title was changed at or after the time the label was last added |
 | `baseline_line_invalid` | `rcf-deliver` only: the `Baseline failing:` line is given more than once, has an empty entry or names a check twice |
 | `baseline_check_unknown` | `rcf-deliver` only: the line names a check the policy does not have (the message lists the policy's check IDs) |
+| `seed_line_invalid` | `rcf-deliver` only: a `Seed:` line without a `Seed paths:` line or the reverse, a line given more than once, an empty value or an empty path entry ([Seed lines](#seed-lines)) |
 
 ### Why the history is checked
 
@@ -119,6 +121,20 @@ The baseline lets only the named checks fail, the owner approves them at the spe
 A named check that passes on the base commit changes nothing. A named check that gave no result there (for example an oracle check whose oracle is not available) stops the run.
 
 A command that is missing on the machine can still end with an exit code; it then counts as failing, so read its log before you approve.
+
+## Seed lines
+
+A label-started `rcf-deliver` run has no run inputs other than `issue`. To give it a [seed](deliver.md#seed-files-from-another-project), name it in two lines of the issue body:
+
+```text
+Seed: other-project@<full commit SHA>
+Seed paths: src/shell/**, schemas/*.json
+```
+
+- `Seed:` takes what the input `seed` takes, and `Seed paths:` what the input `seed_paths` takes, with commas between the entries. A value may stand in backticks.
+- Both lines come together, once each. The labels' case does not matter, and spaces or tabs before them are allowed. A line in a code block counts too.
+- The request gate reads the lines from the text the label approved, before any agent starts. It exports the seed with the same checks as the inputs: the policy's `seed_sources`, a full commit SHA, files that exist at that commit, and the file and size limits. A refused seed stops the run and records nothing.
+- A run that has the inputs `seed` and `seed_paths` and the lines is refused: give one of them. A typed message is not read.
 
 ## Triage with archon-triage
 

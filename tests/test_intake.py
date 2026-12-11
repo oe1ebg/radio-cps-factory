@@ -354,6 +354,23 @@ class BaselineLineTests(unittest.TestCase):
             self.assertNotIn("zzz-secret", str(caught.exception))
 
 
+class SeedLineTests(unittest.TestCase):
+    def test_a_body_without_the_lines_names_no_seed(self):
+        for text in ("", "# T\n\nBody", "Name a seed (for example `Seed: <project>@<commit>`) in a sentence."):
+            self.assertIsNone(intake.seed_lines(text), text)
+
+    def test_the_lines_give_the_seed_and_its_paths(self):
+        text = "# T\r\n\r\n  seed: `example/src@" + "a" * 40 + "`\r\nSEED PATHS:  `docs/*.md` , src/** \r\n"
+        self.assertEqual(intake.seed_lines(text), ("example/src@" + "a" * 40, "docs/*.md,src/**"))
+
+    def test_lines_that_cannot_be_read_are_refused(self):
+        seed, paths = "Seed: example/src@" + "a" * 40, "Seed paths: src/**"
+        for text in (seed, paths, "Seed:\n" + paths, seed + "\nSeed paths:", seed + "\nSeed paths: src/**,,docs/**",
+                     seed + "\n" + seed + "\n" + paths, seed + "\n" + paths + "\n" + paths):
+            with self.assertRaisesRegex(ValueError, "seed_line_invalid", msg=text):
+                intake.seed_lines(text)
+
+
 class DeliverRoutingTests(unittest.TestCase):
     """rcf-deliver takes the same optional input and request node as the other workflows (issue #232)."""
     def doc(self):
