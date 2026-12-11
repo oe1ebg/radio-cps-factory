@@ -24,6 +24,8 @@ GH_SECONDS = 60
 FIELDS = "number,title,body,state,labels,url"
 POSITIVE = re.compile(r"[1-9][0-9]{0,9}")
 BASELINE_LINE = re.compile(r"(?im)^[ \t]*baseline failing:(.*)$")
+SEED_LINE = re.compile(r"(?im)^[ \t]*seed:(.*)$")
+SEED_PATHS_LINE = re.compile(r"(?im)^[ \t]*seed paths:(.*)$")
 
 REASONS = {
     "issue_invalid": "The issue input is not a positive whole number",
@@ -38,6 +40,7 @@ REASONS = {
     "baseline_line_invalid": "The issue's Baseline failing line is given more than once, has an empty entry or names a "
                              "check twice",
     "baseline_check_unknown": "The issue's Baseline failing line names a check the policy does not have",
+    "seed_line_invalid": "The issue's Seed and Seed paths lines must come together, once each, and not be empty",
 }
 # One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
 # and {repo} from the checkout's remote.
@@ -176,6 +179,21 @@ def baseline_line(text: str, known: set[str]) -> list[str]:
     if set(ids) - known:
         raise refuse("baseline_check_unknown", ". The policy's check IDs: " + ", ".join(sorted(known)))
     return sorted(ids)
+
+
+def seed_lines(text: str) -> tuple[str, str] | None:
+    """The request's `Seed: <project>@<commit>` and `Seed paths: <path or glob>, ...` lines as (seed, seed_paths);
+    None without either line. The values are not checked here: the request gate exports them with the same checks as
+    the run inputs seed and seed_paths. A line that is read wrongly must not pass as no line, so one line without the
+    other, a repeated line or an empty value is refused."""
+    seeds, paths = SEED_LINE.findall(text), SEED_PATHS_LINE.findall(text)
+    if not seeds and not paths:
+        return None
+    unquote = lambda value: re.sub(r"^`(.*)`$", r"\1", value.strip()).strip()
+    entries = [unquote(part) for part in paths[0].split(",")] if len(paths) == 1 else []
+    if len(seeds) != 1 or len(paths) != 1 or not unquote(seeds[0]) or not entries or "" in entries:
+        raise refuse("seed_line_invalid")
+    return unquote(seeds[0]), ",".join(entries)
 
 
 # -- comments back on the issue (docs/intake.md)
