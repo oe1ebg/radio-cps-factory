@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -26,6 +27,7 @@ class Host:
         self.home, self.repos, self.calls, self.check_ok = home, {}, [], True
         self.projects, self.remove_ok = {}, True
         self.state, self.revision, self.state_ok = None, 0, True
+        self.missing = set()
 
     def add(self, name, descriptor=None, old=None, archived=False):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
@@ -89,6 +91,8 @@ class Host:
             return {"code": 0, "out": "", "err": ""}
         if args[:2] == ["pack", "bindings"]:
             pack, repo = args[2], args[args.index("--repo") + 1].split("/", 1)[1]
+            if pack in self.missing:
+                return {"code": 1, "out": "", "err": "Error: No workflow pack '" + pack + "' was found from /x."}
             if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
                 return {"code": 1, "out": "", "err": "counts as written by hand"}  # Archon writes nothing
             if "--dry-run" in args:
@@ -155,8 +159,15 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(len(self.host.applied("radio-cps-refresh")), 1)
         self.host.repos["org/prod".split("/")[1]]["files"][".archon/factory.json"] = PRODUCT
         code, lines = self.run_all()
-        self.assertEqual(lines["org/prod"]["action"], "bound")
+        self.assertEqual(lines["org/prod"]["action"], "retired")
         self.assertFalse(list((self.home / "triggers").glob("radio-cps-refresh-*")))
+        self.host.repos["prod"]["files"][".archon/factory.json"] = PRODUCT_REFRESH
+        self.run_all()
+        self.host.repos["prod"]["files"][".archon/factory.json"] = PRODUCT
+        lines = self.run_all(apply=False)[1]
+        self.assertEqual(lines["org/prod"]["action"], "would_retire")
+        self.assertTrue(list((self.home / "triggers").glob("radio-cps-refresh-*")))
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "remove"]][1:])
 
     def test_a_software_factory_descriptor_binds_with_absolute_policy_paths(self):
         self.host.add("web", descriptor=json.dumps({"schema_version": 1, "profile": "site", "land_gate": "shadow"}))
@@ -407,6 +418,97 @@ class BindingTests(unittest.TestCase):
         del self.host.repos["prod"]
         self.assertEqual(self.run_all(apply=False, retire_missing=True)[1]["org/prod"]["action"], "would_retire")
         self.assertTrue(list((self.home / "triggers").glob("*.json")))
+
+    def test_deny_list_variables_come_from_the_archon_env_file_and_the_environment_wins(self):
+        deny = json.dumps({"schema_version": 1, "profile": "product", "deny_list_env": ["RCF_TEST_DENY"], "spec_file": "inventedterm.md"})
+        self.host.add("prod", descriptor=deny)
+        warned = []
+        with patch.dict("os.environ"):
+            os.environ.pop("RCF_TEST_DENY", None)
+            lines = []
+            fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, apply=True,
+                      warn=warned.append).all(lines.append)
+            self.assertEqual((lines[0]["action"], lines[0]["codes"]), ("refused", ["descriptor_unscannable"]))
+            self.assertIn("RCF_TEST_DENY", " ".join(warned))
+            (self.home / ".env").write_text("RCF_TEST_DENY=zzqqxx\n")
+            self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
+        with patch.dict("os.environ"):
+            os.environ.pop("RCF_TEST_DENY", None)
+            (self.home / ".env").write_text("export RCF_TEST_DENY='inventedterm'\n")
+            warned.clear()
+            lines = []
+            fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, apply=True,
+                      warn=warned.append).all(lines.append)
+            self.assertEqual(lines[0]["codes"][0], "descriptor_leak")
+            self.assertNotIn("inventedterm", json.dumps(lines) + " ".join(warned))
+        with patch.dict("os.environ", {"RCF_TEST_DENY": "zzqqxx"}):
+            self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
+
+    def test_an_unreadable_archon_env_file_stops_the_tool(self):
+        deny = json.dumps({"schema_version": 1, "profile": "product", "deny_list_env": ["RCF_TEST_DENY"]})
+        self.host.add("prod", descriptor=deny)
+        (self.home / ".env").write_bytes(b"\xff\xfe=\x80")
+        with patch.dict("os.environ"):
+            os.environ.pop("RCF_TEST_DENY", None)
+            with self.assertRaises(fb.Stop):
+                self.run_all()
+
+    def test_a_missing_software_factory_pack_has_its_own_code(self):
+        self.host.add("web", descriptor=SITE)
+        self.host.missing.add(fb.SF_PACK)
+        code, lines = self.run_all()
+        self.assertEqual((code, lines["org/web"]["codes"]), (1, ["sf_pack_missing"]))
+        self.assertEqual(self.host.applied(), [])
+
+    def test_adopt_replaces_a_differing_entry_only_where_a_provenance_file_has_its_id(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+        planned = events[0]
+        edited = {**planned, "extra": True}
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
+        self.host.state, self.host.revision = None, 0  # written before the record existed
+        code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
+        code, lines = self.run_all(adopt=True)
+        self.assertEqual((code, lines["org/prod"]["action"]), (0, "bound"))
+        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [planned])
+        self.assertIn("org/prod", self.host.state["repos"])
+        self.assertEqual(json.loads(self.sources.with_name("sources.json.bak").read_text())["sources"][0]["config"]["bindings"], [edited])
+        # without the provenance file the entry stays hand-written
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
+        self.host.state, self.host.revision = None, 0
+        for path in (self.home / "bindings" / "org/prod").glob("*label.json"):
+            path.unlink()
+        code, lines = self.run_all(adopt=True)
+        self.assertEqual(lines["org/prod"]["codes"], ["binding_hand_written"])
+
+    def test_a_write_error_after_apply_stops_with_the_file_and_what_was_applied(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        original = fb.atomic_write
+
+        def failing(path, value):
+            if path == self.sources:
+                raise OSError(13, "Permission denied", str(path))
+            original(path, value)
+        with patch.object(fb, "atomic_write", failing):
+            with self.assertRaises(fb.Stop) as caught:
+                self.run_all()
+            self.assertIn(str(self.sources), str(caught.exception))
+            self.assertIn("Archon applied", str(caught.exception))
+            with patch("builtins.print"):
+                self.assertEqual(fb.main(["--owner", "org", "--apply", "--sources", str(self.sources), "--pack-dir", "/pack"], self.host), 1)
+        self.assertIsNone(self.host.state)
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
+        self.assertIn("org/prod", self.host.state["repos"])
+
+    def test_a_failed_atomic_write_leaves_no_temporary_file_and_names_the_target(self):
+        target = self.home / "out" / "x.json"
+        with patch.object(os, "replace", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError) as caught:
+                fb.atomic_write(target, {})
+        self.assertEqual(caught.exception.filename, str(target))
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
