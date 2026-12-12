@@ -39,7 +39,9 @@ class PolicyTypeTests(unittest.TestCase):
         for key, values in (("min_free_gb", ("lots", "20", -1, 1.5, True, None)),
                             ("max_worktrees", ("many", -1, 2.0, True)),
                             ("max_rounds", ("4", True, 2.0)), ("max_qa_retries", ("2", True, False)),
-                            ("max_review_rounds", ("2", True, -1, 5))):
+                            ("max_review_rounds", ("2", True, -1, 5)),
+                            ("check_niceness", ("10", True, -1, 20, 1.5)),
+                            ("check_jobs", ("4", True, 0, -1, 1.5, 1025))):
             for value in values:
                 self.refused(key, **{key: value})
 

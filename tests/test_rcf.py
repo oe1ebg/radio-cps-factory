@@ -547,6 +547,46 @@ class NestedSandboxEnvTests(unittest.TestCase):
         self.assertEqual(rcf.execute(self.MARKER, Path.cwd(), isolate=True)["stdout"].strip(), "1")
 
 
+class CheckLimitsTests(unittest.TestCase):
+    """Gate-run commands run niced, are told they run under the gate, and get the optional job cap."""
+    PROBE = [PY, "-c", "import os; print(os.nice(0), os.environ.get('RCF_GATE_CHECK'), os.environ.get('RCF_CHECK_JOBS'),"
+             " os.environ.get('MAKEFLAGS'), os.environ.get('CARGO_BUILD_JOBS'), os.environ.get('RUST_TEST_THREADS'),"
+             " os.environ.get('PYTEST_XDIST_AUTO_NUM_WORKERS'))"]
+
+    def run_probe(self, policy, **kwargs):
+        limits = rcf.check_limits(policy)
+        with patch.dict(os.environ, {}, clear=False):
+            for name in ("RCF_CHECK_JOBS", "MAKEFLAGS"):
+                os.environ.pop(name, None)
+            return rcf.execute(self.PROBE, Path.cwd(), env=limits["env"], nice=limits["nice"], **kwargs)["stdout"].split()
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX nice")
+    def test_default_is_niceness_10_and_the_marker_without_a_job_cap(self):
+        base = os.nice(0)
+        self.assertEqual(self.run_probe({}), [str(base + 10), "1", "None", "None", "None", "None", "None"])
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX nice")
+    def test_niceness_0_leaves_the_priority_and_keeps_the_marker(self):
+        self.assertEqual(self.run_probe({"check_niceness": 0})[:2], [str(os.nice(0)), "1"])
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX nice")
+    def test_job_cap_sets_the_usual_variables(self):
+        self.assertEqual(self.run_probe({"check_jobs": 3})[2:], ["3", "-j3", "3", "3", "3"])
+
+    @unittest.skipUnless(DARWIN and Path("/usr/bin/sandbox-exec").exists(), "needs macOS sandbox-exec")
+    def test_niceness_applies_inside_the_isolation(self):
+        self.assertEqual(self.run_probe({}, isolate=True)[:2], [str(os.nice(0) + 10), "1"])
+
+    def test_a_missing_nice_command_fails_closed_and_niceness_0_needs_none(self):
+        with patch.object(rcf.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "check_niceness"):
+                rcf.nice_prefix(10)
+            self.assertEqual(rcf.nice_prefix(0), [])
+
+    def test_the_marker_does_not_replace_the_sandbox_marker(self):
+        self.assertNotIn("RCF_NESTED_SANDBOX", rcf.check_limits({})["env"])
+
+
 class LinuxIsolationTests(unittest.TestCase):
     """On Linux, bubblewrap gives gate commands an empty /dev; only the radio port is bound in. Fails closed."""
     def linux(self, which="/usr/bin/bwrap", probe=""):
