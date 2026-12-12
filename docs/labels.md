@@ -35,11 +35,11 @@ The labels that Archon and the pack write (`archon-*`, `factory:*`) and the GitH
 
 ## The start labels
 
-`factory:triage` is the universal start label. Adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). `factory` on an issue and `factory-review` on a pull request belong to the Archon Software Factory: in a repository bound to a Software Factory profile they order a change and ask for a review ([Profiles](profiles.md)). They start no rcf workflow. See [Issue intake](intake.md).
+`factory:triage` is the universal start label. Adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). See [Issue intake](intake.md).
 
 ## The palette file
 
-`tools/labels.json` is a list of labels. Each has a `family`, a `name`, a `color` (six hex digits), a `description`, a `source` (Archon, Pack, Software Factory, GitHub, Dependabot or Repo) and `everywhere`.
+`tools/labels.json` is a list of labels. Each has a `family`, a `name`, a `color` (six hex digits), a `description`, a `source` (Archon, Pack, GitHub, Dependabot or Repo) and `everywhere`.
 
 - `everywhere: true` marks the Archon and pack labels. The tool creates them when a repository lacks them.
 - `everywhere: false` marks the other labels. The tool recolours them only when the repository has them.

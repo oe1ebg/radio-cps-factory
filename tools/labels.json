@@ -33,22 +33,6 @@
  },
  {
   "family": "Start",
-  "name": "factory",
-  "color": "7057FF",
-  "description": "Order this issue from the Archon Software Factory",
-  "source": "Software Factory",
-  "everywhere": false
- },
- {
-  "family": "Start",
-  "name": "factory-review",
-  "color": "B392F0",
-  "description": "Ask the Archon Software Factory to review this pull request",
-  "source": "Software Factory",
-  "everywhere": false
- },
- {
-  "family": "Start",
   "name": "full-ci",
   "color": "8250DF",
   "description": "Run the full CI matrix on this pull request",

@@ -22,7 +22,6 @@ ARCHON_LABELS = {
     "archon-size-l", "archon-needs-maintainer",
 }
 # The pack labels. .shared/intake.py does not exist on this branch yet; when it does, compare with its LABELS.
-SF_LABELS = {"factory", "factory-review"}
 PACK_LABELS = {"factory:triage", "factory:deliver", "factory:bench", "factory:analyze", "factory:conflict"}
 
 STUB = r"""
@@ -193,13 +192,6 @@ class PaletteTests(unittest.TestCase):
         for name in PACK_LABELS:
             self.assertTrue(by_name[name]["everywhere"], name)
         self.assertEqual({p["name"] for p in PALETTE if p["source"] == "Pack"}, PACK_LABELS)
-
-    def test_palette_recolours_the_software_factory_labels_only(self):
-        by_name = {p["name"]: p for p in PALETTE}
-        for name in SF_LABELS:
-            self.assertFalse(by_name[name]["everywhere"], name)
-        self.assertEqual({p["name"] for p in PALETTE if p["source"] == "Software Factory"}, SF_LABELS)
-        self.assertNotIn("archon-triage", by_name)
 
     def test_only_archon_and_pack_labels_are_everywhere(self):
         self.assertEqual({p["name"] for p in PALETTE if p["everywhere"]}, ARCHON_LABELS | PACK_LABELS)
