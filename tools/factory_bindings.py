@@ -24,7 +24,9 @@ retired only with `--retire-missing`. A repository with only the old policy file
 left alone. A repository with both files, or an invalid descriptor, is refused, and nothing of it is bound. The tool
 stops when `archon trigger check` fails, the record cannot be read or written, or a file cannot be written after Archon applied, and exits 1 when a repository was
 refused, or when a pack's event bindings (label intake, CI waits) were skipped because no sources file is known
-(`sources_not_set`; name it with `--sources` or `$ARCHON_WEBHOOK_SOURCES`). The binding files are still written then.
+(`sources_not_set`; name it with `--sources` or `$ARCHON_WEBHOOK_SOURCES`). The binding files are still written then,
+and the event-binding ids recorded before stay. A retire without the file removes the triggers and binding files and
+reports `sources_not_set` while recorded event entries remain; the pair stays recorded until a run with the file removes them.
 It prints one JSON line per repository with fixed words and reason codes, never a descriptor value. It needs `gh` and
 `archon`; run it by hand or from a scheduler.
 """
@@ -293,11 +295,12 @@ class Binder:
                     value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}), **inputs}
                     new[path.name] = value
             old = {p.name: v for p, v in self.files(out, pack, repo)}
+            recorded = self.recorded(repo, pack)
             events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
             codes = [SOURCES_NOT_SET] if events and self.sources is None else []
             sources = self.plan_sources(pack, repo, events)
             files_differ = new != old
-            if not files_differ and self.recorded(repo, pack) is not None and (sources is None or sources[2] == sources[1]):
+            if not files_differ and recorded is not None and (sources is None or sources[2] == sources[1]):
                 return False, codes
             if files_differ:
                 call = [*self.pack_args(pack, repo, cwd), "--apply"] + ([] if self.apply else ["--dry-run"])
@@ -316,7 +319,8 @@ class Binder:
                 self.write_sources(sources)
             except OSError as exc:
                 raise Stop(self.write_failed(what, repo, exc)) from None
-            self.remember(repo, pack, [e["bindingId"] for e in events] if self.sources else [])
+            # without the sources file its entries cannot be seen or changed, so the ids recorded for them stay
+            self.remember(repo, pack, [e["bindingId"] for e in events] if self.sources else (recorded or []))
         return True, codes
 
     @staticmethod
@@ -324,12 +328,19 @@ class Binder:
         return (what + " for " + repo + ", but " + str(exc.filename) + " could not be written (" + str(exc.strerror)
                 + "); fix it and run the tool again with --apply")
 
-    def retire_pack(self, pack: str, repo: str) -> bool:
-        """Remove what the tool bound for the pack and repository; nothing when the record does not list the pair."""
-        if self.recorded(repo, pack) is None:
-            return False
+    def retire_pack(self, pack: str, repo: str) -> tuple[bool, list[str]]:
+        """Remove what the tool bound for the pack and repository; nothing when the record does not list the pair.
+        (changed, codes): codes holds sources_not_set when recorded source entries could not be removed because no
+        sources file is known. The pair then stays recorded, so a later run with the file removes them."""
+        recorded = self.recorded(repo, pack)
+        if recorded is None:
+            return False, []
+        stranded = self.sources is None and bool(recorded)
+        codes = [SOURCES_NOT_SET] if stranded else []
+        present = bool(self.triggers(pack, repo) or self.files(self.home / "bindings" / repo, pack, repo))
+        changed = present or not stranded
         if not self.apply:
-            return True
+            return changed, codes
         for _, value in self.triggers(pack, repo):
             if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
                 raise ValueError("archon trigger remove failed")
@@ -339,8 +350,9 @@ class Binder:
             self.write_sources(self.plan_sources(pack, repo, []))
         except OSError as exc:
             raise Stop(self.write_failed("Archon removed the triggers of " + pack, repo, exc)) from None
-        self.forget(repo, pack)
-        return True
+        if not stranded:
+            self.forget(repo, pack)
+        return changed, codes
 
     def retire_all(self, repo: str) -> dict[str, Any]:
         result: dict[str, Any] = {"repo": repo, "profile": None, "action": "unchanged", "codes": []}
@@ -351,8 +363,10 @@ class Binder:
             retired = [self.retire_pack(p, repo) for p in packs]
         except ValueError:
             return {**result, "action": "refused", "codes": ["archon_refused"]}
-        action = "retired" if any(retired) else "kept" if foreign else "unchanged"
-        return {**result, "action": action, "codes": ["bindings_not_ours"] if foreign else []}
+        action = "retired" if any(changed for changed, _ in retired) else "kept" if foreign else "unchanged"
+        codes = ["bindings_not_ours"] if foreign else []
+        codes += [c for _, more in retired for c in more if c not in codes]
+        return {**result, "action": action, "codes": codes}
 
     # -- one repository
     def sf_inputs(self, kind: str, descriptor: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
@@ -416,21 +430,22 @@ class Binder:
         try:
             if family == "rcf":
                 changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd)
-                retired = False
+                retired, retire_codes = False, []
                 if policy.get("refresh_prs") is True:
                     more_changed, more = self.bind_pack(REFRESH_PACK, repo, cwd)
                     changed = more_changed or changed
                     bind_codes += [c for c in more if c not in bind_codes]
                 else:
-                    retired = self.retire_pack(REFRESH_PACK, repo)
+                    retired, retire_codes = self.retire_pack(REFRESH_PACK, repo)
             else:
                 changed, bind_codes = self.bind_pack(self.sf_pack, repo, cwd, self.sf_inputs(kind, descriptor, profile))
-                retired = False
+                retired, retire_codes = False, []
         except Refused as exc:
             return {**result, "action": "refused", "codes": [exc.code]}
         except ValueError:
             return {**result, "action": "refused", "codes": ["archon_refused"]}
         codes = (["refresh_pack_retired"] if changed and retired else []) + bind_codes
+        codes += [c for c in retire_codes if c not in codes]
         return {**result, "action": "bound" if changed else "retired" if retired else "unchanged", "codes": codes}
 
     def worded(self, result: dict[str, Any]) -> dict[str, Any]:
