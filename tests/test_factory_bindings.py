@@ -457,7 +457,7 @@ class BindingTests(unittest.TestCase):
             self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
 
     def test_a_credential_named_as_a_deny_list_is_refused_and_never_read(self):
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK"):
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK", "WEBHOOK_SECRET"):
             self.host.repos.clear()
             self.host.add("prod", descriptor=json.dumps({"schema_version": 1, "profile": "product", "deny_list_env": [name]}))
             (self.home / ".env").write_text(name + "=sekritvalue\n")
@@ -467,6 +467,11 @@ class BindingTests(unittest.TestCase):
                 self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["deny_list_credential"]))
                 self.assertNotIn(name, os.environ)
                 self.assertNotIn("sekritvalue", json.dumps(lines))
+
+    def test_a_descriptor_with_a_malformed_oracles_value_is_refused_without_a_traceback(self):
+        self.host.add("prod", descriptor=json.dumps({"schema_version": 1, "profile": "product", "oracles": 5}))
+        code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["descriptor_invalid"]))
 
     def test_an_unreadable_archon_env_file_stops_the_tool(self):
         deny = json.dumps({"schema_version": 1, "profile": "product", "deny_list_env": ["RCF_TEST_DENY"]})

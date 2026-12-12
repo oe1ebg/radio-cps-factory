@@ -76,6 +76,7 @@ class MergeTests(unittest.TestCase):
         self.refused("descriptor_invalid", descriptor=descriptor(no_such_key=1))
         self.refused("descriptor_invalid", descriptor=json.dumps({"schema_version": 2, "profile": "product"}))
         self.refused("descriptor_invalid", descriptor="[]")
+        self.refused("descriptor_invalid", descriptor=descriptor(oracles=5))
         self.refused("descriptor_invalid", descriptor="not json")
 
     def test_a_software_factory_profile_does_not_run_on_rcf(self):
