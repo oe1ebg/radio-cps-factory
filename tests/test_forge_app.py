@@ -100,6 +100,23 @@ class ModeTests(AppCase):
             with self.assertRaises(ValueError):
                 rcf.continue_command(action, "run1")
 
+    def test_a_reject_carries_its_text_as_the_cli_argument_or_the_reason_field_of_the_api_body(self):
+        self.assertEqual(rcf.continue_command("reject", "run1", "what to change"), "the Console of archon serve, or `POST "
+                         "/api/workflows/runs/run1/reject` with the JSON body `{\"reason\": \"what to change\"}` on that server")
+        with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):  # conflict: archon serve still acts as the App
+            self.assertIn('`{"reason": "what to change"}`', rcf.continue_command("reject", "run1", "what to change"))
+        with patch.dict(os.environ, {"GITHUB_APP_ID": "", "FACTORY_GH_TOKEN": "tok"}):
+            self.assertEqual(rcf.continue_command("reject", "run1", "what to change"), '`archon workflow reject run1 "what to change"`')
+
+    def test_only_a_reject_takes_text_and_only_fixed_plain_words(self):
+        for action in rcf.CONTINUE_ACTIONS:
+            if action != "reject":
+                with self.assertRaises(ValueError):
+                    rcf.continue_command(action, "run1", "what to change")
+        for text in ('say "no"', "a `b`", "a\\b", "a\nb", "a/b", "x" * 61):
+            with self.assertRaises(ValueError):
+                rcf.continue_command("reject", "run1", text)
+
 
 class ExecuteTests(AppCase):
     def test_gh_gets_a_helper_token_and_git_the_archon_helper(self):

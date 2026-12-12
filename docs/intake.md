@@ -287,14 +287,20 @@ started:  rcf-<w> run <id> started for this issue.
 waiting:  rcf-<w> run <id> waits for an owner decision.
 
           Approve: <how to approve>
-          Reject: <how to reject>
+          Reject with text: <how to reject with the text "what to change">
+          Reject without text: <how to reject>
+
+          At an rcf-deliver specification review, a reject with text reworks the specification
+          and a reject without text stops the run. What approve and reject do at this wait is in
+          `archon workflow attention <id>`.
 ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <code>...]][, open questions <n>]].
 failed:   rcf-<w> run <id> ended: failed, node <node>[, failing checks <id>, <id>..., base commit <sha>].
 
           <fixed advice: resume or start again; for a failed baseline, the three ways on>
 ```
 
-- `<how to approve>` and `<how to reject>` follow the machine's mode ([Continue a run](setup.md#continue-a-run)). In token mode they are the commands `` `archon workflow approve <id>` `` and `` `archon workflow reject <id>` ``. In App mode they name the Console of `archon serve`, or `` `POST /api/workflows/runs/<id>/approve` `` (or `/reject`) on that server, because a run that the CLI continues has no credential source.
+- `<how to approve>` and the two reject lines follow the machine's mode ([Continue a run](setup.md#continue-a-run)). In token mode they are the commands `` `archon workflow approve <id>` ``, `` `archon workflow reject <id> "what to change"` `` and `` `archon workflow reject <id>` ``. In App mode they name the Console of `archon serve`, or `` `POST /api/workflows/runs/<id>/approve` `` (or `/reject`) on that server, the reject with text with the JSON body `` `{"reason": "what to change"}` ``, because a run that the CLI continues has no credential source. `what to change` is a fixed placeholder for the owner's own words.
+- The note on the two rejects is the same for every wait. What a reject does at the other waits (the path review, a radio session, a bench batch, an analysis batch or review) is in the wait's own attention text.
 - `<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case.
 - The comment never holds agent text, a plan, an artifact, a file path, a reason sentence or the text of the issue. The only path in it is the server's API path in App mode.
 - The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions.

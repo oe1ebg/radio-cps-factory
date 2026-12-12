@@ -482,17 +482,26 @@ def forge_mode() -> str:
 
 
 CONTINUE_ACTIONS = ("approve", "reject", "respond", "answer", "resume")
+# The actions that take a text, and the field of the archon serve request body that carries it
+# (RejectWorkflowRunBody of /api/openapi.json: `reason`, optional).
+CONTINUE_TEXT_FIELDS = {"reject": "reason"}
+CONTINUE_TEXT = re.compile(r"[A-Za-z0-9 ,.'-]{1,60}")
 
 
-def continue_command(action: str, run_id: str) -> str:
+def continue_command(action: str, run_id: str, text: str = "") -> str:
     """How the owner continues a paused or failed run with action on this machine (issue #364). With App settings
     (the conflict case too, since archon serve acts as the App) only archon serve gives the runs it executes a credential
-    source, so the run must continue in the server: its Console or its API. In token mode the CLI command works."""
+    source, so the run must continue in the server: its Console or its API. In token mode the CLI command works.
+    text (reject only) is a fixed placeholder from a template, never agent text: the CLI's text argument, or the API
+    body field. Plain words only, so it can sit inside quotes and backticks."""
     if action not in CONTINUE_ACTIONS:
         raise ValueError("Not a way to continue a run: " + action)
+    if text and (action not in CONTINUE_TEXT_FIELDS or not CONTINUE_TEXT.fullmatch(text)):
+        raise ValueError("Not a text to continue a run with: " + action)
     if app_settings():
-        return "the Console of archon serve, or `POST /api/workflows/runs/" + run_id + "/" + action + "` on that server"
-    return "`archon workflow " + action + " " + run_id + "`"
+        body = ' with the JSON body `{"' + CONTINUE_TEXT_FIELDS[action] + '": "' + text + '"}`' if text else ""
+        return "the Console of archon serve, or `POST /api/workflows/runs/" + run_id + "/" + action + "`" + body + " on that server"
+    return "`archon workflow " + action + " " + run_id + (' "' + text + '"' if text else "") + "`"
 
 
 # The settings a tool outside a run takes from ~/.archon/.env, where Archon reads them too.
