@@ -5514,6 +5514,14 @@ class SeveralRadiosTests(Repo):
         self.assertEqual([(c["radio"], c["id"], c["exit_code"]) for c in record["checks"]],
                          [("alpha", "alpha-read", 0), ("beta", "beta-read", 0)])
 
+    def test_the_radio_loop_starts_each_local_check_niced_with_the_marker(self):
+        with patch.object(rcf, "run_radio_command", wraps=rcf.run_radio_command) as started:
+            radio, _ = self.run_both()
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertEqual(started.call_count, 2)
+        for call in started.call_args_list:
+            self.assertEqual((call.args[-1]["nice"], call.args[-1]["env"]["RCF_GATE_CHECK"]), (rcf.CHECK_NICENESS_DEFAULT, "1"))
+
     def test_a_missing_second_radio_blocks_before_anything_runs(self):
         radio, result = self.run_both({"RCF_PORT_B": "/dev/cu.not-attached"})
         self.assertEqual(radio["status"], "BLOCKED")

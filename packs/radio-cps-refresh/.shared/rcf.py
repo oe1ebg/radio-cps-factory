@@ -267,7 +267,9 @@ CHECK_JOBS_ENV = "RCF_CHECK_JOBS"
 
 
 def check_limits(policy: dict[str, Any]) -> dict[str, Any]:
-    """The niceness and the extra environment of a gate-run command, from the policy."""
+    """The niceness and the extra environment of a gate-run command, from the policy. Refuses a bad value: the
+    analyze and refresh paths do not run validate_policy."""
+    validate_types({k: policy[k] for k in ("check_niceness", "check_jobs") if k in policy})
     env = {GATE_CHECK_ENV: "1"}
     jobs = policy.get("check_jobs")
     if jobs is not None:

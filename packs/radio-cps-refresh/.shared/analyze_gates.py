@@ -365,6 +365,7 @@ class AnalyzeGates:
         try:
             loaded, source = rcf.load_policy(rcf.checkout_reader(self.cwd))
             analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
+            rcf.check_limits(loaded)
             whole, policy = loaded, loaded["analyze"]
         except (OSError, ValueError) as exc:
             problems.append("Analyze policy: " + str(exc))
