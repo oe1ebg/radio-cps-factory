@@ -828,7 +828,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 **App mode** (GitHub App settings and no `FACTORY_GH_TOKEN`)
 
 - `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_PATH` or `GITHUB_APP_PRIVATE_KEY` select it, the same functions branch on it (`forge_mode`), and token mode runs the code it ran before. With both kinds of settings, preflight stops and `forge_execute` raises.
-- The App is the one `archon serve` loads from `~/.archon/.env`; a project's `.archon/.env` App is not supported. Archon 0.19 gives a run a loopback credential source (`ARCHON_GIT_CREDENTIAL_PORT`) and a per-run secret (`ARCHON_GIT_CREDENTIAL`); the helper refuses a request without both. A CLI run has neither in App mode, so it stops: there is no fallback credential. Runs that need GitHub start through `archon serve`.
+- The App is the one `archon serve` loads from `~/.archon/.env`; a project's `.archon/.env` App is not supported. Archon 0.19 gives a run a loopback credential source (`ARCHON_GIT_CREDENTIAL_PORT`) and a per-run secret (`ARCHON_GIT_CREDENTIAL`); the helper refuses a request without both. A run that a CLI process executes has neither in App mode, so it stops: there is no fallback credential. That covers `archon workflow run`, timers (`archon trigger fire`) and the wake watcher. Runs that need GitHub start through `archon serve` ([setup](setup.md#machine-setup), step 6).
 - Before each `gh` call the gate asks Archon's credential helper (`~/.archon/bin/git-credential-archon`) for a token of the run's repository (`ARCHON_GITHUB_APP_REPO`) and gives it to that call only, with Archon's `gh` shim off the `PATH`. It keeps no token, so a call late in a node gets a valid one. No token is a failed call and `gh` does not run.
 - git commands that talk to the remote reset every other credential helper and use Archon's helper by repository path; they need the run's credential source and secret, which `gh` never gets. The remote must be an HTTPS URL on `github.com`.
 - The expected login is `<slug>[bot]` (`GITHUB_APP_SLUG`, which must be set). The gate reads the helper token's login through GraphQL (`viewer`), because an installation token cannot read `/user`, and records it as `forge_login`. Typed calls take the same token through Archon's refresh path; the gate checks Archon's conditions (`selectCredential`: `ARCHON_GIT_CREDENTIAL_PORT`, `ARCHON_GITHUB_APP_REPO`, a `ghs_` `GH_TOKEN`, `ARCHON_GITHUB_APP_URL` on github.com, the run's repository) and the login before every typed call, and writes nothing when one fails.
@@ -928,8 +928,8 @@ A project opts in with the policy key `refresh_prs: true` on its target branch.
 ### Trigger
 
 - `packs/radio-cps-refresh/.pack/pack.yaml` recommends two bindings, registered together where `refresh_prs` is true (`archon pack bindings radio-cps-refresh --repo … --apply`, [intake](intake.md#setup-for-a-target-repository)).
-- `refresh-after-merge` starts when a PR of the repository merges; it needs webhooks or `wake`.
-- `refresh-schedule` starts every 30 minutes and works on every install.
+- `refresh-after-merge` starts when a PR of the repository merges; it needs a source that `archon serve` (or, in token mode, the wake watcher) observes.
+- `refresh-schedule` starts every 30 minutes, in token mode only: in App mode a timer's run has no credential source, so do not install its timer ([setup](setup.md#machine-setup), step 6).
 - Both share the resource `refresh`, so Archon runs one of their refreshes per repository at a time.
 - A project that set `refresh_prs: true` while preflight did the refresh must register a binding: until then nothing refreshes its PRs.
 

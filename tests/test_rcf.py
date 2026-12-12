@@ -210,6 +210,32 @@ class Repo(unittest.TestCase):
         self.assertEqual(self.gates.approve({"check": check})["status"], "PASS")
 
 
+class PackDigestTests(unittest.TestCase):
+    def test_digest_ignores_vcs_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PACK_DIR": tmp}):
+            root = Path(tmp)
+            (root / "a.txt").write_text("a")
+            bare = rcf.pack_digest()
+            (root / ".git" / "worktrees" / "w").mkdir(parents=True)
+            (root / ".git" / "worktrees" / "w" / "HEAD").write_text("one")
+            (root / ".git" / "HEAD").write_text("one")
+            self.assertEqual(rcf.pack_digest(), bare)
+            (root / ".git" / "HEAD").write_text("two")
+            self.assertEqual(rcf.pack_digest(), bare)
+            (root / "a.txt").write_text("b")
+            self.assertNotEqual(rcf.pack_digest(), bare)
+
+    def test_digest_ignores_git_link_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PACK_DIR": tmp}):
+            root = Path(tmp)
+            (root / "a.txt").write_text("a")
+            bare = rcf.pack_digest()
+            (root / ".git").write_text("gitdir: /elsewhere/one")
+            self.assertEqual(rcf.pack_digest(), bare)
+            (root / ".git").write_text("gitdir: /elsewhere/two")
+            self.assertEqual(rcf.pack_digest(), bare)
+
+
 class PolicyTests(unittest.TestCase):
     def test_valid_policy(self):
         rcf.validate_policy(policy())

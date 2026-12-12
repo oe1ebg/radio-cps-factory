@@ -53,7 +53,7 @@ Nothing here names a host, a user, a path, a radio model or oracle content. Mach
 A policy names these variables, never their values (`FACTORY_BENCH_VM_TOOLS_DIR` and `FACTORY_BENCH_JOB_KEY` are the exceptions: their names are fixed). The pack adds them to the secrets of gate-run commands. The read denials of the agents of `rcf-deliver`, `rcf-bench` and `rcf-analyze` also hold the job signing key.
 
 - Archon reads `~/.archon/.env` only when a process starts.
-- After you add or change a bench variable, restart `archon serve` and the `archon workflow wake --watch` job (`archon workflow schedule status` names it), while no run is active.
+- After you add or change a bench variable, restart `archon serve` and, in token mode, the `archon workflow wake --watch` job (`archon workflow schedule status` names it), while no run is active.
 - A run that resumes after the approval runs in one of them.
 - Without the restart, preflight passes (it runs in the CLI that started the run) and the first step after the approval fails with "The machine variable … is not set".
 
@@ -70,7 +70,7 @@ ssh-keygen -t ed25519 -N '' -C rcf-bench-job -f <key path>
 chmod 600 <key path>
 ```
 
-Set `FACTORY_BENCH_JOB_KEY=<key path>` in `~/.archon/.env`, then restart `archon serve` and the wake watcher (above). Install the public key in the VM as the allowed signers file `<instruction folder>\rcf-bench-job.allowed_signers` ([bench-agent.md](bench-agent.md#local-instruction-folder)). Its one line is:
+Set `FACTORY_BENCH_JOB_KEY=<key path>` in `~/.archon/.env`, then restart `archon serve` and, in token mode, the wake watcher (above). Install the public key in the VM as the allowed signers file `<instruction folder>\rcf-bench-job.allowed_signers` ([bench-agent.md](bench-agent.md#local-instruction-folder)). Its one line is:
 
 ```sh
 printf 'rcf-bench-job namespaces="rcf-bench-job" %s\n' "$(cat <key path>.pub)"

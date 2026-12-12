@@ -90,7 +90,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
    - `FACTORY_GH_TOKEN`, optional: the token of the automation account (or the GitHub App settings of [Machine setup](setup.md#machine-setup), step 6). [Machine setup](setup.md#machine-setup) gives its scopes and the remote URL it needs.
    - Each variable the policy names.
    - For the bench: the [bench variables](bench.md#machine-settings-archonenv).
-3. [ ] `archon serve` and the wake watcher (`archon workflow wake --watch`) were restarted after the last change of that file.
+3. [ ] `archon serve` and, in token mode, the wake watcher (`archon workflow wake --watch`) were restarted after the last change of that file.
 4. [ ] For `rcf-analyze`: `podman` is installed ([Machine](analyze.md#machine)).
 5. [ ] The triggers and bindings of [Labels and bindings](#labels-and-bindings) are registered, and `archon trigger check` passes.
 6. [ ] The automation account is a collaborator of the repository with write access (or the App is installed on it), for labels, pushes and pull requests.
