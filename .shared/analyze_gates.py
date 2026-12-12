@@ -1964,7 +1964,8 @@ class AnalyzeGates:
             self.update(result={"ok": ok, "status": status})
             self.notice("result", "Analysis ended: " + status.lower(), stage="result", status=status.lower())
         return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md"),
-                "codes": ",".join(codes), "open": int(settled.get("open", 0)) if status == "OPEN" else 0}
+                "codes": ",".join(codes), "open": int(settled.get("open", 0)) if status == "OPEN" else 0,
+                **rcf.metric_output("rcf-analyze", status, {})}
 
 
 def finding_line(finding: dict[str, Any]) -> str:

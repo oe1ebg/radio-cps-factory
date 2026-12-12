@@ -135,35 +135,49 @@ POLICY_KEYS = frozenset((
 
 
 # The metrics the workflows record. Archon reads a node's `metrics` output; the cards of .shared/metric-views.json read
-# them by name. name -> (kind, unit, workflow that records it). A record holds numbers only: no path, project name or
+# them by name. name -> (kind, unit, workflows that record it). A record holds numbers only: no path, project name or
 # oracle content.
-METRICS: dict[str, tuple[str, str, str]] = {
-    "rcf.triage_routed": ("count", "issues", "rcf-triage"),
-    "rcf.triage_to_deliver": ("count", "issues", "rcf-triage"),
-    "rcf.triage_to_bench": ("count", "issues", "rcf-triage"),
-    "rcf.triage_to_analyze": ("count", "issues", "rcf-triage"),
-    "rcf.triage_to_owner": ("count", "issues", "rcf-triage"),
-    "rcf.oracle_checks_run": ("count", "checks", "rcf-deliver"),
-    "rcf.oracle_checks_passed": ("count", "checks", "rcf-deliver"),
-    "rcf.deliver_runs": ("count", "runs", "rcf-deliver"),
-    "rcf.deliver_escalated": ("count", "runs", "rcf-deliver"),
-    "rcf.deliver_rounds": ("score", "rounds", "rcf-deliver"),
-    "rcf.deliver_published": ("count", "changes", "rcf-deliver"),
-    "rcf.analyze_candidates": ("count", "findings", "rcf-analyze"),
-    "rcf.analyze_candidates_confirmed": ("count", "findings", "rcf-analyze"),
-    "rcf.analyze_candidates_evidence": ("count", "findings", "rcf-analyze"),
-    "rcf.analyze_open": ("count", "questions", "rcf-analyze"),
-    "rcf.refresh_runs": ("count", "runs", "rcf-refresh"),
-    "rcf.refresh_prs_refreshed": ("count", "prs", "rcf-refresh"),
-    "rcf.refresh_prs_labelled": ("count", "prs", "rcf-refresh"),
-    "rcf.refresh_prs_deferred": ("count", "prs", "rcf-refresh"),
+METRICS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "rcf.triage_routed": ("count", "issues", ("rcf-triage",)),
+    "rcf.triage_to_deliver": ("count", "issues", ("rcf-triage",)),
+    "rcf.triage_to_bench": ("count", "issues", ("rcf-triage",)),
+    "rcf.triage_to_analyze": ("count", "issues", ("rcf-triage",)),
+    "rcf.triage_to_owner": ("count", "issues", ("rcf-triage",)),
+    "rcf.oracle_checks_run": ("count", "checks", ("rcf-deliver",)),
+    "rcf.oracle_checks_passed": ("count", "checks", ("rcf-deliver",)),
+    "rcf.deliver_runs": ("count", "runs", ("rcf-deliver",)),
+    "rcf.deliver_escalated": ("count", "runs", ("rcf-deliver",)),
+    "rcf.deliver_rounds": ("score", "rounds", ("rcf-deliver",)),
+    "rcf.deliver_prs_opened": ("count", "prs", ("rcf-deliver",)),
+    "rcf.analyze_candidates": ("count", "findings", ("rcf-analyze",)),
+    "rcf.analyze_candidates_confirmed": ("count", "findings", ("rcf-analyze",)),
+    "rcf.analyze_candidates_evidence": ("count", "findings", ("rcf-analyze",)),
+    "rcf.analyze_open": ("count", "questions", ("rcf-analyze",)),
+    "rcf.refresh_runs": ("count", "runs", ("rcf-refresh",)),
+    "rcf.refresh_prs_refreshed": ("count", "prs", ("rcf-refresh",)),
+    "rcf.refresh_prs_labelled": ("count", "prs", ("rcf-refresh",)),
+    "rcf.refresh_prs_deferred": ("count", "prs", ("rcf-refresh",)),
+    "rcf.runs": ("count", "runs", ("rcf-triage", "rcf-deliver", "rcf-bench", "rcf-analyze")),
 }
+
+# An Archon dimension value (guides/metrics.md, metric_dimensions).
+DIMENSION_VALUE = re.compile(r"[A-Za-z0-9_.:@/-]{1,64}")
 
 
 def metric_records(values: dict[str, float]) -> list[dict[str, Any]]:
     """Archon's metric records for a node's output, in the order given. An unknown name raises KeyError."""
     return [{"name": name, "kind": METRICS[name][0], "unit": METRICS[name][1], "subject": None, "value": value}
             for name, value in values.items()]
+
+
+def metric_output(workflow: str, status: str, values: dict[str, float]) -> dict[str, list[dict[str, Any]]]:
+    """The metric output of the node that ends a run: the records of `values`, then one rcf.runs record split by the
+    workflow and the run's outcome, as Archon's metric_dimensions (one entry per record; {} is none). The outcome is
+    qualified by the workflow, so a split by outcome alone shows runs per workflow and outcome. A status that is no
+    dimension value counts as "other": a metric never fails the end of a run."""
+    outcome = workflow + "/" + str(status).lower()
+    run = {"workflow": workflow, "outcome": outcome if DIMENSION_VALUE.fullmatch(outcome) else workflow + "/other"}
+    return {"metrics": metric_records({**values, "rcf.runs": 1}), "metric_dimensions": [{} for _ in values] + [run]}
 
 
 
@@ -3872,7 +3886,9 @@ class Gates:
         self.notice("specification", {"PASS": "Specification approved", "REJECTED": "Specification rejected by the owner",
                                       "STOPPED": "Stopped at the specification"}[status],
                     stage="specification", status=status.lower())
-        return {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
+        out = {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
+        # A run stopped here is cancelled and never reaches result: it records its run here.
+        return out if status == "PASS" else {**out, **metric_output("rcf-deliver", status, {"rcf.deliver_runs": 1})}
 
     def decide_spec(self, check: dict[str, Any], decision: Any) -> dict[str, Any]:
         """Decides after a specification round: PASS (approved), REWORK (another specification round), REJECTED or
@@ -6050,7 +6066,9 @@ class Gates:
         self.notice("published", {"PR_OPEN": "Opened ", "PR_UPDATED": "Updated "}.get(result["status"], "Pushed ")
                     + ("draft PR " if result.get("draft") else "PR " if result.get("pr_url") else "branch ")
                     + str(result.get("pr_url") or result["branch"]), stage="publish", status=result["status"].lower())
-        return {**result, "metrics": metric_records({"rcf.deliver_published": int(result["status"] != "KEPT_LOCAL")})}
+        # Only a newly opened PR counts. An update of an open PR (PR_UPDATED), a plain push (PUSHED) and KEPT_LOCAL open
+        # none, so a later run on the same change does not count it again.
+        return {**result, "metrics": metric_records({"rcf.deliver_prs_opened": int(result["status"] == "PR_OPEN")})}
 
     def set_draft(self, result: dict[str, Any], existing: dict[str, Any]) -> None:
         """Put a ready PR back to draft. When the forge cannot, the PR keeps its state and publication.json records
@@ -6361,6 +6379,7 @@ class Gates:
         _, state = self.state.get()
         self.fail_for_failed_node(state)
         verdict = state.get("verdict") or {}
+        rounds = verdict.get("round", state.get("round", 0))
         ready = (bool(verdict.get("ready")) and not verdict.get("radio_pending") and verdict.get("commit") == self.head()
                  and not changed(self.cwd))
         failing = ", ".join(c["id"] for c in verdict.get("failing_checks", [])) or "none"
@@ -6373,7 +6392,7 @@ class Gates:
                 "Round " + str(state["round"]) + " did not reach a verdict: a node failed (" + str(state.get("stage"))
                 + "), for example the agent provider's usage limit. The error is in the transcript: archon workflow logs "
                 + self.order_id + ". Evidence: " + str(self.artifacts / "rounds")),
-                    "metrics": metric_records({"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1})}
+                    **metric_output("rcf-deliver", "ESCALATED", {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1})}
         # What the gate itself kept out of the candidate. With such a finding, "none" for checks or requirements
         # would mislead: QA did not run.
         kept_out = ([REJECTED + "; no check ran"] if verdict.get("commit_rejected") else []) \
@@ -6386,7 +6405,7 @@ class Gates:
         if verdict.get("radio_pending") and refused.get("commit") == verdict.get("commit"):
             reason = reason.replace("; the radio session comes next", "") + "; the radio session was refused: " + str(refused.get("reason"))
         detail = ". ".join(
-            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + reason]
+            ["Round " + str(rounds) + ": " + reason]
             + kept_out
             + (["Failing checks: " + failing] if failing != "none" or not kept_out else [])
             + (["Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])]
@@ -6395,11 +6414,12 @@ class Gates:
             + (["Review: " + report] if (report := ((state.get("review") or {}).get("last") or {}).get("report")) else [])
             + ["Evidence: " + str(self.artifacts / "rounds")])
         if not ready:
-            self.notice("escalated", "Escalated: no ready candidate after round " + str(verdict.get("round", state.get("round", 0)))
+            self.notice("escalated", "Escalated: no ready candidate after round " + str(rounds)
                         + "; nothing was pushed", stage="escalation", status=str(state.get("stage") or "unknown").lower())
-        return {"ready": ready, "status": "READY" if ready else "ESCALATED", "detail": detail,
-                "metrics": metric_records({"rcf.deliver_runs": 1, "rcf.deliver_escalated": int(not ready),
-                                           **({"rcf.deliver_rounds": verdict["round"]} if ready else {})})}
+        status = "READY" if ready else "ESCALATED"
+        return {"ready": ready, "status": status, "detail": detail,
+                **metric_output("rcf-deliver", status, {"rcf.deliver_runs": 1, "rcf.deliver_escalated": int(not ready),
+                                                        **({"rcf.deliver_rounds": rounds} if ready else {})})}
 
     # -- end of run
     def remove_seed(self) -> list[str]:

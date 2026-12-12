@@ -1,6 +1,6 @@
 {
   "names": {
-    "rcf.deliver_published": "Changes published",
+    "rcf.deliver_prs_opened": "Pull requests opened",
     "rcf.deliver_runs": "Delivery runs",
     "rcf.deliver_escalated": "Escalated runs",
     "rcf.deliver_rounds": "Rounds to a ready candidate",
@@ -14,13 +14,14 @@
     "rcf.analyze_candidates": "Analysis findings",
     "rcf.analyze_candidates_confirmed": "Findings of grade C",
     "rcf.analyze_candidates_evidence": "Findings of grade E",
-    "rcf.analyze_open": "Open questions"
+    "rcf.analyze_open": "Open questions",
+    "rcf.runs": "Runs"
   },
   "cards": [
     {
       "shape": "count",
-      "title": "Changes published",
-      "metric": "rcf.deliver_published",
+      "title": "Pull requests opened",
+      "metric": "rcf.deliver_prs_opened",
       "breakdown": [
         {"metric": "rcf.deliver_runs", "label": "delivery runs"},
         {"metric": "rcf.deliver_escalated", "label": "escalated"}
@@ -28,8 +29,8 @@
     },
     {
       "shape": "cost_per",
-      "title": "Cost per published change",
-      "metric": "rcf.deliver_published",
+      "title": "Cost per opened pull request",
+      "metric": "rcf.deliver_prs_opened",
       "cost_of": "rcf.deliver_runs"
     },
     {

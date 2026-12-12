@@ -163,6 +163,8 @@ nodes:
             enum: [deliver, bench, analyze]
         metrics:
           type: array
+        metric_dimensions:
+          type: array
       required: [route, reason, allowed]
       additionalProperties: false
 

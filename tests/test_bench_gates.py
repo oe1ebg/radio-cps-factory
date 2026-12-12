@@ -476,7 +476,10 @@ class DispatchTests(BenchCase):
                                   "reason": "The owner rejected the batch"})
         self.assertEqual(len(self.stub.calls()), before)
         self.assertEqual(self.state.value["stage"], "REJECTED")
-        self.assertEqual(self.gates.bench_result({})["status"], "REJECTED")
+        final = self.gates.bench_result({})
+        self.assertEqual(final["status"], "REJECTED")
+        self.assertEqual(([m["name"] for m in final["metrics"]], final["metric_dimensions"]),
+                         (["rcf.runs"], [{"workflow": "rcf-bench", "outcome": "rcf-bench/rejected"}]))
 
     def test_the_answer_must_match_archons_record(self):
         self.planned()

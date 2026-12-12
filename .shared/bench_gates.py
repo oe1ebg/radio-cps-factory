@@ -1390,7 +1390,8 @@ class BenchGates:
             self.update(result={"ok": ok, "status": status})
         self.notice("result", "Bench batch " + ("done: " + str(collect.get("outputs", 0)) + " outputs analysed" if ok
                                                 else "ended: " + status.lower()), stage="result", status=status.lower())
-        return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md") if ok else ""}
+        return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md") if ok else "",
+                **rcf.metric_output("rcf-bench", status, {})}
 
 
 def report_text(analysis: dict[str, Any]) -> str:

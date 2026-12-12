@@ -702,6 +702,10 @@ nodes:
           enum: [PASS, REWORK, REJECTED, STOPPED]
         reason:
           type: string
+        metrics:
+          type: array
+        metric_dimensions:
+          type: array
       required: [status, reason]
       additionalProperties: false
 
@@ -1964,6 +1968,8 @@ nodes:
         detail:
           type: string
         metrics:
+          type: array
+        metric_dimensions:
           type: array
       required: [ready, detail]
       additionalProperties: true

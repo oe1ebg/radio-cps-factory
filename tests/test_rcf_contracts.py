@@ -1109,11 +1109,12 @@ def view_problems(views, recorded, pack_workflows):
         if card["shape"] == "score" and card.get("statistic") not in ("mean", "median"):
             problems.append("card " + card["title"] + " has no statistic")
         for name in card_metrics(card):
-            kind, unit, workflow = recorded.get(name, (None, None, None))
+            kind, unit, workflows = recorded.get(name, (None, None, ()))
             if kind is None:
                 problems.append(name + " is recorded by no gate")
-            elif workflow not in pack_workflows:
-                problems.append(name + " is recorded by " + workflow + ", which is not in this pack")
+            elif not set(workflows) <= pack_workflows:
+                problems.append(name + " is recorded by " + ", ".join(sorted(set(workflows) - pack_workflows))
+                                + ", which is not in this pack")
             elif (card["shape"] == "score" and name == card["metric"]) != (kind == "score"):
                 problems.append(name + " has the wrong kind for card " + card["title"])
             elif card["shape"] == "score" and name == card["metric"] and unit != card["unit"]:
@@ -1168,12 +1169,15 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(view_problems(views, recorded, self.entrypoints(pack)), [], pack.name)
 
     def test_the_check_finds_each_card_problem(self):
-        recorded = {"m.count": ("count", "runs", "w"), "m.score": ("score", "rounds", "w"), "m.other": ("count", "x", "other")}
+        recorded = {"m.count": ("count", "runs", ("w",)), "m.score": ("score", "rounds", ("w",)),
+                    "m.other": ("count", "x", ("other",)), "m.both": ("count", "runs", ("w", "other"))}
         card = lambda **kw: {"cards": [{"shape": "count", "title": "T", "metric": "m.count", **kw}]}
         self.assertEqual(view_problems(card(), recorded, {"w"}), [])
         self.assertEqual(view_problems(card(metric="m.none"), recorded, {"w"}), ["m.none is recorded by no gate"])
         self.assertEqual(view_problems(card(metric="m.other"), recorded, {"w"}),
                          ["m.other is recorded by other, which is not in this pack"])
+        self.assertEqual(view_problems(card(metric="m.both"), recorded, {"w"}),
+                         ["m.both is recorded by other, which is not in this pack"])
         self.assertEqual(view_problems(card(shape="score", metric="m.score", unit="runs", statistic="mean"), recorded, {"w"}),
                          ["m.score has another unit than card T"])
         self.assertEqual(view_problems(card(shape="score", metric="m.count", unit="runs", statistic="mean"), recorded, {"w"}),
@@ -1182,12 +1186,20 @@ class ConsoleTests(unittest.TestCase):
                          ["a pack has one to six cards", "m.none is named but recorded by no gate"])
 
     def test_every_recording_node_declares_metrics(self):
-        recorders = {("rcf-triage", "route"), ("rcf-deliver", "checkpoint"), ("rcf-deliver", "result"),
-                     ("rcf-deliver", "publish"), ("rcf-analyze", "settle"), ("rcf-refresh", "refresh")}
+        # The nodes that end a run also record rcf.runs with its metric_dimensions.
+        run_ends = {("rcf-triage", "route"), ("rcf-deliver", "spec-result"), ("rcf-deliver", "result"),
+                    ("rcf-bench", "result"), ("rcf-analyze", "result")}
+        recorders = run_ends | {("rcf-deliver", "checkpoint"), ("rcf-deliver", "publish"), ("rcf-analyze", "settle"),
+                                ("rcf-refresh", "refresh")}
         for workflow, node_id in recorders:
             node = next(n for n in nodes(load(workflow_file(workflow))["nodes"]) if n["id"] == node_id)
-            self.assertEqual(node["output_format"]["properties"]["metrics"], {"type": "array"}, workflow + " " + node_id)
-        self.assertEqual({workflow for _, _, workflow in self.recorded().values()}, {w for w, _ in recorders})
+            properties = node["output_format"]["properties"]
+            self.assertEqual(properties["metrics"], {"type": "array"}, workflow + " " + node_id)
+            if (workflow, node_id) in run_ends:
+                self.assertEqual(properties["metric_dimensions"], {"type": "array"}, workflow + " " + node_id)
+        recorded = self.recorded()
+        self.assertEqual({w for _, _, workflows in recorded.values() for w in workflows}, {w for w, _ in recorders})
+        self.assertEqual(set(recorded["rcf.runs"][2]), {w for w, _ in run_ends})
 
 
 class WaitFormTests(unittest.TestCase):

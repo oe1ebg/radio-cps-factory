@@ -355,6 +355,8 @@ class PublishTests(PublishCase):
         self.assertEqual(self.artifact("publication.json")["status"], "PR_OPEN")
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
+        self.assertEqual(([m["name"] for m in final["metrics"]], final["metric_dimensions"]),
+                         (["rcf.runs"], [{"workflow": "rcf-analyze", "outcome": "rcf-analyze/committed"}]))
         self.assertIn(PR_URL, (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
 
     def listed_in_publish(self):

@@ -1029,7 +1029,11 @@ class SpecificationTests(Repo):
         self.spec(decisions=["Width 8 or 16?"])
         rejected = self.gates.approve({"decision": {"decision": "reject", "text": ""}})
         self.assertEqual((rejected["status"], rejected["specify"]), ("REJECTED", False))
-        self.assertEqual(self.gates.spec_result({})["status"], "REJECTED")
+        stopped = self.gates.spec_result({})
+        self.assertEqual(stopped["status"], "REJECTED")
+        # The run is cancelled here and never reaches result: spec-result records the run.
+        self.assertEqual(([m["name"] for m in stopped["metrics"]], stopped["metric_dimensions"]),
+                         (["rcf.deliver_runs", "rcf.runs"], [{}, {"workflow": "rcf-deliver", "outcome": "rcf-deliver/rejected"}]))
 
     def test_a_resumed_decision_returns_the_same_result(self):
         self.start()
@@ -1496,10 +1500,12 @@ class RoundTests(Repo):
         result = self.gates.result({})
         self.assertEqual(result["status"], "READY")
         self.assertEqual({r["name"]: r["value"] for r in result["metrics"]},
-                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0, "rcf.deliver_rounds": verdict["round"]})
+                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0, "rcf.deliver_rounds": verdict["round"],
+                          "rcf.runs": 1})
+        self.assertEqual(result["metric_dimensions"][-1], {"workflow": "rcf-deliver", "outcome": "rcf-deliver/ready"})
         published = self.gates.publish({})
         self.assertEqual(published["status"], "PUSHED")
-        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_published": 1})
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 0})
         self.assertNotIn("metrics", self.gates.read("publication.json"))
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
@@ -1512,7 +1518,20 @@ class RoundTests(Repo):
         self.write("stray.txt", "x\n")
         result = self.gates.result({})
         self.assertEqual((result["ready"], result["status"]), (False, "ESCALATED"))
-        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]}, {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1})
+        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]},
+                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1, "rcf.runs": 1})
+
+    def test_a_ready_verdict_without_a_round_does_not_raise(self):
+        """Issue #369: result() reads the verdict's round with .get, as it reads every other field."""
+        self.approved()
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        state = self.gates.state.value
+        del state["verdict"]["round"], state["round"]  # with no round anywhere, the bare read raised KeyError
+        result = self.gates.result({})
+        self.assertEqual(result["status"], "READY")
+        self.assertTrue(result["detail"].startswith("Round 0: "), result["detail"])
+        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]}["rcf.deliver_rounds"], 0)
 
     def test_metric_records_hold_numbers_only(self):
         records = rcf.metric_records({name: 1 for name in rcf.METRICS})
@@ -1521,6 +1540,18 @@ class RoundTests(Repo):
             self.assertIsNone(record["subject"])
         with self.assertRaises(KeyError):
             rcf.metric_records({"rcf.no_such_metric": 1})
+
+    def test_metric_output_counts_the_run_by_workflow_and_outcome(self):
+        """Issue #369: one dimensions entry per record, at the same position; the run record is last."""
+        out = rcf.metric_output("rcf-bench", "DONE", {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0})
+        self.assertEqual([r["name"] for r in out["metrics"]], ["rcf.deliver_runs", "rcf.deliver_escalated", "rcf.runs"])
+        self.assertEqual(out["metric_dimensions"], [{}, {}, {"workflow": "rcf-bench", "outcome": "rcf-bench/done"}])
+        self.assertEqual(rcf.metric_output("rcf-analyze", "OPEN", {})["metric_dimensions"],
+                         [{"workflow": "rcf-analyze", "outcome": "rcf-analyze/open"}])
+        for status in ("NOT A STATUS", "x" * 64):  # no dimension value: still counted, as other
+            with self.subTest(status=status):
+                self.assertEqual(rcf.metric_output("rcf-bench", status, {})["metric_dimensions"][-1],
+                                 {"workflow": "rcf-bench", "outcome": "rcf-bench/other"})
 
     def remote_refs(self):
         return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",
@@ -1966,6 +1997,7 @@ class RoundTests(Repo):
             published = self.gates.publish({})
         self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
         self.assertEqual(forge.of("pr.create")[0]["base"], "main")
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 1})
 
     def start_on(self, ref, publish_earlier=False, cut_from_main=False, **overrides):
         pol = policy(publication="pull-request", **overrides)
@@ -2004,6 +2036,8 @@ class RoundTests(Repo):
         branch = self.continue_open_pr()
         published, created_base, body = self.publish_with_fake_forge(view=F.open_pr(52))
         self.assertEqual((published["status"], published["pr_url"], created_base), ("PR_UPDATED", F.pr_url(52), None))
+        # A later run on an open PR does not count it as opened again.
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 0})
         self.assertEqual(self.forge.of("pr.view"), [{"selector": {
             "kind": "head", "repo": F.REPO, "headRepo": F.REPO, "head": branch, "state": "open"}}])
         comment, = self.forge.of("comment.upsert")
@@ -3999,7 +4033,9 @@ class RoundTests(Repo):
     def test_round_that_failed_before_its_verdict_is_named_in_the_escalation(self):
         self.approved()
         self.gates.round_start({})  # the implementer then fails, for example on the provider's usage limit
-        detail = self.gates.result({})["detail"]
+        failed = self.gates.result({})
+        detail = failed["detail"]
+        self.assertEqual(failed["metric_dimensions"][-1], {"workflow": "rcf-deliver", "outcome": "rcf-deliver/escalated"})
         self.assertIn("Round 1 did not reach a verdict: a node failed (IMPLEMENTING)", detail)
         self.assertIn("archon workflow logs run1", detail)
         self.assertNotIn("Failing checks: none", detail)

@@ -1785,6 +1785,10 @@ nodes:
           type: string
         open:
           type: integer
+        metrics:
+          type: array
+        metric_dimensions:
+          type: array
       required: [ok, status, reason]
       additionalProperties: true
 
