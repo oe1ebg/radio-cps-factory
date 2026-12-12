@@ -23,8 +23,10 @@ Software Factory pack that is not installed refuses with `sf_pack_missing`. A re
 retired only with `--retire-missing`. A repository with only the old policy file (.archon/radio-cps-factory.json) is
 left alone. A repository with both files, or an invalid descriptor, is refused, and nothing of it is bound. The tool
 stops when `archon trigger check` fails, the record cannot be read or written, or a file cannot be written after Archon applied, and exits 1 when a repository was
-refused. It prints one JSON line per repository with fixed words and reason codes, never a descriptor value. It needs
-`gh` and `archon`; run it by hand or from a scheduler.
+refused, or when a pack's event bindings (label intake, CI waits) were skipped because no sources file is known
+(`sources_not_set`; name it with `--sources` or `$ARCHON_WEBHOOK_SOURCES`). The binding files are still written then.
+It prints one JSON line per repository with fixed words and reason codes, never a descriptor value. It needs `gh` and
+`archon`; run it by hand or from a scheduler.
 """
 from __future__ import annotations
 
@@ -47,6 +49,8 @@ HOST = "github.com"
 POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test_policy": "tests.md",
                  "review_policy": "review.md", "land_policy": "land.md"}
 RECORD = "rcf/factory-bindings"
+SOURCES_NOT_SET = "sources_not_set"
+FAILING_CODES = frozenset({SOURCES_NOT_SET})  # codes that fail the run without refusing the repository
 Run = Callable[..., dict[str, Any]]
 
 
@@ -269,8 +273,10 @@ class Binder:
         atomic_write(self.sources, document)
 
     # -- binding one pack
-    def bind_pack(self, pack: str, repo: str, cwd: Path, inputs: dict[str, Any] | None = None) -> bool:
-        """True when it changed, or in a plan would change, something. Inputs go into every binding of the pack's launch (docs/profiles.md)."""
+    def bind_pack(self, pack: str, repo: str, cwd: Path, inputs: dict[str, Any] | None = None) -> tuple[bool, list[str]]:
+        """(changed, codes): changed is True when it changed, or in a plan would change, something; codes holds
+        sources_not_set when the pack has event bindings and no sources file is known, so they were skipped.
+        Inputs go into every binding of the pack's launch (docs/profiles.md)."""
         inputs = inputs or {}
         out = self.home / "bindings" / repo
         with tempfile.TemporaryDirectory(prefix="rcf-bindings-") as scratch:
@@ -288,16 +294,17 @@ class Binder:
                     new[path.name] = value
             old = {p.name: v for p, v in self.files(out, pack, repo)}
             events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
+            codes = [SOURCES_NOT_SET] if events and self.sources is None else []
             sources = self.plan_sources(pack, repo, events)
             files_differ = new != old
             if not files_differ and self.recorded(repo, pack) is not None and (sources is None or sources[2] == sources[1]):
-                return False
+                return False, codes
             if files_differ:
                 call = [*self.pack_args(pack, repo, cwd), "--apply"] + ([] if self.apply else ["--dry-run"])
                 if self.archon(*call)["code"] != 0:
                     raise ValueError("archon pack bindings --apply failed")
             if not self.apply:
-                return True
+                return True, codes
             what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
             try:
                 if files_differ and inputs:
@@ -310,7 +317,7 @@ class Binder:
             except OSError as exc:
                 raise Stop(self.write_failed(what, repo, exc)) from None
             self.remember(repo, pack, [e["bindingId"] for e in events] if self.sources else [])
-        return True
+        return True, codes
 
     @staticmethod
     def write_failed(what: str, repo: str, exc: OSError) -> str:
@@ -408,19 +415,22 @@ class Binder:
             return {**result, "action": "refused", "codes": ["project_not_registered"]}
         try:
             if family == "rcf":
-                changed = self.bind_pack(RCF_PACK, repo, cwd)
+                changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd)
                 retired = False
                 if policy.get("refresh_prs") is True:
-                    changed = self.bind_pack(REFRESH_PACK, repo, cwd) or changed
+                    more_changed, more = self.bind_pack(REFRESH_PACK, repo, cwd)
+                    changed = more_changed or changed
+                    bind_codes += [c for c in more if c not in bind_codes]
                 else:
                     retired = self.retire_pack(REFRESH_PACK, repo)
             else:
-                changed, retired = self.bind_pack(self.sf_pack, repo, cwd, self.sf_inputs(kind, descriptor, profile)), False
+                changed, bind_codes = self.bind_pack(self.sf_pack, repo, cwd, self.sf_inputs(kind, descriptor, profile))
+                retired = False
         except Refused as exc:
             return {**result, "action": "refused", "codes": [exc.code]}
         except ValueError:
             return {**result, "action": "refused", "codes": ["archon_refused"]}
-        codes = ["refresh_pack_retired"] if changed and retired else []
+        codes = (["refresh_pack_retired"] if changed and retired else []) + bind_codes
         return {**result, "action": "bound" if changed else "retired" if retired else "unchanged", "codes": codes}
 
     def worded(self, result: dict[str, Any]) -> dict[str, Any]:
@@ -435,12 +445,12 @@ class Binder:
         self.record_load()
         listed = self.listing()
         checkouts = self.checkouts()
-        refused = 0
+        failed = 0  # refused repositories, and lines with a code of FAILING_CODES
         names = {r["repo"] for r in listed}
         for item in listed:
             result = self.one(item["repo"], item["branch"], checkouts)
             emit(self.worded(result))
-            refused += result["action"] == "refused"
+            failed += result["action"] == "refused" or bool(FAILING_CODES.intersection(result["codes"]))
             if result["action"] in ("bound", "retired") and self.apply:
                 self.check(item["repo"])
         for repo in sorted(r for r in self.record["repos"] if r.startswith(self.owner + "/") and r not in names):
@@ -449,10 +459,10 @@ class Binder:
             else:
                 result = {"repo": repo, "profile": None, "action": "kept", "codes": ["repo_not_listed"]}
             emit(self.worded(result))
-            refused += result["action"] == "refused"
+            failed += result["action"] == "refused" or bool(FAILING_CODES.intersection(result["codes"]))
             if result["action"] == "retired" and self.apply:
                 self.check(repo)
-        return 1 if refused else 0
+        return 1 if failed else 0
 
 
 def main(argv: list[str] | None = None, execute: Run = run) -> int:
@@ -461,7 +471,8 @@ def main(argv: list[str] | None = None, execute: Run = run) -> int:
     parser.add_argument("--host", help="the Archon execution host (default: Archon's)")
     parser.add_argument("--run-as", help="the Archon user the runs act as (default: Archon's)")
     parser.add_argument("--sources", default=os.environ.get("ARCHON_WEBHOOK_SOURCES"),
-                        help="the GitHub source plugin's config file (default: $ARCHON_WEBHOOK_SOURCES)")
+                        help="the GitHub source plugin's config file (default: $ARCHON_WEBHOOK_SOURCES); "
+                             "needed for label intake and CI waits")
     parser.add_argument("--pack-dir", help="the installed delivery pack (default: $ARCHON_HOME/workflows/radio-cps-factory)")
     parser.add_argument("--sf-pack", default=SF_PACK, help="the Software Factory pack's name")
     mode = parser.add_mutually_exclusive_group()
