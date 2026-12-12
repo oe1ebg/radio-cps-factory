@@ -1508,6 +1508,21 @@ class RoundTests(Repo):
         self.assertEqual((result["ready"], result["status"]), (False, "ESCALATED"))
         self.assertEqual({r["name"]: r["value"] for r in result["metrics"]}, {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1})
 
+    def test_a_ready_verdict_without_a_round_does_not_raise(self):
+        """Issue #369: result() reads the verdict's round with .get, as it reads every other field."""
+        self.approved()
+        _, _, verdict = self.round()
+        self.assertTrue(verdict["ready"], verdict)
+        state = self.gates.state.value
+        del state["verdict"]["round"]
+        # A verdict that does not name its round cannot show it judged the current round: escalated, as before.
+        self.assertEqual(self.gates.result({})["status"], "ESCALATED")
+        del state["round"]  # with no round anywhere, the bare read raised KeyError
+        result = self.gates.result({})
+        self.assertEqual(result["status"], "READY")
+        self.assertTrue(result["detail"].startswith("Round 0: "), result["detail"])
+        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]}["rcf.deliver_rounds"], 0)
+
     def test_metric_records_hold_numbers_only(self):
         records = rcf.metric_records({name: 1 for name in rcf.METRICS})
         for record in records:

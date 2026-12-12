@@ -6338,6 +6338,7 @@ class Gates:
         _, state = self.state.get()
         self.fail_for_failed_node(state)
         verdict = state.get("verdict") or {}
+        rounds = verdict.get("round", state.get("round", 0))
         ready = (bool(verdict.get("ready")) and not verdict.get("radio_pending") and verdict.get("commit") == self.head()
                  and not changed(self.cwd))
         failing = ", ".join(c["id"] for c in verdict.get("failing_checks", [])) or "none"
@@ -6363,7 +6364,7 @@ class Gates:
         if verdict.get("radio_pending") and refused.get("commit") == verdict.get("commit"):
             reason = reason.replace("; the radio session comes next", "") + "; the radio session was refused: " + str(refused.get("reason"))
         detail = ". ".join(
-            ["Round " + str(verdict.get("round", state.get("round", 0))) + ": " + reason]
+            ["Round " + str(rounds) + ": " + reason]
             + kept_out
             + (["Failing checks: " + failing] if failing != "none" or not kept_out else [])
             + (["Failing radio checks: " + ", ".join(c["id"] + " (log " + c["log"] + ")" for c in verdict["failing_radio"])]
@@ -6372,11 +6373,11 @@ class Gates:
             + (["Review: " + report] if (report := ((state.get("review") or {}).get("last") or {}).get("report")) else [])
             + ["Evidence: " + str(self.artifacts / "rounds")])
         if not ready:
-            self.notice("escalated", "Escalated: no ready candidate after round " + str(verdict.get("round", state.get("round", 0)))
+            self.notice("escalated", "Escalated: no ready candidate after round " + str(rounds)
                         + "; nothing was pushed", stage="escalation", status=str(state.get("stage") or "unknown").lower())
         return {"ready": ready, "status": "READY" if ready else "ESCALATED", "detail": detail,
                 "metrics": metric_records({"rcf.deliver_runs": 1, "rcf.deliver_escalated": int(not ready),
-                                           **({"rcf.deliver_rounds": verdict["round"]} if ready else {})})}
+                                           **({"rcf.deliver_rounds": rounds} if ready else {})})}
 
     # -- end of run
     def remove_seed(self) -> list[str]:
