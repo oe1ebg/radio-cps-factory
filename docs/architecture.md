@@ -898,7 +898,7 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 - In App mode, set the App settings in the shell or in `~/.archon/.env`, the shell winning per name ([setup](setup.md#machine-setup)); the tool mints a token for exactly the project's repository with `pull_requests: write`, `checks: read` and `statuses: read`.
 - `tools/rcf_ready.py <project>` lists the project's open factory draft PRs with base `target_branch` that pass the ready rule (see [Publish](#10-publish)), and says why each other draft stays a draft; with `--apply` it marks the green ones ready.
 - It uses the same rule as preflight and merges nothing.
-- It reads `FACTORY_GH_TOKEN` from the shell, else from `~/.archon/.env`, and follows the same rule as the gate. It refuses, naming the file, when the token and App settings are both set.
+- It reads `FACTORY_GH_TOKEN` from the shell, else from `~/.archon/.env`, and follows the same rule as the gate. It refuses when the token and App settings are both set (naming the file only if it supplied one of them), and refuses an existing `~/.archon/.env` it cannot read or decode.
 - It needs `gh`, `archon` and [Archon's forge config](setup.md#machine-setup) (setup step 7), without `--apply` too.
 
 ### `tools/rcf_sweep.py`

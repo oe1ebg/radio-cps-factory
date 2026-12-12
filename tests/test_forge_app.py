@@ -488,6 +488,19 @@ class ToolTokenTests(AppCase):
             rcf.load_tool_settings()
         self.assertNotIn(".env", str(caught.exception))
 
+    def test_a_conflict_the_environment_alone_sets_is_refused_without_a_file(self):
+        os.environ["FACTORY_GH_TOKEN"] = "ghp_fromshell"
+        with self.assertRaises(ValueError) as caught:
+            rcf.load_tool_settings()
+        self.assertNotIn(".env", str(caught.exception))
+
+    def test_a_file_setting_that_does_not_decide_the_mode_is_not_blamed_for_a_conflict(self):
+        self.settings_file("FACTORY_SIGNING_CONFIG=/somewhere/identity.json\n")
+        os.environ["FACTORY_GH_TOKEN"] = "ghp_fromshell"
+        with self.assertRaises(ValueError) as caught:
+            rcf.load_tool_settings()
+        self.assertNotIn(".env", str(caught.exception))
+
     def test_a_listing_run_asks_for_read_only_permissions(self):
         for name in ("rcf_ready", "rcf_refresh"):
             with self.subTest(name):
