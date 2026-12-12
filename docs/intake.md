@@ -286,16 +286,17 @@ The text is a fixed template per event. `<w>` is `deliver`, `bench` or `analyze`
 started:  rcf-<w> run <id> started for this issue.
 waiting:  rcf-<w> run <id> waits for an owner decision.
 
-          Approve: `archon workflow approve <id>`
-          Reject: `archon workflow reject <id>`
+          Approve: <how to approve>
+          Reject: <how to reject>
 ended:    rcf-<w> run <id> ended: <status>[, result <STATUS>[, reason <code>[, <code>...]][, open questions <n>]].
 failed:   rcf-<w> run <id> ended: failed, node <node>[, failing checks <id>, <id>..., base commit <sha>].
 
           <fixed advice: resume or start again; for a failed baseline, the three ways on>
 ```
 
+- `<how to approve>` and `<how to reject>` follow the machine's mode ([Continue a run](setup.md#continue-a-run)). In token mode they are the commands `` `archon workflow approve <id>` `` and `` `archon workflow reject <id>` ``. In App mode they name the Console of `archon serve`, or `` `POST /api/workflows/runs/<id>/approve` `` (or `/reject`) on that server, because a run that the CLI continues has no credential source.
 - `<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case.
-- The comment never holds agent text, a plan, an artifact, a path, a reason sentence or the text of the issue.
+- The comment never holds agent text, a plan, an artifact, a file path, a reason sentence or the text of the issue. The only path in it is the server's API path in App mode.
 - The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions.
 - The wait comment carries no attention text: the owner finds in Archon what waits: the batch, the specification or the [review findings](analyze.md#review).
 
@@ -311,8 +312,8 @@ failed:   rcf-<w> run <id> ended: failed, node <node>[, failing checks <id>, <id
 
 - A run in which a node failed (all three workflows, one gate action `issue_failed` in `.shared/rcf.py`): `issue-failed` posts the `failed` comment instead of `issue-end`, which needs the output of `result`, and `result` fails with the run. It runs after `result` also when it failed and binds no node output; it reads Archon's node outcomes; `rcf-deliver` also reads the run state and the baseline record.
   - In `rcf-deliver` the issue is the one `request` recorded; `rcf-bench` and `rcf-analyze` use the run's input `issue` whether `request` completed, failed or never ran, because their `request` takes exactly that issue; it is the node's only `with:` value. In `rcf-deliver` a failed `request` recorded no issue and posts nothing. The gate accepts a positive whole number; any other value, or no input, posts nothing (`not_from_issue`). The comment is the same fixed words. For `preflight` the advice is to start the run again, after fixing the problem that `archon workflow attention` names. A run that failed before `init` has no policy, so the leak filter has no terms and only the fixed words are posted; so does a project of `rcf-bench` or `rcf-analyze` whose policy file is absent or cannot be read (invalid, or a wrong shape, such as a policy with no `bench` or `analyze` key). A deny term found in the comment withholds it (`comment_withheld`); in `rcf-deliver` an unreadable policy withholds the check ids and the commit. An `rcf-analyze` run from an issue that ends at preflight (its result status `PREFLIGHT`, no node failed, `request` never ran) is commented by `issue-end` on the run's input issue, with the usual ended words. `rcf-bench` and `rcf-analyze` read the filter's terms from the project's policy (descriptor or old file) and have no baseline, so they post the node id and the resume or start-again advice only; a bench or analysis preflight problem, a lock or a VM start failure is named by `archon workflow attention`, never in the comment.
-  - The comment holds the failed node's id and fixed advice: resume the run, or start it again when no node completed (for `rcf-deliver`, as `result`'s own error says; the `result` of `rcf-bench` and `rcf-analyze` always says resume). For a failed `baseline` it also holds the failing check ids and the base commit, and the three ways on: repair the base, name the checks in the issue's `Baseline failing:` line, or start the run with `baseline: continue`.
-  - It never holds error text, log text or a path. A check id is posted only when it is a check of the policy or an oracle, the commit only when it is a full commit hash.
+  - The comment holds the failed node's id and fixed advice: resume the run (in the machine's mode, as for `waiting`), or start it again when no node completed (for `rcf-deliver`, as `result`'s own error says; the `result` of `rcf-bench` and `rcf-analyze` always says resume). For a failed `baseline` it also holds the failing check ids and the base commit, and the three ways on: repair the base, name the checks in the issue's `Baseline failing:` line, or start the run with `baseline: continue`.
+  - It never holds error text, log text or a file path. A check id is posted only when it is a check of the policy or an oracle, the commit only when it is a full commit hash.
   - The outbound leak filter scans the text. When it finds something in the check ids or the commit, they are withheld whole and the comment says so. More than 20 failing checks, or an id over 64 characters, are not listed (the comment says so and keeps the base commit); when it still finds something, nothing is posted (`comment_withheld`).
   - A run stopped only by a provider usage limit posts nothing (`provider_limit`): Archon resumes it. A run that ends normally posts nothing here (`not_failed`): `issue-end` posts.
 

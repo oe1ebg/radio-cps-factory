@@ -220,9 +220,9 @@ def seed_lines(text: str) -> tuple[str, str] | None:
 
 # -- comments back on the issue (docs/intake.md)
 # The comment is a fixed template per event. It holds the workflow's name, the run ID, the event, one fixed status word
-# and, for a wait, the two commands that answer it; for an end, also the gate's status word, its reason codes and the
-# number of open questions, each checked against the gate's own allow-list (end_fields); for triage, the route and the
-# fixed text of the reason code. Nothing else goes into it: no agent text, no plan, no path.
+# and, for a wait, how to approve or reject it in the machine's mode (rcf.continue_command); for an end, also the
+# gate's status word, its reason codes and the number of open questions, each checked against the gate's own
+# allow-list (end_fields); for triage, the route and the fixed text of the reason code. Nothing else goes into it: no agent text, no plan, no path.
 EVENTS = ("started", "waiting", "ended")  # the events of the rcf-* workflows
 TRIAGE_EVENTS = ("triaged",)  # rcf-triage's only event: the route and the fixed reason text (.shared/triage.py)
 END_WORDS = ("completed", "stopped")
@@ -232,20 +232,19 @@ NOT_FROM_ISSUE = "not_from_issue"
 REQUEST_SKIPPED = "skipped"  # the `source` an ended comment gets when `request` never ran
 TEMPLATES = {
     "started": "rcf-{workflow} run {run_id} started for this issue.",
-    "waiting": ("rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: `archon workflow approve {run_id}`\n"
-                "Reject: `archon workflow reject {run_id}`"),
+    "waiting": "rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: {approve}\nReject: {reject}",
     "ended": "rcf-{workflow} run {run_id} ended: {status}{fields}.",
 }
 OPEN_COUNT = re.compile(r"[0-9]{1,6}")
 OPEN_LIMIT = 100000
 
-# A run in which a node failed (issue-failed): the node's id and fixed advice; for a failed baseline also the
-# failing check ids and the base commit. No error text, log text or path.
+# A run in which a node failed (issue-failed): the node's id and fixed advice, which resumes in the machine's mode; for
+# a failed baseline also the failing check ids and the base commit. No error text, log text or path.
 FAILED_TEMPLATE = "rcf-{workflow} run {run_id} ended: failed, node {node}{fields}.\n\n{advice}"
 FAILED_ADVICE = {
     "baseline": ("Checks fail on the base commit, before any change. To go on, repair the base and start a new run, name "
                  "the checks in this issue's `Baseline failing:` line, or start the run with the input `baseline: continue`."),
-    "resume": ("Fix the cause, then resume the run: `archon workflow resume {run_id}`. Or end it: "
+    "resume": ("Fix the cause, then resume the run: {resume}. Or end it: "
                "`archon workflow abandon {run_id}`. The reason is in `archon workflow attention`."),
     "restart": ("Nothing completed, so the run cannot be resumed. Fix the cause, then start the run again. The reason is "
                 "in `archon workflow attention`."),
@@ -268,9 +267,11 @@ def failed_text(workflow: str, run_id: str, node: str, advice: str, checks: tupl
             or (commit and not COMMIT.fullmatch(commit)) or omitted not in ("", *FAILED_OMITTED)
             or ((checks or commit or omitted) and advice != "baseline")):
         raise ValueError("Not a comment of this pack")
+    import rcf
     fields = (", failing checks " + ", ".join(checks) if checks else "") + (", base commit " + commit if commit else "")
     text = FAILED_TEMPLATE.format(workflow=workflow, run_id=run_id, node=node, fields=fields,
-                                  advice=FAILED_ADVICE[advice].format(run_id=run_id))
+                                  advice=FAILED_ADVICE[advice].format(run_id=run_id,
+                                                                      resume=rcf.continue_command("resume", run_id)))
     return text + FAILED_OMITTED.get(omitted, "")
 
 
@@ -318,9 +319,11 @@ def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: 
         return triage.comment_text(run_id, route, reason)
     if workflow not in LABELS or event not in EVENTS:
         raise ValueError("Not a comment of this pack")
+    import rcf
     fields = end_fields(workflow, status, codes, count, cwd) if event == "ended" else ""
     return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1],
-                                   fields=fields)
+                                   fields=fields, approve=rcf.continue_command("approve", run_id),
+                                   reject=rcf.continue_command("reject", run_id))
 
 
 def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:

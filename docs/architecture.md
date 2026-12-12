@@ -502,7 +502,7 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 
 - When a node fails (preflight, an agent error, a gate error), `finish` still removes the scratch, then `finish` and `result` fail with the failed node and its error.
 - The run ends failed.
-- Fix the cause and `archon workflow resume <run>` runs the failed node again, then `finish` and `result`; or `archon workflow abandon <run>`.
+- Fix the cause and resume the run (through `archon serve` in App mode, `archon workflow resume <run>` in token mode; [Continue a run](setup.md#continue-a-run)): it runs the failed node again, then `finish` and `result`; or `archon workflow abandon <run>`.
 - The escalation is only for rounds that ended with a verdict that is not ready.
 - A run from an issue posts the failed comment on it (`issue-failed`, see [intake.md](intake.md)), except at a provider usage limit. A run that failed before `request` (`preflight`, `init`, `denials`) comments on the run's input `issue`, and posts nothing without it.
 
@@ -519,7 +519,7 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 - The loop starts the round again under its own number; a round without a verdict uses no round budget and is counted once (also as a sync round, a QA retry or an approved-paths round).
 - Edits that the failed attempt left in the checkout are not the round's base: the round keeps the base of its first start, so the gates still undo those edits on protected paths, `.factory-qa/` and safety paths.
 - When the failed attempt got past the handoff, the gate first puts the files outside safety paths back to the handoff version.
-- If Archon does not resume it, `archon workflow resume <run>` does.
+- If Archon does not resume it, resume it by hand: through `archon serve` in App mode, `archon workflow resume <run>` in token mode ([Continue a run](setup.md#continue-a-run)).
 
 ### 10. Publish
 

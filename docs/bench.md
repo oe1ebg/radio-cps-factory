@@ -193,8 +193,10 @@ In an oracle repository whose policy has a `bench` key, with the bench variables
 ```sh
 archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-bench "What to capture or find out"   # installed
 archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or find out"                         # linked
-archon workflow approve RUN_ID          # run the batch exactly as shown; reject stops the run
+archon workflow approve RUN_ID          # token mode: run the batch exactly as shown; reject stops the run
 ```
+
+In App mode, approve or reject the batch through `archon serve`: its Console or its API ([Continue a run](setup.md#continue-a-run)).
 
 - A VM job is part of a batch: describe the work in the request. The plan agent writes the VM steps ([Plan format](#plan-format)).
 - The run pauses once, for the owner's approval of the whole batch.

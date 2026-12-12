@@ -647,7 +647,7 @@ nodes:
         - id: issue-spec-ask
           display:
             label: "Comment: waiting"
-            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with how to approve or reject it. A failed comment never stops the run."
           mutates_checkout: false
           depends_on: [spec-check]
           when: "$spec-check.output.owner == true"
@@ -1813,7 +1813,7 @@ nodes:
         - id: issue-path-ask
           display:
             label: "Comment: waiting"
-            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+            text: "Posts a fixed comment on the issue that the run waits for an owner decision, with how to approve or reject it. A failed comment never stops the run."
           mutates_checkout: false
           depends_on: [verdict]
           when: "$verdict.output.ask == true"
@@ -1876,7 +1876,7 @@ nodes:
   - id: issue-radio-ask
     display:
       label: "Comment: waiting"
-      text: "Posts a fixed comment on the issue that the run waits for an owner decision, with the approve and reject commands. A failed comment never stops the run."
+      text: "Posts a fixed comment on the issue that the run waits for an owner decision, with how to approve or reject it. A failed comment never stops the run."
     mutates_checkout: false
     depends_on: [radio-plan]
     when: "$radio-plan.output.ready == true"

@@ -76,6 +76,12 @@ RADIO_PORT, SECOND_PORT = (("/dev/cu.debug-console", "/dev/cu.Bluetooth-Incoming
                            else ("/dev/ttyUSB90", "/dev/ttyUSB91"))
 
 
+# App settings that turn on App mode for a test (invented values), and the names a test base pops so that the machine's
+# shell does not decide the mode.
+APP_MODE = {"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY": "invented-key"}
+APP_ENVS = (rcf.APP_ID_ENV, *rcf.APP_KEY_ENVS)
+
+
 class MemoryState:
     def __init__(self):
         self.revision, self.value, self.reads = 0, {}, 0
@@ -154,7 +160,7 @@ class Repo(unittest.TestCase):
         env = patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(signing), "RCF_TEST_DENY": str(deny)})
         env.start()
         self.addCleanup(env.stop)
-        for ambient in ("ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN"):
+        for ambient in ("ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN", *APP_ENVS):
             os.environ.pop(ambient, None)  # a test that wants one sets it; env.stop puts the machine's back
         rcf.FORGE_MEMO.clear()
         self.write("SPEC.md", "# Spec\n\nR1 Read channels. R10 Never write without a backup.\n")
@@ -4020,6 +4026,11 @@ class RoundTests(Repo):
         for caught in (finish, result):
             self.assertIn("Round 1 stopped at the agent provider's usage limit (rounds)", str(caught.exception))
             self.assertIn("archon workflow resume run1", str(caught.exception))
+        with self.outcomes(self.LIMIT), patch.dict(os.environ, APP_MODE):
+            with self.assertRaises(ValueError) as app:
+                self.gates.result({})
+        self.assertIn("/api/workflows/runs/run1/resume", str(app.exception))
+        self.assertNotIn("archon workflow resume", str(app.exception))
         with self.outcomes("Node 'qa' failed: provider reported rate_limited: slow down"):
             with self.assertRaises(ValueError):
                 self.gates.result({})
@@ -4038,6 +4049,11 @@ class RoundTests(Repo):
                     self.assertIn("archon workflow resume run1", text)
                     self.assertIn("archon workflow abandon run1", text)
                     self.assertNotIn("usage limit (rounds)", text)
+                    with patch.dict(os.environ, APP_MODE), self.assertRaises(ValueError) as app:
+                        gate({})
+                    self.assertIn("the Console of archon serve, or `POST /api/workflows/runs/run1/resume`", str(app.exception))
+                    self.assertNotIn("archon workflow resume", str(app.exception))
+                    self.assertIn("archon workflow abandon run1", str(app.exception))
 
     def test_a_run_whose_first_node_failed_must_start_again(self):
         self.approved()
@@ -4137,6 +4153,10 @@ class RoundTests(Repo):
         self.assertIn("ended: failed, node rounds", text)
         self.assertIn("archon workflow resume run1", text)
         self.assertNotIn("/Users", text + "".join(sent[0][0]))
+        with patch.dict(os.environ, APP_MODE):
+            _, sent = self.run_issue_failed([("preflight", "completed", ""), ("rounds", "failed", error), ("result", "failed", "x")])
+        self.assertIn("`POST /api/workflows/runs/run1/resume`", sent[0][1])
+        self.assertNotIn("archon workflow resume", sent[0][1])
 
     def baseline_record(self, checks, allowed=(), fixed=()):
         """A baseline record of this checkout with `checks` as (id, exit_code, timed_out), and a failing-baseline run."""

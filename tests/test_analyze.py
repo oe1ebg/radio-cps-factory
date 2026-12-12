@@ -1754,6 +1754,11 @@ class ResultTests(AnalyzeCase):
             self.assertIn("resume", str(caught.exception))
             with self.assertRaises(ValueError):
                 self.gates.analyze_result({})
+            with patch.dict(os.environ, {rcf.APP_ID_ENV: "123", rcf.APP_KEY_ENVS[0]: "invented-key"}), \
+                    self.assertRaises(ValueError) as app:
+                self.gates.analyze_result({})
+            self.assertIn("/api/workflows/runs/" + self.gates.run_id + "/resume", str(app.exception))
+            self.assertNotIn("archon workflow resume", str(app.exception))
         self.assertFalse((self.repo / analyze_gates.MCP_DIR).exists())  # cleaned up before it failed
 
 

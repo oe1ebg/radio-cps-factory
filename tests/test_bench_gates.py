@@ -1568,6 +1568,12 @@ class ResultTests(BenchCase):
             with self.assertRaises(ValueError) as caught:
                 self.gates.bench_result({})
         self.assertIn("Node dispatch failed", str(caught.exception))
+        with patch.object(bench_gates.rcf, "failed_nodes", return_value=[{"node_id": "dispatch", "error": "boom"}]), \
+                patch.dict(os.environ, {rcf.APP_ID_ENV: "123", rcf.APP_KEY_ENVS[0]: "invented-key"}), \
+                self.assertRaises(ValueError) as app:
+            self.gates.bench_result({})
+        self.assertIn("/api/workflows/runs/" + self.gates.run_id + "/resume", str(app.exception))
+        self.assertNotIn("archon workflow resume", str(app.exception))
 
     def test_no_analysis_is_no_result(self):
         self.dispatched(plan={"steps": [{"kind": "command", "id": "mark", "params": {"name": "x"}, "phase": "before"}]})

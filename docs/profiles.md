@@ -53,7 +53,7 @@ A run reads the profile from the pack copy it froze, the descriptor from the tar
 ## Who may order, answer and merge
 
 - **Order.** Anyone with write access to the repository: the `request` gate of the rcf workflows checks the permission of the account that added the label ([Who may start a run](intake.md#who-may-start-a-run)). The Software Factory's label bindings have no actor list. Both count the label of an account that can label.
-- **Answer.** An rcf run waits for `archon workflow approve` on the host; a Software Factory ask is answered in Archon on the host.
+- **Answer.** An rcf run waits for the owner's approval on the host: through `archon serve` in App mode, `archon workflow approve` in token mode ([Continue a run](setup.md#continue-a-run)); a Software Factory ask is answered in Archon on the host.
 - **Merge.** With `land_gate: policy`, a maintainer's approving review is the decision to merge. The Software Factory's land stage merges a change only when the pull request has an approving review from an account with write access at its current head and no review that requests changes, every check the branch rules require is green, and it touches no protected path. It merges with a method the branch rules allow, as the automation identity, never with force. Otherwise it asks. No rcf workflow merges.
 - **Operator check.** An organization's triage role can add labels without write access. Do not grant it to anyone who should not order work: the rcf gate refuses that person's label, and a Software Factory label binding would start from it.
 
