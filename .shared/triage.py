@@ -16,6 +16,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import intake  # noqa: E402
+import rcf  # noqa: E402
 
 WORKFLOW = "triage"
 OWNER = "owner"
@@ -35,7 +36,10 @@ POLICY_REASON = "no_policy_for_route"  # the policy does not allow the proposed 
 PROTECTED_REASON = "protected_path"  # a proposed path overlaps the policy's protected_paths
 PATHS_REASON = "paths_unreadable"  # the proposed paths or the policy's protected_paths cannot be read
 CLASSIFIER_REASON = "classifier_failed"  # the classify node failed; the classify-failed gate, never the route gate
-GATE_REASONS = (POLICY_REASON, PROTECTED_REASON, PATHS_REASON, CLASSIFIER_REASON)
+UNREADABLE_REASON = "policy_unreadable"  # the policy on the target branch cannot be read: no fetch or no branch
+# Each code a refused policy can carry is its own reason: the owner sees why the policy is refused.
+POLICY_REFUSED = rcf.POLICY_REFUSED_CODES
+GATE_REASONS = (POLICY_REASON, PROTECTED_REASON, PATHS_REASON, UNREADABLE_REASON, *POLICY_REFUSED, CLASSIFIER_REASON)
 UNCLEAR = "unclear"  # also the gate's code for an answer that does not parse
 ANSWER_KEYS = {"route", "reason", "affected_paths"}
 # The one table of reason texts. The comment on the issue holds the text of the code, never the agent's words.
@@ -49,6 +53,13 @@ REASON_TEXT = {
     POLICY_REASON: "The policy of this repository does not allow the workflow that the issue needs.",
     PROTECTED_REASON: "The change would touch a protected path of this repository, which only the owner may change.",
     PATHS_REASON: "Triage could not read which paths the change would touch, or the protected paths of the policy.",
+    UNREADABLE_REASON: "Triage could not read the policy of this repository on its target branch.",
+    "policy_missing": "The target branch of this repository has no policy: neither the descriptor nor the old policy file.",
+    "policy_two_sources": "The target branch of this repository has both the descriptor and the old policy file. Keep one.",
+    "descriptor_invalid": "The policy on the target branch of this repository is not valid.",
+    "profile_unknown": "The descriptor on the target branch of this repository names a profile that this pack cannot use.",
+    "descriptor_leak": "The policy on the target branch of this repository holds text that the leak filter withholds.",
+    "descriptor_unscannable": "The leak filter could not scan the policy on the target branch of this repository.",
     CLASSIFIER_REASON: "The triage agent returned no valid answer.",
 }
 REASONS = tuple(code for code in REASON_TEXT if code != CLASSIFIER_REASON)  # the route gate's reason enum
@@ -82,13 +93,19 @@ def allowed_routes(policy: Any) -> list[str]:
     return found
 
 
-def read_policy(cwd: Path) -> Any:
-    """The checkout's project policy (rcf.load_policy), or None when it is missing or refused."""
+def read_policy(cwd: Path) -> tuple[Any, str | None]:
+    """The project policy on the fetched target branch (rcf.fetched_target, rcf.commit_reader), never the checkout's
+    working tree, and None. When it cannot be read: None and the reason code, the PolicyRefused code or policy_unreadable."""
     import rcf
+    def fetch(remote: str, branch: str, ref: str) -> dict[str, Any]:
+        return rcf.forge_execute(["git", "fetch", "--no-tags", remote, "+refs/heads/" + branch + ":" + ref], cwd, 120)
     try:
-        return rcf.load_policy(rcf.checkout_reader(cwd))[0]
+        _, _, _, commit = rcf.fetched_target(cwd, fetch)
+        return rcf.load_policy(rcf.commit_reader(cwd, commit))[0], None
+    except rcf.PolicyRefused as exc:
+        return None, exc.code
     except (OSError, ValueError):
-        return None
+        return None, UNREADABLE_REASON
 
 
 def protected_paths(policy: Any) -> list[str] | None:
@@ -101,12 +118,15 @@ def protected_paths(policy: Any) -> list[str] | None:
     return value
 
 
-def decide(classification: Any, allowed: list[str], protected: list[str] | None) -> dict[str, Any]:
-    """The route gate. An answer that does not parse becomes owner with unclear; a route the policy does not allow
+def decide(classification: Any, allowed: list[str], protected: list[str] | None, refused: str | None = None) -> dict[str, Any]:
+    """The route gate. A policy that cannot be read (refused is its reason code) becomes owner with that code, whatever
+    the agent proposed. An answer that does not parse becomes owner with unclear; a route the policy does not allow
     becomes owner with no_policy_for_route. A route other than owner then needs readable paths that miss the protected
     paths: a proposed path that is not a relative path or glob, or protected paths that cannot be read, become owner
     with paths_unreadable, and an overlap becomes owner with protected_path. Otherwise the route stays."""
     import rcf
+    if refused is not None:
+        return {"route": OWNER, "reason": refused, "allowed": []}
     if isinstance(classification, str):
         try:
             classification = json.loads(classification)
@@ -158,13 +178,13 @@ class TriageGates:
         return intake.request(data, WORKFLOW, self.cwd)
 
     def triage_routes(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The routes the policy allows, for the classifier's prompt. The route gate reads the policy again itself."""
-        allowed = allowed_routes(read_policy(self.cwd))
+        """The routes the policy on the target branch allows, for the classifier's prompt. The route gate reads the policy again itself."""
+        allowed = allowed_routes(read_policy(self.cwd)[0])
         return {"routes": ", ".join(allowed) if allowed else "none", "count": len(allowed)}
 
     def triage_route(self, data: dict[str, Any]) -> dict[str, Any]:
-        policy = read_policy(self.cwd)
-        return decide(data.get("classification"), allowed_routes(policy), protected_paths(policy))
+        policy, refused = read_policy(self.cwd)
+        return decide(data.get("classification"), allowed_routes(policy), protected_paths(policy), refused)
 
     def triage_classify_failed(self, data: dict[str, Any]) -> dict[str, Any]:
         """Whether the classify node failed, from Archon's node outcomes. Archon refuses to pass a failed node's output

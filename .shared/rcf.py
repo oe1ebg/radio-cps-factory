@@ -973,9 +973,13 @@ OUTSIDE_PATH = re.compile(r"^(?:[/~]|\\\\|[A-Za-z]:[\\/])")
 REPOSITORY_VALUE = re.compile(r"\.git(?:@|$)|^[\w.-]+/[\w.-]+@[\w./-]+$|^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/")
 
 
+POLICY_REFUSED_CODES = ("policy_missing", "policy_two_sources", "descriptor_invalid", "profile_unknown", "descriptor_leak",
+                        "descriptor_unscannable")
+
+
 class PolicyRefused(ValueError):
-    """The project policy cannot be read. `code` is one of policy_missing, policy_two_sources, descriptor_invalid,
-    profile_unknown, descriptor_leak, descriptor_unscannable; the message never holds a descriptor value."""
+    """The project policy cannot be read. `code` is one of POLICY_REFUSED_CODES; the message never holds a
+    descriptor value."""
     def __init__(self, code: str, message: str, reasons: list[str] | None = None):
         super().__init__(message)
         self.code, self.reasons = code, reasons or []
@@ -2520,6 +2524,24 @@ def checkout_target(cwd: Path) -> tuple[dict[str, Any], str, str]:
     return checkout, remote, branch
 
 
+def fetched_target(cwd: Path, fetch: Callable[[str, str, str], dict[str, Any]]) -> tuple[dict[str, Any], str, str, str]:
+    """The checkout's copy of the policy, and the name, ref and commit of the target branch it names. With the remote,
+    fetch(remote, branch, ref) fetches the branch into refs/remotes/<remote>/<branch>; without it the local branch
+    counts. A failed fetch or a missing branch raises ValueError."""
+    checkout, remote, branch = checkout_target(cwd)
+    if execute(["git", "remote", "get-url", remote], cwd)["exit_code"] == 0:
+        ref = "refs/remotes/" + remote + "/" + branch
+        fetched = fetch(remote, branch, ref)
+        if fetched["exit_code"] != 0:
+            raise ValueError("Fetching " + branch + " from " + remote + " failed: " + fetched["stderr"].strip()[:200])
+    else:
+        ref = "refs/heads/" + branch
+    commit = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd)
+    if commit["exit_code"] != 0:
+        raise ValueError("The target branch " + branch + " does not exist")
+    return checkout, branch, ref, commit["stdout"].strip()
+
+
 def unsigned_commits(cwd: Path, allowed_signers: str, fingerprint: str, *revisions: str) -> list[str]:
     """The commits of the revisions, merge commits included, without a good signature of the key with this
     fingerprint. Names and addresses prove nothing."""
@@ -2895,26 +2917,16 @@ class Gates:
         """The project policy as it is now on the target branch, not as an adopted or old run checkout has it: an old
         branch must not bring older, weaker rules. The checkout's copy only names the target. Without that remote the
         local target branch counts; a remote that cannot be fetched, or a target without the file, stops the run."""
-        checkout, remote, branch = checkout_target(self.cwd)
-        if execute(["git", "remote", "get-url", remote], self.cwd)["exit_code"] == 0:
-            ref = "refs/remotes/" + remote + "/" + branch
-            fetched = self.fetch_branch(remote, branch, ref, 120)
-            if fetched["exit_code"] != 0:
-                raise ValueError("Fetching " + branch + " from " + remote + " failed: " + fetched["stderr"].strip()[:200])
-        else:
-            ref = "refs/heads/" + branch
-        commit = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
-        if commit["exit_code"] != 0:
-            raise ValueError("The target branch " + branch + " does not exist")
+        checkout, branch, ref, commit = fetched_target(self.cwd, lambda remote, branch, ref: self.fetch_branch(remote, branch, ref, 120))
         try:
-            policy, source = load_policy(commit_reader(self.cwd, commit["stdout"].strip()))
+            policy, source = load_policy(commit_reader(self.cwd, commit))
         except PolicyRefused as exc:
             if exc.code == "policy_missing":
                 raise ValueError("Neither " + DESCRIPTOR_FILE + " nor " + POLICY_FILE + " is on " + branch) from None
             raise ValueError(exc.code + ": " + str(exc)) from None
         policy = validate_policy(policy)
         differs = sorted(k for k in set(policy) | set(checkout) if policy.get(k) != checkout.get(k))
-        return policy, {**source, "ref": ref, "commit": commit["stdout"].strip(), "checkout_differs": differs}
+        return policy, {**source, "ref": ref, "commit": commit, "checkout_differs": differs}
 
     def capacity(self, policy: dict[str, Any]) -> list[str]:
         """Refuse to start on a nearly full disk or a worktree pile-up; both cause failures unrelated to the change."""

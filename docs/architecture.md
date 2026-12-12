@@ -743,7 +743,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 ### Triage
 
 - `rcf-triage` (entrypoint `rcf-triage`) routes one issue with the label `factory:triage`.
-- The intake gate reads the issue, a read-only agent proposes a route (`deliver`, `bench`, `analyze` or `owner`), a reason code and the paths the change would touch, and the route gate keeps the route only when the repository's policy allows it and no proposed path overlaps its `protected_paths`.
+- The intake gate reads the issue, a read-only agent proposes a route (`deliver`, `bench`, `analyze` or `owner`), a reason code and the paths the change would touch, and the route gate keeps the route only when the repository's policy on its target branch allows it and no proposed path overlaps its `protected_paths`.
 - A failed agent ends the run failed with the owner comment.
 - The gate's route is the run's outcome (`returns.outcome`).
 - The pack's run-ended bindings start `rcf-deliver`, `rcf-bench` or `rcf-analyze` on the same issue; `owner` starts nothing.

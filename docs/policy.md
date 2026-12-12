@@ -199,7 +199,7 @@ The checks and the coverage check together may take at most 6900 s (the `verify`
 | `bench` | a valid [`bench` key](#bench-key-bench) |
 | `analyze` | a valid [`analyze` key](#analyze-key-analyze) |
 
-A missing or invalid policy allows no route. A proposed path that overlaps `protected_paths` sends the issue to the owner.
+Triage reads the policy on the target branch, as `rcf-deliver` does. A policy that cannot be read allows no route; the issue goes to the owner with the policy's code. A proposed path that overlaps `protected_paths` sends the issue to the owner.
 
 ## See also
 
