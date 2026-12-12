@@ -396,13 +396,13 @@ class OracleTests(AppCase):
         self.assertEqual(len(recorder.of("gh", "repo", "clone")), 1)
 
 
-def tool_permissions(name):
-    """The PERMISSIONS constant of a tool, read without running it."""
+def tool_permissions(name, constant="PERMISSIONS"):
+    """A permissions constant of a tool, read without running it."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / "tools" / (name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.PERMISSIONS
+    return getattr(module, constant)
 
 
 class ToolTokenTests(AppCase):
@@ -429,6 +429,16 @@ class ToolTokenTests(AppCase):
         self.answers["token"]["permissions"] = {**permissions, "metadata": "read"}
         with patch.object(rcf, "github_api", self.api_call):
             rcf.use_tool_app_token(self.project, "origin", permissions)
+
+    def test_a_listing_run_asks_for_read_only_permissions(self):
+        for name in ("rcf_ready", "rcf_refresh"):
+            with self.subTest(name):
+                listing = tool_permissions(name, "LIST_PERMISSIONS")
+                self.assertEqual(set(listing.values()), {"read"})
+                self.assertLessEqual(set(listing), set(tool_permissions(name)))
+                self.api.clear()
+                self.mint(listing)
+                self.assertEqual(self.api[1][2], {"repositories": ["project"], "permissions": listing})
 
     def test_each_tool_asks_for_its_own_permissions_for_its_repository_alone(self):
         for name in ("rcf_ready", "rcf_refresh"):

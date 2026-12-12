@@ -170,12 +170,12 @@ def bwrap_works(bwrap: str) -> str:
 # Variables a command the implementer wrote or influences must not see, besides those the policy names.
 SECRET_ENVS = ("FACTORY_SIGNING_CONFIG", bench.JOB_KEY_ENV, "FACTORY_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH",
-               "ARCHON_GITHUB_APP_REPO", "ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT")
+               "ARCHON_GITHUB_APP_REPO", "ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT", "ARCHON_PORT")
 # What an agent shell must not see in App mode. Archon gives every node the installation token, the run's credential
 # source and its secret (the gh shim and the helper need both to get a token) and the App settings; the agents'
 # settings blank them.
 AGENT_BLANK_ENVS = ("GH_TOKEN", "GITHUB_TOKEN", "ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT", "ARCHON_GITHUB_APP_REPO", "GITHUB_APP_PRIVATE_KEY",
-                    "GITHUB_APP_PRIVATE_KEY_PATH")
+                    "GITHUB_APP_PRIVATE_KEY_PATH", "ARCHON_PORT")
 
 
 # Set for the project's hooks in the gate's commit: the leak filter has checked every change the implementer made

@@ -111,9 +111,14 @@ class IntakeTests(base.IntakeCase):
 
     def test_with_neither_label_the_rcf_workflows_refuse(self):
         for workflow in ("deliver", "bench", "analyze"):
-            for labels in ((), ("bug",), ("factory:triage-ish",), ("Factory:Triage",)):
+            for labels in ((), ("bug",), ("factory:triage-ish",), ("Factory:Triage",), ("archon-triage",)):
                 self.answer(base.issue(labels=labels))
                 self.refused("label_missing", {"issue": 7}, workflow)
+
+    def test_the_old_label_does_not_start_triage(self):
+        # Issue #334: archon-triage belongs to Archon's SDLC pack now; only factory:triage starts rcf-triage.
+        self.answer(base.issue(labels=("archon-triage",)))
+        self.refused("label_missing", {"issue": 7}, "triage")
 
     def test_the_label_is_one_constant(self):
         self.assertEqual(intake.TRIAGE_LABEL, TRIAGE)

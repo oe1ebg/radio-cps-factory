@@ -29,6 +29,8 @@ import rcf  # noqa: E402
 
 # It lists and views PRs with their check rollup, and pr.ready is a pull request write.
 PERMISSIONS = {"pull_requests": "write", "checks": "read", "statuses": "read"}
+# Without --apply the tool only lists: it gets a read-only token.
+LIST_PERMISSIONS = {"pull_requests": "read", "checks": "read", "statuses": "read"}
 
 
 def main() -> int:
@@ -52,7 +54,7 @@ def main() -> int:
     except ValueError as exc:
         raise SystemExit(str(exc) + " in " + rcf.POLICY_FILE)
     try:
-        rcf.use_tool_app_token(repo, remote, PERMISSIONS)
+        rcf.use_tool_app_token(repo, remote, PERMISSIONS if args.apply else LIST_PERMISSIONS)
     except ValueError as exc:
         raise SystemExit(str(exc))
     found = rcf.ready_green_prs(repo, remote, target, apply=args.apply, require_checks=policy.get("ci_checks", True))

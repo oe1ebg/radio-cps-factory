@@ -34,6 +34,8 @@ import refresh  # noqa: E402
 # Merges can touch .github/workflows/, hence workflows. issues: the conflict label is created when it is missing.
 PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "issues": "write",
                "checks": "read", "statuses": "read"}
+# Without --apply the tool only lists: it gets a read-only token.
+LIST_PERMISSIONS = {"contents": "read", "pull_requests": "read", "checks": "read", "statuses": "read"}
 
 
 def main() -> int:
@@ -47,7 +49,7 @@ def main() -> int:
         raise SystemExit(rcf.POLICY_FILE + " is missing in " + str(repo))
     try:
         _, remote, _ = rcf.checkout_target(repo)
-        rcf.use_tool_app_token(repo, remote, PERMISSIONS)
+        rcf.use_tool_app_token(repo, remote, PERMISSIONS if args.apply else LIST_PERMISSIONS)
     except ValueError as exc:
         raise SystemExit(str(exc))
     logs = Path(tempfile.mkdtemp(prefix="rcf-refresh-logs-"))
