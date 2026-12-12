@@ -120,13 +120,18 @@ class ModeTests(AppCase):
 
 class ExecuteTests(AppCase):
     def test_gh_gets_a_helper_token_and_git_the_archon_helper(self):
+        shim = self.home / "bin" / "gh-shim"
+        shim.mkdir(parents=True)
+        sentinel = self.root / "sentinel"
+        sentinel.mkdir()
+        path = os.pathsep.join([str(sentinel), str(shim), "/usr/bin", "/bin"])  # the helper script needs cat
         recorder = I.Recorder()
-        with patch.object(rcf, "execute", recorder):
+        with patch.dict(os.environ, {"PATH": path}), patch.object(rcf, "execute", recorder):
             rcf.forge_execute(["gh", "pr", "list"], self.root, timeout=120)
             rcf.forge_execute(["git", "push", "origin", "a:b"], self.root, timeout=300)
         gh, = recorder.of("gh")
         self.assertEqual(gh[1]["env"]["GH_TOKEN"], "ghs_fresh-1")
-        self.assertNotIn("gh-shim", gh[1]["env"]["PATH"])
+        self.assertEqual(gh[1]["env"]["PATH"].split(os.pathsep), [str(sentinel), "/usr/bin", "/bin"])
         for name in ("ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT", "GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH"):
             self.assertIn(name, gh[1]["secrets"].env)
         self.assertEqual(self.helper_calls(), 1)
