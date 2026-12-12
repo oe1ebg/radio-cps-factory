@@ -169,6 +169,18 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(list((self.home / "triggers").glob("radio-cps-refresh-*")))
         self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "remove"]][1:])
 
+    def test_a_plan_shows_the_refresh_retirement_when_the_delivery_pack_changes_too(self):
+        self.host.add("prod", descriptor=PRODUCT_REFRESH)
+        self.run_all()
+        for path in (self.home / "bindings" / "org/prod").glob("*label.json"):
+            if "refresh" not in path.name:
+                path.write_text(path.read_text().replace('"inputs": {}', '"inputs": {"x": "y"}'))
+        self.host.repos["prod"]["files"][".archon/factory.json"] = PRODUCT
+        for apply, action in ((False, "would_bind"), (True, "bound")):
+            lines = self.run_all(apply=apply)[1]
+            self.assertEqual((lines["org/prod"]["action"], lines["org/prod"]["codes"]), (action, ["refresh_pack_retired"]))
+        self.assertFalse(list((self.home / "triggers").glob("radio-cps-refresh-*")))
+
     def test_a_software_factory_descriptor_binds_with_absolute_policy_paths(self):
         self.host.add("web", descriptor=json.dumps({"schema_version": 1, "profile": "site", "land_gate": "shadow"}))
         code, lines = self.run_all()
@@ -445,7 +457,7 @@ class BindingTests(unittest.TestCase):
             self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
 
     def test_a_credential_named_as_a_deny_list_is_refused_and_never_read(self):
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH"):
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK"):
             self.host.repos.clear()
             self.host.add("prod", descriptor=json.dumps({"schema_version": 1, "profile": "product", "deny_list_env": [name]}))
             (self.home / ".env").write_text(name + "=sekritvalue\n")
@@ -487,6 +499,11 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [planned])
         self.assertIn("org/prod", self.host.state["repos"])
         self.assertEqual(json.loads(self.sources.with_name("sources.json.bak").read_text())["sources"][0]["config"]["bindings"], [edited])
+        # a pair recorded with an empty list is adopted the same way
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
+        self.host.state = {**self.host.state, "repos": {"org/prod": {p: {"sources": []} for p in self.host.state["repos"]["org/prod"]}}}
+        code, lines = self.run_all(adopt=True)
+        self.assertEqual((code, lines["org/prod"]["action"]), (0, "bound"))
         # without the provenance file the entry stays hand-written
         self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
         self.host.state, self.host.revision = None, 0

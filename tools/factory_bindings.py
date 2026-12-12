@@ -50,7 +50,7 @@ RECORD = "rcf/factory-bindings"
 Run = Callable[..., dict[str, Any]]
 
 
-CREDENTIAL_ENVS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", *rcf.TOOL_FILE_ENVS})
+CREDENTIAL_ENVS = frozenset({*rcf.SECRET_ENVS, *rcf.TOOL_FILE_ENVS})
 
 
 class Stop(Exception):
@@ -241,8 +241,8 @@ class Binder:
         bindings = self.source_bindings(document)
         recorded = self.recorded(repo, pack)
         ours = set(recorded or [])
-        if self.adopt and recorded is None:
-            ours = {v["binding"].get("bindingId") for _, v in self.files(self.home / "bindings" / repo, pack, repo)}
+        if self.adopt:
+            ours |= {v["binding"].get("bindingId") for _, v in self.files(self.home / "bindings" / repo, pack, repo)}
         by_id = {b["bindingId"]: b for b in wanted}
         for entry in bindings:
             known = by_id.get(entry.get("bindingId"))
@@ -420,7 +420,8 @@ class Binder:
             return {**result, "action": "refused", "codes": [exc.code]}
         except ValueError:
             return {**result, "action": "refused", "codes": ["archon_refused"]}
-        return {**result, "action": "bound" if changed else "retired" if retired else "unchanged"}
+        codes = ["refresh_pack_retired"] if changed and retired else []
+        return {**result, "action": "bound" if changed else "retired" if retired else "unchanged", "codes": codes}
 
     def worded(self, result: dict[str, Any]) -> dict[str, Any]:
         """A plan says `would_bind` and `would_retire`, so it never reads as a change that happened."""
