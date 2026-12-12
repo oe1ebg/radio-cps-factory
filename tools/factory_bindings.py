@@ -17,7 +17,8 @@ document `rcf/factory-bindings`. A repository whose descriptor is gone loses the
 record lists them; bindings it did not record are reported as `kept` with `bindings_not_ours`. A source entry with a
 wanted id that the tool did not write and that differs is hand-written: the repository is refused with
 `binding_hand_written`, unless `--adopt` is given and Archon's binding file with the pack's provenance carries the same id.
-The deny-list variables a descriptor names are read from <ARCHON_HOME>/.env when the environment does not set them. A
+The deny-list variables a descriptor names are read from <ARCHON_HOME>/.env when the environment does not set them;
+a descriptor that names a credential variable there is refused with `deny_list_credential`. A
 Software Factory pack that is not installed refuses with `sf_pack_missing`. A repository the listing no longer shows is reported as `kept` with `repo_not_listed`, and
 retired only with `--retire-missing`. A repository with only the old policy file (.archon/radio-cps-factory.json) is
 left alone. A repository with both files, or an invalid descriptor, is refused, and nothing of it is bound. The tool
@@ -47,6 +48,9 @@ POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test
                  "review_policy": "review.md", "land_policy": "land.md"}
 RECORD = "rcf/factory-bindings"
 Run = Callable[..., dict[str, Any]]
+
+
+CREDENTIAL_ENVS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", *rcf.TOOL_FILE_ENVS})
 
 
 class Stop(Exception):
@@ -350,19 +354,24 @@ class Binder:
         settings = {**profile, **{k: v for k, v in descriptor.items() if k not in ("profile", "schema_version")}}
         return {**inputs, **settings}
 
-    def load_deny_lists(self, descriptor: Any, family: str) -> None:
-        """Take the deny-list variables the descriptor names from <ARCHON_HOME>/.env, as a run does; the environment wins."""
+    def load_deny_lists(self, descriptor: Any, family: str) -> bool:
+        """Take the deny-list variables the descriptor names from <ARCHON_HOME>/.env, as a run does; the environment wins.
+        Returns False, reading nothing, when the descriptor names a credential as a deny list."""
         if not isinstance(descriptor, dict):
-            return
+            return True
         kind = descriptor.get("profile")
         try:
             profile = rcf.read_profile(kind) if family == "rcf" else rcf.read_sf_profile(kind)[0]
         except (rcf.PolicyRefused, TypeError):
-            return  # read_descriptor refuses the profile right after
+            return True  # read_descriptor refuses the profile right after
+        names = rcf.scan_names(descriptor, profile)
+        if CREDENTIAL_ENVS.intersection(names):
+            return False
         try:
-            rcf.take_archon_env(rcf.scan_names(descriptor, profile), "the deny lists of the leak filter", self.home)
+            rcf.take_archon_env(names, "the deny lists of the leak filter", self.home)
         except ValueError as exc:
             raise Stop(str(exc)) from None
+        return True
 
     def one(self, repo: str, branch: str, checkouts: dict[str, Path]) -> dict[str, Any]:
         result: dict[str, Any] = {"repo": repo, "profile": None, "action": "unchanged", "codes": []}
@@ -382,7 +391,8 @@ class Binder:
             return {**result, "action": "refused", "codes": ["descriptor_invalid"]}
         kind = whole.get("profile") if isinstance(whole, dict) else None
         family = "sf" if kind in rcf.SF_PROFILES else "rcf"
-        self.load_deny_lists(whole, family)
+        if not self.load_deny_lists(whole, family):
+            return {**result, "action": "refused", "codes": ["deny_list_credential"]}
         try:
             if family == "rcf":
                 policy, _ = rcf.load_policy({rcf.DESCRIPTOR_FILE: new}.get)
