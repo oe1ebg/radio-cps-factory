@@ -260,7 +260,7 @@ class AnalyzeGates:
         variables (they are secrets of every command) and the leak filter's literals."""
         context = context if context is not None else self.context()
         return {k: context[k] for k in ("allow_device_access", "deny_list_env", "leak_allow", "leak_allow_literals",
-                                        "bench", "target_remote", "target_branch")
+                                        "bench", "target_remote", "target_branch", "check_niceness", "check_jobs")
                 if context.get(k) is not None}
 
     def gates(self, context: dict[str, Any] | None = None, base_sha: str | None = None) -> rcf.Gates:
@@ -294,10 +294,11 @@ class AnalyzeGates:
         gates = self.gates(context)
         before = set(rcf.changed(self.cwd))
         rcf.safe_argv(item["argv"])
+        limits = rcf.check_limits(context)
         result = rcf.execute(item["argv"], self.cwd, item.get("timeout_seconds", 300),
-                             env={policy["data_env"]: str(self.data_dir(policy))},
+                             env={**limits["env"], policy["data_env"]: str(self.data_dir(policy))},
                              isolate=not context.get("allow_device_access", False),
-                             secrets=rcf.secrets_for(self.rcf_policy(context)))
+                             secrets=rcf.secrets_for(self.rcf_policy(context)), nice=limits["nice"])
         gates.remove_check_output(before)
         log = self.artifacts / folder / (label + ".log")
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -380,6 +381,7 @@ class AnalyzeGates:
             context = {"schema_version": 1, "run_id": self.run_id, "analyze": policy,
                        "bench": whole.get("bench") if analyze.bench_on(policy) else None,
                        "allow_device_access": whole.get("allow_device_access", False),
+                       **{k: whole[k] for k in ("check_niceness", "check_jobs") if k in whole},
                        "deny_list_env": whole.get("deny_list_env") or [],
                        "leak_allow_literals": whole.get("leak_allow_literals") or [],
                        "leak_allow": [x for x in whole.get("leak_allow") or [] if isinstance(x, str)],

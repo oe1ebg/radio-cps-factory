@@ -4670,6 +4670,26 @@ class SecretDenialTests(Repo):
             self.assertIn(name, out)
         self.assertIn("RCF_TEST_DENY", os.environ)  # the gate itself keeps its environment
 
+    def test_a_gate_run_check_starts_with_the_policy_limits(self):
+        self.start_secret_policy(check_niceness=4, check_jobs=2)
+        seen = []
+        with patch.object(rcf, "execute", lambda argv, cwd, *a, **kw: seen.append(kw) or
+                          {"argv": argv, "exit_code": 0, "stdout": "", "stderr": "", "timed_out": False}):
+            self.gates.run({"id": "unit", "argv": ["tool"]})
+        self.assertEqual(seen[0]["nice"], 4)
+        self.assertEqual((seen[0]["env"]["RCF_GATE_CHECK"], seen[0]["env"]["RCF_CHECK_JOBS"]), ("1", "2"))
+
+    def test_a_radio_check_starts_niced_with_the_limits(self):
+        popen = patch.object(rcf.subprocess, "Popen")
+        with popen as started, patch.object(rcf, "isolation_prefix", return_value=["iso"]):
+            started.return_value.communicate.return_value = ("", "")
+            started.return_value.returncode = 0
+            rcf.run_radio_command(["tool"], self.repo, 30, RADIO_PORT, (), None, rcf.check_limits({"check_jobs": 2}))
+        argv, env = started.call_args.args[0], started.call_args.kwargs["env"]
+        self.assertEqual(argv[:2], ["iso", shutil.which("nice")])
+        self.assertEqual(argv[-1], "tool")
+        self.assertEqual((env["RCF_GATE_CHECK"], env["RCF_CHECK_JOBS"]), ("1", "2"))
+
     def test_oracle_checks_and_generate_commands_get_none_either(self):
         self.start_secret_policy()
         seen = []

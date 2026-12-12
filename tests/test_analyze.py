@@ -1027,6 +1027,22 @@ class PreflightTests(AnalyzeCase):
         self.assertEqual(context["identity_public"]["email"], "auto@localhost")
         self.assertNotIn(str(self.data), json.dumps(self.state.value))
 
+    def test_an_analyze_check_runs_with_the_policy_limits(self):
+        self.write(".archon/radio-cps-factory.json", json.dumps({**whole_policy(), "check_niceness": 5, "check_jobs": 2}))
+        self.git("commit", "-qam", "limits")
+        result = self.gates.analyze_preflight({})
+        self.assertTrue(result["ready"], result["problems"])
+        seen = []
+        with patch.object(analyze_gates.rcf, "execute", lambda argv, cwd, *a, **kw: seen.append(kw) or
+                          {"argv": argv, "exit_code": 0, "stdout": "", "stderr": "", "timed_out": False}):
+            item = self.gates.policy()["checks"][0]
+            seen.clear()
+            self.gates.run_command(item, "unit", "limits")
+        seen[:] = [kw for kw in seen if "nice" in kw]
+        self.assertEqual(seen[0]["nice"], 5)
+        self.assertEqual((seen[0]["env"]["RCF_GATE_CHECK"], seen[0]["env"]["RCF_CHECK_JOBS"], DATA_ENV in seen[0]["env"]),
+                         ("1", "2", True))
+
     def test_a_missing_image_stops_the_run_before_any_agent(self):
         (self.root / "tools" / "image-present").unlink()
         result = self.gates.analyze_preflight({})
