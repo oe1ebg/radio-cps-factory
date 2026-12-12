@@ -1,0 +1,13 @@
+# `request` fails (a refused intake): `issue-failed` still runs after `result` and, for rcf-analyze, comments on the
+# run's input `issue` (issue #358). A dry run does not run the scripts or check `with:` values, so the gate is tested in
+# tests/; this fixture shows that the node is reached when `request` fails.
+fixture:
+  expect: failed
+  fail-node: [request, intake, issue-end]
+  inputs: {issue: "7"}
+  reached: [issue-failed]
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+issue-failed: {posted: true, reason: ""}
+finish: {}
+result: {ok: true, status: INCOMPLETE, reason: The analysis did not complete, report: REPORT-FILE}
