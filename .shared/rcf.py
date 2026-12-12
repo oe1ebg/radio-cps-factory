@@ -964,10 +964,15 @@ OUTSIDE_PATH = re.compile(r"^(?:[/~]|\\\\|[A-Za-z]:[\\/])")
 REPOSITORY_VALUE = re.compile(r"\.git(?:@|$)|^[\w.-]+/[\w.-]+@[\w./-]+$|^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/")
 
 
+POLICY_REFUSED_CODES = ("policy_missing", "policy_two_sources", "descriptor_invalid", "profile_unknown", "descriptor_leak",
+                        "descriptor_unscannable")
+
+
 class PolicyRefused(ValueError):
-    """The project policy cannot be read. `code` is one of policy_missing, policy_two_sources, descriptor_invalid,
-    profile_unknown, descriptor_leak, descriptor_unscannable; the message never holds a descriptor value."""
+    """The project policy cannot be read. `code` is one of POLICY_REFUSED_CODES; the message never holds a
+    descriptor value."""
     def __init__(self, code: str, message: str, reasons: list[str] | None = None):
+        assert code in POLICY_REFUSED_CODES, "add the code to POLICY_REFUSED_CODES and to triage.POLICY_REFUSED"
         super().__init__(message)
         self.code, self.reasons = code, reasons or []
 

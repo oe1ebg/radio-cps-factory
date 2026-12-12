@@ -304,12 +304,11 @@ class PolicyRouteTests(unittest.TestCase):
         for code in triage.POLICY_REFUSED:
             self.assertIn(code, triage.REASON_TEXT)
 
-    def test_an_unknown_refusal_code_is_unreadable(self):
+    def test_triage_names_every_code_a_policy_refusal_can_carry(self):
         import rcf
-        with mock.patch.object(rcf, "fetched_target", return_value=({}, "main", "refs/heads/main", "abc")), \
-                mock.patch.object(rcf, "commit_reader"), \
-                mock.patch.object(rcf, "load_policy", side_effect=rcf.PolicyRefused("new_code", "x")):
-            self.assertEqual(triage.read_policy(Path(".")), (None, "policy_unreadable"))
+        self.assertEqual(triage.POLICY_REFUSED, rcf.POLICY_REFUSED_CODES)
+        with self.assertRaises(AssertionError):
+            rcf.PolicyRefused("new_code", "x")
 
     def test_the_action_runs_through_rcf_main(self):
         with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:

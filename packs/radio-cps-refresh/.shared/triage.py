@@ -35,8 +35,8 @@ POLICY_REASON = "no_policy_for_route"  # the policy does not allow the proposed 
 PROTECTED_REASON = "protected_path"  # a proposed path overlaps the policy's protected_paths
 PATHS_REASON = "paths_unreadable"  # the proposed paths or the policy's protected_paths cannot be read
 CLASSIFIER_REASON = "classifier_failed"  # the classify node failed; the classify-failed gate, never the route gate
-UNREADABLE_REASON = "policy_unreadable"  # the policy on the target branch cannot be read: no fetch, no branch, or a code below that is unknown
-# The codes of rcf.PolicyRefused, each its own reason: the owner sees why the policy is refused.
+UNREADABLE_REASON = "policy_unreadable"  # the policy on the target branch cannot be read: no fetch or no branch
+# The codes of rcf.POLICY_REFUSED_CODES (a test keeps the two equal), each its own reason: the owner sees why the policy is refused.
 POLICY_REFUSED = ("policy_missing", "policy_two_sources", "descriptor_invalid", "profile_unknown", "descriptor_leak",
                   "descriptor_unscannable")
 GATE_REASONS = (POLICY_REASON, PROTECTED_REASON, PATHS_REASON, UNREADABLE_REASON, *POLICY_REFUSED, CLASSIFIER_REASON)
@@ -103,7 +103,7 @@ def read_policy(cwd: Path) -> tuple[Any, str | None]:
         _, _, _, commit = rcf.fetched_target(cwd, fetch)
         return rcf.load_policy(rcf.commit_reader(cwd, commit))[0], None
     except rcf.PolicyRefused as exc:
-        return None, exc.code if exc.code in POLICY_REFUSED else UNREADABLE_REASON
+        return None, exc.code
     except (OSError, ValueError):
         return None, UNREADABLE_REASON
 
