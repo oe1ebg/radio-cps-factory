@@ -44,6 +44,36 @@ def broken_links(root, files):
     return broken
 
 
+def section(text, title):
+    """The lines of the section under heading `title`, up to the next heading of the same or a higher level."""
+    lines, level, fenced = [], 0, False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        heading = None if fenced else re.match(r"(#{1,6}) (.*)$", line)
+        if level and heading and len(heading.group(1)) <= level:
+            break
+        if level:
+            lines.append(line)
+        elif heading and heading.group(2).strip() == title:
+            level = len(heading.group(1))
+    return "\n".join(lines)
+
+
+class ServeBodyTests(unittest.TestCase):
+    def test_continue_a_run_names_the_approve_and_reject_bodies(self):
+        setup = section((ROOT / "docs/setup.md").read_text(encoding="utf-8"), "Continue a run")
+        for field in ("`comment`", "`reason`", '{"comment":', '{"reason":'):
+            self.assertIn(field, setup)
+        deliver = section((ROOT / "docs/deliver.md").read_text(encoding="utf-8"), "Approve the specification")
+        self.assertIn("`reason`", deliver)
+
+    def test_the_check_finds_a_section_without_the_field(self):
+        text = "## Continue a run\n`comment` only\n```sh\n# reason\n```\n## Next\n`reason`\n"
+        self.assertNotIn("`reason`", section(text, "Continue a run"))
+        self.assertIn("`comment`", section(text, "Continue a run"))
+
+
 class DocLinkTests(unittest.TestCase):
     def test_every_relative_link_and_anchor_resolves(self):
         files = [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "how-it-works.md",

@@ -1357,7 +1357,7 @@ class BenchGates:
         if failed:
             first = failed[0]
             raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
-                             + ". Fix the cause, then resume: archon workflow resume " + self.run_id
+                             + ". Fix the cause, then resume: " + rcf.continue_command("resume", self.run_id)
                              + ". Or end it: archon workflow abandon " + self.run_id)
 
     def bench_result(self, data: dict[str, Any]) -> dict[str, Any]:

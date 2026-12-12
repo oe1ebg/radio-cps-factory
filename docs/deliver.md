@@ -21,9 +21,11 @@ The project needs a policy and the machine needs its settings: see [Setup](setup
 ```sh
 archon --cwd /path/to/project workflow run oe1ebg/radio-cps-factory:rcf-deliver "Describe the change"   # installed
 archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"                         # linked
-archon workflow approve RUN_ID "decision"     # when the specification needs the owner
+archon workflow approve RUN_ID "decision"     # token mode: when the specification needs the owner
 archon workflow abandon RUN_ID                # a failed run you will not resume
 ```
+
+In App mode, approve, reject and resume through `archon serve` instead: its Console or its API ([Continue a run](setup.md#continue-a-run)).
 
 A run can also start from a label on an issue: see [Issue intake](intake.md).
 
@@ -85,9 +87,11 @@ The owner is asked when the specification has questions, decisions, new dependen
 | needs approval | approve; reject with text to get a reworked specification; reject without text to stop |
 
 ```sh
-archon workflow approve RUN_ID "decision"
-archon workflow reject RUN_ID "what to change"
+archon workflow approve RUN_ID "decision"          # token mode
+archon workflow reject RUN_ID "what to change"     # token mode
 ```
+
+In App mode, approve or reject in the Console of `archon serve`, or through its API ([Continue a run](setup.md#continue-a-run) names the request bodies). Through the API, the reject text is the `reason` field; a reject without `reason` stops the run.
 
 The specification review and the path review declare the two decisions `approve` and `reject`, each with what it does.
 
@@ -164,8 +168,8 @@ Init checks the earlier run before any agent starts, in `Gates.reuse_spec`:
 
 | State of the run | What to do |
 | --- | --- |
-| A node failed (preflight, an agent error, a gate error) | Fix the cause and `archon workflow resume <run>`, or `archon workflow abandon <run>` ([Failed node](architecture.md#failed-node)). |
-| The provider's usage or rate limit failed | Archon resumes the run itself when the limit resets; else `archon workflow resume <run>` ([Provider limit](architecture.md#provider-limit)). |
+| A node failed (preflight, an agent error, a gate error) | Fix the cause and resume it: through `archon serve` in App mode, `archon workflow resume <run>` in token mode ([Continue a run](setup.md#continue-a-run)). Or `archon workflow abandon <run>` ([Failed node](architecture.md#failed-node)). |
+| The provider's usage or rate limit failed | Archon resumes the run itself when the limit resets; else resume it: through `archon serve` in App mode, `archon workflow resume <run>` in token mode ([Continue a run](setup.md#continue-a-run), [Provider limit](architecture.md#provider-limit)). |
 | Escalated (cancelled) | [Continue with a new run](#continue-an-escalated-run). |
 | Cancelled by hand | It skips `finish`. `archon workflow abandon <run>` removes its worktree and keeps its branch ([No leftover worktrees](architecture.md#no-leftover-worktrees)). |
 

@@ -71,6 +71,7 @@ flowchart TD
    - Leave `FACTORY_GH_TOKEN` unset.
    - Only `archon serve` gives a run the credential source, and only to the runs it executes. These starts work: a label or event binding whose source the server observes, a run-ended binding after a run in the server, the Console, and a paused run that continues in the server.
    - A run that a CLI process executes has none: preflight stops, names the case, and tries no other credential. The cases are `archon workflow run`, every timer (`archon trigger fire`, which a timer from `archon trigger schedule install` or `archon pack bindings --apply --schedule` runs) and the wake watcher. Archon 0.19 has no way for a timer to hand its start to the server.
+   - Approve, reject, answer and resume a run through `archon serve`, not the CLI ([Continue a run](#continue-a-run)).
    - Run `archon serve` as a service that the OS restarts (a launchd agent or a systemd user unit); Archon 0.19 installs none for it.
    - Do not install the wake watcher job: the server observes the sources and wakes paused runs itself.
    - Install no timer for a pack binding, in particular not the refresh pack's `refresh-schedule` ([intake](intake.md#setup-for-a-target-repository), step 3).
@@ -135,6 +136,24 @@ An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver` and `oe1ebg/
 - That clone is outside every project repository and is reused, so it leaves nothing behind.
 - Set them there, not only in your shell: after an approval the run continues in the Archon server, which does not see your shell's variables.
 - Neither the oracle path nor its repository reference appears in a project repository.
+
+### Continue a run
+
+A run that waits for the owner (approve, reject, respond, answer) or that failed (resume) continues in the process that continues it.
+
+- **App mode:** continue it through `archon serve`, in its Console or with `POST /api/workflows/runs/<run>/<action>` on the server's address (`HOST` and `PORT` of `~/.archon/.env`; port 3090 by default). `<action>` is `approve`, `reject`, `respond`, `answer` or `resume`.
+- The bodies are JSON. `approve` takes an optional `comment` string, `reject` a `reason` string, `respond` a `decision` string and `answer` an `occurrence` string:
+
+  ```sh
+  curl -X POST -H 'Content-Type: application/json' -d '{"comment":"decision"}' http://localhost:3090/api/workflows/runs/RUN_ID/approve
+  curl -X POST -H 'Content-Type: application/json' -d '{"reason":"what to change"}' http://localhost:3090/api/workflows/runs/RUN_ID/reject
+  ```
+
+- A reject of a deliver specification needs `reason` to get a reworked specification. Without `reason`, the reject stops the run.
+- In App mode, `archon workflow approve`, `reject`, `respond`, `answer` and `resume` continue the run in the CLI process, which has no credential source. The run then fails at its first GitHub call: `request` cannot read the issue (`issue_unreadable`), or `publish` cannot push. Resume such a run through the server.
+- **Token mode:** the CLI commands work: `archon workflow approve <run>`, `archon workflow reject <run>`, `archon workflow resume <run>`, and so on.
+- `archon workflow abandon <run>` and `archon workflow attention` make no GitHub call and work in both modes.
+- The run's issue comments and failure errors name the way of the machine's mode.
 
 ## Product repository setup
 
@@ -218,7 +237,7 @@ Update only while no run is active, in this order:
     Check that no job still names the old path: `launchctl list | grep -i archon` shows no job with a non-zero status, and `grep -l Cellar/archon ~/Library/LaunchAgents/*.plist` names only the current version's path.
 11. **Restart `archon serve` and, in token mode, the wake watcher** (`archon workflow wake --watch`).
 12. **Check:** `archon doctor` and `archon trigger check`.
-13. **Lift the hold:** `archon hold lift` starts what the hold kept, in arrival order. Then resume the runs that failed because they lost access.
+13. **Lift the hold:** `archon hold lift` starts what the hold kept, in arrival order. Then resume the runs that failed because they lost access ([Continue a run](#continue-a-run)).
 
 - Archon 0.19 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log.
 - The run row and its events stay.
