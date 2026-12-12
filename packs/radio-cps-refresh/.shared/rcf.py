@@ -417,12 +417,16 @@ TOOL_FILE_ENVS = (FORGE_TOKEN_ENV, APP_ID_ENV, *APP_KEY_ENVS, APP_SLUG_ENV, APP_
 def load_tool_settings() -> None:
     """For a tool outside a run: take the names of TOOL_FILE_ENVS that the environment does not set from
     <ARCHON_HOME>/.env; the environment wins. Raises ValueError, naming the file and no value, when that leaves both
-    a token and App settings."""
+    a token and App settings. A missing file is no file; one that cannot be read or decoded raises ValueError the
+    same way."""
     path = archon_home() / ".env"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return
+    except (OSError, ValueError):
+        raise ValueError("Cannot read " + str(path) + ", which sets the forge credentials of tools outside a run") from None
+    taken = False
     for line in lines:
         name, sep, value = line.strip().removeprefix("export ").partition("=")
         name, value = name.strip(), value.strip()
@@ -431,8 +435,9 @@ def load_tool_settings() -> None:
                 value = value[1:-1]
             if value:
                 os.environ[name] = value
+                taken = True
     if forge_mode() == "conflict":
-        raise ValueError(FORGE_CONFLICT + " (the environment and " + str(path) + " together set both)")
+        raise ValueError(FORGE_CONFLICT + (" (the environment and " + str(path) + " together set both)" if taken else ""))
 
 
 def forge_mode_problem() -> str | None:

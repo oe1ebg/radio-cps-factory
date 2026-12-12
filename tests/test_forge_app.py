@@ -456,6 +456,38 @@ class ToolTokenTests(AppCase):
         self.assertIn(str(self.home / ".env"), str(caught.exception))
         self.assertNotIn("ghp_secretvalue", str(caught.exception))
 
+    def test_the_tool_entry_point_mints_from_settings_that_only_the_file_holds(self):
+        self.settings_file("GITHUB_APP_ID=555\nGITHUB_APP_PRIVATE_KEY_PATH=%s\n" % self.key)
+        for name in ("GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
+            os.environ.pop(name)
+        self.mint({"contents": "read"})
+        self.assertEqual((rcf.forge_mode(), rcf.TOOL_APP["token"]), ("app", "ghs_tool"))
+
+    def test_the_tool_entry_point_refuses_a_file_token_before_any_forge_call(self):
+        self.settings_file("FACTORY_GH_TOKEN=ghp_secretvalue\n")
+        recorder = I.Recorder()
+        with patch.object(rcf, "github_api", self.api_call), patch.object(rcf, "execute", recorder), \
+                self.assertRaises(ValueError) as caught:
+            rcf.use_tool_app_token(self.project, "origin", {"contents": "read"})
+        self.assertIn(str(self.home / ".env"), str(caught.exception))
+        self.assertNotIn("ghp_secretvalue", str(caught.exception))
+        self.assertEqual((self.api, recorder.calls, rcf.TOOL_APP), ([], [], {}))
+
+    def test_an_unreadable_file_is_refused_and_a_missing_one_is_not(self):
+        rcf.load_tool_settings()
+        self.settings_file("")
+        (self.home / ".env").write_bytes(b"GITHUB_APP_ID=\xff\xfe\n")
+        with self.assertRaises(ValueError) as caught:
+            rcf.load_tool_settings()
+        self.assertIn(str(self.home / ".env"), str(caught.exception))
+
+    def test_a_conflict_the_environment_alone_sets_does_not_name_the_file(self):
+        self.settings_file("OTHER=1\n")
+        os.environ["FACTORY_GH_TOKEN"] = "ghp_fromshell"
+        with self.assertRaises(ValueError) as caught:
+            rcf.load_tool_settings()
+        self.assertNotIn(".env", str(caught.exception))
+
     def test_a_listing_run_asks_for_read_only_permissions(self):
         for name in ("rcf_ready", "rcf_refresh"):
             with self.subTest(name):

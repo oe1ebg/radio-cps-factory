@@ -14,8 +14,8 @@ the policy's target_branch, it does not carry the label factory:conflict, GitHub
 failure (at least one check exists; the policy key ci_checks: false skips this last point). Every other draft stays
 a draft, and the tool says why. The tool reads PRs with `gh` in the project's checkout, marks them ready with
 `archon forge pr.ready`, and merges nothing. It needs `gh`, `archon` and Archon's forge config (docs/setup.md,
-machine setup step 7), without --apply too. If FACTORY_GH_TOKEN is set in the environment, every gh call uses that
-token, and Archon's forge credential must belong to the same account. In App mode (the App settings exported in the shell) the tool mints a token for exactly the project's repository with only the permissions of PERMISSIONS, and uses it for every gh, git and archon forge call; Archon serves tokens only to its own runs. Without App settings nothing changes. It exits with 1 when gh or the forge failed.
+machine setup step 7), without --apply too. FACTORY_GH_TOKEN and the App settings come from the shell, else from ~/.archon/.env (the shell wins per name); the tool refuses, naming the file, when together they set a token and App settings. If FACTORY_GH_TOKEN is set, every gh call uses that
+token, and Archon's forge credential must belong to the same account. In App mode (the App settings in the shell or in ~/.archon/.env) the tool mints a token for exactly the project's repository with only the permissions of PERMISSIONS, and uses it for every gh, git and archon forge call; Archon serves tokens only to its own runs. Without App settings nothing changes. It exits with 1 when gh or the forge failed.
 """
 from __future__ import annotations
 
