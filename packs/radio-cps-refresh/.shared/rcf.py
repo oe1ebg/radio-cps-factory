@@ -2348,21 +2348,49 @@ class NativeState:
         self.command = archon_command()
         self.cwd, self.key = cwd, STATE_PREFIX + order_id
 
+    ATTEMPTS = 3  # a call that times out on a loaded machine is tried again, with a growing pause
+    BACKOFF = 2  # seconds, times the number of attempts made so far
+    GET_TIMEOUT = 300  # seconds of one read
+    PUT_TIMEOUT = 30  # seconds of one write
+
     def get(self) -> tuple[int, dict[str, Any]]:
-        result = execute([*self.command, "state", "get", self.key, "--json"], self.cwd)
+        for attempt in range(self.ATTEMPTS):
+            if attempt:
+                time.sleep(self.BACKOFF * attempt)
+            result = execute([*self.command, "state", "get", self.key, "--json"], self.cwd, timeout=self.GET_TIMEOUT)
+            if not result["timed_out"]:
+                break
+        else:
+            raise ValueError("State read timed out")
         if result["exit_code"] != 0:
             raise ValueError("State read failed: " + result["stderr"][:300])
         doc = json.loads(result["stdout"])
         return doc["revision"], doc.get("value") or {}
 
     def put(self, revision: int, value: dict[str, Any]) -> None:
+        """Write value over `revision`. A write that times out may still have landed, so before the next attempt the
+        document is read: it must still be at `revision` (try again) or at the next one holding exactly value (done);
+        anything else is another writer's, and fails."""
         data = json.dumps(value)
         if len(data) > 60000:
             raise ValueError("Run state exceeds the state document limit; large data belongs in artifacts")
-        result = subprocess.run([*self.command, "state", "put", self.key, "--if-revision", str(revision), "--json"],
-            cwd=self.cwd, input=data, text=True, encoding="utf-8", capture_output=True, timeout=30)
-        if result.returncode != 0:
-            raise ValueError("State update failed: " + result.stderr[:300])
+        for attempt in range(self.ATTEMPTS):
+            if attempt:
+                time.sleep(self.BACKOFF * attempt)
+            try:
+                result = subprocess.run([*self.command, "state", "put", self.key, "--if-revision", str(revision), "--json"],
+                    cwd=self.cwd, input=data, text=True, encoding="utf-8", capture_output=True, timeout=self.PUT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                current, held = self.get()
+                if current == revision:
+                    continue
+                if current == revision + 1 and held == json.loads(data):
+                    return
+                raise ValueError("State update timed out and the document changed meanwhile")
+            if result.returncode != 0:
+                raise ValueError("State update failed: " + result.stderr[:300])
+            return
+        raise ValueError("State update timed out")
 
 
 BASELINE_KEY = "rcf/baseline"  # the project's state document of baselines that passed
@@ -6782,17 +6810,17 @@ def request_failed() -> bool:
 
 
 def failed_issue(data: dict[str, Any], gates: Gates | None) -> int | None:
-    """The issue to comment on: for rcf-deliver the one `request` recorded; otherwise, and for a run that failed before
-    it (preflight, init, denials), the run's input `issue`. A refused intake (`request` failed) names no issue, and an
-    input that is no positive whole number names none either. rcf-bench and rcf-analyze pass no gates: their `request`
-    accepts exactly the input issue, so it is the issue."""
+    """The issue to comment on: for rcf-deliver the one `request` recorded; a deliver run whose `request` failed
+    recorded none and names none. rcf-bench and rcf-analyze pass no gates: their `request` takes exactly the input
+    `issue`, so it is the issue whether `request` failed, completed or never ran. An input that is no positive whole
+    number names none."""
     try:
         recorded = (gates.state.get()[1].get("intake") or {}).get("issue") if gates else None
     except ValueError:  # a run that failed at preflight may have no state document yet
         recorded = None
     if recorded:
         return recorded
-    if request_failed():
+    if gates and request_failed():
         return None
     try:
         return intake.issue_number(data.get("issue"))

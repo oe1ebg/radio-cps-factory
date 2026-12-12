@@ -4271,11 +4271,20 @@ class RoundTests(Repo):
                 done, sent = self.run_other_issue_failed(workflow, self.PREFLIGHT_FAILED, {"issue": "7"}, policy_text=None, drop_policy=True)
                 self.assertEqual((done, len(sent)), ({"posted": True, "reason": ""}, 1))
 
-    def test_bench_and_analyze_post_nothing_without_an_issue_for_a_limit_a_refused_intake_or_a_normal_end(self):
+    def test_bench_and_analyze_comment_on_the_input_issue_when_request_failed(self):
+        nodes = [("preflight", "completed", ""), ("request", "failed", "refused"), ("result", "failed", "x")]
+        for workflow in ("bench", "analyze"):
+            with self.subTest(workflow=workflow):
+                done, sent = self.run_other_issue_failed(workflow, nodes, {"issue": "7"})
+                self.assertEqual(done, {"posted": True, "reason": ""})
+                self.assertEqual(sent[0][0][:4], ["gh", "issue", "comment", "7"])
+                done, sent = self.run_other_issue_failed(workflow, nodes, {"issue": "x"})
+                self.assertEqual((done, sent), ({"posted": False, "reason": "not_from_issue"}, []))
+
+    def test_bench_and_analyze_post_nothing_without_an_issue_for_a_limit_or_a_normal_end(self):
         for nodes, data, reason in (
                 (self.PREFLIGHT_FAILED, {}, "not_from_issue"),
                 (self.PREFLIGHT_FAILED, {"issue": ""}, "not_from_issue"),
-                ([("preflight", "completed", ""), ("request", "failed", "refused"), ("result", "failed", "x")], {"issue": "7"}, "not_from_issue"),
                 ([("preflight", "failed", self.LIMIT), ("result", "failed", "x")], {"issue": "7"}, "provider_limit"),
                 ([("preflight", "completed", ""), ("result", "completed", "")], {"issue": "7"}, "not_failed")):
             for workflow in ("bench", "analyze"):
