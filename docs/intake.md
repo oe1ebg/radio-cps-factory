@@ -70,7 +70,7 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 
 - The keys under `entrypoints` in `archon-plugin.json` changed from `deliver`, `oracle`, `bench` and `analyze` to `rcf-deliver`, `rcf-oracle`, `rcf-bench` and `rcf-analyze`.
 - Archon 0.19 accepts a pack binding only for a workflow that the same pack lists as an entrypoint, whose YAML name is the entrypoint key.
-- The label of `rcf-triage` is now `factory:triage`; it was `archon-triage`, which is the label of Archon's SDLC intake.
+- The label of `rcf-triage` is now `factory:triage`; it was `archon-triage`, which no workflow of this pack uses any more.
 - `rcf-refresh` moved into the `radio-cps-refresh` pack (`oe1ebg/radio-cps-refresh:rcf-refresh` when installed), with its two bindings.
 - An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three.
 - A linked or project copy runs under the YAML name and does not change.
@@ -261,10 +261,9 @@ The comment gate (`issue_comment`, event `triaged`) takes the route and the reas
 
 ### Setup
 
-Run the setup above. `archon pack bindings` writes the label binding `triage-from-label` and the three run-ended bindings `deliver-after-triage`, `bench-after-triage` and `analyze-after-triage` beside the `factory:*` bindings. Register all of them in every repository: `factory:triage` does not collide with the label `archon-triage` of the SDLC pack's intake, so both intakes can be bound in one repository. `rcf-triage` routes only to the workflows the repository's policy allows.
+Run the setup above. `archon pack bindings` writes the label binding `triage-from-label` and the three run-ended bindings `deliver-after-triage`, `bench-after-triage` and `analyze-after-triage` beside the `factory:*` bindings. Register all of them in every repository. `rcf-triage` routes only to the workflows the repository's policy allows.
 
 - A label that is already on an issue when a binding first observes the repository starts nothing. Remove and add the label again to start the run.
-- `archon-triage` starts the SDLC pack's intake (`.archon/packs/sdlc.yaml`): it builds a change into a pull request and never merges. It does not start `rcf-triage`.
 
 ## The delivery PR closes the issue
 

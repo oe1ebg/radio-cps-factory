@@ -116,7 +116,7 @@ class IntakeTests(base.IntakeCase):
                 self.refused("label_missing", {"issue": 7}, workflow)
 
     def test_the_old_label_does_not_start_triage(self):
-        # Issue #334: archon-triage belongs to Archon's SDLC pack now; only factory:triage starts rcf-triage.
+        # Issue #334: the old label archon-triage no longer starts rcf-triage; only factory:triage does.
         self.answer(base.issue(labels=("archon-triage",)))
         self.refused("label_missing", {"issue": 7}, "triage")
 

@@ -13,13 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "rcf_labels.py"
 PALETTE = json.loads((ROOT / "tools" / "labels.json").read_text(encoding="utf-8"))
 
-# The labels Archon 0.19 declares. Archon creates a missing label with its own colour and never recolours one,
+# The labels Archon 0.19 declares, except the retired archon-triage (#337). Archon creates a missing label with its own colour and never recolours one,
 # so the palette must carry all of them to set the colours first.
 ARCHON_LABELS = {
     "archon-ready", "archon-plan", "archon-investigate", "archon-split", "archon-prd", "archon-needs-contract",
     "archon-blocked", "archon-close", "archon-type-bug", "archon-type-feature", "archon-type-refactor",
     "archon-type-maintenance", "archon-type-docs", "archon-type-question", "archon-size-s", "archon-size-m",
-    "archon-size-l", "archon-needs-maintainer", "archon-triage",
+    "archon-size-l", "archon-needs-maintainer",
 }
 # The pack labels. .shared/intake.py does not exist on this branch yet; when it does, compare with its LABELS.
 PACK_LABELS = {"factory:triage", "factory:deliver", "factory:bench", "factory:analyze", "factory:conflict"}
