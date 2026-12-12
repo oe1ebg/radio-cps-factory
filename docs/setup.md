@@ -178,7 +178,11 @@ In a repository whose `main` requires the merge queue, the Software Factory's di
 1. [ ] **Allow auto-merge** in the repository settings (General, Pull Requests).
 2. [ ] **Set the repository variable `FACTORY_APP_LOGIN`** (Settings, Secrets and variables, Actions, Variables) to the bot login of the factory's GitHub App, `<app-slug>[bot]`. Without it every enqueue is refused with `app_login_unset`, and nothing is disarmed.
 3. [ ] **Keep the merge queue** in the ruleset of `main`, with the merge method "merge" and the required checks. The step leaves the checks and the merge to the queue.
-4. [ ] **Check it** on the next factory pull request: after the approving review, the `land-queue` run log shows `"action": "queued"`, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. Then answer the land stage's ask for that item with `drop`, saying that the merge queue merged it, and check the `ci` run of the push to `main` ([limits](profiles.md#merge-queue-step)).
+4. [ ] **Check it** on the next factory pull request: after the approving review, the `land-queue` run log shows `"action": "queued"`, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. Do not answer the land stage's ask with `drop` or `reshape` ([limits](profiles.md#merge-queue-step)). Check the `ci` run of the push to `main`. The live check also finds out the following; record the answers in this section and in [Merge queue step](profiles.md#merge-queue-step):
+   - whether the queue entry started a `merge_group` run of `ci` (if not, see the fallback below);
+   - whether `GITHUB_TOKEN` may read the collaborator permission, so the run did not stop on an error;
+   - what the land ask's `land` answer does on a pull request that is already merged;
+   - whether `archon workflow merged --item <key> --change <pull request URL> --at <ISO time> --commit <merge commit>` takes the item to `landed` and starts the after-merge check.
 
 A refusal shows only in the `land-queue` run log, as reason codes.
 
