@@ -140,7 +140,7 @@ flowchart TD
    - With `bench: true` also rcf-bench's preflight checks of the bench host and, when `FACTORY_BENCH_JOB_KEY` is set, of the [job signing key](bench.md#job-signing-key).
    - With `publication: "pull-request"` and `lock: "repository"` also no open result PR and the repository's lock ([Publication](#publication)); with `lock: "topic"` the `lock` node does both after the survey.
    - Problems name variables and rules, never values.
-   - A running `archon serve` and wake watcher (`archon workflow wake --watch`) read `~/.archon/.env` only when they start: after you set the data variable there, restart both.
+   - A running `archon serve` and, in token mode, the wake watcher (`archon workflow wake --watch`) read `~/.archon/.env` only when they start: after you set the data variable there, restart them.
    - Without the restart, every step the server executes fails with "The machine variable … is not set": `preflight` when the server started the run, or the first step after an approval when the CLI started it.
    - Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
 2. `denials` (always, also on every resume): the agents' read denials as in `rcf-bench` (the delivery denials and `~/.ssh`), and the static lane's MCP configuration (see below).

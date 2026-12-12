@@ -50,7 +50,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
    archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --apply
    ```
 
-   The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+   The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label; in token mode, `archon trigger schedule install` runs it on a timer. In App mode a timer's run has no credential source, so use a webhook source that `archon serve` observes.
 3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way, without `--labellers` (Archon refuses that flag for a pack with no label binding):
 
    ```sh
