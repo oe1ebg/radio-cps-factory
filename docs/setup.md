@@ -140,7 +140,15 @@ An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver` and `oe1ebg/
 
 A run that waits for the owner (approve, reject, respond, answer) or that failed (resume) continues in the process that continues it.
 
-- **App mode:** continue it through `archon serve`, in its Console or with `POST /api/workflows/runs/<run>/<action>` on the server's address (`HOST` and `PORT` of `~/.archon/.env`; port 3090 by default). `<action>` is `approve`, `reject`, `respond`, `answer` or `resume`. `respond` takes a JSON body with a `decision` string, `answer` one with an `occurrence` string.
+- **App mode:** continue it through `archon serve`, in its Console or with `POST /api/workflows/runs/<run>/<action>` on the server's address (`HOST` and `PORT` of `~/.archon/.env`; port 3090 by default). `<action>` is `approve`, `reject`, `respond`, `answer` or `resume`.
+- The bodies are JSON. `approve` takes an optional `comment` string, `reject` a `reason` string, `respond` a `decision` string and `answer` an `occurrence` string:
+
+  ```sh
+  curl -X POST -H 'Content-Type: application/json' -d '{"comment":"decision"}' http://localhost:3090/api/workflows/runs/RUN_ID/approve
+  curl -X POST -H 'Content-Type: application/json' -d '{"reason":"what to change"}' http://localhost:3090/api/workflows/runs/RUN_ID/reject
+  ```
+
+- A reject of a deliver specification needs `reason` to get a reworked specification. Without `reason`, the reject stops the run.
 - In App mode, `archon workflow approve`, `reject`, `respond`, `answer` and `resume` continue the run in the CLI process, which has no credential source. The run then fails at its first GitHub call: `request` cannot read the issue (`issue_unreadable`), or `publish` cannot push. Resume such a run through the server.
 - **Token mode:** the CLI commands work: `archon workflow approve <run>`, `archon workflow reject <run>`, `archon workflow resume <run>`, and so on.
 - `archon workflow abandon <run>` and `archon workflow attention` make no GitHub call and work in both modes.

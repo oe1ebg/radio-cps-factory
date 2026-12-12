@@ -91,7 +91,7 @@ archon workflow approve RUN_ID "decision"          # token mode
 archon workflow reject RUN_ID "what to change"     # token mode
 ```
 
-In App mode, approve or reject in the Console of `archon serve`, or through its API ([Continue a run](setup.md#continue-a-run)).
+In App mode, approve or reject in the Console of `archon serve`, or through its API ([Continue a run](setup.md#continue-a-run) names the request bodies). Through the API, the reject text is the `reason` field; a reject without `reason` stops the run.
 
 The specification review and the path review declare the two decisions `approve` and `reject`, each with what it does.
 
