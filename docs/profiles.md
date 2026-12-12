@@ -59,16 +59,18 @@ A run reads the profile from the pack copy it froze, the descriptor from the tar
 
 ## Binding script
 
-`tools/factory_bindings.py --owner <owner>` binds the repositories that carry a descriptor.
+`tools/factory_bindings.py --owner <owner>` plans the bindings of the repositories that carry a descriptor and prints the plan. It registers and retires bindings only with `--apply` (`--dry-run` is the default, spelled out).
 
 - It stops when `archon trigger check` fails, before and after each change.
 - It lists the owner's repositories that are not archived, and reads `.archon/factory.json` and `.archon/radio-cps-factory.json` from each default branch.
 - A repository with both files, or a descriptor that fails the schema or the leak filter, is refused: nothing is bound, and the output line holds reason codes only. A repository with only the old file is left alone until it moves. A project that Archon does not know (`archon project list`) is refused.
-- An rcf descriptor (`oracle`, `product`) binds the delivery pack with `archon pack bindings radio-cps-factory --apply --force`, and the refresh pack where the merged policy has `refresh_prs: true`; otherwise it retires the refresh pack's bindings.
+- An rcf descriptor (`oracle`, `product`) binds the delivery pack with `archon pack bindings radio-cps-factory --apply`, and the refresh pack where the merged policy has `refresh_prs: true`; otherwise it retires the refresh pack's bindings.
 - A Software Factory descriptor binds the Software Factory pack (`--sf-pack`) with the profile's documents as absolute paths under `--pack-dir` (default: `$ARCHON_HOME/workflows/radio-cps-factory`, the link that a release switch keeps current) and the settings in the bindings' launch inputs. A run config cannot carry inputs and every `--apply` writes empty ones, so the tool compares the planned files with the registered ones and applies only when they differ, then writes the inputs into the files it applied. A run that starts in the seconds between the two steps uses the Software Factory's defaults, where `land_gate` is `shadow`: it asks before it merges.
 - Event bindings go into the GitHub source plugin's config (`--sources`, default `$ARCHON_WEBHOOK_SOURCES`), which must hold exactly one source with a `bindings` list. The tool keeps `<file>.bak` of the old file.
-- A repository whose descriptor is gone, or that left the owner's listing, loses the bindings of the three packs: `archon trigger remove` for each trigger file, its event bindings and its binding files. A failed remove refuses that repository (`archon_refused`), leaves its files in place and lets the other repositories go on.
-- It prints one JSON line per repository: `repo`, `profile`, `action` (`bound`, `unchanged`, `retired`, `refused`) and `codes`. It exits with 1 when a repository was refused. `--dry-run` changes nothing.
+- The tool never uses `--force` and changes only what it wrote. A file is the pack's only with the pack's provenance for the repository. A file at a pack path without it is hand-written: Archon refuses it and the repository is refused with `archon_refused`. The tool records the repository and pack pairs it manages and the event bindings it wrote in the install-scope state document `rcf/factory-bindings`. It adopts a pair whose provenance files already match what the descriptor asks for. An event binding with a wanted id that the tool did not write and that differs refuses the repository with `binding_hand_written`.
+- A repository whose descriptor is gone loses the recorded bindings of the three packs: `archon trigger remove` for each trigger file, its recorded event bindings and its binding files. Bindings that are not in the record stay, and the line reads `kept` with `bindings_not_ours`. A failed remove refuses that repository (`archon_refused`), leaves its files in place and lets the other repositories go on.
+- A recorded repository that is missing from the listing (archived, past the limit of 1000, or not visible to the token) is reported as `kept` with `repo_not_listed`. `--retire-missing` retires it as above.
+- It prints one JSON line per repository: `repo`, `profile`, `action` (`bound`, `unchanged`, `retired`, `kept`, `refused`) and `codes`. It exits with 1 when a repository was refused. Without `--apply` the actions are the planned ones and nothing changes.
 
 ## Status and handoff workflows
 
@@ -87,4 +89,4 @@ Some projects carried workflows that wait for CI, write a verdict, report on the
 
 1. Merge this pack and update the live checkout ([Update Archon or the pack](setup.md#update-archon-or-the-pack)).
 2. In each project, replace its policy file, workflows and scripts with `.archon/factory.json` and move to the new bindings. A project with an older, different file of the same name must replace it before the update: a project with both files stops with `policy_two_sources`.
-3. Run `tools/factory_bindings.py --dry-run`, then for real.
+3. Run `tools/factory_bindings.py --owner <owner>` to read the plan, then again with `--apply`.

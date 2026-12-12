@@ -138,7 +138,9 @@ def read_history(number: int, label: str, cwd: Path, execute: Callable[..., dict
 
 def label_writer(login: str, cwd: Path, execute: Callable[..., dict[str, Any]]) -> None:
     """Refuses unless the account has write access to the repository: its permission is admin or write. An answer that
-    cannot be read, or a login of another shape, is a refusal too."""
+    cannot be read, or a login of another shape, is a refusal too. An App account (`<slug>[bot]`) is no collaborator."""
+    if re.fullmatch(LOGIN.pattern + r"\[bot\]", login):
+        raise refuse("label_actor_not_writer")
     if not LOGIN.fullmatch(login):
         raise refuse("issue_unreadable")
     got = execute(["gh", "api", "repos/{owner}/{repo}/collaborators/" + login + "/permission"], cwd, timeout=GH_SECONDS)

@@ -181,6 +181,9 @@ class ApprovalTests(IntakeCase):
         self.graphql(history(actor="bad/login"))
         self.refused("issue_unreadable", {"issue": 7})
         self.assertFalse([c for c in self.calls() if "bad/login" in " ".join(c)])
+        self.graphql(history(actor="some-app[bot]"))
+        self.refused("label_actor_not_writer", {"issue": 7})
+        self.assertFalse([c for c in self.calls() if "some-app[bot]" in " ".join(c)])
 
     def test_edits_and_renames_before_the_label_pass_and_the_newest_label_event_counts(self):
         self.graphql(history(edited="2026-01-01T23:59:59Z", extra=[RENAME]))
