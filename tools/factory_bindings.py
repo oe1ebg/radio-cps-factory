@@ -360,6 +360,13 @@ class Binder:
             return {**result, "action": "refused", "codes": ["archon_refused"]}
         return {**result, "action": "bound" if changed else "unchanged"}
 
+    def worded(self, result: dict[str, Any]) -> dict[str, Any]:
+        """A plan says `would_bind` and `would_retire`, so it never reads as a change that happened."""
+        planned = {"bound": "would_bind", "retired": "would_retire"}
+        if not self.apply and result["action"] in planned:
+            return {**result, "action": planned[result["action"]]}
+        return result
+
     def all(self, emit: Callable[[dict[str, Any]], None]) -> int:
         self.check("")
         self.record_load()
@@ -369,7 +376,7 @@ class Binder:
         names = {r["repo"] for r in listed}
         for item in listed:
             result = self.one(item["repo"], item["branch"], checkouts)
-            emit(result)
+            emit(self.worded(result))
             refused += result["action"] == "refused"
             if result["action"] == "bound" and self.apply:
                 self.check(item["repo"])
@@ -378,7 +385,7 @@ class Binder:
                 result = self.retire_all(repo)
             else:
                 result = {"repo": repo, "profile": None, "action": "kept", "codes": ["repo_not_listed"]}
-            emit(result)
+            emit(self.worded(result))
             refused += result["action"] == "refused"
             if result["action"] == "retired" and self.apply:
                 self.check(repo)

@@ -389,11 +389,24 @@ class BindingTests(unittest.TestCase):
     def test_a_plan_changes_nothing(self):
         self.host.add("prod", descriptor=PRODUCT)
         code, lines = self.run_all(apply=False)
-        self.assertEqual(lines["org/prod"]["action"], "bound")
+        self.assertEqual(lines["org/prod"]["action"], "would_bind")
         self.assertIsNone(self.host.state)
         self.assertTrue(all("--dry-run" in c for c in self.host.applied()))
         self.assertFalse(list((self.home / "triggers").glob("*.json")) if (self.home / "triggers").exists() else [])
         self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [])
+
+    def test_a_plan_keeps_bindings_it_would_retire(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        code, lines = self.run_all(apply=False)
+        self.assertEqual(lines["org/prod"]["action"], "would_retire")
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        self.assertTrue(list((self.home / "bindings").rglob("*.json")))
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "remove"]])
+        del self.host.repos["prod"]
+        self.assertEqual(self.run_all(apply=False, retire_missing=True)[1]["org/prod"]["action"], "would_retire")
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
 
 
 if __name__ == "__main__":
