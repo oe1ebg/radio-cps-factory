@@ -19,7 +19,7 @@ The diagram shows which process runs where, and which credential names live wher
 flowchart TD
   subgraph host["Archon host"]
     serve["archon serve"]
-    wake["wake watcher"]
+    wake["wake watcher (token mode only)"]
     env["~/.archon/.env: FACTORY_SIGNING_CONFIG, FACTORY_GH_TOKEN or GitHub App settings, FACTORY_BENCH_*, deny lists, oracle and data folder variables"]
     keys["automation signing key and FACTORY_BENCH_JOB_KEY file"]
     pack["pack: installed plugin or linked checkout"]
@@ -68,7 +68,11 @@ flowchart TD
    - One App per machine: the App that `archon serve` loads from `~/.archon/.env`. An App set in a project's `.archon/.env` is not supported for pack runs in Archon 0.19.
    - Keep the App's private key in a file with mode 0600 outside every project. In `~/.archon/.env` set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH=<key file>` (or `GITHUB_APP_PRIVATE_KEY`), `GITHUB_APP_SLUG=<slug>` and `HOST=127.0.0.1`. The pack does not assume Archon's default slug, so `GITHUB_APP_SLUG` must be set. `WEBHOOK_SECRET` is not needed for run credentials. Do not set `GH_TOKEN` or `GITHUB_TOKEN` in `~/.archon/.env` beside the App settings: Archon 0.19 refuses to start.
    - Leave `FACTORY_GH_TOKEN` unset.
-   - Start runs that need GitHub from `archon serve` (a binding or the Console). A CLI run (`archon workflow run`) has no credential source in App mode: preflight stops and says so, and no other credential is tried.
+   - Only `archon serve` gives a run the credential source, and only to the runs it executes. These starts work: a label or event binding whose source the server observes, a run-ended binding after a run in the server, the Console, and a paused run that continues in the server.
+   - A run that a CLI process executes has none: preflight stops, names the case, and tries no other credential. The cases are `archon workflow run`, every timer (`archon trigger fire`, which a timer from `archon trigger schedule install` or `archon pack bindings --apply --schedule` runs) and the wake watcher. Archon 0.19 has no way for a timer to hand its start to the server.
+   - Run `archon serve` as a service that the OS restarts (a launchd agent or a systemd user unit); Archon 0.19 installs none for it.
+   - Do not install the wake watcher job: the server observes the sources and wakes paused runs itself.
+   - Install no timer for a pack binding, in particular not the refresh pack's `refresh-schedule` ([intake](intake.md#setup-for-a-target-repository), step 3).
    - The remote must be an HTTPS URL on `github.com`: Archon's helper answers only there.
    - A machine git config must not override Archon's credential helper on run branches: no `url.*.insteadOf` rewrite to SSH and no credential settings in a project's local git config.
    - Preflight records the App's login as `forge_login` (`<slug>[bot]`) and reports a forge that acts as another account. It reads the login through GraphQL, because an installation token cannot read the user endpoint.
@@ -105,7 +109,7 @@ flowchart TD
 
    - Without that token, and with App mode, leave out this entry (Archon ignores it for App tokens): the plugin then finds a credential itself, for example the login of `gh`.
    - Check it: `archon forge check --data '{"operations":["actor.self","pr.create"],"host":"github.com"}'`. The answer names the credential's source as `credentialSource`.
-8. [ ] **Restart after every change.** After a change to `~/.archon/.env` or to the providers (`archon provider add …`), restart `archon serve` and the wake watcher (`archon workflow wake --watch`), while no run is active. A running server reads that file only when it starts, and approved runs continue in the server.
+8. [ ] **Restart after every change.** After a change to `~/.archon/.env` or to the providers (`archon provider add …`), restart `archon serve` and, in token mode, the wake watcher (`archon workflow wake --watch`), while no run is active. A running server reads that file only when it starts, and approved runs continue in the server.
 9. [ ] **For the bench** (only for `rcf-bench`, bench sessions and remote radio checks): set the [bench machine settings](bench.md#machine-settings-archonenv), make the [job signing key](bench.md#job-signing-key) and [set up the VM](bench-agent.md#set-up-the-vm-once).
 10. [ ] **For analysis** (only for `rcf-analyze`): set the data folder variable and pull the rea-container image by its digest ([Machine](analyze.md#machine)).
 
@@ -161,16 +165,16 @@ Update only while no run is active, in this order:
    archon workflow runs --all --status running   # repeat for pending and paused; wait until all three are empty
    ```
 
-   Stop the wake watcher, and back up the Archon database.
+   Stop the wake watcher (token mode only), and back up the Archon database.
 2. **Upgrade Archon** (stop `archon serve` first): `brew upgrade coleam00/archon/archon`, or the install method you used.
 3. **`archon provider add claude`**, again after every Archon upgrade (provider protocol 6).
 4. **Update the forge plugin:** `archon plugin update coleam00/Archon/plugins/forge-github`.
 5. **Clean the settings** (from 0.18 to 0.19): remove `ARCHON_PORT` from `~/.archon/.env` and the shell profile. In App mode remove `GH_TOKEN` and `GITHUB_TOKEN` from them too (Archon 0.19 refuses to start with both), and `WEBHOOK_SECRET` if only runs used it.
 6. **Update the pack.** In a linked checkout: `git pull --ff-only`, then `python3 tools/rcf_release.py --dev` again, which also creates the link of the refresh pack. For installed packs: `archon plugin update` for `oe1ebg/radio-cps-factory` and for `oe1ebg/radio-cps-factory/packs/radio-cps-refresh`.
 7. **Labels.** The label of `rcf-triage` is now `factory:triage` (`archon-triage` belongs to Archon's SDLC pack). Create it with `tools/rcf_labels.py` in each repository that bound `rcf-triage`, and move the waiting issues to it.
-8. **Register the bindings** ([Setup for a target repository](intake.md#setup-for-a-target-repository)): each `archon pack bindings … --apply` with `--dry-run` first. `--apply` needs `--run-as <user-id>` (the Archon user the runs act as), and `--force` where binding files written by 0.18 exist. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and reinstall its timer.
+8. **Register the bindings** ([Setup for a target repository](intake.md#setup-for-a-target-repository)): each `archon pack bindings … --apply` with `--dry-run` first. `--apply` needs `--run-as <user-id>` (the Archon user the runs act as), and `--force` where binding files written by 0.18 exist. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
 9. **Check `githubApp.tokenRepositories`** in `~/.archon/config.yaml`. It should matter only for a folder project ([Machine setup](#machine-setup), step 6). On the first upgrade, check that no `rcf-deliver` run needs an oracle repository there: if one stops on an oracle token, add that repository and report it on #334.
-10. **Reinstall the launchd jobs.** `brew upgrade` removes the old version's Cellar path, and every job still names it: the wake watcher and each `archon trigger schedule` timer then exit with status 78 or 127, and nothing reports it. Reinstall the wake watcher with your own job file, and each timer from its binding file:
+10. **Reinstall the launchd jobs** (token mode; in App mode only `archon serve` runs as a service). `brew upgrade` removes the old version's Cellar path, and every job still names it: the wake watcher and each `archon trigger schedule` timer then exit with status 78 or 127, and nothing reports it. Reinstall the wake watcher with your own job file, and each timer from its binding file:
 
     ```sh
     archon trigger schedule remove --config <binding file>
@@ -178,7 +182,7 @@ Update only while no run is active, in this order:
     ```
 
     Check that no job still names the old path: `launchctl list | grep -i archon` shows no job with a non-zero status, and `grep -l Cellar/archon ~/Library/LaunchAgents/*.plist` names only the current version's path.
-11. **Restart `archon serve` and the wake watcher** (`archon workflow wake --watch`).
+11. **Restart `archon serve` and, in token mode, the wake watcher** (`archon workflow wake --watch`).
 12. **Check:** `archon doctor` and `archon trigger check`.
 13. **Lift the hold:** `archon hold lift` starts what the hold kept, in arrival order. Then resume the runs that failed because they lost access.
 

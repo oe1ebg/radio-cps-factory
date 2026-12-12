@@ -387,8 +387,11 @@ APP_URL_ENV = "ARCHON_GITHUB_APP_URL"
 CREDENTIAL_PORT_ENV = "ARCHON_GIT_CREDENTIAL_PORT"
 CREDENTIAL_ENV = "ARCHON_GIT_CREDENTIAL"
 FORGE_CONFLICT = "Both FACTORY_GH_TOKEN and GitHub App settings (GITHUB_APP_ID) are set; keep one"
-APP_PORT_HINT = ("App mode needs Archon's git credential source (ARCHON_GIT_CREDENTIAL_PORT): start the run from "
-                 "archon serve (a binding or the Console). A CLI run (`archon workflow run`) has none in App mode")
+APP_PORT_HINT = ("App mode needs Archon's git credential source (ARCHON_GIT_CREDENTIAL_PORT), which only archon serve "
+                 "gives the runs it executes: start the run from archon serve (a binding whose source the server "
+                 "observes, or the Console). A run that a CLI process executes has none in App mode: "
+                 "`archon workflow run`, a timer's `archon trigger fire` (such as the refresh-schedule timer) and the "
+                 "wake watcher (`archon workflow wake --watch`)")
 # Installation tokens this process has seen, so that nothing it stores or raises holds one.
 APP_TOKENS: set[str] = set()
 # Outside a run, in App mode: the one-repository token a tool minted (issue #334) with the grant to mint it again;

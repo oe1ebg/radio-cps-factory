@@ -2,8 +2,9 @@
 # is true. `archon pack bindings` turns each one into a binding file for one repository.
 bindings:
   # rcf-refresh keeps open factory PRs current (docs/architecture.md); it does something only with the policy key
-  # refresh_prs. The after-merge binding needs webhooks or `wake`; the schedule works on every install. Both share one
-  # resource: one refresh per repository at a time.
+  # refresh_prs. The after-merge binding needs a source that archon serve (or the wake watcher, token mode only) observes.
+  # Install the schedule's timer only in token mode: in App mode a timer's run has no credential source
+  # (docs/setup.md, step 6). Both share one resource: one refresh per repository at a time.
   refresh-after-merge:
     workflow: rcf-refresh
     resource: refresh
