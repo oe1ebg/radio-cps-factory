@@ -2314,13 +2314,14 @@ class NativeState:
 
     ATTEMPTS = 3  # a call that times out on a loaded machine is tried again, with a growing pause
     BACKOFF = 2  # seconds, times the number of attempts made so far
-    TIMEOUT = 30  # seconds of one call
+    GET_TIMEOUT = 300  # seconds of one read
+    PUT_TIMEOUT = 30  # seconds of one write
 
     def get(self) -> tuple[int, dict[str, Any]]:
         for attempt in range(self.ATTEMPTS):
             if attempt:
                 time.sleep(self.BACKOFF * attempt)
-            result = execute([*self.command, "state", "get", self.key, "--json"], self.cwd, timeout=self.TIMEOUT)
+            result = execute([*self.command, "state", "get", self.key, "--json"], self.cwd, timeout=self.GET_TIMEOUT)
             if not result["timed_out"]:
                 break
         else:
@@ -2342,7 +2343,7 @@ class NativeState:
                 time.sleep(self.BACKOFF * attempt)
             try:
                 result = subprocess.run([*self.command, "state", "put", self.key, "--if-revision", str(revision), "--json"],
-                    cwd=self.cwd, input=data, text=True, encoding="utf-8", capture_output=True, timeout=self.TIMEOUT)
+                    cwd=self.cwd, input=data, text=True, encoding="utf-8", capture_output=True, timeout=self.PUT_TIMEOUT)
             except subprocess.TimeoutExpired:
                 current, held = self.get()
                 if current == revision:
