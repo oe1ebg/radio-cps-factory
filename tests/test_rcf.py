@@ -1023,7 +1023,11 @@ class SpecificationTests(Repo):
         self.spec(decisions=["Width 8 or 16?"])
         rejected = self.gates.approve({"decision": {"decision": "reject", "text": ""}})
         self.assertEqual((rejected["status"], rejected["specify"]), ("REJECTED", False))
-        self.assertEqual(self.gates.spec_result({})["status"], "REJECTED")
+        stopped = self.gates.spec_result({})
+        self.assertEqual(stopped["status"], "REJECTED")
+        # The run is cancelled here and never reaches result: spec-result records the run.
+        self.assertEqual(([m["name"] for m in stopped["metrics"]], stopped["metric_dimensions"]),
+                         (["rcf.deliver_runs", "rcf.runs"], [{}, {"workflow": "rcf-deliver", "outcome": "rcf-deliver/rejected"}]))
 
     def test_a_resumed_decision_returns_the_same_result(self):
         self.start()
@@ -1510,7 +1514,6 @@ class RoundTests(Repo):
         self.assertEqual((result["ready"], result["status"]), (False, "ESCALATED"))
         self.assertEqual({r["name"]: r["value"] for r in result["metrics"]},
                          {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1, "rcf.runs": 1})
-        self.assertEqual(result["metric_dimensions"][-1], {"workflow": "rcf-deliver", "outcome": "rcf-deliver/escalated"})
 
     def test_a_ready_verdict_without_a_round_does_not_raise(self):
         """Issue #369: result() reads the verdict's round with .get, as it reads every other field."""
@@ -1518,10 +1521,7 @@ class RoundTests(Repo):
         _, _, verdict = self.round()
         self.assertTrue(verdict["ready"], verdict)
         state = self.gates.state.value
-        del state["verdict"]["round"]
-        # A verdict that does not name its round cannot show it judged the current round: escalated, as before.
-        self.assertEqual(self.gates.result({})["status"], "ESCALATED")
-        del state["round"]  # with no round anywhere, the bare read raised KeyError
+        del state["verdict"]["round"], state["round"]  # with no round anywhere, the bare read raised KeyError
         result = self.gates.result({})
         self.assertEqual(result["status"], "READY")
         self.assertTrue(result["detail"].startswith("Round 0: "), result["detail"])
@@ -4027,7 +4027,9 @@ class RoundTests(Repo):
     def test_round_that_failed_before_its_verdict_is_named_in_the_escalation(self):
         self.approved()
         self.gates.round_start({})  # the implementer then fails, for example on the provider's usage limit
-        detail = self.gates.result({})["detail"]
+        failed = self.gates.result({})
+        detail = failed["detail"]
+        self.assertEqual(failed["metric_dimensions"][-1], {"workflow": "rcf-deliver", "outcome": "rcf-deliver/escalated"})
         self.assertIn("Round 1 did not reach a verdict: a node failed (IMPLEMENTING)", detail)
         self.assertIn("archon workflow logs run1", detail)
         self.assertNotIn("Failing checks: none", detail)

@@ -987,7 +987,7 @@ The repository root is the plugin root.
 archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze and rcf-triage (the workflow names)
 how-it-works.md         the Console's map and How it works page: the stations (one per workflow in the pack's flow), words and exit
 assets/how-it-works.svg the picture at the top of README.md
-.shared/metric-views.json the Console's metric cards, over the metrics the gates record (rcf.py METRICS; rcf.runs counts every run by workflow and outcome); the refresh pack keeps its own
+.shared/metric-views.json the Console's metric cards, over the metrics the gates record (rcf.py METRICS; rcf.runs counts the runs of rcf-triage, rcf-deliver, rcf-bench and rcf-analyze by workflow and outcome); the refresh pack keeps its own
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check

@@ -3861,7 +3861,9 @@ class Gates:
         self.notice("specification", {"PASS": "Specification approved", "REJECTED": "Specification rejected by the owner",
                                       "STOPPED": "Stopped at the specification"}[status],
                     stage="specification", status=status.lower())
-        return {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
+        out = {"status": status, "reason": result.get("reason") or "The specification loop ended without a decision"}
+        # A run stopped here is cancelled and never reaches result: it records its run here.
+        return out if status == "PASS" else {**out, **metric_output("rcf-deliver", status, {"rcf.deliver_runs": 1})}
 
     def decide_spec(self, check: dict[str, Any], decision: Any) -> dict[str, Any]:
         """Decides after a specification round: PASS (approved), REWORK (another specification round), REJECTED or

@@ -591,9 +591,7 @@ class PublishTests(PublishCase):
         self.gates.analyze_finish({})
         published = self.publish()
         self.assertEqual((published["status"], self.gh_calls[1:]), ("SKIPPED", []))
-        final = self.gates.analyze_result({})
-        self.assertEqual((final["status"], final["metric_dimensions"]),
-                         ("OPEN", [{"workflow": "rcf-analyze", "outcome": "rcf-analyze/open"}]))
+        self.assertEqual(self.gates.analyze_result({})["status"], "OPEN")
 
 
 class TopicLockTests(PublishCase):

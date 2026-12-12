@@ -1187,7 +1187,8 @@ class ConsoleTests(unittest.TestCase):
 
     def test_every_recording_node_declares_metrics(self):
         # The nodes that end a run also record rcf.runs with its metric_dimensions.
-        run_ends = {("rcf-triage", "route"), ("rcf-deliver", "result"), ("rcf-bench", "result"), ("rcf-analyze", "result")}
+        run_ends = {("rcf-triage", "route"), ("rcf-deliver", "spec-result"), ("rcf-deliver", "result"),
+                    ("rcf-bench", "result"), ("rcf-analyze", "result")}
         recorders = run_ends | {("rcf-deliver", "checkpoint"), ("rcf-deliver", "publish"), ("rcf-analyze", "settle"),
                                 ("rcf-refresh", "refresh")}
         for workflow, node_id in recorders:
