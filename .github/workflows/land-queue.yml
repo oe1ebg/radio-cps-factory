@@ -2,7 +2,8 @@
 # require the merge queue, and the factory's land stage only merges directly, so GitHub refuses its merge.
 # After a maintainer's approving review, this workflow arms auto-merge for a factory pull request that the land
 # policy allows; the merge queue then tests it against the latest main and merges it with a merge commit.
-# A push, a review that requests changes or a dismissed review disarms it again.
+# On a pull request the App authored, a push, a review that requests changes or a dismissed review disarms it again.
+# The step never touches a pull request the App did not author.
 # tools/land_queue.py and the land policy are checked out from the default branch, never from the pull request.
 # Fork pull requests are skipped. Never add pull_request_target, --admin or another merge method here.
 # Remove this workflow when the forge's land merge step can use the merge queue itself.
@@ -16,10 +17,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: land-queue-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   enqueue:
     if: >-
@@ -28,6 +25,11 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # One group per job: a newer pending run replaces an older one of the same job only, so a disarm is never
+    # dropped for an enqueue. An enqueue that read a head that moved fails on --match-head-commit.
+    concurrency:
+      group: land-queue-enqueue-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -50,11 +52,15 @@ jobs:
   disarm:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository
+      && vars.FACTORY_APP_LOGIN != '' && github.event.pull_request.user.login == vars.FACTORY_APP_LOGIN
       && (github.event_name == 'pull_request'
       || github.event.action == 'dismissed'
       || github.event.review.state == 'changes_requested')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: land-queue-disarm-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write

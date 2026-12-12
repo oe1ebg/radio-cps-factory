@@ -1,6 +1,6 @@
 """land_queue enqueues a factory pull request only when the land policy allows it, refuses with one code per broken
-rule, and disarms a refused one. The rules run offline on dicts shaped like GitHub's REST answers; the command line
-runs against a gh stub on PATH that answers from files and logs every call. All logins are invented."""
+rule, and a refusal never undoes what a person armed. The rules run offline on dicts shaped like GitHub's REST answers;
+the command line runs against a gh stub on PATH that answers from files and logs every call. All logins are invented."""
 import json
 import os
 from pathlib import Path
@@ -184,12 +184,28 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(json.loads(done.stdout)["codes"], ["files_unreadable"])
         self.assertEqual(self.writes(), [])
 
-    def test_a_refused_pull_request_that_is_armed_or_queued_is_disarmed(self):
-        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED", OLD)]]
+    def test_a_refusal_never_disarms_what_a_person_armed(self):
+        armed = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": {"id": "q"}}
+        cases = {
+            "protected_path": ("repos/owner/repo/pulls/7/files",
+                               [[{"filename": "docs/a.md"}], [{"filename": "AGENTS.md"}]]),
+            "author_not_app": ("repos/owner/repo/pulls/7", pr(changed_files=2, user={"login": "someone", "type": "User"})),
+            "no_approval_at_head": ("repos/owner/repo/pulls/7/reviews", [[review("maintainer-one", "APPROVED", OLD)]]),
+        }
+        for code, (path, answer) in cases.items():
+            with self.subTest(code):
+                self.setUp()
+                self.answers["state"], self.answers[path] = armed, answer
+                done = self.run_tool()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(json.loads(done.stdout)["action"], "refused")
+                self.assertEqual(json.loads(done.stdout)["codes"], [code])
+                self.assertEqual(self.writes(), [])
+
+    def test_disarm_turns_auto_merge_off_and_leaves_the_queue(self):
         self.answers["state"] = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": {"id": "q"}}
-        done = self.run_tool()
-        self.assertEqual(json.loads(done.stdout), {"pr": 7, "head": HEAD, "action": "disarmed",
-                                                   "codes": ["no_approval_at_head"]})
+        done = self.run_tool("disarm")
+        self.assertEqual(json.loads(done.stdout), {"pr": 7, "action": "disarmed", "codes": []})
         mutations = [next(a for a in call if a.startswith("query=")) for call in self.writes()]
         self.assertEqual(len(mutations), 2)
         self.assertIn("disablePullRequestAutoMerge", mutations[0])

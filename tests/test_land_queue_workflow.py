@@ -1,5 +1,6 @@
 """The merge queue step's workflow: its triggers, its scopes, the default-branch checkout of the helper, the guards that
-pick enqueue or disarm, and nothing that merges past the branch rules."""
+pick enqueue or disarm (disarm only for the App's pull requests), one concurrency group per job, and nothing that
+merges past the branch rules."""
 import re
 import unittest
 from pathlib import Path
@@ -40,6 +41,13 @@ def problems(text: str) -> list[str]:
             or "--app-login \"$APP_LOGIN\"" not in enqueue or "APP_LOGIN: ${{ vars.FACTORY_APP_LOGIN }}" not in enqueue:
         found.append("enqueue: helper")
     disarm = blocks["disarm"]
+    if "vars.FACTORY_APP_LOGIN != '' && github.event.pull_request.user.login == vars.FACTORY_APP_LOGIN" not in disarm:
+        found.append("disarm: App author")
+    for name, block in blocks.items():
+        if "      group: land-queue-%s-${{ github.event.pull_request.number }}\n" % name not in block:
+            found.append(name + ": concurrency")
+    if re.search(r"(?m)^concurrency:", head):
+        found.append("shared concurrency")
     for guard in ("github.event_name == 'pull_request'", "github.event.action == 'dismissed'",
                   "github.event.review.state == 'changes_requested'"):
         if guard not in disarm:
@@ -73,6 +81,9 @@ class LandQueueWorkflow(unittest.TestCase):
             "enqueue: checkout": self.text.replace("persist-credentials: false", "persist-credentials: true", 1),
             "disarm: permissions": last("      pull-requests: write\n",
                                         "      pull-requests: write\n      actions: write\n"),
+            "disarm: App author": self.text.replace("&& vars.FACTORY_APP_LOGIN != '' && "
+                                                    "github.event.pull_request.user.login == vars.FACTORY_APP_LOGIN\n", ""),
+            "disarm: concurrency": self.text.replace("land-queue-disarm-", "land-queue-enqueue-"),
             "disarm: github.event_name == 'pull_request'": self.text.replace("github.event_name == 'pull_request'\n",
                                                                              "false\n"),
         }

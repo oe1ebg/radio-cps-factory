@@ -8,9 +8,9 @@
 rules it is checked by. `enqueue` reads the pull request, its reviews, its files and each approver's permission from
 GitHub (never from the event), checks the land rules and, when they hold, arms auto-merge pinned to the head:
 `gh pr merge --auto --merge --match-head-commit <sha>`. The branch rules then wait for the required checks and put the
-pull request into the merge queue. When a rule fails, it disarms. `disarm` turns auto-merge off and takes the pull
-request out of the queue. The protected paths are read from the `Protected paths:` line of the land policy; that file
-is their only copy.
+pull request into the merge queue. A refusal changes nothing. `disarm` turns auto-merge off and takes the pull
+request out of the queue; the workflow runs it only for a pull request the factory's App authored. The protected
+paths are read from the `Protected paths:` line of the land policy; that file is their only copy.
 
 It prints one JSON line: {"pr", "head", "action", "codes"}, with reason codes only, never file names or review text.
 A refusal is a normal outcome (exit 0). It exits non-zero when gh fails, so the run shows red. It needs `gh` with a
@@ -158,12 +158,9 @@ def enqueue(repo: str, number: int, app_login: str, policy: Path) -> dict:
         land_md = None
     head = pr["head"]["sha"]
     codes = decide(pr, reviews, permissions, files, land_md, app_login)
-    if codes:
-        action = "disarmed" if pr.get("state") == "open" and disarm(repo, number) else "refused"
-    else:
+    if not codes:
         gh("pr", "merge", str(number), "--repo", repo, "--auto", "--merge", "--match-head-commit", head)
-        action = "queued"
-    return {"pr": number, "head": head, "action": action, "codes": codes}
+    return {"pr": number, "head": head, "action": "refused" if codes else "queued", "codes": codes}
 
 
 def main(argv: list[str] | None = None) -> int:
