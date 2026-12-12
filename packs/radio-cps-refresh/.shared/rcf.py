@@ -6113,7 +6113,11 @@ def pack_root() -> Path:
 def pack_digest() -> str:
     root = pack_root()
     digest = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+    files = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+        files += [Path(folder) / n for n in names if n != ".git"]
+    for path in sorted(p for p in files if p.is_file()):
         digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.hexdigest()
 
