@@ -48,11 +48,12 @@ class AppCase(unittest.TestCase):
         self.home = self.root / "home"
         self.count = self.root / "count"
         self.helper = self.helper_script('n=$(($(cat "%s" 2>/dev/null || echo 0)+1)); echo $n > "%s"; '
-                                         'cat > "%s.in"; echo username=x-access-token; echo password=ghs_fresh-$n' % (self.count, self.count, self.count))
+                                         'cat > "%s.in"; echo "$ARCHON_GIT_CREDENTIAL_PORT $ARCHON_GIT_CREDENTIAL" > "%s.env"; '
+                                         'echo username=x-access-token; echo password=ghs_fresh-$n' % (self.count, self.count, self.count, self.count))
         env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_GH_TOKEN", *KEY_NAMES)}
         env.update({"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY_PATH": str(self.key), "GITHUB_APP_SLUG": "rcf-test",
-                    "GH_TOKEN": "ghs_dispatch", "ARCHON_PORT": "4321", "ARCHON_GITHUB_APP_REPO": APP_REPO,
-                    "ARCHON_HOME": str(self.home)})
+                    "GH_TOKEN": "ghs_dispatch", "ARCHON_GIT_CREDENTIAL_PORT": "4321", "ARCHON_GIT_CREDENTIAL": "run-secret",
+                    "ARCHON_GITHUB_APP_URL": "https://github.com", "ARCHON_GITHUB_APP_REPO": APP_REPO, "ARCHON_HOME": str(self.home)})
         patcher = patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -95,7 +96,7 @@ class ExecuteTests(AppCase):
         gh, = recorder.of("gh")
         self.assertEqual(gh[1]["env"]["GH_TOKEN"], "ghs_fresh-1")
         self.assertNotIn("gh-shim", gh[1]["env"]["PATH"])
-        for name in ("ARCHON_PORT", "GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH"):
+        for name in ("ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT", "GH_TOKEN", "GITHUB_APP_PRIVATE_KEY_PATH"):
             self.assertIn(name, gh[1]["secrets"].env)
         self.assertEqual(self.helper_calls(), 1)
         self.assertIn("path=" + APP_REPO, (self.root / "count.in").read_text())
@@ -105,7 +106,13 @@ class ExecuteTests(AppCase):
         self.assertIn("credential.helper=!" + str(self.home / "bin" / "git-credential-archon"), config)
         self.assertIn("credential.https://github.com.useHttpPath=true", config)
         self.assertNotIn("RCF_FORGE_TOKEN", " ".join(argv))
-        self.assertEqual(kwargs["env"], {"GIT_SSH_COMMAND": "false", "ARCHON_PORT": "4321"})
+        self.assertEqual(kwargs["env"], {"GIT_SSH_COMMAND": "false", "ARCHON_GIT_CREDENTIAL_PORT": "4321",
+                                         "ARCHON_GIT_CREDENTIAL": "run-secret"})
+        self.assertIn("ARCHON_GIT_CREDENTIAL", kwargs["secrets"].env)
+
+    def test_the_helper_gets_the_credential_source_and_the_run_secret(self):
+        self.assertEqual(rcf.app_token(APP_REPO, self.root)[0], "ghs_fresh-1")
+        self.assertEqual((self.root / "count.env").read_text().strip(), "4321 run-secret")
 
     def test_every_call_gets_a_fresh_token_and_no_output_holds_one(self):
         recorder = I.Recorder(lambda argv: I.answer(argv, "saw ghs_fresh-2"))
@@ -124,7 +131,8 @@ class ExecuteTests(AppCase):
 
     def test_no_token_means_no_gh_call_and_no_other_credential(self):
         silent = self.helper_script('echo "no installation" >&2')
-        for label, change in (("empty helper", {}), ("no port", {"ARCHON_PORT": ""}), ("no repo", {"ARCHON_GITHUB_APP_REPO": ""})):
+        for label, change in (("empty helper", {}), ("no port", {"ARCHON_GIT_CREDENTIAL_PORT": ""}),
+                              ("no run secret", {"ARCHON_GIT_CREDENTIAL": ""}), ("no repo", {"ARCHON_GITHUB_APP_REPO": ""})):
             with self.subTest(label), patch.dict(os.environ, change):
                 recorder = I.Recorder()
                 with patch.object(rcf, "execute", recorder):
@@ -189,7 +197,9 @@ class IdentityTests(AppCase):
         self.assertEqual(forge.calls, [])
 
     def test_the_helper_path_must_serve_the_typed_calls(self):
-        for label, kwargs in (("no port", {"change": {"ARCHON_PORT": ""}}), ("no ghs token", {"change": {"GH_TOKEN": "x"}}),
+        for label, kwargs in (("no credential source", {"change": {"ARCHON_GIT_CREDENTIAL_PORT": ""}}),
+                              ("no ghs token", {"change": {"GH_TOKEN": "x"}}), ("no app url", {"change": {"ARCHON_GITHUB_APP_URL": ""}}),
+                              ("app url on another host", {"change": {"ARCHON_GITHUB_APP_URL": "https://git.example.invalid"}}),
                               ("another repository", {"repo": {"host": "github.com", "path": "owner/other"}}),
                               ("no slug", {"change": {"GITHUB_APP_SLUG": " "}})):
             with self.subTest(label):
@@ -238,10 +248,10 @@ class PreflightTests(AppCase, T.Repo):
         self.assertIsNone(result)
         self.assertTrue(any("GITHUB_APP_SLUG" in p for p in saved["problems"]), saved["problems"])
 
-    def test_a_missing_port_is_a_problem_with_the_hint(self):
-        result, saved = self.app_preflight(ARCHON_PORT="")
+    def test_a_missing_credential_source_is_a_problem_with_the_hint(self):
+        result, saved = self.app_preflight(ARCHON_GIT_CREDENTIAL_PORT="")
         self.assertIsNone(result)
-        self.assertTrue(any("ARCHON_PORT" in p for p in saved["problems"]), saved["problems"])
+        self.assertTrue(any("ARCHON_GIT_CREDENTIAL_PORT" in p and "archon serve" in p for p in saved["problems"]), saved["problems"])
 
 
 class SecretTests(AppCase, T.Repo):
@@ -253,7 +263,7 @@ class SecretTests(AppCase, T.Repo):
         probe = "import os\nfor name in sorted(os.environ):\n    print(name)\n"
         self.start()
         out = self.gates.run({"id": "env", "argv": [T.PY, "-c", probe]})["stdout"].split()
-        for name in (*KEY_NAMES, "GH_TOKEN", "GITHUB_TOKEN", "ARCHON_PORT", "ARCHON_GITHUB_APP_REPO"):
+        for name in (*KEY_NAMES, "GH_TOKEN", "GITHUB_TOKEN", "ARCHON_GIT_CREDENTIAL_PORT", "ARCHON_GIT_CREDENTIAL", "ARCHON_GITHUB_APP_REPO"):
             self.assertNotIn(name, out)
         self.assertIn("PATH", out)
         self.assertIn(str(self.key), rcf.secrets_for(self.gates.policy()).paths)
@@ -267,7 +277,7 @@ class SecretTests(AppCase, T.Repo):
             self.assertEqual(list(rcf.agent_settings(self.gates.policy(), self.gates.cwd)), ["permissions"])
 
     def test_a_data_folder_variable_cannot_be_an_app_secret(self):
-        for name in (*KEY_NAMES, "ARCHON_PORT", "ARCHON_GITHUB_APP_REPO"):
+        for name in (*KEY_NAMES, "ARCHON_GIT_CREDENTIAL_PORT", "ARCHON_GIT_CREDENTIAL", "ARCHON_GITHUB_APP_REPO"):
             self.assertIn(name, analyze.RESERVED_ENVS)
 
 
@@ -329,6 +339,7 @@ class OracleTests(AppCase):
     def test_a_grant_wider_than_asked_is_refused_before_any_git_command(self):
         for label, change in (("write", {"permissions": {"contents": "write"}}),
                               ("other repository", {"repositories": [{"full_name": "owner/other"}]}),
+                              ("another permission", {"permissions": {"contents": "read", "issues": "read", "metadata": "read"}}),
                               ("two repositories", {"repositories": [{"full_name": "owner/oracle"}, {"full_name": "owner/x"}]})):
             with self.subTest(label):
                 self.answers["token"] = {**self.answers["token"], **change}
@@ -336,7 +347,7 @@ class OracleTests(AppCase):
                 with patch.object(rcf, "github_api", self.api_call), patch.object(rcf, "execute", recorder), \
                         self.assertRaises(ValueError) as caught:
                     rcf.oracle_checkout(rcf.parse_oracle_source("owner/oracle@v1"), self.root / "cache", allowed={"owner/oracle"})
-                self.assertIn("read-only", str(caught.exception))
+                self.assertIn("did not grant exactly contents: read", str(caught.exception))
                 self.assertEqual(recorder.of("git", "clone") + recorder.of("git", "fetch"), [])
 
     def test_a_repository_no_setting_names_gets_no_token(self):
@@ -383,6 +394,129 @@ class OracleTests(AppCase):
             with patch.object(rcf, "execute", recorder), self.assertRaises(ValueError):
                 rcf.oracle_checkout(rcf.parse_oracle_source("owner/oracle"), self.root / "cache")
         self.assertEqual(len(recorder.of("gh", "repo", "clone")), 1)
+
+
+def tool_permissions(name, constant="PERMISSIONS"):
+    """A permissions constant of a tool, read without running it."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / "tools" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, constant)
+
+
+class ToolTokenTests(AppCase):
+    """Issue #334: outside a run, a tool in App mode mints a token for exactly its repository."""
+    def setUp(self):
+        super().setUp()
+        for name in ("ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT", "ARCHON_GITHUB_APP_REPO", "ARCHON_GITHUB_APP_URL", "GH_TOKEN"):
+            os.environ.pop(name)
+        rcf.TOOL_APP.clear()
+        self.addCleanup(rcf.TOOL_APP.clear)
+        self.project = self.root / "project"
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin", "https://github.com/owner/project.git"], check=True)
+        self.api = []
+        self.answers = {"installation": {"id": 7}, "token": {"token": "ghs_tool", "repositories": [{"full_name": "owner/project"}]}}
+
+    def api_call(self, method, path, bearer, body=None):
+        self.api.append((method, path, body))
+        if isinstance(self.answers["installation" if method == "GET" else "token"], Exception):
+            raise self.answers["installation" if method == "GET" else "token"]
+        return self.answers["installation" if method == "GET" else "token"]
+
+    def mint(self, permissions):
+        self.answers["token"]["permissions"] = {**permissions, "metadata": "read"}
+        with patch.object(rcf, "github_api", self.api_call):
+            rcf.use_tool_app_token(self.project, "origin", permissions)
+
+    def test_a_listing_run_asks_for_read_only_permissions(self):
+        for name in ("rcf_ready", "rcf_refresh"):
+            with self.subTest(name):
+                listing = tool_permissions(name, "LIST_PERMISSIONS")
+                self.assertEqual(set(listing.values()), {"read"})
+                self.assertLessEqual(set(listing), set(tool_permissions(name)))
+                self.api.clear()
+                self.mint(listing)
+                self.assertEqual(self.api[1][2], {"repositories": ["project"], "permissions": listing})
+
+    def test_each_tool_asks_for_its_own_permissions_for_its_repository_alone(self):
+        for name in ("rcf_ready", "rcf_refresh"):
+            with self.subTest(name):
+                self.api.clear()
+                permissions = tool_permissions(name)
+                self.mint(permissions)
+                self.assertEqual(self.api[1][2], {"repositories": ["project"], "permissions": permissions})
+                self.assertEqual((rcf.TOOL_APP["repo"], rcf.TOOL_APP["token"]), ("owner/project", "ghs_tool"))
+        self.assertNotIn("ghs_tool", os.environ.values())
+
+    def test_calls_carry_the_minted_token_and_never_the_runs_credential_source(self):
+        self.mint(tool_permissions("rcf_ready"))
+        recorder = I.Recorder()
+        with patch.object(rcf, "execute", recorder):
+            rcf.forge_execute(["gh", "pr", "list"], self.project)
+            rcf.forge_execute(["git", "push", "origin", "a:b"], self.project)
+        seen = []
+        with patch.object(rcf, "execute", lambda argv, cwd, **kw: seen.append(kw) or I.answer(argv, "{}")), \
+                self.assertRaises(ValueError):  # the answer is no forge answer; only the call's environment matters
+            rcf.archon_forge(self.project, "pr.ready", {})
+        forge, = seen
+        self.assertEqual(forge["env"], {"GH_TOKEN": "ghs_tool", "GITHUB_TOKEN": "", "ARCHON_RUN_GITHUB_IDENTITY": "1"})
+        gh, = recorder.of("gh")
+        self.assertEqual(gh[1]["env"]["GH_TOKEN"], "ghs_tool")
+        argv, kwargs = recorder.of("git", "push")[0]
+        self.assertEqual(kwargs["env"], {"RCF_FORGE_TOKEN": "ghs_tool", "GIT_SSH_COMMAND": "false"})
+        self.assertIn("credential.helper=", argv)
+        self.assertEqual(self.helper_calls(), 0)
+        self.assertIsNone(rcf.app_forge_problem(REPO))
+        self.assertIn("owner/project", rcf.app_forge_problem({"host": "github.com", "path": "owner/other"}))
+
+    def test_a_call_after_the_token_expires_gets_a_freshly_minted_one(self):
+        self.mint(tool_permissions("rcf_refresh"))
+        self.answers["token"]["token"] = "ghs_second"
+        with patch.object(rcf, "github_api", self.api_call):
+            self.assertEqual(rcf.tool_token(), "ghs_tool")
+            rcf.TOOL_APP["minted"] -= rcf.TOOL_TOKEN_LIFE + 1
+            self.assertEqual(rcf.app_token("owner/project", self.project), ("ghs_second", ""))
+            self.assertEqual(rcf.tool_forge_env()["GH_TOKEN"], "ghs_second")
+        self.assertEqual(self.api[-1][2], {"repositories": ["project"], "permissions": tool_permissions("rcf_refresh")})
+        self.assertEqual(len(self.api), 4)
+
+    def test_without_the_app_key_nothing_is_minted_and_nothing_runs(self):
+        recorder = I.Recorder()
+        with patch.dict(os.environ, {"GITHUB_APP_PRIVATE_KEY_PATH": str(self.root / "missing.pem")}), \
+                patch.object(rcf, "github_api", self.api_call), patch.object(rcf, "execute", recorder):
+            with self.assertRaises(ValueError) as caught:
+                rcf.use_tool_app_token(self.project, "origin", {"contents": "read"})
+        self.assertIn("Signing the App's JWT failed", str(caught.exception))
+        self.assertEqual((self.api, rcf.TOOL_APP), ([], {}))
+        self.assertEqual([a for a, _ in recorder.calls if a[0] in ("gh", "archon")], [])
+
+    def test_an_app_that_is_not_installed_is_named(self):
+        self.answers["installation"] = ValueError("GitHub GET /repos/owner/project/installation answered 404")
+        with patch.object(rcf, "github_api", self.api_call), self.assertRaises(ValueError) as caught:
+            rcf.use_tool_app_token(self.project, "origin", {"contents": "read"})
+        self.assertIn("not installed on owner/project", str(caught.exception))
+        self.assertEqual([m for m, _, _ in self.api], ["GET"])
+        self.assertEqual(rcf.TOOL_APP, {})
+
+    def test_a_grant_wider_than_asked_is_refused(self):
+        wanted = tool_permissions("rcf_ready")
+        for label, change in (("write more", {"permissions": {**wanted, "contents": "write", "metadata": "read"}}),
+                              ("less", {"permissions": {"pull_requests": "write", "metadata": "read"}}),
+                              ("another repository", {"repositories": [{"full_name": "owner/other"}]})):
+            with self.subTest(label):
+                self.answers["token"] = {"token": "ghs_tool", "permissions": {**wanted, "metadata": "read"},
+                                         "repositories": [{"full_name": "owner/project"}], **change}
+                with patch.object(rcf, "github_api", self.api_call), self.assertRaises(ValueError):
+                    rcf.use_tool_app_token(self.project, "origin", wanted)
+                self.assertEqual(rcf.TOOL_APP, {})
+
+    def test_token_and_none_mode_mint_nothing(self):
+        for change in ({"GITHUB_APP_ID": "", "FACTORY_GH_TOKEN": "tok-invented"}, {"GITHUB_APP_ID": ""}):
+            with patch.dict(os.environ, change), patch.object(rcf, "github_api", self.api_call):
+                rcf.use_tool_app_token(self.project, "origin", {"contents": "read"})
+            self.assertEqual((self.api, rcf.TOOL_APP), ([], {}))
 
 
 if __name__ == "__main__":

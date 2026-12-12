@@ -1,5 +1,5 @@
 name: rcf-triage
-description: "Routes one issue with the label archon-triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner and the paths the change would touch, and a gate checks the route against the repository's policy and its protected paths. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. When the agent fails, the run ends failed with the owner comment. Read-only: the run writes nothing but one fixed comment on the issue."
+description: "Routes one issue with the label factory:triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner and the paths the change would touch, and a gate checks the route against the repository's policy and its protected paths. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. When the agent fails, the run ends failed with the owner comment. Read-only: the run writes nothing but one fixed comment on the issue."
 provider: claude
 mutates_checkout: false
 worktree:
@@ -17,12 +17,12 @@ sandbox:
 display:
   label: Triage
   short: Triage
-  blurb: "Routes an issue with the label archon-triage to rcf-deliver, rcf-bench or rcf-analyze, or to the owner. A gate decides the route from the repository's policy."
+  blurb: "Routes an issue with the label factory:triage to rcf-deliver, rcf-bench or rcf-analyze, or to the owner. A gate decides the route from the repository's policy."
   phases:
     - label: "Intake"
       cards:
         - title: "Issue and policy"
-          text: "Reads the issue with the label archon-triage and the routes the repository's policy allows."
+          text: "Reads the issue with the label factory:triage and the routes the repository's policy allows."
           icon: check
           kind: gate
           covers:
@@ -58,7 +58,7 @@ display:
 inputs:
   issue:
     required: true
-    description: "The number of an issue in the target repository that carries the label archon-triage. The intake gate reads it with gh, checks that it is open, still has the label and was not edited after the label was added, and uses its title and body as the request (docs/intake.md)."
+    description: "The number of an issue in the target repository that carries the label factory:triage. The intake gate reads it with gh, checks that it is open, still has the label and was not edited after the label was added, and uses its title and body as the request (docs/intake.md)."
 # The route gate's output is the result. Its route is the outcome: deliver, bench and analyze start the workflow of
 # that name through the pack's run-ended bindings (.pack/pack.yaml); owner starts nothing and stops the item.
 returns:
@@ -69,7 +69,7 @@ nodes:
   - id: request
     display:
       label: "Request"
-      text: "Takes the title and body of an open issue with the label archon-triage, unchanged since the label was added."
+      text: "Takes the title and body of an open issue with the label factory:triage, unchanged since the label was added."
     script: request
     runtime: bun
     timeout: 120000

@@ -1,4 +1,4 @@
-"""Gate actions of the rcf-triage workflow: route one issue with the label archon-triage to rcf-deliver, rcf-bench or
+"""Gate actions of the rcf-triage workflow: route one issue with the label factory:triage to rcf-deliver, rcf-bench or
 rcf-analyze, or to the owner (docs/intake.md).
 
 rcf.py's main() hands every action that starts with "triage_" to run_action. The intake gate (.shared/intake.py) reads

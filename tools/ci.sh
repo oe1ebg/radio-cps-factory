@@ -30,6 +30,14 @@ for f in */*.yaml; do
   cp -R "$w" "$copy/.archon/workflows/rcf/"
   workflows="$workflows $w"
 done
+# The refresh pack is its own pack (a binding names only its own pack's entrypoints): a second pack folder.
+mkdir -p "$copy/.archon/workflows/rcf-refresh"
+cp -R packs/radio-cps-refresh/. "$copy/.archon/workflows/rcf-refresh/"
+for f in packs/*/*/*.yaml; do
+  w=$(basename "$f" .yaml)
+  [ "$f" = "${f%/*}/$w.yaml" ] && [ "$(basename "${f%/*}")" = "$w" ] || continue
+  workflows="$workflows $w"
+done
 [ -n "$workflows" ] || { echo "no workflows found"; exit 1; }
 for w in $workflows; do
   archon --cwd "$copy" validate workflows "$w"

@@ -445,7 +445,7 @@ class RefreshTests(RefreshRepo):
         self.git("push", "-q", "origin", "HEAD:main")
         before = self.remote_head()
         gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", T.MemoryState())
-        cli = [T.PY, "-c", "print('Archon CLI v0.18.0')"]
+        cli = [T.PY, "-c", "print('Archon CLI v0.19.0')"]
         with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), \
                 patch.object(rcf, "execute", F.Forge(rcf.execute)):
             gates.preflight({})
@@ -473,7 +473,7 @@ class RefreshActionTests(RefreshRepo):
         self.advance_main({".archon/radio-cps-factory.json": json.dumps(checked_policy(refresh_prs=True))})
         result, record = self.action([self.pr()])
         self.assertEqual((result["opted_in"], result["refreshed"], result["errors"]), (True, 1, 0))
-        declared = (ROOT / "rcf-refresh" / "rcf-refresh.yaml").read_text(encoding="utf-8")
+        declared = (ROOT / "packs" / "radio-cps-refresh" / "rcf-refresh" / "rcf-refresh.yaml").read_text(encoding="utf-8")
         self.assertEqual(set(result), set(declared.split("required: [", 1)[1].split("]", 1)[0].split(", ")))
         self.assertEqual(json.loads(record.read_text())["refreshed"], [URL])
 

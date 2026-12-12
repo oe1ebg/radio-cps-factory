@@ -27,7 +27,7 @@ This guide lists what to set up in it and on the machine, for the factory and fo
 
 The policy is `.archon/radio-cps-factory.json` ([Project policy](policy.md#project-policy-archonradio-cps-factoryjson)). Set up only the workflows the repository needs.
 
-The label `archon-triage` on an issue starts `rcf-triage`, which routes the issue to one of the three or to the owner. The labels `factory:deliver`, `factory:analyze` and `factory:bench` start their workflow directly ([Triage with archon-triage](intake.md#triage-with-archon-triage)).
+The label `factory:triage` on an issue starts `rcf-triage`, which routes the issue to one of the three or to the owner. The labels `factory:deliver`, `factory:analyze` and `factory:bench` start their workflow directly ([Triage with factory:triage](intake.md#triage-with-factorytriage)).
 
 ## All workflows
 
@@ -80,8 +80,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 ## Labels and bindings
 
 1. [ ] Create the labels with `tools/rcf_labels.py`, run from this pack's checkout ([Run it on a repository](labels.md#run-it-on-a-repository)).
-2. [ ] Remove an SDLC intake binding on `archon-triage` from the repository first ([Triage setup](intake.md#setup)).
-3. [ ] Write and register the bindings with the `archon pack bindings … --labellers` steps of [Setup for a target repository](intake.md#setup-for-a-target-repository).
+2. [ ] Write and register the delivery pack's bindings with the `archon pack bindings … --labellers` steps of [Setup for a target repository](intake.md#setup-for-a-target-repository).
 
 ## Machine setup (owner)
 
@@ -107,7 +106,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 
    Its preflight passes: `archon workflow artifacts RUN_ID preflight.json` shows `"ready": true`. Otherwise `problems` says what to correct.
    A repository without the `analyze` key starts a [bench batch](bench.md#run-a-batch) instead.
-2. Add `archon-triage` to a first issue. The issue gets a triage comment with a route ([Comment](intake.md#comment)).
+2. Add `factory:triage` to a first issue. The issue gets a triage comment with a route ([Comment](intake.md#comment)).
 
 An installed pack runs as `oe1ebg/radio-cps-factory:rcf-analyze` ([Run](../README.md#run)).
 

@@ -503,7 +503,7 @@ class BenchGates:
         problems: list[str] = []
         version = rcf.execute([*(self.archon or ["archon"]), "--version"], self.cwd) if self.archon is not None else None
         if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
-            problems.append("Archon 0.18.x is required")
+            problems.append("Archon 0.19.x is required")
         policy: dict[str, Any] = {}
         try:
             whole = json.loads((self.cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))

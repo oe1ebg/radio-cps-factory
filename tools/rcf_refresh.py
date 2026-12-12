@@ -14,7 +14,7 @@ clean and the checks of the target's policy pass on it. A conflict or a failed c
 gets the label factory:conflict and a comment, and is left alone until the label is removed. The dry run runs no check
 and changes nothing. Drafts and comments go through `archon forge`, with the credential of Archon's forge config. If
 FACTORY_GH_TOKEN is set, every gh call, fetch and push uses that token and no other credential, Archon's forge must act
-as the same account, and the remote must be an HTTPS URL. The tool needs `gh`, `archon` and Archon's forge config
+as the same account, and the remote must be an HTTPS URL. In App mode (the App settings exported in the shell) the tool mints a token for exactly the project's repository with only the permissions of PERMISSIONS, and uses it for every gh, git and archon forge call; Archon serves tokens only to its own runs. Without App settings nothing changes. The tool needs `gh`, `archon` and Archon's forge config
 (docs/setup.md, machine setup step 7), without --apply too. These variables, the policy's deny-list variables (deny_list_env, also an
 oracle's own) and, for analysis PRs, the data folder variable come from the shell's environment, not from
 ~/.archon/.env. Without the deny-list variables the comment names no file or check. It exits with 1 when an error
@@ -31,6 +31,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".shared"))
 import rcf  # noqa: E402
 import refresh  # noqa: E402
 
+# Merges can touch .github/workflows/, hence workflows. issues: the conflict label is created when it is missing.
+PERMISSIONS = {"contents": "write", "workflows": "write", "pull_requests": "write", "issues": "write",
+               "checks": "read", "statuses": "read"}
+# Without --apply the tool only lists: it gets a read-only token.
+LIST_PERMISSIONS = {"contents": "read", "pull_requests": "read", "checks": "read", "statuses": "read"}
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Merge the target into one project's open factory PRs that are "
@@ -41,6 +47,11 @@ def main() -> int:
     repo = Path(args.project).resolve()
     if not (repo / rcf.POLICY_FILE).is_file():
         raise SystemExit(rcf.POLICY_FILE + " is missing in " + str(repo))
+    try:
+        _, remote, _ = rcf.checkout_target(repo)
+        rcf.use_tool_app_token(repo, remote, PERMISSIONS if args.apply else LIST_PERMISSIONS)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     logs = Path(tempfile.mkdtemp(prefix="rcf-refresh-logs-"))
     found = refresh.refresh_prs(repo, apply=args.apply, logs=logs)
     if not found["check_failures"]:

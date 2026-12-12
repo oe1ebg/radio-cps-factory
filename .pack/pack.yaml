@@ -40,7 +40,7 @@ bindings:
     item: { field: subject.number, prefix: issue- }
     inputs:
       issue: { event: subject.number }
-  # archon-triage: one label for every workflow. rcf-triage routes the issue; its outcome starts the next workflow on
+  # factory:triage: one label for every workflow. rcf-triage routes the issue; its outcome starts the next workflow on
   # the same item, with the same issue (docs/intake.md). The outcome owner starts nothing.
   triage-from-label:
     workflow: rcf-triage
@@ -51,7 +51,7 @@ bindings:
       actions: [added]
       predicates:
         - { field: subject.kind, equals: issue }
-        - { field: label.name, equals: "archon-triage" }
+        - { field: label.name, equals: "factory:triage" }
     item: { field: subject.number, prefix: issue- }
     inputs:
       issue: { event: subject.number }
@@ -82,18 +82,3 @@ bindings:
       outcome: analyze
     inputs:
       issue: { input: issue }
-  # rcf-refresh keeps open factory PRs current (docs/architecture.md); it does something only with the policy key
-  # refresh_prs. The after-merge binding needs webhooks or `wake`; the schedule works on every install. Both share one
-  # resource: one refresh per repository at a time.
-  refresh-after-merge:
-    workflow: rcf-refresh
-    resource: refresh
-    overlap: queue
-    event:
-      kind: pr.lifecycle
-      actions: [merged]
-  refresh-schedule:
-    workflow: rcf-refresh
-    resource: refresh
-    overlap: skip
-    schedule: { interval_seconds: 1800 }

@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.18 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
+An [Archon](https://github.com/coleam00/Archon) 0.19 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
 One delivery run takes one request to a signed branch and, by default, a pull request. It never merges and never force-pushes.
 Further workflows work in the oracle repository: they run bench batches at the radios and analyse the vendor material.
 Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
@@ -16,7 +16,7 @@ A run that triage starts works in the repository of the issue. Only an oracle re
 ```mermaid
 flowchart TD
   owner["Owner"]
-  issue["issue with the label archon-triage"]
+  issue["issue with the label factory:triage"]
   triage["rcf-triage, in an oracle repository: routes the issue"]
   deliver["rcf-deliver, in a product repository or the issue's repository: one change"]
   oracle["rcf-oracle, child run: oracle desk"]
@@ -61,7 +61,7 @@ flowchart TD
 | Set up the machine | [Machine setup](docs/setup.md#machine-setup) |
 | Set up an oracle repository | [Set up an oracle repository](docs/oracle-repo-setup.md) |
 | Set up a product repository | [Product repository setup](docs/setup.md#product-repository-setup) |
-| Start work on an issue | Add a [start label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`archon-triage`](docs/intake.md#triage-with-archon-triage) routes the issue |
+| Start work on an issue | Add a [start label](docs/intake.md#what-the-pack-gives), such as `factory:deliver`; in an oracle repository, [`factory:triage`](docs/intake.md#triage-with-factorytriage) routes the issue |
 | Approve a plan or spec | [the specification](docs/deliver.md#approve-the-specification), [a bench batch](docs/bench.md#run-a-batch), [an analysis bench session](docs/analyze.md#run); decide on [kept findings of an analysis review](docs/analyze.md#review) |
 | Read a run's result | [delivery](docs/deliver.md#read-the-result), [analysis](docs/analyze.md#evidence-and-outputs), [bench batch](docs/bench.md#read-the-result) |
 | Publish analysis results as PRs | [Publication](docs/analyze.md#publication) |
@@ -88,7 +88,7 @@ flowchart TD
 
 ## Install
 
-Archon 0.18.x with the Claude provider, on macOS or Linux. Follow [Machine setup](docs/setup.md#machine-setup).
+Archon 0.19.x with the Claude provider, on macOS or Linux. Follow [Machine setup](docs/setup.md#machine-setup).
 
 ```sh
 archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:rcf-deliver

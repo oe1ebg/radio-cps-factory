@@ -44,36 +44,40 @@ flowchart TD
   signers --> agent
 ```
 
-1. [ ] **Install Archon.** Archon 0.18.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
+1. [ ] **Install Archon.** Archon 0.19.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
 2. [ ] **Check the platform.** macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 3. [ ] **Install the pack.** Install a release, or link a checkout for development:
 
    ```sh
-   archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:rcf-deliver
-   python3 tools/rcf_release.py --dev                   # runs as rcf-deliver, from this checkout
+   archon plugin add oe1ebg/radio-cps-factory@v1.0.0                           # runs as oe1ebg/radio-cps-factory:rcf-deliver
+   archon plugin add oe1ebg/radio-cps-factory/packs/radio-cps-refresh@v1.0.0   # runs as oe1ebg/radio-cps-refresh:rcf-refresh
+   python3 tools/rcf_release.py --dev                                           # runs as rcf-deliver and rcf-refresh, from this checkout
    ```
 
+   The refresh pack is only for repositories with `refresh_prs: true`; install it where you want `rcf-refresh`.
    `archon plugin add` reads public repositories only. For a private repository, link the checkout, or install a signed tag with `python3 tools/rcf_release.py v1.0.0`. Use one of the two, not both.
 
 4. [ ] **Make an automation signing identity,** separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
 5. [ ] **Write the machine settings.** In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable, each oracle source variable and each oracle runner variable your project policies name.
 6. [ ] **Choose the gates' GitHub credential:** a GitHub App (recommended), or the token of an automation account. Set one of the two, never both: with both set, preflight stops and says to keep one.
 
-   **GitHub App (recommended).** Archon 0.18 gets a short-lived installation token for each run's repository; the gates take a fresh one from Archon's credential helper before every call, so a node that runs for hours never uses an expired token. PRs and comments show as `<slug>[bot]`.
+   **GitHub App (recommended).** Archon 0.19 gets a short-lived installation token for each run's repository; the gates take a fresh one from Archon's credential helper (a loopback source that checks a per-run secret) before every call, so a node that runs for hours never uses an expired token. PRs and comments show as `<slug>[bot]`.
 
    - Create one App for the machine, with no webhook, and these permissions: Contents, Pull requests, Issues and Workflows read and write; Checks, Commit statuses and Actions read.
    - Install it on every repository the gates act on, and on each oracle repository that an oracle source variable names. Set it to install on any account: a second GitHub account installs the same App, and both act as the same `<slug>[bot]`.
-   - One App per machine: the App that `archon serve` loads from `~/.archon/.env`. An App set in a project's `.archon/.env` is not supported for pack runs in Archon 0.18.
-   - Keep the App's private key in a file with mode 0600 outside every project. In `~/.archon/.env` set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH=<key file>` (or `GITHUB_APP_PRIVATE_KEY`), `GITHUB_APP_SLUG=<slug>`, `WEBHOOK_SECRET=<a random value>` (`archon serve` needs it even without a webhook) and `HOST=127.0.0.1`. The pack does not assume Archon's default slug, so `GITHUB_APP_SLUG` must be set.
+   - One App per machine: the App that `archon serve` loads from `~/.archon/.env`. An App set in a project's `.archon/.env` is not supported for pack runs in Archon 0.19.
+   - Keep the App's private key in a file with mode 0600 outside every project. In `~/.archon/.env` set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH=<key file>` (or `GITHUB_APP_PRIVATE_KEY`), `GITHUB_APP_SLUG=<slug>` and `HOST=127.0.0.1`. The pack does not assume Archon's default slug, so `GITHUB_APP_SLUG` must be set. `WEBHOOK_SECRET` is not needed for run credentials. Do not set `GH_TOKEN` or `GITHUB_TOKEN` in `~/.archon/.env` beside the App settings: Archon 0.19 refuses to start.
    - Leave `FACTORY_GH_TOKEN` unset.
-   - Start runs from `archon serve` (a binding or the Console). A CLI run needs `ARCHON_PORT` exported with the server's port; without it preflight stops and says so, and no other credential is tried.
+   - Start runs that need GitHub from `archon serve` (a binding or the Console). A CLI run (`archon workflow run`) has no credential source in App mode: preflight stops and says so, and no other credential is tried.
    - The remote must be an HTTPS URL on `github.com`: Archon's helper answers only there.
    - A machine git config must not override Archon's credential helper on run branches: no `url.*.insteadOf` rewrite to SSH and no credential settings in a project's local git config.
    - Preflight records the App's login as `forge_login` (`<slug>[bot]`) and reports a forge that acts as another account. It reads the login through GraphQL, because an installation token cannot read the user endpoint.
    - Commits stay signed by the automation identity (`FACTORY_SIGNING_CONFIG`): an App holds no signing key, and merge queues refuse unverified commits.
+   - A run's token reaches only the run's own repository. Oracle clones mint their own read-only token and every other call targets the run's repository, so `githubApp.tokenRepositories` in `~/.archon/config.yaml` matters only for a folder project (a project that is not a repository). The pack expects no oracle repository to need an entry there; this is not yet checked on an upgraded machine (#334).
    - Other repositories: seeds and data folders are local and need no token. An oracle source given as a repository reference gets a read-only token for exactly that repository, taken only for that fetch, and only when an oracle `source_env` variable names the repository. In App mode the reference must be `owner/repo` or an `https://github.com` URL; an SSH or other git URL is refused. Any other repository gets no token, and the run stops with a reason that names the setting to add.
-   - Archon gives every node the installation token, the server's port and the App settings. The gates remove `GH_TOKEN`, `GITHUB_TOKEN`, `ARCHON_PORT`, `ARCHON_GITHUB_APP_REPO` and the App key variables from every command they run, and blank them in the agents' settings; the key file is denied to agents and checks.
-   - Known limit until network isolation: Archon's credential endpoint listens on the loopback interface without authentication, so a local process that finds the server's port can still ask it for a token. The pack adds no network isolation.
+   - Archon gives every node the installation token, the run's credential source and its secret, and the App settings. The gates remove `GH_TOKEN`, `GITHUB_TOKEN`, `ARCHON_GIT_CREDENTIAL`, `ARCHON_GIT_CREDENTIAL_PORT`, `ARCHON_GITHUB_APP_REPO` and the App key variables from every command they run, and blank them in the agents' settings; the key file is denied to agents and checks. The credential source answers only with the run's secret, which no check or agent can read.
+   - `tools/rcf_ready.py` and `tools/rcf_refresh.py` run outside a run, where Archon serves no token. In App mode (export `GITHUB_APP_ID`, the key variable and `GITHUB_APP_SLUG` in the shell) each mints a token for exactly the project's repository with only the permissions it needs, and uses it for every gh, git and archon forge call. It needs the App installed on that repository.
+   - Claude Code must be 2.1.334 or newer where Archon runs one you installed; `rcf-analyze` has an `mcp:` node, which fails below 2.1.326.
 
    **Automation account token** (optional).
 
@@ -88,7 +92,7 @@ flowchart TD
 
 7. [ ] **Set up Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`.
 
-   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.18.0`. Without it, preflight fails.
+   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.19.0`. Without it, preflight fails.
    - With the automation account's token, name it in `~/.archon/config.yaml`:
 
      ```yaml
@@ -107,9 +111,13 @@ flowchart TD
 
 ### The plugin and its entrypoints
 
-The repository root is the plugin root: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze`, `rcf-triage` and `rcf-refresh` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+The repository holds two packs.
 
-An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver`; a linked checkout or a signed tag runs as `rcf-deliver` ([Machine setup](#machine-setup), step 3).
+- The repository root is the delivery pack: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+- `packs/radio-cps-refresh/` is the refresh pack with the entrypoint `rcf-refresh` and its two bindings. A pack binding may name only its own pack's workflows, and `archon pack bindings --apply` registers a pack's whole set, so the refresh bindings are in their own pack: register them only where `refresh_prs` is true.
+- Each pack holds its own copy of `.shared`, because a pack is installed alone.
+
+An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver` and `oe1ebg/radio-cps-refresh:rcf-refresh`; a linked checkout or a signed tag runs as `rcf-deliver` and `rcf-refresh` ([Machine setup](#machine-setup), step 3).
 
 - A run freezes the pack it starts with, so an install or update affects only new runs.
 - The pack does not include Archon's bundled workflows, so it works installed as well as linked.
@@ -134,7 +142,7 @@ The repository that `rcf-deliver` changes.
 3. [ ] **Set each variable the policy names** in `~/.archon/.env`, then restart ([Machine setup](#machine-setup)).
 4. [ ] **Say how CI works.** The project's CI must run on draft PRs. For a repository without CI, set `ci_checks: false` ([Publish](architecture.md#10-publish)).
 5. [ ] **Keep the oracle's tool names out of tracked files,** when needed: an oracle's `runner_env` names the variable that holds the oracle's own command. The gate runs it in the project checkout, only where a check of that oracle holds the argument `{oracle_runner}`. A check that names `{oracle}` also gets the path of a temporary copy of the oracle ([`oracle_checks` and `oracles`](policy.md#project-policy-archonradio-cps-factoryjson)).
-6. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)). Only an oracle repository binds `rcf-triage` ([triage setup](intake.md#setup)).
+6. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)): the delivery pack's in every repository, the refresh pack's only with `refresh_prs: true`.
 7. [ ] **Check it.** Start one run ([Start a run](deliver.md#start-a-run)). Preflight names every problem before an agent starts.
 
 ## Oracle repository setup
@@ -144,19 +152,29 @@ Its checklists, for the workflows, CI, labels, bindings and the machine, are in 
 
 ## Update Archon or the pack
 
-Update only while no run is active. A hold keeps new runs from starting, from any source, while running and paused runs go on:
+Update only while no run is active, in this order:
 
-```sh
-archon hold set
-archon workflow runs --all --status running   # repeat for pending and paused; wait until all three are empty
-brew upgrade coleam00/archon/archon           # or the install method you used
-archon provider add claude                    # again after every Archon upgrade
-# restart archon serve and the wake watcher
-git pull --ff-only                            # in a linked checkout, to update the pack
-archon hold lift                              # starts what the hold kept, in arrival order
-```
+1. **Drain.** A hold keeps new runs from starting, from any source, while running and paused runs go on. Pending runs count too.
 
-- Archon 0.18 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log.
+   ```sh
+   archon hold set
+   archon workflow runs --all --status running   # repeat for pending and paused; wait until all three are empty
+   ```
+
+   Stop the wake watcher, and back up the Archon database.
+2. **Upgrade Archon** (stop `archon serve` first): `brew upgrade coleam00/archon/archon`, or the install method you used.
+3. **`archon provider add claude`**, again after every Archon upgrade (provider protocol 6).
+4. **Update the forge plugin:** `archon plugin update coleam00/Archon/plugins/forge-github`.
+5. **Clean the settings** (from 0.18 to 0.19): remove `ARCHON_PORT` from `~/.archon/.env` and the shell profile. In App mode remove `GH_TOKEN` and `GITHUB_TOKEN` from them too (Archon 0.19 refuses to start with both), and `WEBHOOK_SECRET` if only runs used it.
+6. **Update the pack.** In a linked checkout: `git pull --ff-only`, then `python3 tools/rcf_release.py --dev` again, which also creates the link of the refresh pack. For installed packs: `archon plugin update` for `oe1ebg/radio-cps-factory` and for `oe1ebg/radio-cps-factory/packs/radio-cps-refresh`.
+7. **Labels.** The label of `rcf-triage` is now `factory:triage` (`archon-triage` belongs to Archon's SDLC pack). Create it with `tools/rcf_labels.py` in each repository that bound `rcf-triage`, and move the waiting issues to it.
+8. **Register the bindings** ([Setup for a target repository](intake.md#setup-for-a-target-repository)): each `archon pack bindings … --apply` with `--dry-run` first. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and reinstall its timer.
+9. **Check `githubApp.tokenRepositories`** in `~/.archon/config.yaml`. It should matter only for a folder project ([Machine setup](#machine-setup), step 6). On the first upgrade, check that no `rcf-deliver` run needs an oracle repository there: if one stops on an oracle token, add that repository and report it on #334.
+10. **Restart `archon serve` and the wake watcher** (`archon workflow wake --watch`).
+11. **Check:** `archon doctor` and `archon trigger check`.
+12. **Lift the hold:** `archon hold lift` starts what the hold kept, in arrival order. Then resume the runs that failed because they lost access.
+
+- Archon 0.19 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log.
 - The run row and its events stay.
 - `reuse_spec` can therefore only reuse a run that ended inside that window, and the run evidence on this machine lasts as long.
 - To keep more, set `retention.days` in the Archon config (`false` turns retention off); `archon workflow cleanup --retention` lists what the next pass would free.
@@ -164,8 +182,6 @@ archon hold lift                              # starts what the hold kept, in ar
 A pack that opens PRs through `archon forge` needs the forge plugin and, with `FACTORY_GH_TOKEN`, Archon's forge config for every project with `publication: "pull-request"` ([Machine setup](#machine-setup), step 7). Set it before you update such a machine.
 
 Do not run an older Archon binary against the database afterwards: newer versions write record fields that older ones refuse.
-
-
 
 ## See also
 

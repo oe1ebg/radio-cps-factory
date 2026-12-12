@@ -2,7 +2,7 @@
 
 Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
 state, its label, its size and that it holds text, and that neither body nor title changed since the label was added.
-The label is the workflow's own factory:* label, or archon-triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
+The label is the workflow's own factory:* label, or factory:triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
 job (label.actor.login). For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError
 with a reason code and a fixed sentence, never text of the issue.
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 LABELS = {"deliver": "factory:deliver", "bench": "factory:bench", "analyze": "factory:analyze"}
-TRIAGE_LABEL = "archon-triage"  # rcf-triage's label; an rcf-* workflow accepts it in place of its own
+TRIAGE_LABEL = "factory:triage"  # rcf-triage's label; an rcf-* workflow accepts it in place of its own
 BODY_LIMIT = 20000  # characters of the issue body; the title has its own, smaller limit
 TITLE_LIMIT = 300
 GH_SECONDS = 60
@@ -134,7 +134,7 @@ def read_history(number: int, label: str, cwd: Path, execute: Callable[..., dict
 
 
 def labels_of(workflow: str) -> tuple[str, ...]:
-    """The labels that start a workflow, its own first. rcf-triage has only archon-triage."""
+    """The labels that start a workflow, its own first. rcf-triage has only factory:triage."""
     if workflow == "triage":
         return (TRIAGE_LABEL,)
     return (LABELS[workflow], TRIAGE_LABEL)

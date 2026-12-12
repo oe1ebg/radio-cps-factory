@@ -1,0 +1,350 @@
+"""Intake gate: the request of a run, from the run's message or from one issue of the target repository (docs/intake.md).
+
+Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
+state, its label, its size and that it holds text, and that neither body nor title changed since the label was added.
+The label is the workflow's own factory:* label, or factory:triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
+job (label.actor.login). For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError
+with a reason code and a fixed sentence, never text of the issue.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+LABELS = {"deliver": "factory:deliver", "bench": "factory:bench", "analyze": "factory:analyze"}
+TRIAGE_LABEL = "factory:triage"  # rcf-triage's label; an rcf-* workflow accepts it in place of its own
+BODY_LIMIT = 20000  # characters of the issue body; the title has its own, smaller limit
+TITLE_LIMIT = 300
+GH_SECONDS = 60
+FIELDS = "number,title,body,state,labels,url"
+POSITIVE = re.compile(r"[1-9][0-9]{0,9}")
+BASELINE_LINE = re.compile(r"(?im)^[ \t]*baseline failing:(.*)$")
+SEED_LINE = re.compile(r"(?im)^[ \t]*seed:(.*)$")
+SEED_PATHS_LINE = re.compile(r"(?im)^[ \t]*seed paths:(.*)$")
+
+REASONS = {
+    "issue_invalid": "The issue input is not a positive whole number",
+    "issue_unreadable": "gh could not read the issue, or its answer is not valid",
+    "issue_not_open": "The issue is not open",
+    "label_missing": "The issue carries neither the workflow's label nor " + TRIAGE_LABEL,
+    "issue_empty": "The issue has no title or no body",
+    "issue_too_long": "The issue title or body is over the limit",
+    "label_event_missing": "The issue's timeline has no event that added the label the gate checks",
+    "issue_edited_after_label": "The issue body was edited at or after the label was added",
+    "issue_renamed_after_label": "The issue title was changed at or after the label was added",
+    "baseline_line_invalid": "The issue's Baseline failing line is given more than once, has an empty entry or names a "
+                             "check twice",
+    "baseline_check_unknown": "The issue's Baseline failing line names a check the policy does not have",
+    "seed_line_invalid": "The issue's Seed and Seed paths lines must come together, once each, and not be empty",
+}
+# One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
+# and {repo} from the checkout's remote.
+HISTORY_QUERY = (
+    "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){"
+    "number lastEditedAt timelineItems(last:100,itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{__typename "
+    "... on LabeledEvent{createdAt label{name} actor{login}} ... on RenamedTitleEvent{createdAt}}}}}}")
+
+
+def refuse(code: str, detail: str = "") -> ValueError:
+    return ValueError("Intake refused (" + code + "): " + REASONS[code] + detail)
+
+
+def issue_number(value: Any) -> int | None:
+    """The issue input as a number: whole-number text, or a whole JSON number (the bridge parses JSON). None: no input."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not POSITIVE.fullmatch(str(value)):
+        raise refuse("issue_invalid")
+    return int(str(value))
+
+
+def read_issue(number: int, cwd: Path, execute: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    got = execute(["gh", "issue", "view", str(number), "--json", FIELDS], cwd, timeout=GH_SECONDS)
+    if got.get("exit_code") != 0:
+        raise refuse("issue_unreadable")
+    try:
+        issue = json.loads(got.get("stdout") or "")
+    except ValueError:
+        raise refuse("issue_unreadable") from None
+    labels = issue.get("labels") if isinstance(issue, dict) else None
+    if (not isinstance(issue, dict) or issue.get("number") != number or not isinstance(issue.get("state"), str)
+            or not isinstance(issue.get("title"), str) or not isinstance(issue.get("body"), str)
+            or not isinstance(labels, list) or any(not isinstance(x, dict) or not isinstance(x.get("name"), str) for x in labels)):
+        raise refuse("issue_unreadable")
+    return issue
+
+
+def moment(value: Any) -> datetime:
+    """A GitHub timestamp (UTC, `...Z`). Anything else is an unreadable answer."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        raise refuse("issue_unreadable")
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise refuse("issue_unreadable") from None
+
+
+def read_history(number: int, label: str, cwd: Path, execute: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """The label's approval: who added the workflow's label last, and when. Refuses when the body or the title changed
+    at or after that time: the label approves the text as it was when the owner labelled it. A tie is a refusal too."""
+    got = execute(["gh", "api", "graphql", "-f", "query=" + HISTORY_QUERY, "-F", "owner={owner}", "-F", "repo={repo}",
+                   "-F", "number=" + str(number)], cwd, timeout=GH_SECONDS)
+    if got.get("exit_code") != 0:
+        raise refuse("issue_unreadable")
+    try:
+        answer = json.loads(got.get("stdout") or "")
+        node = answer["data"]["repository"]["issue"]
+        events = node["timelineItems"]["nodes"]
+    except (ValueError, KeyError, TypeError):
+        raise refuse("issue_unreadable") from None
+    if not isinstance(node, dict) or node.get("number") != number or not isinstance(events, list) or "lastEditedAt" not in node:
+        raise refuse("issue_unreadable")
+    edited = None if node["lastEditedAt"] is None else moment(node["lastEditedAt"])
+    labeled: list[tuple[datetime, str]] = []
+    renamed: list[datetime] = []
+    for event in events:
+        kind = event.get("__typename") if isinstance(event, dict) else None
+        if kind == "LabeledEvent":
+            name = (event.get("label") or {}).get("name") if isinstance(event.get("label"), dict) else None
+            actor = event.get("actor")
+            login = actor.get("login") if isinstance(actor, dict) else None
+            if not isinstance(name, str):
+                raise refuse("issue_unreadable")
+            if name == label:
+                if not isinstance(login, str) or not login:
+                    raise refuse("issue_unreadable")
+                labeled.append((moment(event.get("createdAt")), login))
+        elif kind == "RenamedTitleEvent":
+            renamed.append(moment(event.get("createdAt")))
+        else:
+            raise refuse("issue_unreadable")
+    if not labeled:
+        raise refuse("label_event_missing")
+    when, actor_login = max(labeled)
+    if edited is not None and edited >= when:
+        raise refuse("issue_edited_after_label")
+    if renamed and max(renamed) >= when:
+        raise refuse("issue_renamed_after_label")
+    return {"label_actor": actor_login, "labeled_at": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def labels_of(workflow: str) -> tuple[str, ...]:
+    """The labels that start a workflow, its own first. rcf-triage has only factory:triage."""
+    if workflow == "triage":
+        return (TRIAGE_LABEL,)
+    return (LABELS[workflow], TRIAGE_LABEL)
+
+
+def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """The intake node's output: {request, issue, source, label_actor, labeled_at}. data["issue"] is the workflow input, data["message"] the run's
+    message. Without an issue the message is the request, unchanged."""
+    number = issue_number(data.get("issue"))
+    message = data.get("message")
+    if number is None:
+        return {"request": message if isinstance(message, str) else "", "issue": 0, "source": "message",
+                "label_actor": "", "labeled_at": ""}
+    if execute is None:
+        import rcf  # the gate's forge call: the automation account's token when the machine sets one
+        execute = rcf.forge_execute
+    issue = read_issue(number, cwd, execute)
+    if issue["state"] != "OPEN":
+        raise refuse("issue_not_open")
+    present = {x["name"] for x in issue["labels"]}
+    label = next((x for x in labels_of(workflow) if x in present), None)  # the workflow's own label when both are on
+    if label is None:
+        raise refuse("label_missing")
+    title, body = issue["title"].strip(), issue["body"].strip()
+    if not title or not body:
+        raise refuse("issue_empty")
+    if len(title) > TITLE_LIMIT or len(body) > BODY_LIMIT:
+        raise refuse("issue_too_long")
+    approval = read_history(number, label, cwd, execute)
+    return {"request": "# " + title + "\n\n" + body, "issue": number, "source": "issue", **approval}
+
+
+def baseline_line(text: str, known: set[str]) -> list[str]:
+    """The check IDs of the request's `Baseline failing: <id>, <id>` line, sorted; [] without such a line. The IDs are
+    those the policy has (known). Anything else is refused: a line that is read wrongly must not pass as no line."""
+    lines = BASELINE_LINE.findall(text)
+    if not lines:
+        return []
+    ids = [re.sub(r"^`(.*)`$", r"\1", part.strip()) for part in lines[0].split(",")]
+    if len(lines) > 1 or len(set(ids)) != len(ids) or "" in ids:
+        raise refuse("baseline_line_invalid")
+    if set(ids) - known:
+        raise refuse("baseline_check_unknown", ". The policy's check IDs: " + ", ".join(sorted(known)))
+    return sorted(ids)
+
+
+def seed_lines(text: str) -> tuple[str, str] | None:
+    """The request's `Seed: <project>@<commit>` and `Seed paths: <path or glob>, ...` lines as (seed, seed_paths);
+    None without either line. The values are not checked here: the request gate exports them with the same checks as
+    the run inputs seed and seed_paths. A line that is read wrongly must not pass as no line, so one line without the
+    other, a repeated line or an empty value is refused."""
+    seeds, paths = SEED_LINE.findall(text), SEED_PATHS_LINE.findall(text)
+    if not seeds and not paths:
+        return None
+    unquote = lambda value: re.sub(r"^`(.*)`$", r"\1", value.strip()).strip()
+    entries = [unquote(part) for part in paths[0].split(",")] if len(paths) == 1 else []
+    if len(seeds) != 1 or len(paths) != 1 or not unquote(seeds[0]) or not entries or "" in entries:
+        raise refuse("seed_line_invalid")
+    return unquote(seeds[0]), ",".join(entries)
+
+
+# -- comments back on the issue (docs/intake.md)
+# The comment is a fixed template per event. It holds the workflow's name, the run ID, the event, one fixed status word
+# and, for a wait, the two commands that answer it; for an end, also the gate's status word, its reason codes and the
+# number of open questions, each checked against the gate's own allow-list (end_fields); for triage, the route and the
+# fixed text of the reason code. Nothing else goes into it: no agent text, no plan, no path.
+EVENTS = ("started", "waiting", "ended")  # the events of the rcf-* workflows
+TRIAGE_EVENTS = ("triaged",)  # rcf-triage's only event: the route and the fixed reason text (.shared/triage.py)
+END_WORDS = ("completed", "stopped")
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+COMMENT_FAILED = "issue_comment_failed"
+NOT_FROM_ISSUE = "not_from_issue"
+REQUEST_SKIPPED = "skipped"  # the `source` an ended comment gets when `request` never ran
+TEMPLATES = {
+    "started": "rcf-{workflow} run {run_id} started for this issue.",
+    "waiting": ("rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: `archon workflow approve {run_id}`\n"
+                "Reject: `archon workflow reject {run_id}`"),
+    "ended": "rcf-{workflow} run {run_id} ended: {status}{fields}.",
+}
+OPEN_COUNT = re.compile(r"[0-9]{1,6}")
+OPEN_LIMIT = 100000
+
+# A run in which a node failed (issue-failed): the node's id and fixed advice; for a failed baseline also the
+# failing check ids and the base commit. No error text, log text or path.
+FAILED_TEMPLATE = "rcf-{workflow} run {run_id} ended: failed, node {node}{fields}.\n\n{advice}"
+FAILED_ADVICE = {
+    "baseline": ("Checks fail on the base commit, before any change. To go on, repair the base and start a new run, name "
+                 "the checks in this issue's `Baseline failing:` line, or start the run with the input `baseline: continue`."),
+    "resume": ("Fix the cause, then resume the run: `archon workflow resume {run_id}`. Or end it: "
+               "`archon workflow abandon {run_id}`. The reason is in `archon workflow attention`."),
+    "restart": ("Nothing completed, so the run cannot be resumed. Fix the cause, then start the run again. The reason is "
+                "in `archon workflow attention`."),
+}
+FAILED_OMITTED = {
+    "withheld": " The leak filter withheld the check ids; `archon workflow attention` names them.",
+    "unlisted": " Too many checks fail, or an id is too long, to list here; `archon workflow attention` names them.",
+}
+NODE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+CHECK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+CHECKS_LIMIT = 20
+
+
+def failed_text(workflow: str, run_id: str, node: str, advice: str, checks: tuple[str, ...] = (), commit: str = "",
+                omitted: str = "") -> str:
+    """The comment of a run in which a node failed. Checks, commit and omitted (a key of FAILED_OMITTED) belong to the baseline advice only."""
+    if (workflow not in LABELS or not RUN_ID.fullmatch(run_id) or not NODE_ID.fullmatch(node) or advice not in FAILED_ADVICE
+            or len(checks) > CHECKS_LIMIT or not all(CHECK_ID.fullmatch(c) for c in checks)
+            or (commit and not COMMIT.fullmatch(commit)) or omitted not in ("", *FAILED_OMITTED)
+            or ((checks or commit or omitted) and advice != "baseline")):
+        raise ValueError("Not a comment of this pack")
+    fields = (", failing checks " + ", ".join(checks) if checks else "") + (", base commit " + commit if commit else "")
+    text = FAILED_TEMPLATE.format(workflow=workflow, run_id=run_id, node=node, fields=fields,
+                                  advice=FAILED_ADVICE[advice].format(run_id=run_id))
+    return text + FAILED_OMITTED.get(omitted, "")
+
+
+def end_allowed(workflow: str, status: str, cwd: Path | None) -> tuple[tuple[str, ...], set[str]]:
+    """The gate's allow-lists for an ended comment: its status words, and the reason codes it may name for status."""
+    if workflow == "analyze":
+        import analyze_gates
+        return analyze_gates.END_STATUSES, analyze_gates.end_codes(status, cwd)
+    if workflow == "bench":
+        import bench_gates
+        return bench_gates.END_STATUSES, set()
+    import rcf
+    return rcf.END_STATUSES, set()
+
+
+def end_fields(workflow: str, status: Any, codes: Any, count: Any, cwd: Path | None) -> str:
+    """The tail of the ended comment: `, result <STATUS>`, then `, reason <code>, ...` and for an open analysis
+    `, open questions <n>`. A status outside the gate's list drops the whole tail; a code outside it is dropped."""
+    if not isinstance(status, str):
+        return ""
+    statuses, allowed = end_allowed(workflow, status, cwd)
+    if status not in statuses:
+        return ""
+    items = codes.split(",") if isinstance(codes, str) else codes if isinstance(codes, list) else []
+    kept = sorted({c.strip() for c in items if isinstance(c, str)} & allowed)
+    tail = ", result " + status + (", reason " + ", ".join(kept) if kept else "")
+    if workflow == "analyze" and status == "OPEN":
+        number = count if isinstance(count, int) and not isinstance(count, bool) \
+            else int(count) if isinstance(count, str) and OPEN_COUNT.fullmatch(count) else -1
+        if 0 <= number <= OPEN_LIMIT:
+            tail += ", open questions " + str(number)
+    return tail
+
+
+def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: Any = None, reason: Any = None, *,
+                 status: Any = None, codes: Any = None, count: Any = None, cwd: Path | None = None) -> str:
+    """The comment for one event. ok (event ended only) is the gate's own verdict: true is `completed`, anything else
+    `stopped`. status, codes and count (event ended only) are the result gate's status word, reason codes and number of
+    open questions; end_fields keeps only what the gate's allow-lists hold. route and reason (event triaged only) are
+    the route gate's output; triage.comment_text checks both against its tables."""
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Not a comment of this pack")
+    if workflow == "triage" and event in TRIAGE_EVENTS:
+        import triage
+        return triage.comment_text(run_id, route, reason)
+    if workflow not in LABELS or event not in EVENTS:
+        raise ValueError("Not a comment of this pack")
+    fields = end_fields(workflow, status, codes, count, cwd) if event == "ended" else ""
+    return TEMPLATES[event].format(workflow=workflow, run_id=run_id, status=END_WORDS[0] if ok is True else END_WORDS[1],
+                                   fields=fields)
+
+
+def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post text as one comment on the issue, from the checkout. A failure is the reason code issue_comment_failed."""
+    if execute is None:
+        import rcf
+        execute = rcf.forge_execute
+    try:
+        got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"posted": False, "reason": COMMENT_FAILED}
+    if got.get("exit_code") != 0:
+        return {"posted": False, "reason": COMMENT_FAILED}
+    return {"posted": True, "reason": ""}
+
+
+def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
+            execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post one comment on the issue that started the run, from the run's checkout, so it goes to the target's own
+    repository. data: event, issue and source (the request node's output), input_issue (the run's input, used only when
+    `request` never ran and the result is PREFLIGHT: a run from an issue that stops at preflight still says so), ok, status, codes and open (event ended, the
+    result gate's output), route and reason (event triaged, the route gate's output). Posts nothing for a run that
+    did not start from an issue. It never raises and never blocks the run: a failure is the reason code
+    issue_comment_failed in the output."""
+    stopped_early = data.get("source") == REQUEST_SKIPPED and data.get("status") == "PREFLIGHT"
+    if data.get("source") != "issue" and not stopped_early:
+        return {"posted": False, "reason": NOT_FROM_ISSUE}
+    try:
+        number = issue_number(data.get("input_issue") if stopped_early else data.get("issue"))
+        if number is None:
+            if stopped_early:
+                return {"posted": False, "reason": NOT_FROM_ISSUE}
+            raise ValueError("No issue")
+        text = comment_text(workflow, run_id, str(data.get("event")), data.get("ok"), data.get("route"), data.get("reason"),
+                            status=data.get("status"), codes=data.get("codes"), count=data.get("open"), cwd=cwd)
+        return post(number, text, cwd, execute)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"posted": False, "reason": COMMENT_FAILED}
+
+
+def run_comment(data: dict[str, Any]) -> dict[str, Any]:
+    """The gate action issue_comment (the scripts of the workflows call it): the workflow comes from the script, the run ID from Archon."""
+    import rcf
+    workflow = str(data.get("workflow"))
+    try:
+        cwd = Path(rcf.git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    except ValueError:
+        return {"posted": False, "reason": COMMENT_FAILED if data.get("source") == "issue" else NOT_FROM_ISSUE}
+    return comment(data, workflow, os.environ.get("WORKFLOW_ID", ""), cwd)

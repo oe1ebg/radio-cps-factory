@@ -183,8 +183,16 @@ def load(path):
     return parse_yaml(Path(path).read_text(encoding="utf-8"))
 
 
+REFRESH_PACK = ROOT / "packs" / "radio-cps-refresh"
+
+
 def workflows():
-    return sorted(p for p in ROOT.glob("*/*.yaml") if not p.parent.name.startswith("."))  # .pack/pack.yaml holds bindings
+    """Every workflow of both packs. .pack/pack.yaml holds bindings, not a workflow."""
+    return sorted(p for p in (*ROOT.glob("*/*.yaml"), *REFRESH_PACK.glob("*/*.yaml")) if not p.parent.name.startswith("."))
+
+
+def workflow_file(name):
+    return next(p for p in workflows() if p.parent.name == name and p.stem == name)
 
 
 def nodes(items):
@@ -446,7 +454,7 @@ class DisplayTests(unittest.TestCase):
                 self.assertEqual(sorted(covered), sorted(step_ids(doc["nodes"])), workflow.name)
 
     def test_node_words_fit_archons_limit(self):
-        """Archon 0.18 ignores a node's display block, with only a warning, when its text is longer than 160
+        """Archon ignores a node's display block, with only a warning, when its text is longer than 160
         characters."""
         for workflow in workflows():
             for node in nodes(load(workflow)["nodes"]):
@@ -955,7 +963,7 @@ class NodeTimeoutTests(unittest.TestCase):
     def timeouts(*names):
         found = {}
         for name in names:
-            for node in nodes(load(ROOT / name / (name + ".yaml"))["nodes"]):
+            for node in nodes(load(workflow_file(name))["nodes"]):
                 if "timeout" in node:
                     found.setdefault(node["id"], []).append(node["timeout"])
         return found
@@ -1001,8 +1009,27 @@ class LayoutTests(unittest.TestCase):
                 self.assertRegex(fixture.read_text(encoding="utf-8"), r"(?m)^fixture:$", fixture.name)
 
     def test_no_yaml_outside_the_workflow_folders(self):
-        for folder in ("tests", "docs", "tools", ".shared"):
+        for folder in ("tests", "docs", "tools", ".shared", "packs/radio-cps-refresh/.shared"):
             self.assertEqual([str(p) for p in (ROOT / folder).rglob("*.y*ml")], [], folder)
+
+    def test_the_refresh_pack_holds_its_own_copy_of_shared(self):
+        """A pack is installed and frozen alone, so it cannot reach ../.shared; plugin install refuses symlinks."""
+        def files(folder):
+            return {p.relative_to(folder): p.read_bytes() for p in sorted(folder.rglob("*"))
+                    if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
+        self.assertEqual(files(REFRESH_PACK / ".shared"), files(ROOT / ".shared"),
+                         "run: rsync -a --delete --exclude __pycache__ --exclude '*.pyc' .shared/ packs/radio-cps-refresh/.shared/")
+
+    def test_no_pack_file_is_a_symlink(self):
+        self.assertEqual([str(p) for p in (ROOT / "packs").rglob("*") if p.is_symlink()], [])
+
+    def test_the_two_manifests_split_the_entrypoints(self):
+        """A pack binding names only its own pack's entrypoints, so rcf-refresh and its bindings live in their own pack."""
+        root = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))
+        refresh = json.loads((REFRESH_PACK / "archon-plugin.json").read_text(encoding="utf-8"))
+        self.assertNotIn("rcf-refresh", root["entrypoints"])
+        self.assertEqual(refresh["entrypoints"], {"rcf-refresh": "rcf-refresh/rcf-refresh.yaml"})
+        self.assertEqual(root["compatibility"], refresh["compatibility"])
 
     def test_the_manifest_names_a_document_the_pack_holds(self):
         """Archon refuses to install a pack whose manifest names a document it does not hold."""

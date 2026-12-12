@@ -35,7 +35,7 @@ The labels that Archon and the pack write (`archon-*`, `factory:*`) and the GitH
 
 ## The start labels
 
-`archon-triage` is the universal start label. In a repository with the `rcf-triage` binding, adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). See [Issue intake](intake.md).
+`factory:triage` is the universal start label. Adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). `archon-triage` belongs to Archon's SDLC pack: it starts that pack's intake, never `rcf-triage`. See [Issue intake](intake.md).
 
 ## The palette file
 
@@ -62,7 +62,7 @@ On a repository that already has Archon labels, run it once to set the palette c
 
 ## Change the palette
 
-Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every label Archon 0.18 declares and every pack label. A new Archon label or pack label needs an entry.
+Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every label Archon 0.19 declares and every pack label. A new Archon label or pack label needs an entry.
 
 ## See also
 

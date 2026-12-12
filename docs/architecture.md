@@ -23,7 +23,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 
 ## Overview
 
-- `radio-cps-factory` is an Archon 0.18 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
+- `radio-cps-factory` is an Archon 0.19 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
 - It delivers one change per run as a signed branch and, by default, a PR.
 - It never merges and never force-pushes.
 - Agents never access a device; the physical radio is used only in a radio session planned with the operator, after the candidate was validated against the project and the oracle.
@@ -81,7 +81,7 @@ The steps in detail follow.
 
 Preflight checks:
 
-- Archon 0.18.x
+- Archon 0.19.x
 - git 2.40 or newer
 - the project policy as it is now on `target_branch` (fetched from `target_remote`, not the run checkout's copy: an adopted old branch must not bring older rules; a difference is recorded and shown in the specification review)
 - the automation signing identity (a test signature made with its key must verify against its allowed signers)
@@ -665,7 +665,7 @@ How the pack keeps it out:
 - The Claude sandbox's `denyRead` restricts the shell, not the Read, Grep and Glob tools.
 - A permission deny rule `Read(//path/**)` blocks those three, and with the sandbox on, Claude Code also adds it to the shell's read denials.
 - So the delivery agents get such rules for the oracle clones and the local oracle sources, the signing files, the bench job signing key, the deny lists and Archon's environment files (see [Read denials](#3-read-denials) under What a run does).
-- A probe through an Archon 0.18 agent node on macOS found Read, Grep, Glob, the shell (also through an interpreter) and a symbolic link in the checkout into a denied folder all blocked, and the agent unable to edit, move or delete the settings file.
+- A probe through an Archon 0.18 agent node on macOS found Read, Grep, Glob, the shell (also through an interpreter) and a symbolic link in the checkout into a denied folder all blocked, and the agent unable to edit, move or delete the settings file (not repeated on 0.19).
 - Not verified: Linux.
 - The rules reach no artifact, so the prompts never name a path.
 - The oracle desk's own agent reads the oracle by design and loads no settings.
@@ -741,13 +741,13 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ### Triage
 
-- `rcf-triage` (entrypoint `rcf-triage`) routes one issue with the label `archon-triage`.
+- `rcf-triage` (entrypoint `rcf-triage`) routes one issue with the label `factory:triage`.
 - The intake gate reads the issue, a read-only agent proposes a route (`deliver`, `bench`, `analyze` or `owner`), a reason code and the paths the change would touch, and the route gate keeps the route only when the repository's policy allows it and no proposed path overlaps its `protected_paths`.
 - A failed agent ends the run failed with the owner comment.
 - The gate's route is the run's outcome (`returns.outcome`).
 - The pack's run-ended bindings start `rcf-deliver`, `rcf-bench` or `rcf-analyze` on the same issue; `owner` starts nothing.
 - The issue gets one comment with the route and the fixed text of the reason code.
-- Those workflows accept `archon-triage` in place of their own label.
+- Those workflows accept `factory:triage` in place of their own label.
 - See [Issue intake](intake.md).
 
 ## Analysis in an oracle repository
@@ -803,7 +803,7 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ### Secrets of the factory
 
-- Commands that the implementer wrote or influences (checks, oracle checks, `generate` commands, QA tests, `qa_setup`, the project's commit hooks during the gate's commit, radio checks) run without these environment variables: `FACTORY_SIGNING_CONFIG`, `FACTORY_BENCH_JOB_KEY`, `FACTORY_GH_TOKEN`, the GitHub App's `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_PRIVATE_KEY_PATH`, `ARCHON_GITHUB_APP_REPO` and `ARCHON_PORT`, every deny-list variable, every oracle source and oracle runner variable, every radio port variable (a radio check keeps its own), every bench variable the policy names (`bench` and a radio's `host_env` and `checkouts_env`), and the credentials `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK` and `ANTHROPIC_API_KEY`.
+- Commands that the implementer wrote or influences (checks, oracle checks, `generate` commands, QA tests, `qa_setup`, the project's commit hooks during the gate's commit, radio checks) run without these environment variables: `FACTORY_SIGNING_CONFIG`, `FACTORY_BENCH_JOB_KEY`, `FACTORY_GH_TOKEN`, the GitHub App's `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_PRIVATE_KEY_PATH`, `ARCHON_GITHUB_APP_REPO`, `ARCHON_GIT_CREDENTIAL` and `ARCHON_GIT_CREDENTIAL_PORT`, every deny-list variable, every oracle source and oracle runner variable, every radio port variable (a radio check keeps its own), every bench variable the policy names (`bench` and a radio's `host_env` and `checkouts_env`), and the credentials `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK` and `ANTHROPIC_API_KEY`.
 - `PATH`, `HOME`, `LANG` and the rest stay, because builds need them.
 - The same sandbox also denies them read access to the folder of the automation private key (only the key file when that folder is the home directory or `/`), the identity file, the bench job signing key, the App's key file, and each file that a deny-list variable names.
 - Network access stays as it is.
@@ -827,13 +827,13 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 **App mode** (GitHub App settings and no `FACTORY_GH_TOKEN`)
 
 - `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_PATH` or `GITHUB_APP_PRIVATE_KEY` select it, the same functions branch on it (`forge_mode`), and token mode runs the code it ran before. With both kinds of settings, preflight stops and `forge_execute` raises.
-- The App is the one `archon serve` loads from `~/.archon/.env`; a project's `.archon/.env` App is not supported. A CLI run needs `ARCHON_PORT`, or the run stops: there is no fallback credential.
+- The App is the one `archon serve` loads from `~/.archon/.env`; a project's `.archon/.env` App is not supported. Archon 0.19 gives a run a loopback credential source (`ARCHON_GIT_CREDENTIAL_PORT`) and a per-run secret (`ARCHON_GIT_CREDENTIAL`); the helper refuses a request without both. A CLI run has neither in App mode, so it stops: there is no fallback credential. Runs that need GitHub start through `archon serve`.
 - Before each `gh` call the gate asks Archon's credential helper (`~/.archon/bin/git-credential-archon`) for a token of the run's repository (`ARCHON_GITHUB_APP_REPO`) and gives it to that call only, with Archon's `gh` shim off the `PATH`. It keeps no token, so a call late in a node gets a valid one. No token is a failed call and `gh` does not run.
-- git commands that talk to the remote reset every other credential helper and use Archon's helper by repository path; they need the server's port, which `gh` never gets. The remote must be an HTTPS URL on `github.com`.
-- The expected login is `<slug>[bot]` (`GITHUB_APP_SLUG`, which must be set). The gate reads the helper token's login through GraphQL (`viewer`), because an installation token cannot read `/user`, and records it as `forge_login`. Typed calls take the same token through Archon's refresh path; the gate checks its conditions (`ARCHON_PORT`, `ARCHON_GITHUB_APP_REPO`, a `ghs_` `GH_TOKEN`, the run's repository) and the login before every typed call, and writes nothing when one fails.
+- git commands that talk to the remote reset every other credential helper and use Archon's helper by repository path; they need the run's credential source and secret, which `gh` never gets. The remote must be an HTTPS URL on `github.com`.
+- The expected login is `<slug>[bot]` (`GITHUB_APP_SLUG`, which must be set). The gate reads the helper token's login through GraphQL (`viewer`), because an installation token cannot read `/user`, and records it as `forge_login`. Typed calls take the same token through Archon's refresh path; the gate checks Archon's conditions (`selectCredential`: `ARCHON_GIT_CREDENTIAL_PORT`, `ARCHON_GITHUB_APP_REPO`, a `ghs_` `GH_TOKEN`, `ARCHON_GITHUB_APP_URL` on github.com, the run's repository) and the login before every typed call, and writes nothing when one fails.
 - An oracle source given as a repository reference (`owner/repo` or an `https://github.com` URL) is fetched with a token the gate mints with the App's key (a JWT through `openssl`, then the installation token API) for that one repository with `contents: read`; a wider grant is refused. Only repositories that an oracle `source_env` variable of the policy names get one; any other stops the run with a reason naming that setting. Seeds and data folders are local and need no token.
-- Archon gives every node the installation token, the server's port and the App settings. Commands the gate runs do not get them (see [Secrets of the factory](#secrets-of-the-factory)), and the agents' settings blank `GH_TOKEN`, `GITHUB_TOKEN`, `ARCHON_PORT`, `ARCHON_GITHUB_APP_REPO` and the App key variables.
-- Known limit: Archon's credential endpoint is on the loopback interface without authentication, so a local process that finds the server's port can ask for a token. There is no network isolation.
+- Archon gives every node the installation token, the run's credential source and secret, and the App settings. Commands the gate runs do not get them (see [Secrets of the factory](#secrets-of-the-factory)), and the agents' settings blank `GH_TOKEN`, `GITHUB_TOKEN`, `ARCHON_GIT_CREDENTIAL`, `ARCHON_GIT_CREDENTIAL_PORT`, `ARCHON_GITHUB_APP_REPO` and the App key variables.
+- A tool outside a run (`tools/rcf_ready.py`, `tools/rcf_refresh.py`) gets no token from Archon. In App mode it mints one with the App's key for exactly the project's repository, with only the permissions it needs (a `PERMISSIONS` constant in the tool; a wider grant is refused), keeps it out of `os.environ`, and uses it for its gh, git and `archon forge` calls. For `archon forge` the token goes in the call's `GH_TOKEN` with `ARCHON_RUN_GITHUB_IDENTITY=1`, so a token in `~/.archon/.env` cannot replace it.
 - Commit signing does not change: `FACTORY_SIGNING_CONFIG` signs every commit.
 
 **Typed forge calls**
@@ -895,7 +895,7 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 
 ### `tools/rcf_ready.py`
 
-- In App mode, export the App settings and `ARCHON_PORT` as for a CLI run ([setup](setup.md#machine-setup)).
+- In App mode, export the App settings in the shell ([setup](setup.md#machine-setup)); the tool mints a token for exactly the project's repository with `pull_requests: write`, `checks: read` and `statuses: read`.
 - `tools/rcf_ready.py <project>` lists the project's open factory draft PRs with base `target_branch` that pass the ready rule (see [Publish](#10-publish)), and says why each other draft stays a draft; with `--apply` it marks the green ones ready.
 - It uses the same rule as preflight and merges nothing.
 - It reads `FACTORY_GH_TOKEN` from the environment and follows the same rule as the gate.
@@ -926,7 +926,7 @@ A project opts in with the policy key `refresh_prs: true` on its target branch.
 
 ### Trigger
 
-- `.pack/pack.yaml` recommends two bindings. Register one or both (`archon pack bindings radio-cps-factory --repo … --only refresh-after-merge,refresh-schedule`).
+- `packs/radio-cps-refresh/.pack/pack.yaml` recommends two bindings, registered together where `refresh_prs` is true (`archon pack bindings radio-cps-refresh --repo … --apply`, [intake](intake.md#setup-for-a-target-repository)).
 - `refresh-after-merge` starts when a PR of the repository merges; it needs webhooks or `wake`.
 - `refresh-schedule` starts every 30 minutes and works on every install.
 - Both share the resource `refresh`, so Archon runs one of their refreshes per repository at a time.
@@ -971,7 +971,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 
 ### `tools/rcf_refresh.py`
 
-- In App mode, export the App settings and `ARCHON_PORT` as for a CLI run ([setup](setup.md#machine-setup)).
+- In App mode, export the App settings in the shell ([setup](setup.md#machine-setup)); the tool mints a token for exactly the project's repository with `contents`, `workflows`, `pull_requests` and `issues` write, and `checks` and `statuses` read.
 - `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check.
 - It needs `gh`, `archon` and [Archon's forge config](setup.md#machine-setup) (setup step 7), without `--apply` too.
 - It reads `FACTORY_SIGNING_CONFIG`, `FACTORY_GH_TOKEN`, every deny-list variable the policy names (`deny_list_env`, also an oracle's own) and, for analysis PRs, the data folder variable from the shell's environment, not from `~/.archon/.env`. Without the deny-list variables, the comment on a PR names no file or check.
@@ -982,7 +982,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze, rcf-triage and rcf-refresh (the workflow names)
+archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze and rcf-triage (the workflow names)
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
@@ -991,15 +991,16 @@ archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench
 .shared/intake.py       intake gate: the request from the run's message or from a labelled issue, and the fixed comments back on it
 .shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
 .shared/refresh.py      the gate of rcf-refresh: keeps open factory PRs current with a signed merge of the target
-.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; a merge or a timer starts rcf-refresh
+.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; (the refresh bindings are in packs/radio-cps-refresh/.pack/pack.yaml)
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
 rcf-oracle/             entrypoint "rcf-oracle": oracle desk (child run, one per oracle)
 rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work in an oracle repository
 rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
-rcf-triage/             entrypoint "rcf-triage": routes an issue with the label archon-triage to one of the three workflows above, or to the owner
-rcf-refresh/            entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it
+rcf-triage/             entrypoint "rcf-triage": routes an issue with the label factory:triage to one of the three workflows above, or to the owner
+packs/radio-cps-refresh/ the refresh pack, with its own .shared copy and bindings (a binding names only its own pack's entrypoints)
+  rcf-refresh/          entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work

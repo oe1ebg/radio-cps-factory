@@ -136,7 +136,7 @@ flowchart TD
   publish --> result["result"]
 ```
 
-1. `preflight`: Archon 0.18, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before.
+1. `preflight`: Archon 0.19, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before.
    - With `bench: true` also rcf-bench's preflight checks of the bench host and, when `FACTORY_BENCH_JOB_KEY` is set, of the [job signing key](bench.md#job-signing-key).
    - With `publication: "pull-request"` and `lock: "repository"` also no open result PR and the repository's lock ([Publication](#publication)); with `lock: "topic"` the `lock` node does both after the survey.
    - Problems name variables and rules, never values.
@@ -239,7 +239,7 @@ The static lane's prompt and the compare lane's prompt say that tool output and 
 
 ## Static lane: rea-container over MCP
 
-Archon 0.18 attaches an MCP server to one agent node with the node's `mcp:` field (a JSON file of servers); the Claude provider then adds `mcp__<server>__*` to that node's allowed tools only. The `static` node names `.rcf-analyze/rea-mcp.json` in the checkout. `denials` writes that file for this run only, with `.rcf-analyze/.gitignore` (`*`), so git sees neither:
+Archon 0.19 attaches an MCP server to one agent node with the node's `mcp:` field (a JSON file of servers); the Claude provider then adds `mcp__<server>__*` to that node's allowed tools only. The `static` node names `.rcf-analyze/rea-mcp.json` in the checkout. `denials` writes that file for this run only, with `.rcf-analyze/.gitignore` (`*`), so git sees neither:
 
 ```text
 podman run -i --rm --pull=never --network=none --cap-drop=ALL --security-opt=no-new-privileges --read-only
