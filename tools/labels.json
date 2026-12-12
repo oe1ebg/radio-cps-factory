@@ -9,14 +9,6 @@
  },
  {
   "family": "Start",
-  "name": "archon-triage",
-  "color": "7057FF",
-  "description": "Start Archon's SDLC intake on this item",
-  "source": "Archon",
-  "everywhere": true
- },
- {
-  "family": "Start",
   "name": "factory:deliver",
   "color": "6E40C9",
   "description": "Start rcf-deliver from this issue",
@@ -38,6 +30,22 @@
   "description": "Start rcf-analyze from this issue",
   "source": "Pack",
   "everywhere": true
+ },
+ {
+  "family": "Start",
+  "name": "factory",
+  "color": "7057FF",
+  "description": "Order this issue from the Archon Software Factory",
+  "source": "Software Factory",
+  "everywhere": false
+ },
+ {
+  "family": "Start",
+  "name": "factory-review",
+  "color": "B392F0",
+  "description": "Ask the Archon Software Factory to review this pull request",
+  "source": "Software Factory",
+  "everywhere": false
  },
  {
   "family": "Start",

@@ -4,7 +4,7 @@ This repository holds two Archon workflow packs (Archon 0.19): a delivery proces
 
 ## Keep project, machine and oracle details out
 
-- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. One exception: `.archon/sdlc/policy/maintainers.json` lists the GitHub logins the SDLC intake trusts; no other file names a login. Those belong to the target project (its descriptor and instructions) or to the local installation (`~/.archon/`). A descriptor names variables, never values, and nothing outside its project.
+- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. Those belong to the target project (its descriptor and instructions) or to the local installation (`~/.archon/`). A descriptor names variables, never values, and nothing outside its project.
 - Radio manufacturers may be named. Oracle content may not: vendor tool names, captures, personal data from radio memories, or how something was found. Not in code, tests, fixtures, docs or commit messages. Test data for the leak filter uses invented names.
 - Do not assume a language, layout or test framework. Project checks come from the target's policy as argv arrays.
 - Run evidence (run IDs, artifacts, reports) stays on the machine that produced it.
@@ -59,5 +59,5 @@ A dry run does not reach the oracle fan-out (a `workflow:` node fails a dry run 
 
 - Work on a branch, never directly on `main`. Use Conventional Commits.
 - Commits are signed. Ask the owner before you commit, push or open a PR. Never merge by hand or from an rcf workflow. The Software Factory's land stage merges under the rule above.
-- Exception: a build run of Archon's SDLC pack (`.archon/packs/sdlc.yaml`) starts only from the owner's `archon-triage` label. That label is the approval: the run commits with the automation identity, pushes its own branch and opens a pull request. It never merges.
+- Exception: this repository is built by the Archon Software Factory with the `pack` profile (`.archon/factory.json`). A build starts from the `factory` label, added by an account with write access to the repository. That label is the approval: the run commits with the automation identity, pushes its own branch and opens a pull request. It merges only in its land stage, under the rule in "Rules for changes"; a change to a protected path of the profile always waits for a person.
 - Close issues through the PR that resolves them: put `Fixes #<n>` in the PR body, one per issue, so the merge closes them. Use `Refs #<n>` for a PR that only helps. When a PR fixes a finding that has no issue yet, open the issue first, then link it. Close an issue by hand only when it needs no code change, with a comment that says why.

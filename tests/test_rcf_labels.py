@@ -13,15 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "rcf_labels.py"
 PALETTE = json.loads((ROOT / "tools" / "labels.json").read_text(encoding="utf-8"))
 
-# The labels Archon 0.19 declares. Archon creates a missing label with its own colour and never recolours one,
+# The labels Archon 0.19 declares, except the retired archon-triage (#337). Archon creates a missing label with its own colour and never recolours one,
 # so the palette must carry all of them to set the colours first.
 ARCHON_LABELS = {
     "archon-ready", "archon-plan", "archon-investigate", "archon-split", "archon-prd", "archon-needs-contract",
     "archon-blocked", "archon-close", "archon-type-bug", "archon-type-feature", "archon-type-refactor",
     "archon-type-maintenance", "archon-type-docs", "archon-type-question", "archon-size-s", "archon-size-m",
-    "archon-size-l", "archon-needs-maintainer", "archon-triage",
+    "archon-size-l", "archon-needs-maintainer",
 }
 # The pack labels. .shared/intake.py does not exist on this branch yet; when it does, compare with its LABELS.
+SF_LABELS = {"factory", "factory-review"}
 PACK_LABELS = {"factory:triage", "factory:deliver", "factory:bench", "factory:analyze", "factory:conflict"}
 
 STUB = r"""
@@ -192,6 +193,13 @@ class PaletteTests(unittest.TestCase):
         for name in PACK_LABELS:
             self.assertTrue(by_name[name]["everywhere"], name)
         self.assertEqual({p["name"] for p in PALETTE if p["source"] == "Pack"}, PACK_LABELS)
+
+    def test_palette_recolours_the_software_factory_labels_only(self):
+        by_name = {p["name"]: p for p in PALETTE}
+        for name in SF_LABELS:
+            self.assertFalse(by_name[name]["everywhere"], name)
+        self.assertEqual({p["name"] for p in PALETTE if p["source"] == "Software Factory"}, SF_LABELS)
+        self.assertNotIn("archon-triage", by_name)
 
     def test_only_archon_and_pack_labels_are_everywhere(self):
         self.assertEqual({p["name"] for p in PALETTE if p["everywhere"]}, ARCHON_LABELS | PACK_LABELS)
