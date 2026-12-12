@@ -1011,6 +1011,8 @@ nodes:
                 type: boolean
               failing:
                 type: array
+              metrics:
+                type: array
             required: [qa, failing]
             additionalProperties: true
 
@@ -1961,6 +1963,8 @@ nodes:
           type: string
         detail:
           type: string
+        metrics:
+          type: array
       required: [ready, detail]
       additionalProperties: true
 
@@ -2038,6 +2042,8 @@ nodes:
           type: string
         ci_due:
           type: boolean
+        metrics:
+          type: array
       required: [status, ci_due]
       additionalProperties: true
 

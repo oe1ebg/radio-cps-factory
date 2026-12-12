@@ -1487,9 +1487,14 @@ class RoundTests(Repo):
             "-c", "gpg.ssh.allowedSignersFile=" + str(self.keys / "allowed_signers"), "log", "-1", "--format=%G?"))
         self.assertEqual(self.git("log", "-1", "--format=%s"), "feat(channels): widen the field")
         self.assertFalse((self.repo / ".factory-qa").exists())
-        self.assertEqual(self.gates.result({})["status"], "READY")
+        result = self.gates.result({})
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]},
+                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0, "rcf.deliver_rounds": verdict["round"]})
         published = self.gates.publish({})
         self.assertEqual(published["status"], "PUSHED")
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_published": 1})
+        self.assertNotIn("metrics", self.gates.read("publication.json"))
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
 
@@ -1501,6 +1506,15 @@ class RoundTests(Repo):
         self.write("stray.txt", "x\n")
         result = self.gates.result({})
         self.assertEqual((result["ready"], result["status"]), (False, "ESCALATED"))
+        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]}, {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1})
+
+    def test_metric_records_hold_numbers_only(self):
+        records = rcf.metric_records({name: 1 for name in rcf.METRICS})
+        for record in records:
+            self.assertEqual(set(record), {"name", "kind", "unit", "subject", "value"})
+            self.assertIsNone(record["subject"])
+        with self.assertRaises(KeyError):
+            rcf.metric_records({"rcf.no_such_metric": 1})
 
     def remote_refs(self):
         return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",
@@ -5608,6 +5622,8 @@ class LiveOracleCheckTests(Repo):
     def test_agreeing_change_passes_and_the_clone_path_stays_hidden(self):
         point, record = self.round(8)
         self.assertNotIn("oracle-live", point["failing"])
+        self.assertEqual({r["name"]: r["value"] for r in point["metrics"]},
+                         {"rcf.oracle_checks_run": 1, "rcf.oracle_checks_passed": 1})
         live = next(c for c in record["checks"] if c["id"] == "oracle-live")
         log = Path(live["log"]).read_text()
         self.assertIn("oracle at {oracle}", log)
@@ -5618,6 +5634,8 @@ class LiveOracleCheckTests(Repo):
         point, record = self.round(7)
         self.assertIn("oracle-live", point["failing"])
         self.assertFalse(point["qa"])
+        self.assertEqual({r["name"]: r["value"] for r in point["metrics"]},
+                         {"rcf.oracle_checks_run": 1, "rcf.oracle_checks_passed": 0})
         live = next(c for c in record["checks"] if c["id"] == "oracle-live")
         self.assertIn("tool 7, oracle 8", "\n".join(live["digest"]) + Path(live["log"]).read_text())
 

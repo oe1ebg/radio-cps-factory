@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="t d" font-family="sans-serif" font-size="14">
+  <title id="t">How the factory works</title>
+  <desc id="d">An issue with a label goes to intake. Intake routes it to delivery, the bench, analysis or the owner. Delivery builds in rounds, runs the checks, publishes a signed branch with a draft pull request and waits for CI. The owner approves at marked points and merges.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#445"/></marker>
+  </defs>
+  <rect width="960" height="440" fill="#f7f8fa"/>
+  <g fill="#fff" stroke="#445" stroke-width="1.5">
+    <rect x="20" y="150" width="130" height="60" rx="8"/>
+    <rect x="200" y="150" width="140" height="60" rx="8" fill="#e6f0ff"/>
+    <rect x="400" y="30" width="170" height="60" rx="8"/>
+    <rect x="400" y="110" width="170" height="60" rx="8"/>
+    <rect x="400" y="190" width="170" height="130" rx="8" fill="#e8f6ea"/>
+    <rect x="640" y="190" width="150" height="60" rx="8"/>
+    <rect x="640" y="270" width="150" height="50" rx="8"/>
+    <rect x="820" y="190" width="120" height="130" rx="8"/>
+    <rect x="400" y="340" width="340" height="50" rx="8" fill="#fff6e0"/>
+  </g>
+  <g fill="#223" text-anchor="middle">
+    <text x="85" y="176">Issue</text><text x="85" y="196" font-size="12">label: factory:triage</text>
+    <text x="270" y="176">Intake</text><text x="270" y="196" font-size="12">rcf-triage routes it</text>
+    <text x="485" y="56">Bench</text><text x="485" y="76" font-size="12">rcf-bench: approved batch</text>
+    <text x="485" y="136">Analysis</text><text x="485" y="156" font-size="12">rcf-analyze: one question</text>
+    <text x="485" y="214">Delivery</text><text x="485" y="234" font-size="12">rcf-deliver: one change</text>
+    <text x="485" y="256" font-size="12">specification, build rounds</text>
+    <text x="485" y="274" font-size="12">checkpoint: project and oracle</text>
+    <text x="485" y="292" font-size="12">QA, review, radio checks</text>
+    <text x="715" y="216">Publish</text><text x="715" y="236" font-size="12">signed branch, draft PR</text>
+    <text x="715" y="292">CI checks</text><text x="715" y="308" font-size="12">PR marked ready</text>
+    <text x="880" y="250">Owner</text><text x="880" y="270" font-size="12">reviews</text><text x="880" y="288" font-size="12">and merges</text>
+    <text x="570" y="362">Refresh keeps open PRs current with the target</text><text x="570" y="380" font-size="12">rcf-refresh, own pack</text>
+  </g>
+  <g stroke="#445" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M150 180H200"/>
+    <path d="M340 170L400 70"/>
+    <path d="M340 175L400 140"/>
+    <path d="M340 190L400 230"/>
+    <path d="M570 255H640"/>
+    <path d="M715 250V270"/>
+    <path d="M790 295H820"/>
+    <path d="M790 220H820"/>
+  </g>
+  <text x="270" y="232" font-size="12" fill="#b03a2e" text-anchor="middle">unclear: the owner decides</text>
+  <text x="20" y="420" font-size="12" fill="#445">The owner approves the specification, the paths, the radio session and each bench batch.</text>
+  <text x="560" y="420" font-size="12" fill="#445">The pack never merges and never force-pushes.</text>
+</svg>

@@ -1038,6 +1038,8 @@ nodes:
           type: string
         new_id:
           type: string
+        metrics:
+          type: array
       required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new, generated_paths, new_id]
       additionalProperties: false
 

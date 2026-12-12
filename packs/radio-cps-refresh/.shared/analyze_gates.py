@@ -1124,7 +1124,7 @@ class AnalyzeGates:
         for a session at the radio; static and review entries are desk work."""
         state = self.get()[1]
         if state.get("settled"):
-            return state["settled"]
+            return {**state["settled"], "metrics": self.settle_metrics()}
         policy = self.policy()
         merged = self.read("hypotheses.json", [])
         candidates = [h for h in merged if h["status"] == "candidate"]
@@ -1147,7 +1147,16 @@ class AnalyzeGates:
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
-        return result
+        return {**result, "metrics": self.settle_metrics()}
+
+    def settle_metrics(self) -> list[dict[str, Any]]:
+        """The records of the settled analysis, from the files settle saved. Never kept in the run state."""
+        candidates = self.read("candidates.json", {}).get("candidates", [])
+        grades = [c["grade"] for c in candidates]
+        return rcf.metric_records({
+            "rcf.analyze_candidates": len(candidates), "rcf.analyze_candidates_confirmed": grades.count("C"),
+            "rcf.analyze_candidates_evidence": grades.count("E"),
+            "rcf.analyze_open": len(self.read("open-questions.json", {}).get("questions", []))})
 
     def analyze_run_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run one of the policy's analyze checks for the result agent, on the checkout as it is now, as verify and

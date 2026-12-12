@@ -985,6 +985,9 @@ The repository root is the plugin root.
 
 ```text
 archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze and rcf-triage (the workflow names)
+how-it-works.md         the Console's map and How it works page: the stations (one per workflow in the pack's flow), words and exit
+assets/how-it-works.svg the picture at the top of README.md
+.shared/metric-views.json the Console's metric cards, over the metrics the gates record (rcf.py METRICS); the refresh pack keeps its own
 .shared/rcf.py          every gate of rcf-deliver and rcf-oracle; hands bench_* actions to bench_gates.py, analyze_* to analyze_gates.py
 .shared/leakguard.py    leak filter
 .shared/bench.py        bench rules: bench policy, batch plan, job files, output check
@@ -1003,6 +1006,7 @@ rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an or
 rcf-triage/             entrypoint "rcf-triage": routes an issue with the label factory:triage to one of the three workflows above, or to the owner
 packs/radio-cps-refresh/ the refresh pack, with its own .shared copy and bindings (a binding names only its own pack's entrypoints)
   rcf-refresh/          entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it
+  how-it-works.md       the refresh pack's map and How it works page
 tools/ci.sh             the checks of AGENTS.md "Before you commit"; CI runs it on every PR and in the merge queue
 tools/rcf_release.py    link this checkout or a signed tag (development, private repository)
 tools/rcf_sweep.py      remove one project's leftover run worktrees, after saving their work

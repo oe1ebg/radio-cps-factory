@@ -1,0 +1,20 @@
+{
+  "names": {
+    "rcf.refresh_prs_refreshed": "PRs refreshed",
+    "rcf.refresh_prs_labelled": "PRs labelled",
+    "rcf.refresh_prs_deferred": "PRs left for the next refresh",
+    "rcf.refresh_runs": "Refresh runs"
+  },
+  "cards": [
+    {
+      "shape": "count",
+      "title": "PRs refreshed",
+      "metric": "rcf.refresh_prs_refreshed",
+      "breakdown": [
+        {"metric": "rcf.refresh_prs_labelled", "label": "labelled factory:conflict"},
+        {"metric": "rcf.refresh_prs_deferred", "label": "left for the next refresh"},
+        {"metric": "rcf.refresh_runs", "label": "refresh runs"}
+      ]
+    }
+  ]
+}

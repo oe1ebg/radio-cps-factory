@@ -1507,6 +1507,19 @@ class ResultTests(AnalyzeCase):
         self.assertEqual((settled["notes_path"], settled["notes_new"]), ("docs/notes.md", False))
         self.assertEqual(self.artifact("candidates.json")["candidates"][0]["location"], LOCATION)
 
+    def test_the_settle_metrics_count_the_candidates_by_grade_and_stay_out_of_the_state(self):
+        self.started()
+        self.one_loop()
+        settled = self.gates.analyze_settle({})
+        candidates = self.artifact("candidates.json")["candidates"]
+        expected = {"rcf.analyze_candidates": len(candidates),
+                    "rcf.analyze_candidates_confirmed": sum(c["grade"] == "C" for c in candidates),
+                    "rcf.analyze_candidates_evidence": sum(c["grade"] == "E" for c in candidates),
+                    "rcf.analyze_open": len(self.artifact("open-questions.json")["questions"])}
+        self.assertEqual({m["name"]: m["value"] for m in settled["metrics"]}, expected)
+        self.assertNotIn("metrics", self.state.value["settled"])
+        self.assertEqual(self.gates.analyze_settle({}), settled)
+
     def test_a_wrapped_paragraph_with_its_marker_is_committed(self):
         # The gate reads the whole file: the marker on the paragraph's last line counts for the first (#251).
         self.ready_to_write()

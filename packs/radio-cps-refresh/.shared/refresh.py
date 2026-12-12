@@ -396,6 +396,14 @@ def refresh_prs(cwd: Path, apply: bool = True, require_opt_in: bool = False, dea
     return Refresh(cwd, apply, deadline, logs).run(require_opt_in)
 
 
+def refresh_metrics(found: dict[str, Any]) -> list[dict[str, Any]]:
+    """The metric records of a refresh that ran: none when the project has not opted in or another refresh holds the lock."""
+    if not found["opted_in"] or found["locked"]:
+        return []
+    return rcf.metric_records({"rcf.refresh_runs": 1, **{"rcf.refresh_prs_" + key: len(found[key])
+                                                         for key in ("refreshed", "labelled", "deferred")}})
+
+
 def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:
     """The gate of the rcf-refresh workflow. The full result is the run's refresh.json; an error fails the run."""
     if action not in ACTIONS:
@@ -409,4 +417,5 @@ def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:
     if found["errors"]:
         raise ValueError("The refresh had " + str(len(found["errors"])) + " errors: " + "; ".join(found["errors"][:5]))
     return {"opted_in": found["opted_in"], "locked": found["locked"],
-            **{key: len(found[key]) for key in ("refreshed", "labelled", "skipped", "queued", "deferred", "errors")}}
+            **{key: len(found[key]) for key in ("refreshed", "labelled", "skipped", "queued", "deferred", "errors")},
+            "metrics": refresh_metrics(found)}

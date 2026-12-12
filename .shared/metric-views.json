@@ -1,0 +1,71 @@
+{
+  "names": {
+    "rcf.deliver_published": "Changes published",
+    "rcf.deliver_runs": "Delivery runs",
+    "rcf.deliver_escalated": "Escalated runs",
+    "rcf.deliver_rounds": "Rounds to a ready candidate",
+    "rcf.oracle_checks_run": "Oracle checks run",
+    "rcf.oracle_checks_passed": "Oracle checks passed",
+    "rcf.triage_routed": "Issues triaged",
+    "rcf.triage_to_deliver": "Routed to delivery",
+    "rcf.triage_to_bench": "Routed to the bench",
+    "rcf.triage_to_analyze": "Routed to analysis",
+    "rcf.triage_to_owner": "Routed to the owner",
+    "rcf.analyze_candidates": "Analysis findings",
+    "rcf.analyze_candidates_confirmed": "Findings of grade C",
+    "rcf.analyze_candidates_evidence": "Findings of grade E",
+    "rcf.analyze_open": "Open questions"
+  },
+  "cards": [
+    {
+      "shape": "count",
+      "title": "Changes published",
+      "metric": "rcf.deliver_published",
+      "breakdown": [
+        {"metric": "rcf.deliver_runs", "label": "delivery runs"},
+        {"metric": "rcf.deliver_escalated", "label": "escalated"}
+      ]
+    },
+    {
+      "shape": "cost_per",
+      "title": "Cost per published change",
+      "metric": "rcf.deliver_published",
+      "cost_of": "rcf.deliver_runs"
+    },
+    {
+      "shape": "score",
+      "title": "Rounds to a ready candidate",
+      "metric": "rcf.deliver_rounds",
+      "statistic": "mean",
+      "unit": "rounds"
+    },
+    {
+      "shape": "ratio",
+      "title": "Oracle checks passed",
+      "numerator": "rcf.oracle_checks_passed",
+      "denominator": "rcf.oracle_checks_run",
+      "denominator_label": "oracle checks run"
+    },
+    {
+      "shape": "count",
+      "title": "Issues triaged",
+      "metric": "rcf.triage_routed",
+      "breakdown": [
+        {"metric": "rcf.triage_to_deliver", "label": "to delivery"},
+        {"metric": "rcf.triage_to_bench", "label": "to the bench"},
+        {"metric": "rcf.triage_to_analyze", "label": "to analysis"},
+        {"metric": "rcf.triage_to_owner", "label": "to the owner"}
+      ]
+    },
+    {
+      "shape": "count",
+      "title": "Analysis findings",
+      "metric": "rcf.analyze_candidates",
+      "breakdown": [
+        {"metric": "rcf.analyze_candidates_confirmed", "label": "grade C"},
+        {"metric": "rcf.analyze_candidates_evidence", "label": "grade E"},
+        {"metric": "rcf.analyze_open", "label": "open questions"}
+      ]
+    }
+  ]
+}
