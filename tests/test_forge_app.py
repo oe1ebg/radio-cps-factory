@@ -86,6 +86,20 @@ class ModeTests(AppCase):
         with patch.dict(os.environ, {"GITHUB_APP_ID": ""}), patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):
             self.assertEqual(rcf.forge_mode(), "token")
 
+    def test_a_run_continues_through_archon_serve_in_app_mode_and_through_the_cli_in_token_mode(self):
+        for action in rcf.CONTINUE_ACTIONS:
+            self.assertEqual(rcf.continue_command(action, "run1"), "the Console of archon serve, or `POST "
+                             "/api/workflows/runs/run1/" + action + "` on that server")
+            with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):  # conflict: archon serve still acts as the App
+                self.assertIn("/api/workflows/runs/run1/" + action, rcf.continue_command(action, "run1"))
+            with patch.dict(os.environ, {"GITHUB_APP_ID": "", "FACTORY_GH_TOKEN": "tok"}):
+                self.assertEqual(rcf.continue_command(action, "run1"), "`archon workflow " + action + " run1`")
+            with patch.dict(os.environ, {"GITHUB_APP_ID": ""}):
+                self.assertEqual(rcf.continue_command(action, "run1"), "`archon workflow " + action + " run1`")
+        for action in ("abandon", "run", ""):
+            with self.assertRaises(ValueError):
+                rcf.continue_command(action, "run1")
+
 
 class ExecuteTests(AppCase):
     def test_gh_gets_a_helper_token_and_git_the_archon_helper(self):
@@ -216,8 +230,8 @@ class PreflightTests(AppCase, T.Repo):
     preflight = I.PreflightTests.preflight
 
     def setUp(self):
+        T.Repo.setUp(self)  # first: it pops the machine's App settings, which AppCase then sets
         AppCase.setUp(self)
-        T.Repo.setUp(self)
 
     def login(self, argv):
         return I.answer(argv, BOT + "\n") if argv[1] == "api" else I.answer(argv, "[]")
@@ -254,13 +268,14 @@ class PreflightTests(AppCase, T.Repo):
         result, saved = self.app_preflight(ARCHON_GIT_CREDENTIAL_PORT="")
         self.assertIsNone(result)
         self.assertTrue(any("ARCHON_GIT_CREDENTIAL_PORT" in p and "archon serve" in p
-                            and "trigger fire" in p and "wake --watch" in p for p in saved["problems"]), saved["problems"])
+                            and "trigger fire" in p and "wake --watch" in p and "`archon workflow approve`" in p
+                            for p in saved["problems"]), saved["problems"])
 
 
 class SecretTests(AppCase, T.Repo):
     def setUp(self):
+        T.Repo.setUp(self)  # first: it pops the machine's App settings, which AppCase then sets
         AppCase.setUp(self)
-        T.Repo.setUp(self)
 
     def test_checks_do_not_see_the_app_secrets(self):
         probe = "import os\nfor name in sorted(os.environ):\n    print(name)\n"

@@ -457,7 +457,9 @@ APP_PORT_HINT = ("App mode needs Archon's git credential source (ARCHON_GIT_CRED
                  "gives the runs it executes: start the run from archon serve (a binding whose source the server "
                  "observes, or the Console). A run that a CLI process executes has none in App mode: "
                  "`archon workflow run`, a timer's `archon trigger fire` (such as the refresh-schedule timer) and the "
-                 "wake watcher (`archon workflow wake --watch`)")
+                 "wake watcher (`archon workflow wake --watch`). A paused or failed run that a CLI process continues "
+                 "(`archon workflow approve`, `reject`, `respond`, `answer` or `resume`) has none either: continue it "
+                 "in archon serve")
 # Installation tokens this process has seen, so that nothing it stores or raises holds one.
 APP_TOKENS: set[str] = set()
 # Outside a run, in App mode: the one-repository token a tool minted (issue #334) with the grant to mint it again;
@@ -477,6 +479,20 @@ def forge_mode() -> str:
     if forge_token():
         return "conflict" if app_settings() else "token"
     return "app" if app_settings() else "none"
+
+
+CONTINUE_ACTIONS = ("approve", "reject", "respond", "answer", "resume")
+
+
+def continue_command(action: str, run_id: str) -> str:
+    """How the owner continues a paused or failed run with action on this machine (issue #364). With App settings
+    (the conflict case too, since archon serve acts as the App) only archon serve gives the runs it executes a credential
+    source, so the run must continue in the server: its Console or its API. In token mode the CLI command works."""
+    if action not in CONTINUE_ACTIONS:
+        raise ValueError("Not a way to continue a run: " + action)
+    if app_settings():
+        return "the Console of archon serve, or `POST /api/workflows/runs/" + run_id + "/" + action + "` on that server"
+    return "`archon workflow " + action + " " + run_id + "`"
 
 
 # The settings a tool outside a run takes from ~/.archon/.env, where Archon reads them too.
@@ -6426,10 +6442,10 @@ class Gates:
         if provider_limit_only(failed):
             raise ValueError("Round " + str(state.get("round", 0)) + " stopped at the agent provider's usage limit ("
                              + str(failed[0].get("node_id")) + "). Archon resumes this run when the limit resets. If it "
-                             "does not, resume it: archon workflow resume " + self.order_id)
+                             "does not, resume it: " + continue_command("resume", self.order_id))
         first = failed[0]
         # Archon resumes from completed nodes; a run whose first node failed has none and must start again.
-        again = ("resume the run: archon workflow resume " + self.order_id if completed_nodes() else
+        again = ("resume the run: " + continue_command("resume", self.order_id) if completed_nodes() else
                  "start the run again. Nothing completed, so it cannot be resumed")
         raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
                          + ". Fix the cause, then " + again + ". Or end it: archon workflow abandon " + self.order_id)

@@ -13,6 +13,10 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / ".shared"))
 import intake  # noqa: E402
+import rcf  # noqa: E402
+
+# App settings that turn on App mode (invented values); the test bases pop the machine's own.
+APP_MODE = {rcf.APP_ID_ENV: "123", rcf.APP_KEY_ENVS[0]: "invented-key"}
 import test_rcf_contracts as contracts  # noqa: E402  (the module: discovery would run its classes again)
 import test_rcf as contracts_rcf  # noqa: E402  (the module: its Repo fixture)
 
@@ -63,7 +67,8 @@ class IntakeCase(unittest.TestCase):
                                       "FACTORY_GH_TOKEN": ""})
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop("GH_FAIL", None)
+        for name in ("GH_FAIL", rcf.APP_ID_ENV, *rcf.APP_KEY_ENVS):
+            os.environ.pop(name, None)
 
     def answer(self, value, raw=False):
         os.environ["GH_ANSWER"] = value if raw else json.dumps(value)
@@ -513,6 +518,13 @@ class CommentTests(IntakeCase):
             self.assertEqual(self.posted()[-1], {"cwd": str(self.root), "body": text})
         self.assertEqual(self.calls(), [["issue", "comment", "7", "--body-file", "-"]] * 3)
 
+    def test_in_app_mode_the_wait_comment_names_archon_serve_not_the_cli(self):
+        with patch.dict(os.environ, APP_MODE):
+            text = intake.comment_text("bench", self.RUN, "waiting")
+        self.assertIn("Approve: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/approve` on that server", text)
+        self.assertIn("Reject: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/reject` on that server", text)
+        self.assertNotIn("archon workflow", text)
+
     def test_the_end_status_is_one_of_two_fixed_words(self):
         base = {"issue": 7, "source": "issue", "event": "ended"}
         for ok, word in ((True, "completed"), (False, "stopped"), (None, "stopped"), ("true", "stopped"), (1, "stopped"), ("MARK-STATUS", "stopped")):
@@ -668,12 +680,24 @@ class FailedTextTests(unittest.TestCase):
     RUN = "run1"
     COMMIT = "a" * 40
 
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (rcf.APP_ID_ENV, *rcf.APP_KEY_ENVS):
+            os.environ.pop(name, None)
+
     def test_the_failed_comment_is_fixed_words_and_validated_ids(self):
         text = intake.failed_text("deliver", self.RUN, "baseline", "baseline", ("unit", "radio-check"), self.COMMIT)
         self.assertTrue(text.startswith("rcf-deliver run run1 ended: failed, node baseline, failing checks unit, radio-check, "
                                         "base commit " + self.COMMIT + ".\n\n"), text)
         self.assertIn("`Baseline failing:`", text)
         self.assertIn("archon workflow resume run1", intake.failed_text("deliver", self.RUN, "rounds", "resume"))
+        with patch.dict(os.environ, APP_MODE):
+            app = intake.failed_text("deliver", self.RUN, "rounds", "resume")
+        self.assertIn("resume the run: the Console of archon serve, or `POST /api/workflows/runs/run1/resume`", app)
+        self.assertNotIn("archon workflow resume", app)
+        self.assertIn("`archon workflow abandon run1`", app)
         self.assertIn("cannot be resumed", intake.failed_text("deliver", self.RUN, "rounds", "restart"))
         self.assertIn("withheld", intake.failed_text("deliver", self.RUN, "baseline", "baseline", omitted="withheld"))
         self.assertIn("too long", intake.failed_text("deliver", self.RUN, "baseline", "baseline", commit=self.COMMIT, omitted="unlisted"))

@@ -84,10 +84,12 @@ In an oracle repository whose policy has an `analyze` key, with the data folder 
 ```sh
 archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-analyze "The question"   # installed
 archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"                         # linked
-archon workflow approve RUN_ID          # a bench session, when a loop plans one; reject ends the loops
-archon workflow approve RUN_ID          # or review findings still kept (review-owner); reject withholds the result
+archon workflow approve RUN_ID          # token mode: a bench session, when a loop plans one; reject ends the loops
+archon workflow approve RUN_ID          # token mode: or review findings still kept (review-owner); reject withholds the result
 archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, logs, report
 ```
+
+In App mode, approve, reject and resume through `archon serve`: its Console or its API ([Continue a run](setup.md#continue-a-run)).
 
 - The run has two kinds of wait. The attention text says which one: a bench session, or the [review](#review) of the result.
 - The run commits the docs and one data-free test on its branch only when every check passes with them.
@@ -267,7 +269,7 @@ When the `static` or `compare` node of a loop fails (for example on a usage limi
 
 `plan-result` reads Archon's node outcomes (`$NODE_OUTCOMES_FILE`): a failed lane leaves the loop open (a failed lane entry is always the current iteration's, because the group fails at the end of it and a resume runs it again), and the loop does not count toward `max_loops`.
 
-The resume, Archon's own after a provider limit resets or `archon workflow resume`, runs the same iteration again, and the gates repeat the loop under its number:
+The resume, Archon's own after a provider limit resets or the owner's ([Continue a run](setup.md#continue-a-run)), runs the same iteration again, and the gates repeat the loop under its number:
 
 - `loop-start` returns the loop's stored start. When its session ended already, without the session: the bench host is not touched again, and `session-end` returns its stored record, so the outputs the session took into the data folder are used as they are.
 - Both lanes run again, also when only one of them failed: half a loop is not verified.
