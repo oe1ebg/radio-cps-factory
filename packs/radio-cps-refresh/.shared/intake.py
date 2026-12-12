@@ -2,8 +2,8 @@
 
 Only this gate reads the issue tracker; the agents get the text as they get a typed message. The gate checks the issue's
 state, its label, its size and that it holds text, and that neither body nor title changed since the label was added.
-The label is the workflow's own factory:* label, or factory:triage, the label of rcf-triage that starts every workflow. It does not check who added the label: that is the trigger binding's
-job (label.actor.login). For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError
+The label is the workflow's own factory:* label, or factory:triage, the label of rcf-triage that starts every workflow. The account that added the label
+must have write access to the repository (admin or write); the trigger binding has no actor predicate. For rcf-deliver it also reads the issue's `Baseline failing:` line. A refusal is a ValueError
 with a reason code and a fixed sentence, never text of the issue.
 """
 from __future__ import annotations
@@ -32,6 +32,7 @@ REASONS = {
     "issue_unreadable": "gh could not read the issue, or its answer is not valid",
     "issue_not_open": "The issue is not open",
     "label_missing": "The issue carries neither the workflow's label nor " + TRIAGE_LABEL,
+    "label_actor_not_writer": "The account that added the label does not have write access to the repository",
     "issue_empty": "The issue has no title or no body",
     "issue_too_long": "The issue title or body is over the limit",
     "label_event_missing": "The issue's timeline has no event that added the label the gate checks",
@@ -44,6 +45,8 @@ REASONS = {
 }
 # One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
 # and {repo} from the checkout's remote.
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+WRITERS = ("admin", "write")  # GitHub reports the maintain role as write
 HISTORY_QUERY = (
     "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){"
     "number lastEditedAt timelineItems(last:100,itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{__typename "
@@ -133,6 +136,22 @@ def read_history(number: int, label: str, cwd: Path, execute: Callable[..., dict
     return {"label_actor": actor_login, "labeled_at": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
+def label_writer(login: str, cwd: Path, execute: Callable[..., dict[str, Any]]) -> None:
+    """Refuses unless the account has write access to the repository: its permission is admin or write. An answer that
+    cannot be read, or a login of another shape, is a refusal too."""
+    if not LOGIN.fullmatch(login):
+        raise refuse("issue_unreadable")
+    got = execute(["gh", "api", "repos/{owner}/{repo}/collaborators/" + login + "/permission"], cwd, timeout=GH_SECONDS)
+    if got.get("exit_code") != 0:
+        raise refuse("issue_unreadable")
+    try:
+        permission = json.loads(got.get("stdout") or "")["permission"]
+    except (ValueError, KeyError, TypeError):
+        raise refuse("issue_unreadable") from None
+    if permission not in WRITERS:
+        raise refuse("label_actor_not_writer")
+
+
 def labels_of(workflow: str) -> tuple[str, ...]:
     """The labels that start a workflow, its own first. rcf-triage has only factory:triage."""
     if workflow == "triage":
@@ -164,6 +183,7 @@ def request(data: dict[str, Any], workflow: str, cwd: Path, execute: Callable[..
     if len(title) > TITLE_LIMIT or len(body) > BODY_LIMIT:
         raise refuse("issue_too_long")
     approval = read_history(number, label, cwd, execute)
+    label_writer(approval["label_actor"], cwd, execute)
     return {"request": "# " + title + "\n\n" + body, "issue": number, "source": "issue", **approval}
 
 

@@ -4,7 +4,7 @@ This repository holds two Archon workflow packs (Archon 0.19): a delivery proces
 
 ## Keep project, machine and oracle details out
 
-- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. One exception: `.archon/sdlc/policy/maintainers.json` lists the GitHub logins the SDLC intake trusts; no other file names a login. Those belong to the target project (its policy file and instructions) or to the local installation (`~/.archon/`).
+- Never add project names, absolute paths, usernames, email addresses, credentials, signing keys or machine settings. One exception: `.archon/sdlc/policy/maintainers.json` lists the GitHub logins the SDLC intake trusts; no other file names a login. Those belong to the target project (its descriptor and instructions) or to the local installation (`~/.archon/`). A descriptor names variables, never values, and nothing outside its project.
 - Radio manufacturers may be named. Oracle content may not: vendor tool names, captures, personal data from radio memories, or how something was found. Not in code, tests, fixtures, docs or commit messages. Test data for the leak filter uses invented names.
 - Do not assume a language, layout or test framework. Project checks come from the target's policy as argv arrays.
 - Run evidence (run IDs, artifacts, reports) stays on the machine that produced it.
@@ -13,14 +13,15 @@ This repository holds two Archon workflow packs (Archon 0.19): a delivery proces
 
 - The repository holds two packs. The root is the delivery pack (delivery, oracle, bench, analysis, triage), with `archon-plugin.json`. `packs/radio-cps-refresh/` is the refresh pack (`rcf-refresh`), registered only where `refresh_prs` is true. A pack binding names only its own pack's entrypoints (Archon 0.19), so a workflow that a binding joins to another one stays in the same pack.
 - Each workflow lives in `<name>/<name>.yaml` with its `commands/` and `scripts/`; a folder with exactly one direct YAML file is a workflow, so keep YAML files out of `tests/`, `docs/` and `tools/`.
-- Each pack holds its own regular-file copy of `.shared`: a pack is installed and frozen alone, and plugin install refuses symlinks. The refresh pack's copy is generated; after every `.shared` change run `rsync -a --delete --exclude __pycache__ --exclude '*.pyc' .shared/ packs/radio-cps-refresh/.shared/` (`tests/test_rcf_contracts.py` checks it).
+- `profiles/` holds the profile of each kind of project (`profiles/<kind>/rcf.json`, or `profiles/<kind>/factory/` for the Software Factory), and `tools/factory_bindings.py` binds the repositories that have `.archon/factory.json`. See [docs/profiles.md](docs/profiles.md).
+- Each pack holds its own regular-file copy of `.shared` and `profiles/`: a pack is installed and frozen alone, and plugin install refuses symlinks. The refresh pack's copy is generated; after every `.shared` change run `rsync -a --delete --exclude __pycache__ --exclude '*.pyc' .shared/ packs/radio-cps-refresh/.shared/`, and after every `profiles/` change `rsync -a --delete profiles/ packs/radio-cps-refresh/profiles/` (`tests/test_rcf_contracts.py` checks both).
 - `.shared/rcf.py` holds every gate, `.shared/leakguard.py` the leak filter, `.shared/bridge.ts` runs a gate action from a script node.
 - `tools/` holds helpers that run outside workflows.
 
 ## Rules for changes
 
 - Gates decide; agents propose. Never let a stage pass on an agent's claim alone. Bind evidence to the approved specification and the exact commit, and fail closed.
-- Never add a step that merges a PR, rebases, force-pushes, rewrites history or uses a human signing key. Commits and merge commits use the automation identity. Publishing happens only after the gates pass, never with force, never to the target branch.
+- No step of this repository's workflows merges a PR, rebases, force-pushes, rewrites history or uses a human signing key. Merging happens only in the Software Factory's land stage, for a project bound to a Software Factory profile with `land_gate: policy`: a maintainer's approving review is the decision to merge, and the factory merges only what the profile's land policy allows, never with force and never past the branch rules. Commits and merge commits use the automation identity. Publishing happens only after the gates pass, never with force, never to the target branch.
 - Nothing from an oracle leaves the machine unfiltered. One exception: the input files of VM steps that the owner approved with a bench batch go to the bench host and the VM ([docs/bench.md](docs/bench.md#inputs)). The leak filter withholds; it never redacts. Its findings carry reason codes, never the matched text.
 - Commands the gates run never get device access unless the project policy allows it.
 - Do not create worktrees in a gate. Anything a run creates, the run removes, including after a failure.
@@ -40,7 +41,7 @@ python3 tools/run_tests.py   # the tests of `python3 -m unittest discover -s tes
 for f in */*.yaml packs/*/*/*.yaml; do w=$(basename "$f" .yaml); [ "$(basename "$(dirname "$f")")" = "$w" ] && archon validate workflows "$w"; done
 # Dry-run fixtures (<workflow>/fixtures/*.stubs.yaml) of every workflow. Run them on a copy of the pack, not behind the --dev link.
 copy=$(mktemp -d) && git -C "$copy" init -q && mkdir -p "$copy/.archon/workflows/rcf" \
-  && cp -R archon-plugin.json .pack .shared docs "$copy/.archon/workflows/rcf/" \
+  && cp -R archon-plugin.json .pack .shared docs profiles "$copy/.archon/workflows/rcf/" \
   && for f in */*.yaml; do w=${f%%/*}; [ "$f" = "$w/$w.yaml" ] && cp -R "$w" "$copy/.archon/workflows/rcf/"; done \
   && mkdir -p "$copy/.archon/workflows/rcf-refresh" && cp -R packs/radio-cps-refresh/. "$copy/.archon/workflows/rcf-refresh/" \
   && archon --cwd "$copy" workflow test; rm -rf "$copy"
@@ -57,6 +58,6 @@ A dry run does not reach the oracle fan-out (a `workflow:` node fails a dry run 
 ## Git
 
 - Work on a branch, never directly on `main`. Use Conventional Commits.
-- Commits are signed. Ask the owner before you commit, push or open a PR. Never merge.
+- Commits are signed. Ask the owner before you commit, push or open a PR. Never merge by hand or from an rcf workflow. The Software Factory's land stage merges under the rule above.
 - Exception: a build run of Archon's SDLC pack (`.archon/packs/sdlc.yaml`) starts only from the owner's `archon-triage` label. That label is the approval: the run commits with the automation identity, pushes its own branch and opens a pull request. It never merges.
 - Close issues through the PR that resolves them: put `Fixes #<n>` in the PR body, one per issue, so the merge closes them. Use `Refs #<n>` for a PR that only helps. When a PR fixes a finding that has no issue yet, open the issue first, then link it. Close an issue by hand only when it needs no code change, with a comment that says why.

@@ -244,7 +244,7 @@ Archon 0.19 attaches an MCP server to one agent node with the node's `mcp:` fiel
 ```text
 podman run -i --rm --pull=never --network=none --cap-drop=ALL --security-opt=no-new-privileges --read-only
   --tmpfs /tmp:rw,size=1g --tmpfs /home/node:rw,size=512m,mode=1777
-  -v <data folder>:/samples:ro -v rcf-rea-<run id>:/out:U <rea_image>
+  -v <data folder>:/samples:ro -v rcf-rea-<run id>:/out:U <the image>
 ```
 
 The node declares the file `optional: true`, because Archon checks the path when it loads the workflow, before the gate writes it. The gate writes it in `denials`, before any agent, and fails when it cannot. The static agent gets the REA tools and `Read`, `Grep`, `Glob` on the repository, nothing else. `finish` removes the volume (`podman volume rm --force`), the folder and the denials, also after a failure.

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "publication": "pull-request",
+  "target_remote": "origin",
+  "target_branch": "main",
+  "allow_device_access": false,
+  "max_rounds": 4,
+  "min_free_gb": 30,
+  "max_worktrees": 30,
+  "stack": true,
+  "spec_file": "SPEC.md"
+}

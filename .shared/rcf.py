@@ -950,6 +950,198 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     return policy
 
 
+# ---------------------------------------------------------------- policy sources
+
+DESCRIPTOR_FILE = ".archon/factory.json"
+RCF_PROFILES = ("oracle", "product")
+SF_PROFILES = ("site", "service", "pack")
+# The Software Factory settings that are values; its policy documents come only from the profile.
+SF_DESCRIPTOR_KEYS = frozenset(("validate_command", "in_work_label", "member_issues", "land_gate", "shadows",
+                                "drain", "drain_size"))
+LAND_GATES = ("shadow", "policy")
+URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|^git@|^[\w.-]+@[\w.-]+:")
+OUTSIDE_PATH = re.compile(r"^(?:[/~]|\\\\|[A-Za-z]:[\\/])")
+REPOSITORY_VALUE = re.compile(r"\.git(?:@|$)|^[\w.-]+/[\w.-]+@[\w./-]+$|^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/")
+
+
+class PolicyRefused(ValueError):
+    """The project policy cannot be read. `code` is one of policy_missing, policy_two_sources, descriptor_invalid,
+    profile_unknown, descriptor_leak, descriptor_unscannable; the message never holds a descriptor value."""
+    def __init__(self, code: str, message: str, reasons: list[str] | None = None):
+        super().__init__(message)
+        self.code, self.reasons = code, reasons or []
+
+
+def checkout_reader(cwd: Path) -> Callable[[str], str | None]:
+    """Reads a file of the checkout; None when it is absent."""
+    def read(name: str) -> str | None:
+        try:
+            return (cwd / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+    return read
+
+
+def commit_reader(cwd: Path, commit: str) -> Callable[[str], str | None]:
+    """Reads a file as it is at a commit; None when the commit has no such file."""
+    def read(name: str) -> str | None:
+        if execute(["git", "cat-file", "-e", commit + ":" + name], cwd)["exit_code"] != 0:
+            return None
+        shown = execute(["git", "show", commit + ":" + name], cwd)
+        if shown["exit_code"] != 0:
+            raise ValueError("Cannot read " + name + " at " + commit[:12])
+        return shown["stdout"]
+    return read
+
+
+def value_problem(value: str) -> str | None:
+    """Why a descriptor string may not name something outside the project, or None."""
+    if URL_VALUE.search(value):
+        return "a URL"
+    if OUTSIDE_PATH.search(value) or ".." in re.split(r"[\\/]", value):
+        return "a path outside the project"
+    if REPOSITORY_VALUE.search(value):
+        return "a repository reference"
+    return None
+
+
+def descriptor_value_problems(descriptor: dict[str, Any]) -> list[str]:
+    """One line per string of the descriptor (keys included) that is a URL, a path outside the project or a
+    repository reference. A line names the key path and the rule, never the value."""
+    found = []
+    for path, text in leakguard.strings(descriptor):
+        problem = value_problem(text)
+        if problem is None and path.startswith("/seed_sources/") and "/" in text:
+            problem = "a repository reference"
+        if problem:
+            found.append(path.replace("#key", " (key)").strip("/").replace("/", ".") + " is " + problem)
+    return found
+
+
+def profile_dir(kind: str) -> Path:
+    return pack_root() / "profiles" / kind
+
+
+def read_profile(kind: str) -> dict[str, Any]:
+    """The rcf defaults of a kind, from the pack this run froze."""
+    try:
+        profile = json.loads((profile_dir(kind) / "rcf.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise PolicyRefused("profile_unknown", "The pack has no readable rcf profile " + kind) from None
+    if not isinstance(profile, dict):
+        raise PolicyRefused("profile_unknown", "The rcf profile " + kind + " is not an object")
+    return profile
+
+
+def read_sf_profile(kind: str) -> tuple[dict[str, Any], list[str]]:
+    """The Software Factory settings of a kind, and the texts of its policy documents."""
+    folder = profile_dir(kind) / "factory"
+    try:
+        settings = json.loads((folder / "settings.json").read_text(encoding="utf-8"))
+        texts = [p.read_text(encoding="utf-8") for p in sorted((folder / "policy").glob("*.md"))]
+    except (OSError, ValueError):
+        raise PolicyRefused("profile_unknown", "The pack has no readable Software Factory profile " + kind) from None
+    if not isinstance(settings, dict):
+        raise PolicyRefused("profile_unknown", "The Software Factory profile " + kind + " is not an object")
+    return settings, texts
+
+
+def scan_names(*policies: dict[str, Any]) -> list[str]:
+    """The deny-list variables the policies name, read without validating their shape."""
+    names: set[str] = set()
+    for policy in policies:
+        entries = [policy, *(e for e in (policy.get("oracles") or []) if isinstance(e, dict))]
+        for entry in entries:
+            listed = entry.get("deny_list_env")
+            if isinstance(listed, list):
+                names |= {n for n in listed if isinstance(n, str)}
+    return sorted(names)
+
+
+def descriptor_leaks(descriptor: dict[str, Any], profile: dict[str, Any], extra_texts: list[str] = ()) -> None:
+    """Runs the outbound leak filter over the descriptor and the profile; a finding refuses with reason codes only."""
+    try:
+        terms = leakguard.deny_terms(scan_names(descriptor, profile))
+    except ValueError as exc:
+        raise PolicyRefused("descriptor_unscannable", str(exc)) from None
+    merged = {**profile, **descriptor}
+    allow, literals = merged.get("leak_allow"), merged.get("leak_allow_literals")
+    allow = [a for a in allow if isinstance(a, str)] if isinstance(allow, list) else []
+    literals = [a for a in literals if isinstance(a, str)] if isinstance(literals, list) else []
+    for source, value in (("descriptor", descriptor), ("profile", profile)):
+        codes: set[str] = set()
+        texts = [text for _, text in leakguard.strings(value)] + (list(extra_texts) if source == "profile" else [])
+        for text in texts:
+            codes.update(leakguard.scan_text(text, terms, leakguard.OUTBOUND_CODES, allow, literals))
+        if codes:
+            raise PolicyRefused("descriptor_leak", "The " + source + " has leak findings: " + ", ".join(sorted(codes)),
+                                sorted(codes))
+
+
+def read_descriptor(text: str, family: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The descriptor and its profile (family "rcf": the policy defaults; "sf": the Software Factory settings).
+    The leak filter runs first, so no message names a string it has not passed. It does not validate the merged
+    policy."""
+    try:
+        descriptor = json.loads(text)
+    except ValueError:
+        raise PolicyRefused("descriptor_invalid", DESCRIPTOR_FILE + " is not valid JSON") from None
+    if not isinstance(descriptor, dict) or descriptor.get("schema_version") != 1:
+        raise PolicyRefused("descriptor_invalid", DESCRIPTOR_FILE + " must be an object with schema_version 1")
+    kind = descriptor.get("profile")
+    own, other = (RCF_PROFILES, SF_PROFILES) if family == "rcf" else (SF_PROFILES, RCF_PROFILES)
+    if kind not in own:
+        if kind in other:
+            where = "the Software Factory, not on rcf workflows" if family == "rcf" else "rcf workflows, not on the Software Factory"
+            raise PolicyRefused("profile_unknown", "Profile " + kind + " runs on " + where)
+        raise PolicyRefused("profile_unknown", DESCRIPTOR_FILE + " names no known profile")
+    if family == "rcf":
+        profile, extra = read_profile(kind), []
+        allowed = POLICY_KEYS
+    else:
+        profile, extra = read_sf_profile(kind)
+        allowed = SF_DESCRIPTOR_KEYS | {"schema_version"}
+    descriptor_leaks(descriptor, profile, extra)
+    body = {k: v for k, v in descriptor.items() if k != "profile"}
+    unknown = sorted(set(body) - allowed)
+    if unknown:
+        raise PolicyRefused("descriptor_invalid", "Unknown descriptor " + ("key: " if len(unknown) == 1 else "keys: ")
+                            + ", ".join(unknown[:10]))
+    problems = descriptor_value_problems(descriptor)
+    if family == "sf" and descriptor.get("land_gate", "shadow") not in LAND_GATES:
+        problems.append("land_gate must be shadow or policy")
+    if problems:
+        raise PolicyRefused("descriptor_invalid", "; ".join(problems[:10]))
+    return descriptor, profile
+
+
+def load_policy(read: Callable[[str], str | None]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The project's policy and where it came from, through `read` (checkout_reader or commit_reader). One of the two
+    files: the old policy file, or the descriptor, which merges over its profile (the descriptor wins, key by key).
+    Both, or neither, is refused. It does not call validate_policy; each caller validates what it uses."""
+    old, new = read(POLICY_FILE), read(DESCRIPTOR_FILE)
+    if old is not None and new is not None:
+        raise PolicyRefused("policy_two_sources", "Both " + DESCRIPTOR_FILE + " and " + POLICY_FILE + " exist; keep one")
+    if old is None and new is None:
+        raise PolicyRefused("policy_missing", DESCRIPTOR_FILE + " is missing")
+    if new is None:
+        try:
+            policy = json.loads(old)
+        except ValueError:
+            raise PolicyRefused("descriptor_invalid", POLICY_FILE + " is not valid JSON") from None
+        if not isinstance(policy, dict):
+            raise PolicyRefused("descriptor_invalid", POLICY_FILE + " is not a JSON object")
+        return policy, {"file": POLICY_FILE, "policy_digest": sha(policy)}
+    descriptor, profile = read_descriptor(new, "rcf")
+    merged = {**profile, **{k: v for k, v in descriptor.items() if k != "profile"}}
+    protected = merged.get("protected_paths", [])
+    if isinstance(protected, list) and not matches(DESCRIPTOR_FILE, [p for p in protected if isinstance(p, str)]):
+        merged["protected_paths"] = [*protected, DESCRIPTOR_FILE]
+    return merged, {"file": DESCRIPTOR_FILE, "profile": descriptor["profile"], "descriptor_digest": sha(descriptor),
+                    "profile_digest": sha(profile), "policy_digest": sha(merged)}
+
+
+
 def validate_types(policy: dict[str, Any]) -> None:
     """The type of every plain value the gates read. A wrong type must not pass as its default or as true: the string
     "false" for allow_device_access would switch device isolation off."""
@@ -2309,10 +2501,9 @@ def merge_queue(cwd: Path, remote: str, branch: str) -> bool | None:
 def checkout_target(cwd: Path) -> tuple[dict[str, Any], str, str]:
     """The checkout's copy of the policy, and the target remote and branch it names. It decides nothing else."""
     try:
-        checkout = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
+        checkout, _ = load_policy(checkout_reader(cwd))
     except (OSError, ValueError):
         checkout = {}
-    checkout = checkout if isinstance(checkout, dict) else {}
     remote, branch = str(checkout.get("target_remote", "origin")), str(checkout.get("target_branch", "main"))
     for value in (remote, branch):
         if not re.fullmatch(r"[A-Za-z0-9._/-]+", value) or ".." in value:
@@ -2654,6 +2845,8 @@ class Gates:
             "forge_login": forge_login, "forge_actor": forge_actor,
             "forge_note": self.forge_note(),
             "checked_at": now()}
+        if policy:
+            self.save("policy.json", policy)
         self.save("preflight.json", result)
         if not ready:
             raise ValueError("Preflight failed: " + "; ".join(problems))
@@ -2704,12 +2897,15 @@ class Gates:
         commit = execute(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.cwd)
         if commit["exit_code"] != 0:
             raise ValueError("The target branch " + branch + " does not exist")
-        text = execute(["git", "show", commit["stdout"].strip() + ":" + POLICY_FILE], self.cwd)
-        if text["exit_code"] != 0:
-            raise ValueError(POLICY_FILE + " is missing on " + branch)
-        policy = validate_policy(json.loads(text["stdout"]))
+        try:
+            policy, source = load_policy(commit_reader(self.cwd, commit["stdout"].strip()))
+        except PolicyRefused as exc:
+            if exc.code == "policy_missing":
+                raise ValueError(DESCRIPTOR_FILE + " is missing on " + branch) from None
+            raise ValueError(exc.code + ": " + str(exc)) from None
+        policy = validate_policy(policy)
         differs = sorted(k for k in set(policy) | set(checkout) if policy.get(k) != checkout.get(k))
-        return policy, {"ref": ref, "commit": commit["stdout"].strip(), "checkout_differs": differs}
+        return policy, {**source, "ref": ref, "commit": commit["stdout"].strip(), "checkout_differs": differs}
 
     def capacity(self, policy: dict[str, Any]) -> list[str]:
         """Refuse to start on a nearly full disk or a worktree pile-up; both cause failures unrelated to the change."""
@@ -6157,7 +6353,7 @@ def pack_digest() -> str:
 
 def project_policy(cwd: Path | None = None) -> dict[str, Any]:
     root = Path(git(cwd or Path.cwd(), "rev-parse", "--show-toplevel"))
-    return validate_policy(json.loads((root / POLICY_FILE).read_text(encoding="utf-8")))
+    return validate_policy(load_policy(checkout_reader(root))[0])
 
 
 def questions_of(value: Any) -> list[dict[str, Any]]:
@@ -6554,9 +6750,11 @@ def policy_scan(gates: Gates | None, cwd: Path) -> tuple[list[str], list[str], l
         except (ValueError, KeyError, TypeError):
             return None
     try:
-        raw = json.loads((cwd / POLICY_FILE).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+        raw, _ = load_policy(checkout_reader(cwd))
+    except PolicyRefused as exc:
+        if exc.code == "policy_missing":
+            return None
+        raise
     policy = validate_policy(raw)
     return (leakguard.deny_terms(deny_envs(policy)), list(policy.get("leak_allow") or []),
             list(policy.get("leak_allow_literals") or []))

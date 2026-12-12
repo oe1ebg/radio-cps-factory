@@ -1,0 +1,90 @@
+# Profiles
+
+One profile per kind of project. A project names its kind in `.archon/factory.json`; this pack holds what the kind has in common, so a change to a shared rule is one pull request here.
+
+**Contents**
+
+- [Kinds](#kinds)
+- [rcf profiles](#rcf-profiles)
+- [Software Factory profiles](#software-factory-profiles)
+- [Who may order, answer and merge](#who-may-order-answer-and-merge)
+- [Binding script](#binding-script)
+- [Status and handoff workflows](#status-and-handoff-workflows)
+- [Roll out](#roll-out)
+
+## Kinds
+
+| Kind | Runs on | For |
+| --- | --- | --- |
+| `oracle` | rcf workflows | a repository that holds a reverse-engineering oracle |
+| `product` | rcf workflows | the radio programming software that `rcf-deliver` changes |
+| `site` | Archon Software Factory | a website |
+| `service` | Archon Software Factory | a running service |
+| `pack` | Archon Software Factory | a repository that holds an Archon workflow pack, this one included |
+
+The descriptor's format, the value rules and the merge are in [Descriptor and profiles](policy.md#descriptor-and-profiles).
+
+## rcf profiles
+
+`profiles/<kind>/rcf.json` is a partial [project policy](policy.md#project-policy-archonradio-cps-factoryjson). The descriptor wins key by key. A profile holds a value only when every project of its kind uses it; checks, protected paths and `qa_allowed_executables` differ per project and stay in the descriptor.
+
+| Key | `product` | `oracle` |
+| --- | --- | --- |
+| `publication` | `pull-request` | `pull-request` |
+| `target_remote`, `target_branch` | `origin`, `main` | `origin`, `main` |
+| `allow_device_access` | `false` | `false` |
+| `max_rounds` | 4 | 4 |
+| `min_free_gb`, `max_worktrees` | 30, 30 | 30, 30 |
+| `stack` | `true` | |
+| `spec_file` | `SPEC.md` | |
+| `ci_checks` | | `false` |
+
+A run reads the profile from the pack copy it froze, the descriptor from the target branch, and records the digest of both and of the merged policy.
+
+## Software Factory profiles
+
+`profiles/<kind>/factory/` holds `settings.json` and the policy documents `policy/{triage,build,tests,review,land,rulings}.md`. The documents are plain text for the Software Factory's agents. They name no project and no person. `settings.json` sets `land_gate` to `policy` for every kind.
+
+- **Protected paths** are generic per kind and listed in `land.md`: `.archon/**`, `.github/**`, `AGENTS.md` and `.archon/factory.json` for every kind; `pack` adds `.shared/**`, `.pack/**`, `archon-plugin.json` and `tools/ci.sh`; `site` adds container and deployment files; `service` adds lock files.
+- **Required checks** are what the branch rules of the project require. The documents name no check.
+- A descriptor of one of these kinds takes only `validate_command`, `in_work_label`, `member_issues`, `land_gate`, `shadows`, `drain` and `drain_size`. They override the profile's settings.
+- The agents read the documents from outside the checkout, as absolute paths of the installed pack, passed as binding inputs (`triage_policy`, `build_policy`, `test_policy`, `review_policy`, `land_policy`). A binding input overrides the project's settings file, so the project needs none. The Software Factory reads `rulings.md` from beside the policy documents.
+
+## Who may order, answer and merge
+
+- **Order.** Anyone with write access to the repository: the `request` gate of the rcf workflows checks the permission of the account that added the label ([Who may start a run](intake.md#who-may-start-a-run)). The Software Factory's label bindings have no actor list. Both count the label of an account that can label.
+- **Answer.** An rcf run waits for `archon workflow approve` on the host; a Software Factory ask is answered in Archon on the host.
+- **Merge.** With `land_gate: policy`, a maintainer's approving review is the decision to merge. The Software Factory's land stage merges a change only when the pull request has an approving review from an account with write access at its current head and no review that requests changes, every check the branch rules require is green, and it touches no protected path. It merges with a method the branch rules allow, as the automation identity, never with force. Otherwise it asks. No rcf workflow merges.
+- **Operator check.** An organization's triage role can add labels without write access. Do not grant it to anyone who should not order work: the rcf gate refuses that person's label, and a Software Factory label binding would start from it.
+
+## Binding script
+
+`tools/factory_bindings.py --owner <owner>` binds the repositories that carry a descriptor.
+
+- It stops when `archon trigger check` fails, before and after each change.
+- It lists the owner's repositories that are not archived, and reads `.archon/factory.json` and `.archon/radio-cps-factory.json` from each default branch.
+- A repository with both files, or a descriptor that fails the schema or the leak filter, is refused: nothing is bound, and the output line holds reason codes only. A repository with only the old file is left alone until it moves. A project that Archon does not know (`archon project list`) is refused.
+- An rcf descriptor (`oracle`, `product`) binds the delivery pack with `archon pack bindings radio-cps-factory --apply --force`, and the refresh pack where the merged policy has `refresh_prs: true`; otherwise it retires the refresh pack's bindings.
+- A Software Factory descriptor binds the Software Factory pack (`--sf-pack`) with the profile's documents as absolute paths under `--pack-dir` (default: `$ARCHON_HOME/workflows/radio-cps-factory`, the link that a release switch keeps current) and the settings in the bindings' launch inputs. A run config cannot carry inputs and every `--apply` writes empty ones, so the tool compares the planned files with the registered ones and applies only when they differ, then writes the inputs into the files it applied. A run that starts in the seconds between the two steps uses the Software Factory's defaults, where `land_gate` is `shadow`: it asks before it merges.
+- Event bindings go into the GitHub source plugin's config (`--sources`, default `$ARCHON_WEBHOOK_SOURCES`), which must hold exactly one source with a `bindings` list. The tool keeps `<file>.bak` of the old file.
+- A repository whose descriptor is gone, or that left the owner's listing, loses the bindings of the three packs: `archon trigger remove` for each trigger file, its event bindings and its binding files. A failed remove refuses that repository (`archon_refused`), leaves its files in place and lets the other repositories go on.
+- It prints one JSON line per repository: `repo`, `profile`, `action` (`bound`, `unchanged`, `retired`, `refused`) and `codes`. It exits with 1 when a repository was refused. `--dry-run` changes nothing.
+
+## Status and handoff workflows
+
+Some projects carried workflows that wait for CI, write a verdict, report on the pull request, keep a status comment and label, and mark the pull request ready. The Software Factory does each of these in its own stage, so this pack adds no workflow for them. A pack workflow could not join the Software Factory's stages anyway: a pack binding names only its own pack's workflows.
+
+| Job | Where it is now |
+| --- | --- |
+| Wait for the checks | the Software Factory's host stage, on the checks the branch rules require |
+| Report on the pull request, with a manual test checklist | the Software Factory's report; the checklist is `review.md` |
+| Status label on the issue | the `in_work_label` setting |
+| Verdict and mark ready | the land stage; with `land_gate: policy` there is no ready step, the approving review decides |
+| Commit identity | the branch rules (required signed commits) |
+| Browser tests, preview smoke test | the project's CI |
+
+## Roll out
+
+1. Merge this pack and update the live checkout ([Update Archon or the pack](setup.md#update-archon-or-the-pack)).
+2. In each project, replace its policy file, workflows and scripts with `.archon/factory.json` and move to the new bindings. A project with an older, different file of the same name must replace it before the update: a project with both files stops with `policy_two_sources`.
+3. Run `tools/factory_bindings.py --dry-run`, then for real.

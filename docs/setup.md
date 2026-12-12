@@ -119,7 +119,7 @@ The repository holds two packs.
 
 - The repository root is the delivery pack: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 - `packs/radio-cps-refresh/` is the refresh pack with the entrypoint `rcf-refresh` and its two bindings. A pack binding may name only its own pack's workflows, and `archon pack bindings --apply` registers a pack's whole set, so the refresh bindings are in their own pack: register them only where `refresh_prs` is true.
-- Each pack holds its own copy of `.shared`, because a pack is installed alone.
+- Each pack holds its own copy of `.shared` and of `profiles/`, because a pack is installed alone.
 
 An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver` and `oe1ebg/radio-cps-refresh:rcf-refresh`; a linked checkout or a signed tag runs as `rcf-deliver` and `rcf-refresh` ([Machine setup](#machine-setup), step 3).
 
@@ -139,20 +139,36 @@ An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver` and `oe1ebg/
 
 The repository that `rcf-deliver` changes.
 
-1. [ ] **Add the policy file** `.archon/radio-cps-factory.json`: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold.
-   - It never holds an oracle path, a repository reference or a deny-list term.
-   - Every key is in [Project policy](policy.md#project-policy-archonradio-cps-factoryjson).
-2. [ ] **Protect the policy file.** List it in `protected_paths`.
+1. [ ] **Add the descriptor** `.archon/factory.json` with `"profile": "product"` and the project's own values: checks, protected and safety paths, oracles with their fixtures and conformance checks, the names of the deny-list and oracle variables, and `leak_allow`, a short list of callsign-shaped tokens (test data, say) that owner text and PR text may hold. This is the only factory file of the project besides its `AGENTS.md`; the pack's profile fills in the defaults ([Profiles](profiles.md)).
+   - It never holds an oracle path, a repository reference, a URL or a deny-list term; the schema refuses them.
+   - Every key is in [Project policy](policy.md#project-policy-archonradio-cps-factoryjson); how the descriptor and the profile merge is in [Descriptor and profiles](policy.md#descriptor-and-profiles).
+   - A project that still has `.archon/radio-cps-factory.json` keeps working with that file alone. Never keep both: the run stops with `policy_two_sources`.
+2. [ ] **Protect the descriptor.** The merged policy always protects `.archon/factory.json`; with the old file, list that file in `protected_paths`.
 3. [ ] **Set each variable the policy names** in `~/.archon/.env`, then restart ([Machine setup](#machine-setup)).
 4. [ ] **Say how CI works.** The project's CI must run on draft PRs. For a repository without CI, set `ci_checks: false` ([Publish](architecture.md#10-publish)).
 5. [ ] **Keep the oracle's tool names out of tracked files,** when needed: an oracle's `runner_env` names the variable that holds the oracle's own command. The gate runs it in the project checkout, only where a check of that oracle holds the argument `{oracle_runner}`. A check that names `{oracle}` also gets the path of a temporary copy of the oracle ([`oracle_checks` and `oracles`](policy.md#project-policy-archonradio-cps-factoryjson)).
-6. [ ] **Start work from issues,** optional: create the labels and register the bindings ([Setup for a target repository](intake.md#setup-for-a-target-repository)): the delivery pack's in every repository, the refresh pack's only with `refresh_prs: true`.
+6. [ ] **Start work from issues,** optional: create the labels, then register the bindings with `tools/factory_bindings.py --owner <owner>` ([Binding script](profiles.md#binding-script)). It binds the delivery pack, and the refresh pack only with `refresh_prs: true`. The steps it replaces are in [Setup for a target repository](intake.md#setup-for-a-target-repository).
 7. [ ] **Check it.** Start one run ([Start a run](deliver.md#start-a-run)). Preflight names every problem before an agent starts.
 
 ## Oracle repository setup
 
 The repository that holds the reverse-engineering oracle, where `rcf-bench` and `rcf-analyze` run.
 Its checklists, for the workflows, CI, labels, bindings and the machine, are in [Set up an oracle repository](oracle-repo-setup.md).
+
+## Bind repositories
+
+`tools/factory_bindings.py` registers the bindings of every repository of an owner that has `.archon/factory.json` on its default branch, and retires the bindings of one that lost it. Run it by hand, dry run first, or from the host's scheduler:
+
+```sh
+python3 tools/factory_bindings.py --owner <owner> --dry-run
+python3 tools/factory_bindings.py --owner <owner>
+```
+
+```cron
+*/30 * * * * cd /path/to/this/checkout && python3 tools/factory_bindings.py --owner <owner>
+```
+
+The pack installs no timer. Details, and what the tool refuses, are in [Profiles](profiles.md#binding-script).
 
 ## Update Archon or the pack
 
@@ -172,7 +188,7 @@ Update only while no run is active, in this order:
 5. **Clean the settings** (from 0.18 to 0.19): remove `ARCHON_PORT` from `~/.archon/.env` and the shell profile. In App mode remove `GH_TOKEN` and `GITHUB_TOKEN` from them too (Archon 0.19 refuses to start with both), and `WEBHOOK_SECRET` if only runs used it.
 6. **Update the pack.** In a linked checkout: `git pull --ff-only`, then `python3 tools/rcf_release.py --dev` again, which also creates the link of the refresh pack. For installed packs: `archon plugin update` for `oe1ebg/radio-cps-factory` and for `oe1ebg/radio-cps-factory/packs/radio-cps-refresh`.
 7. **Labels.** The label of `rcf-triage` is now `factory:triage` (`archon-triage` belongs to Archon's SDLC pack). Create it with `tools/rcf_labels.py` in each repository that bound `rcf-triage`, and move the waiting issues to it.
-8. **Register the bindings** ([Setup for a target repository](intake.md#setup-for-a-target-repository)): each `archon pack bindings … --apply` with `--dry-run` first. `--apply` needs `--run-as <user-id>` (the Archon user the runs act as), and `--force` where binding files written by 0.18 exist. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
+8. **Register the bindings** (`tools/factory_bindings.py --dry-run` first, then without it; [Bind repositories](#bind-repositories), [Setup for a target repository](intake.md#setup-for-a-target-repository)). `--apply` needs `--run-as <user-id>` (the Archon user the runs act as), and `--force` where binding files written by 0.18 exist. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
 9. **Check `githubApp.tokenRepositories`** in `~/.archon/config.yaml`. It should matter only for a folder project ([Machine setup](#machine-setup), step 6). On the first upgrade, check that no `rcf-deliver` run needs an oracle repository there: if one stops on an oracle token, add that repository and report it on #334.
 10. **Reinstall the launchd jobs** (token mode; in App mode only `archon serve` runs as a service). `brew upgrade` removes the old version's Cellar path, and every job still names it: the wake watcher and each `archon trigger schedule` timer then exit with status 78 or 127, and nothing reports it. Reinstall the wake watcher with your own job file, and each timer from its binding file:
 

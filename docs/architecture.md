@@ -18,6 +18,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 - [Refresh of open PRs](#refresh-of-open-prs)
 - [Layout](#layout)
 - [Project policy: `.archon/radio-cps-factory.json`](#project-policy-archonradio-cps-factoryjson)
+- [Where each rule comes from](#where-each-rule-comes-from)
 - [Reuse of Archon's bundled workflows](#reuse-of-archons-bundled-workflows)
 - [See also](#see-also)
 
@@ -699,7 +700,7 @@ The single-oracle form (`oracle`, `oracle_checks`, `oracle_fixtures`) is the sam
 The hard reverse-engineering work happens in the oracle repositories. The factory uses the real radio only to confirm a change that already passed everything else, and only with the operator at the bench.
 
 - **Agents never touch a device.** The implementer and QA run in a sandbox that denies every serial and USB device. No agent can send a command to the radio. The sandbox lets them listen on localhost, for test servers such as a browser test runner. Outbound traffic stays limited to the listed package and source domains.
-- **Fixed commands only.** The radio checks are argv commands in the project policy (for example a read into a local file), and the policy file protects them only when the project lists it in `protected_paths`. List it there. A running order always uses the policy frozen at its start, so a change to the file takes effect only after the owner merges it.
+- **Fixed commands only.** The radio checks are argv commands in the project policy (for example a read into a local file), and the policy protects them: the descriptor `.archon/factory.json` is protected by default, the old policy file only when the project lists it in `protected_paths`. List it there. A running order always uses the policy frozen at its start, so a change to the file takes effect only after the owner merges it.
 - **Planned at the specification.** A requirement verifies with `radio:<check id>` only when the real radio is needed. Every such specification needs the owner's approval; the review shows the setup, each check in order, whether it writes, and the operator's steps.
 - **Validated first.** The rounds must have passed every project check, every oracle check (a radio policy requires oracle checks), unchanged oracle fixtures and independent QA at the exact commit. The gate checks this again before any radio command runs.
 - **Operator session.** After the rounds the run pauses with an attention item: the candidate, the setup and the steps. The operator approves when the radio is connected and they are present; the run can wait as long as needed. Rejecting ends the radio stage without touching the radio.
@@ -1014,6 +1015,15 @@ tests/                  gate, filter, contract and tool tests
 
 Preflight refuses a key that the policy table does not name, and a value of the wrong type.
 The table, with the `bench` and `analyze` keys, is in [Project policy reference](policy.md#project-policy-archonradio-cps-factoryjson).
+
+## Where each rule comes from
+
+- **The pack's profile** (`profiles/<kind>/rcf.json`) holds the defaults of a kind of project. A run reads it from the pack copy the run froze at its start, so a profile change reaches only runs that start later.
+- **The project's descriptor** (`.archon/factory.json`) holds the project's own values; a key in both wins over the profile. A run reads it from the target branch, never from its checkout, so an old branch cannot bring weaker rules.
+- **One reader.** `rcf.load_policy` returns the merged policy and its source: the digest of the descriptor, of the profile and of the merged policy. Preflight records all three. Evidence binds to the merged digest, so a profile change makes older evidence stale. Agents read the merged policy from `$ARTIFACTS_DIR/policy.json`.
+- **Two sources stop the run** (`policy_two_sources`): a checkout with both `.archon/factory.json` and the old `.archon/radio-cps-factory.json`. With only the old file, the policy is that file, as before.
+- **The leak filter** runs over the descriptor and the profile before the descriptor is read further (`descriptor_leak`, reason codes only), and the schema refuses a path, a repository reference or a URL as a value.
+- **The Software Factory's rules** (`profiles/<kind>/factory/`) are policy documents that `tools/factory_bindings.py` passes as absolute paths in the bindings' launch inputs. See [Profiles](profiles.md).
 
 ## Reuse of Archon's bundled workflows
 

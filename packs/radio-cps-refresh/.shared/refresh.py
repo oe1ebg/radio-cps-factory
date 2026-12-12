@@ -180,12 +180,10 @@ class Refresh:
             raise ValueError(problem + "; nothing was pushed")
         self.fetch(["+refs/heads/" + self.branch + ":" + self.space + "/target"])
         self.target = rcf.git(self.cwd, "rev-parse", self.space + "/target")
-        shown = rcf.execute(["git", "show", self.target + ":" + rcf.POLICY_FILE], self.cwd)
-        if shown["exit_code"] != 0:
-            raise ValueError(rcf.POLICY_FILE + " is missing on " + self.branch)
-        self.policy = json.loads(shown["stdout"])
-        if not isinstance(self.policy, dict):
-            raise ValueError(rcf.POLICY_FILE + " on " + self.branch + " is not a JSON object")
+        try:
+            self.policy, _ = rcf.load_policy(rcf.commit_reader(self.cwd, self.target))
+        except rcf.PolicyRefused as exc:
+            raise ValueError(exc.code + ": " + str(exc) + " on " + self.branch) from None
 
     def open_prs(self) -> list[dict[str, Any]]:
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--base", self.branch, "--limit", "100",

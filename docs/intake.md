@@ -9,6 +9,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 - [What the pack gives](#what-the-pack-gives)
 - [Setup for a target repository](#setup-for-a-target-repository)
 - [Breaking change: entrypoint names](#breaking-change-entrypoint-names)
+- [Who may start a run](#who-may-start-a-run)
 - [What the gate checks](#what-the-gate-checks)
 - [Failing baseline checks](#failing-baseline-checks)
 - [Seed lines](#seed-lines)
@@ -43,15 +44,15 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 ## Setup for a target repository
 
 1. Create the labels `factory:triage`, `factory:deliver`, `factory:bench` and `factory:analyze` in the repository (`tools/rcf_labels.py`, [Issue labels](labels.md)).
-2. Write and register the delivery pack's bindings, in every repository. Give the logins that may start work by labelling. Start with `--dry-run`, which writes nothing:
+2. Write and register the delivery pack's bindings, in every repository. `tools/factory_bindings.py` does this for every repository that has `.archon/factory.json` ([Profiles](profiles.md#binding-script)). By hand, start with `--dry-run`, which writes nothing:
 
    ```sh
-   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --dry-run
-   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --apply
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --dry-run
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --apply
    ```
 
-   The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label; in token mode, `archon trigger schedule install` runs it on a timer. In App mode a timer's run has no credential source, so use a webhook source that `archon serve` observes.
-3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way, without `--labellers` (Archon refuses that flag for a pack with no label binding):
+   The bindings have no actor predicate: the `request` gate checks who added the label ([Who may start a run](#who-may-start-a-run)). `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label; in token mode, `archon trigger schedule install` runs it on a timer. In App mode a timer's run has no credential source, so use a webhook source that `archon serve` observes.
+3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way:
 
    ```sh
    archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --dry-run
@@ -74,6 +75,10 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 - An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three.
 - A linked or project copy runs under the YAML name and does not change.
 
+## Who may start a run
+
+Anyone with write access to the repository. The `request` gate reads who added the label last, then asks the forge for that account's permission on the repository (`gh api repos/{owner}/{repo}/collaborators/<login>/permission`). The permission must be `admin` or `write` (GitHub reports the maintain role as `write`). Another permission refuses with `label_actor_not_writer`; an answer the gate cannot read, or a login of another shape, refuses with `issue_unreadable`. On an organization's repository, do not give anyone the triage role: it can add labels without write access, and the gate then refuses that person's label.
+
 ## What the gate checks
 
 With `issue` set, the gate runs `gh issue view <n> --json number,title,body,state,labels,url` in the run's checkout. It fails the run with a reason code when:
@@ -83,6 +88,7 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `issue_invalid` | `issue` is not a positive whole number (no gh call) |
 | `issue_unreadable` | `gh` fails, its answer is not valid, or it answers for another issue |
 | `issue_not_open` | the issue state is not `OPEN` |
+| `label_actor_not_writer` | the account that added the label has no write access to the repository |
 | `label_missing` | neither the workflow's label nor `factory:triage` is on the issue now |
 | `issue_empty` | the title or the body is empty |
 | `issue_too_long` | the title is over 300 or the body over 20000 characters |
@@ -172,7 +178,7 @@ In a repository that registers the delivery pack's bindings ([Setup](#setup)), `
 The run has seven nodes:
 
 1. `request`: the intake gate above, with the label `factory:triage` and the same refusals. A triage run needs an issue; without one it fails with `issue_invalid`.
-2. `routes`: reads the policy (`.archon/radio-cps-factory.json` in the run's checkout) and lists the routes it allows. Each route uses the policy loader of its own workflow, so a route is allowed only when that workflow's preflight would accept the policy:
+2. `routes`: reads the policy (the descriptor `.archon/factory.json` merged over its profile, or the old `.archon/radio-cps-factory.json`, in the run's checkout) and lists the routes it allows. Each route uses the policy loader of its own workflow, so a route is allowed only when that workflow's preflight would accept the policy:
 
    | Route | The policy has |
    | --- | --- |
@@ -297,7 +303,7 @@ failed:   rcf-<w> run <id> ended: failed, node <node>[, failing checks <id>, <id
 - `rcf-deliver`: `issue-end` posts the result gate's verdict word (`READY` for a ready candidate, otherwise `ESCALATED`), `issue-spec-stopped` the specification's stop word (`REJECTED` or `STOPPED`) (`rcf.END_STATUSES`). No reason codes.
 
 - A run in which a node failed (all three workflows, one gate action `issue_failed` in `.shared/rcf.py`): `issue-failed` posts the `failed` comment instead of `issue-end`, which needs the output of `result`, and `result` fails with the run. It runs after `result` also when it failed and binds no node output; it reads Archon's node outcomes; `rcf-deliver` also reads the run state and the baseline record.
-  - In `rcf-deliver` the issue is the one `request` recorded; `rcf-bench` and `rcf-analyze` use the run's input `issue` whenever `request` did not fail, because their `request` takes exactly that issue. A run that failed before `request` (`preflight`, `init`, `denials`) has none, so the node takes the run's input `issue` (its only `with:` value). The gate accepts a positive whole number; any other value, or no input, posts nothing (`not_from_issue`). The comment is the same fixed words. For `preflight` the advice is to start the run again, after fixing the problem that `archon workflow attention` names. A run that failed before `init` has no policy, so the leak filter has no terms and only the fixed words are posted; so does a project of `rcf-bench` or `rcf-analyze` whose policy file is absent or cannot be read (invalid, or a wrong shape, such as a policy with no `bench` or `analyze` key). A deny term found in the comment withholds it (`comment_withheld`); in `rcf-deliver` an unreadable policy withholds the check ids and the commit. An `rcf-analyze` run from an issue that ends at preflight (its result status `PREFLIGHT`, no node failed, `request` never ran) is commented by `issue-end` on the run's input issue, with the usual ended words. `rcf-bench` and `rcf-analyze` read the filter's terms from the project's policy file and have no baseline, so they post the node id and the resume or start-again advice only; a bench or analysis preflight problem, a lock or a VM start failure is named by `archon workflow attention`, never in the comment.
+  - In `rcf-deliver` the issue is the one `request` recorded; `rcf-bench` and `rcf-analyze` use the run's input `issue` whenever `request` did not fail, because their `request` takes exactly that issue. A run that failed before `request` (`preflight`, `init`, `denials`) has none, so the node takes the run's input `issue` (its only `with:` value). The gate accepts a positive whole number; any other value, or no input, posts nothing (`not_from_issue`). The comment is the same fixed words. For `preflight` the advice is to start the run again, after fixing the problem that `archon workflow attention` names. A run that failed before `init` has no policy, so the leak filter has no terms and only the fixed words are posted; so does a project of `rcf-bench` or `rcf-analyze` whose policy file is absent or cannot be read (invalid, or a wrong shape, such as a policy with no `bench` or `analyze` key). A deny term found in the comment withholds it (`comment_withheld`); in `rcf-deliver` an unreadable policy withholds the check ids and the commit. An `rcf-analyze` run from an issue that ends at preflight (its result status `PREFLIGHT`, no node failed, `request` never ran) is commented by `issue-end` on the run's input issue, with the usual ended words. `rcf-bench` and `rcf-analyze` read the filter's terms from the project's policy (descriptor or old file) and have no baseline, so they post the node id and the resume or start-again advice only; a bench or analysis preflight problem, a lock or a VM start failure is named by `archon workflow attention`, never in the comment.
   - The comment holds the failed node's id and fixed advice: resume the run, or start it again when no node completed (for `rcf-deliver`, as `result`'s own error says; the `result` of `rcf-bench` and `rcf-analyze` always says resume). For a failed `baseline` it also holds the failing check ids and the base commit, and the three ways on: repair the base, name the checks in the issue's `Baseline failing:` line, or start the run with `baseline: continue`.
   - It never holds error text, log text or a path. A check id is posted only when it is a check of the policy or an oracle, the commit only when it is a full commit hash.
   - The outbound leak filter scans the text. When it finds something in the check ids or the commit, they are withheld whole and the comment says so. More than 20 failing checks, or an id over 64 characters, are not listed (the comment says so and keeps the base commit); when it still finds something, nothing is posted (`comment_withheld`).
@@ -323,7 +329,6 @@ The time waits of the bench queue and of the VM job (`queue-pause`, `vm-pause`) 
 
 ## What stays in Archon
 
-- Who may start a run: the binding's `label.actor.login` predicate.
 - Every approval and the run's end.
 - The run belongs to the item `issue-<number>`; `overlap: queue` lines up several labels on one issue.
 

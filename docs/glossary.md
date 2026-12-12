@@ -49,7 +49,15 @@ The repository that holds an oracle, where `rcf-bench` and `rcf-analyze` run. Se
 
 ## Policy
 
-The file `.archon/radio-cps-factory.json` of a target repository: its checks, paths and settings. See [policy](policy.md).
+The project's checks, paths and settings: its descriptor `.archon/factory.json` merged over its profile, or, until the project has moved, the file `.archon/radio-cps-factory.json`. See [policy](policy.md).
+
+## Descriptor
+
+The file `.archon/factory.json` of a project: its profile name and the values that differ from the profile. See [policy](policy.md#descriptor-and-profiles).
+
+## Profile
+
+The defaults of one kind of project, held in this pack under `profiles/`. See [profiles](profiles.md).
 
 ## Product repository
 

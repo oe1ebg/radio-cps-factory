@@ -20,7 +20,6 @@ token, and Archon's forge credential must belong to the same account. In App mod
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import sys
 
@@ -41,18 +40,16 @@ def main() -> int:
     args = parser.parse_args()
     repo = Path(args.project).resolve()
     try:
-        policy = json.loads((repo / rcf.POLICY_FILE).read_text(encoding="utf-8"))
+        policy, _ = rcf.load_policy(rcf.checkout_reader(repo))
     except (OSError, ValueError) as exc:
-        raise SystemExit(rcf.POLICY_FILE + " cannot be read in " + str(repo) + ": " + str(exc))
-    if not isinstance(policy, dict):
-        raise SystemExit(rcf.POLICY_FILE + " is not a JSON object")
+        raise SystemExit("The project policy cannot be read in " + str(repo) + ": " + str(exc))
     if policy.get("publication", "pull-request") != "pull-request":
         print("The project publishes without PRs; nothing to do.")
         return 0
     try:
         _, remote, target = rcf.checkout_target(repo)
     except ValueError as exc:
-        raise SystemExit(str(exc) + " in " + rcf.POLICY_FILE)
+        raise SystemExit(str(exc) + " in the project policy")
     try:
         rcf.use_tool_app_token(repo, remote, PERMISSIONS if args.apply else LIST_PERMISSIONS)
     except ValueError as exc:

@@ -25,13 +25,13 @@ This guide lists what to set up in it and on the machine, for the factory and fo
 | `rcf-deliver` | Builds a change into a draft PR (by default; the policy key `publication`). Its checks gate marks the PR ready when its conditions hold ([Publish](architecture.md#10-publish)). The owner merges. | `schema_version`, `checks`, `qa_allowed_executables` |
 | `rcf-bench` | Runs one approved batch of work on the bench ([Bench](bench.md)). | the `bench` key |
 
-The policy is `.archon/radio-cps-factory.json` ([Project policy](policy.md#project-policy-archonradio-cps-factoryjson)). Set up only the workflows the repository needs.
+The policy is the descriptor `.archon/factory.json` merged over its profile ([Descriptor and profiles](policy.md#descriptor-and-profiles)); a project that has not moved still uses `.archon/radio-cps-factory.json` ([Project policy](policy.md#project-policy-archonradio-cps-factoryjson)). Set up only the workflows the repository needs.
 
 The label `factory:triage` on an issue starts `rcf-triage`, which routes the issue to one of the three or to the owner. The labels `factory:deliver`, `factory:analyze` and `factory:bench` start their workflow directly ([Triage with factory:triage](intake.md#triage-with-factorytriage)).
 
 ## All workflows
 
-1. [ ] List the policy file in `protected_paths`, so that only the owner changes it.
+1. [ ] Protect the policy file, so that only the owner changes it. The descriptor is protected by default; list the old policy file in `protected_paths` while you still use it.
 2. [ ] Git tracks neither `.claude/settings.json` nor `.claude/.gitignore`. The gates write the agents' read denials there.
 
 ## rcf-analyze checklist
@@ -80,7 +80,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 ## Labels and bindings
 
 1. [ ] Create the labels with `tools/rcf_labels.py`, run from this pack's checkout ([Run it on a repository](labels.md#run-it-on-a-repository)).
-2. [ ] Write and register the delivery pack's bindings with the `archon pack bindings … --labellers` steps of [Setup for a target repository](intake.md#setup-for-a-target-repository).
+2. [ ] Write and register the delivery pack's bindings with `tools/factory_bindings.py` or the `archon pack bindings` steps of [Setup for a target repository](intake.md#setup-for-a-target-repository).
 
 ## Machine setup (owner)
 

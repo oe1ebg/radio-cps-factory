@@ -83,10 +83,10 @@ def allowed_routes(policy: Any) -> list[str]:
 
 
 def read_policy(cwd: Path) -> Any:
-    """The checkout's policy file (.archon/radio-cps-factory.json) as JSON, or None when it is missing or not JSON."""
+    """The checkout's project policy (rcf.load_policy), or None when it is missing or refused."""
     import rcf
     try:
-        return json.loads((cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
+        return rcf.load_policy(rcf.checkout_reader(cwd))[0]
     except (OSError, ValueError):
         return None
 

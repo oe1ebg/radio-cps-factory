@@ -5878,7 +5878,7 @@ class PreflightTests(Repo):
         self.git("rm", "-q", ".archon/radio-cps-factory.json")
         self.git("commit", "-qm", "no policy")
         self.git("push", "-q", "origin", "HEAD:main")
-        self.assertIn("Project policy: .archon/radio-cps-factory.json is missing on main", self.problems())
+        self.assertIn("Project policy: .archon/factory.json is missing on main", self.problems())
 
     def test_an_old_checkout_cannot_bring_older_rules(self):
         """Issue #85: a run that adopted an old branch got that branch's policy, without a newer entry of main."""
