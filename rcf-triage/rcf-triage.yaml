@@ -161,6 +161,8 @@ nodes:
           items:
             type: string
             enum: [deliver, bench, analyze]
+        metrics:
+          type: array
       required: [route, reason, allowed]
       additionalProperties: false
 

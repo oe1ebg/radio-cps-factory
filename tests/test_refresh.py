@@ -474,7 +474,7 @@ class RefreshActionTests(RefreshRepo):
         result, record = self.action([self.pr()])
         self.assertEqual((result["opted_in"], result["refreshed"], result["errors"]), (True, 1, 0))
         declared = (ROOT / "packs" / "radio-cps-refresh" / "rcf-refresh" / "rcf-refresh.yaml").read_text(encoding="utf-8")
-        self.assertEqual(set(result), set(declared.split("required: [", 1)[1].split("]", 1)[0].split(", ")))
+        self.assertEqual(set(result) - {"metrics"}, set(declared.split("required: [", 1)[1].split("]", 1)[0].split(", ")))
         self.assertEqual(json.loads(record.read_text())["refreshed"], [URL])
 
     def descriptor_text(self):
@@ -597,6 +597,19 @@ class RefreshContractTests(RefreshRepo):
                     refspec = argv[-1]
                     self.assertFalse(refspec.startswith("+"))
                     self.assertTrue(refspec.endswith(":refs/heads/" + self.BRANCH), refspec)
+
+
+class RefreshMetricsTests(unittest.TestCase):
+    FOUND = {"opted_in": True, "locked": False, "refreshed": ["a", "b"], "labelled": ["c"], "deferred": []}
+
+    def test_a_refresh_that_ran_records_its_counts(self):
+        records = {r["name"]: r["value"] for r in refresh.refresh_metrics(self.FOUND)}
+        self.assertEqual(records, {"rcf.refresh_runs": 1, "rcf.refresh_prs_refreshed": 2, "rcf.refresh_prs_labelled": 1,
+                                   "rcf.refresh_prs_deferred": 0})
+
+    def test_a_project_that_has_not_opted_in_or_a_held_lock_records_nothing(self):
+        self.assertEqual(refresh.refresh_metrics({**self.FOUND, "opted_in": False}), [])
+        self.assertEqual(refresh.refresh_metrics({**self.FOUND, "locked": True}), [])
 
 
 if __name__ == "__main__":

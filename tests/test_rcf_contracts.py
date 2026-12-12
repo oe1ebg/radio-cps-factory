@@ -1017,9 +1017,10 @@ class LayoutTests(unittest.TestCase):
         """A pack is installed and frozen alone, so it cannot reach ../.shared; plugin install refuses symlinks."""
         def files(folder):
             return {p.relative_to(folder): p.read_bytes() for p in sorted(folder.rglob("*"))
-                    if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
+                    if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+                    and p.relative_to(folder) != Path("metric-views.json")}  # each pack keeps its own cards
         self.assertEqual(files(REFRESH_PACK / ".shared"), files(ROOT / ".shared"),
-                         "run: rsync -a --delete --exclude __pycache__ --exclude '*.pyc' .shared/ packs/radio-cps-refresh/.shared/")
+                         "run: rsync -a --delete --exclude __pycache__ --exclude '*.pyc' --exclude /metric-views.json .shared/ packs/radio-cps-refresh/.shared/")
 
     def test_the_refresh_pack_holds_its_own_copy_of_the_profiles(self):
         def files(folder):
@@ -1040,9 +1041,153 @@ class LayoutTests(unittest.TestCase):
 
     def test_the_manifest_names_a_document_the_pack_holds(self):
         """Archon refuses to install a pack whose manifest names a document it does not hold."""
-        document = json.loads((ROOT / "archon-plugin.json").read_text(encoding="utf-8"))["document"]
-        self.assertTrue(document.endswith(".md") and not document.startswith(("/", "..")), document)
-        self.assertTrue((ROOT / document).is_file(), document)
+        for pack in (ROOT, REFRESH_PACK):
+            document = json.loads((pack / "archon-plugin.json").read_text(encoding="utf-8"))["document"]
+            self.assertTrue(document.endswith(".md") and not document.startswith(("/", "..")), document)
+            self.assertTrue((pack / document).is_file(), document)
+            self.assertEqual(document, "how-it-works.md")  # Archon reads the map from the named document
+
+
+def flow_stages(pack):
+    """The stages of a pack's flow: the workflows its bindings start, and both ends of every run-ended arrow. This is
+    what `archon pack graph <pack> --json` lists as `.stages[]` with `inFlow` true (Archon 0.19). A step inside a
+    workflow is not a stage; rcf-oracle is started only as a child run, so it is not one."""
+    # Read by pattern: the bindings use flow mappings, which parse_yaml refuses. Only a binding's `workflow:` and a
+    # run-ended arrow's `workflow:` start with this key.
+    text = (pack / ".pack" / "pack.yaml").read_text(encoding="utf-8")
+    return set(re.findall(r"(?m)^ +workflow: (\S+)$", text))
+
+
+def front_matter(path):
+    text = Path(path).read_text(encoding="utf-8")
+    match = re.match(r"---\n(.*?\n)---\n", text, re.S)
+    return parse_yaml(match.group(1)) if match else None
+
+
+WORD_NAME = re.compile(r"[a-z][A-Za-z0-9_-]*")
+KIND_SLUG = re.compile(r"[a-z][a-z0-9-]*")
+CARD_SHAPES = ("count", "ratio", "cost_per", "score")
+
+
+def map_problems(map_, stages):
+    """What Archon reports about a pack's map: a stage in no group or in two, a group stage outside the flow, a bad exit."""
+    problems, seen = [], {}
+    for group in map_["groups"]:
+        for stage in group["stages"]:
+            if stage not in stages:
+                problems.append(stage + " is not a stage of the flow")
+            if stage in seen:
+                problems.append(stage + " is in two groups")
+            seen[stage] = group["name"]
+    problems += [stage + " is in no group" for stage in sorted(stages - set(seen))]
+    if "exit" in map_ and map_["exit"] not in stages:
+        problems.append("the exit is not a stage")
+    for group in map_["groups"]:
+        if not 1 <= len(group.get("blurb", "x")) <= 160 or not KIND_SLUG.fullmatch(group.get("kind", "x")):
+            problems.append("group " + group["name"] + " breaks the schema")
+    for name, word in (map_.get("words") or {}).items():
+        if not WORD_NAME.fullmatch(name) or not 1 <= len(word) <= 80:
+            problems.append("word " + name + " breaks the schema")
+    return problems
+
+
+def card_metrics(card):
+    names = [card.get(k) for k in ("metric", "numerator", "denominator", "cost_of")]
+    names += [b["metric"] for b in card.get("breakdown", [])]
+    names += [card["calibration"]["metric"]] if isinstance(card.get("calibration"), dict) else []
+    return [n for n in names if n]
+
+
+def view_problems(views, recorded, pack_workflows):
+    """A card on a metric that no gate of this pack records stays empty for ever."""
+    problems = []
+    if not 1 <= len(views["cards"]) <= 6:
+        problems.append("a pack has one to six cards")
+    for card in views["cards"]:
+        if card["shape"] not in CARD_SHAPES or len(card["title"]) > 80 or len(card.get("breakdown", [])) > 4:
+            problems.append("card " + card["title"] + " breaks the schema")
+        if card["shape"] == "score" and card.get("statistic") not in ("mean", "median"):
+            problems.append("card " + card["title"] + " has no statistic")
+        for name in card_metrics(card):
+            kind, unit, workflow = recorded.get(name, (None, None, None))
+            if kind is None:
+                problems.append(name + " is recorded by no gate")
+            elif workflow not in pack_workflows:
+                problems.append(name + " is recorded by " + workflow + ", which is not in this pack")
+            elif (card["shape"] == "score" and name == card["metric"]) != (kind == "score"):
+                problems.append(name + " has the wrong kind for card " + card["title"])
+            elif card["shape"] == "score" and name == card["metric"] and unit != card["unit"]:
+                problems.append(name + " has another unit than card " + card["title"])
+    problems += [name + " is named but recorded by no gate" for name in views.get("names", {}) if name not in recorded]
+    return problems
+
+
+class ConsoleTests(unittest.TestCase):
+    """The Console's factory map (how-it-works.md) and metric cards (.shared/metric-views.json) of both packs."""
+    PACKS = {ROOT: "rcf-deliver", REFRESH_PACK: "rcf-refresh"}
+
+    def recorded(self):
+        sys.path.insert(0, str(ROOT / ".shared"))
+        try:
+            import rcf
+        finally:
+            sys.path.remove(str(ROOT / ".shared"))
+        return rcf.METRICS
+
+    def entrypoints(self, pack):
+        return set(json.loads((pack / "archon-plugin.json").read_text(encoding="utf-8"))["entrypoints"])
+
+    def test_every_stage_is_in_exactly_one_group_and_the_exit_is_a_stage(self):
+        for pack in self.PACKS:
+            stages = flow_stages(pack)
+            self.assertTrue(stages <= self.entrypoints(pack), pack.name)
+            map_ = front_matter(pack / "how-it-works.md")
+            self.assertEqual(map_problems(map_, stages), [], pack.name)
+            self.assertIn("exit", map_)
+
+    def test_the_delivery_flow_leaves_the_child_run_out(self):
+        self.assertEqual(flow_stages(ROOT), {"rcf-triage", "rcf-bench", "rcf-analyze", "rcf-deliver"})
+        self.assertNotIn("rcf-oracle", flow_stages(ROOT))
+
+    def test_the_check_finds_each_map_problem(self):
+        stages = {"a", "b"}
+        group = lambda name, *names: {"name": name, "stages": list(names)}
+        self.assertEqual(map_problems({"groups": [group("G", "a", "b")], "exit": "b"}, stages), [])
+        self.assertEqual(map_problems({"groups": [group("G", "a")]}, stages), ["b is in no group"])
+        self.assertEqual(map_problems({"groups": [group("G", "a", "b"), group("H", "b")]}, stages), ["b is in two groups"])
+        self.assertEqual(map_problems({"groups": [group("G", "a", "b", "rcf-oracle")]}, stages),
+                         ["rcf-oracle is not a stage of the flow"])
+        self.assertEqual(map_problems({"groups": [group("G", "a", "b")], "exit": "c"}, stages), ["the exit is not a stage"])
+        self.assertEqual(map_problems({"groups": [{**group("G", "a", "b"), "blurb": "x" * 161}]}, stages),
+                         ["group G breaks the schema"])
+
+    def test_every_card_names_a_metric_that_a_gate_of_the_pack_records(self):
+        recorded = self.recorded()
+        for pack in self.PACKS:
+            views = json.loads((pack / ".shared" / "metric-views.json").read_text(encoding="utf-8"))
+            self.assertEqual(view_problems(views, recorded, self.entrypoints(pack)), [], pack.name)
+
+    def test_the_check_finds_each_card_problem(self):
+        recorded = {"m.count": ("count", "runs", "w"), "m.score": ("score", "rounds", "w"), "m.other": ("count", "x", "other")}
+        card = lambda **kw: {"cards": [{"shape": "count", "title": "T", "metric": "m.count", **kw}]}
+        self.assertEqual(view_problems(card(), recorded, {"w"}), [])
+        self.assertEqual(view_problems(card(metric="m.none"), recorded, {"w"}), ["m.none is recorded by no gate"])
+        self.assertEqual(view_problems(card(metric="m.other"), recorded, {"w"}),
+                         ["m.other is recorded by other, which is not in this pack"])
+        self.assertEqual(view_problems(card(shape="score", metric="m.score", unit="runs", statistic="mean"), recorded, {"w"}),
+                         ["m.score has another unit than card T"])
+        self.assertEqual(view_problems(card(shape="score", metric="m.count", unit="runs", statistic="mean"), recorded, {"w"}),
+                         ["m.count has the wrong kind for card T"])
+        self.assertEqual(view_problems({"cards": [], "names": {"m.none": "N"}}, recorded, {"w"}),
+                         ["a pack has one to six cards", "m.none is named but recorded by no gate"])
+
+    def test_every_recording_node_declares_metrics(self):
+        recorders = {("rcf-triage", "route"), ("rcf-deliver", "checkpoint"), ("rcf-deliver", "result"),
+                     ("rcf-deliver", "publish"), ("rcf-analyze", "settle"), ("rcf-refresh", "refresh")}
+        for workflow, node_id in recorders:
+            node = next(n for n in nodes(load(workflow_file(workflow))["nodes"]) if n["id"] == node_id)
+            self.assertEqual(node["output_format"]["properties"]["metrics"], {"type": "array"}, workflow + " " + node_id)
+        self.assertEqual({workflow for _, _, workflow in self.recorded().values()}, {w for w, _ in recorders})
 
 
 class WaitFormTests(unittest.TestCase):

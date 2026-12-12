@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,8 +46,23 @@ def broken_links(root, files):
 
 class DocLinkTests(unittest.TestCase):
     def test_every_relative_link_and_anchor_resolves(self):
-        files = [ROOT / "README.md", ROOT / "AGENTS.md", *sorted((ROOT / "docs").glob("*.md"))]
+        files = [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "how-it-works.md",
+                 ROOT / "packs/radio-cps-refresh/how-it-works.md", *sorted((ROOT / "docs").glob("*.md"))]
         self.assertEqual(broken_links(ROOT, files), [])
+
+    def test_the_readme_keeps_its_diagram_and_shows_the_picture(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("```mermaid", readme)
+        self.assertIn("](assets/how-it-works.svg)", readme)
+
+    def test_the_picture_holds_no_script_and_no_outside_reference(self):
+        tree = ElementTree.parse(ROOT / "assets" / "how-it-works.svg").getroot()
+        for element in tree.iter():
+            name = element.tag.rpartition("}")[2]
+            self.assertNotIn(name, ("script", "foreignObject"))
+            for key, value in element.attrib.items():
+                if key.rpartition("}")[2] == "href":
+                    self.assertFalse(re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|/", value), value)
 
     def test_the_check_finds_a_broken_link(self):
         with tempfile.TemporaryDirectory() as folder:

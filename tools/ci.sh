@@ -21,7 +21,7 @@ copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
 git -C "$copy" init -q
 mkdir -p "$copy/.archon/workflows/rcf"
-cp -R archon-plugin.json .shared docs profiles "$copy/.archon/workflows/rcf/"
+cp -R archon-plugin.json how-it-works.md .shared docs profiles "$copy/.archon/workflows/rcf/"
 [ -d .pack ] && cp -R .pack "$copy/.archon/workflows/rcf/"
 workflows=""
 for f in */*.yaml; do
@@ -41,6 +41,26 @@ done
 [ -n "$workflows" ] || { echo "no workflows found"; exit 1; }
 for w in $workflows; do
   archon --cwd "$copy" validate workflows "$w"
+done
+
+echo "== pack maps and metric views"
+# Archon's own check of each pack's how-it-works.md (groups against the stages of the pack's flow) and metric-views.json.
+for p in rcf rcf-refresh; do
+  archon --cwd "$copy" pack graph "$p" --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+doc, views = d.get("document"), d.get("metricViews")
+problems = []
+if not doc: problems.append("no document")
+else: problems += doc.get("problems", [])
+if not d.get("groups"): problems.append("no groups")
+if not views: problems.append("no metric views")
+else:
+    if views.get("problem"): problems.append(views["problem"])
+    if not views.get("cards"): problems.append("no cards")
+if problems:
+    print(sys.argv[1] + ": " + "; ".join(str(x) for x in problems)); sys.exit(1)
+' "$p"
 done
 
 echo "== dry-run fixtures"

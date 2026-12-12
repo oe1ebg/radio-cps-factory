@@ -43,5 +43,7 @@ nodes:
           type: integer
         errors:
           type: integer
+        metrics:
+          type: array
       required: [opted_in, locked, refreshed, labelled, skipped, queued, deferred, errors]
       additionalProperties: false

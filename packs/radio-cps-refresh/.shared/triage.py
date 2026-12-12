@@ -184,7 +184,10 @@ class TriageGates:
 
     def triage_route(self, data: dict[str, Any]) -> dict[str, Any]:
         policy, refused = read_policy(self.cwd)
-        return decide(data.get("classification"), allowed_routes(policy), protected_paths(policy), refused)
+        import rcf
+        out = decide(data.get("classification"), allowed_routes(policy), protected_paths(policy), refused)
+        return {**out, "metrics": rcf.metric_records({
+            "rcf.triage_routed": 1, **{"rcf.triage_to_" + r: int(out["route"] == r) for r in ROUTES}})}
 
     def triage_classify_failed(self, data: dict[str, Any]) -> dict[str, Any]:
         """Whether the classify node failed, from Archon's node outcomes. Archon refuses to pass a failed node's output

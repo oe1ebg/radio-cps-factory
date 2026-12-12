@@ -10,7 +10,10 @@ Gates, written in code, decide; agents only propose.
 
 ## Overview
 
-The diagram shows the workflows, where each runs, what it produces and where the owner acts.
+![The factory: intake, bench, analysis and delivery, with the owner's approvals](assets/how-it-works.svg)
+
+The picture is the short tour; the Console draws the same stations from [how-it-works.md](how-it-works.md).
+The diagram below shows the workflows, where each runs, what it produces and where the owner acts.
 A run that triage starts works in the repository of the issue. Only an oracle repository binds `rcf-triage` ([triage setup](docs/intake.md#setup)).
 
 ```mermaid
@@ -77,6 +80,7 @@ flowchart TD
 | [docs/setup.md](docs/setup.md) | How do I set up a machine and a repository, and update them? |
 | [docs/oracle-repo-setup.md](docs/oracle-repo-setup.md) | What do I set up in an oracle repository, for the factory and for CI? |
 | [docs/deliver.md](docs/deliver.md) | How do I run `rcf-deliver`, approve, read and continue a run? |
+| [how-it-works.md](how-it-works.md) | What are the stations of the factory, and what does the Console's map and its cards count? |
 | [docs/architecture.md](docs/architecture.md) | How does it work: the gates, the trust boundaries, devices, worktrees? |
 | [docs/policy.md](docs/policy.md) | What does each policy key mean? How do a descriptor and a profile merge? |
 | [docs/profiles.md](docs/profiles.md) | What is a profile, what does each kind hold, and how are repositories bound? |
