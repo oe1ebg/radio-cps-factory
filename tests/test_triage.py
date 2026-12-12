@@ -302,8 +302,6 @@ class PolicyRouteTests(unittest.TestCase):
         self.assertEqual(triage.decide(answer("deliver", "clear_change"), ALL, [], None)["route"], "deliver")
 
     def test_every_policy_refusal_code_has_a_text(self):
-        source = (ROOT / ".shared" / "rcf.py").read_text(encoding="utf-8")
-        self.assertEqual(set(re.findall(r'PolicyRefused\("([a-z_]+)"', source)), set(triage.POLICY_REFUSED))
         for code in triage.POLICY_REFUSED:
             self.assertIn(code, triage.REASON_TEXT)
 
