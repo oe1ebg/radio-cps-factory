@@ -27,7 +27,10 @@ if sys.argv[1:3] == ["issue", "comment"]:
 if os.environ.get("GH_FAIL"):
     sys.stderr.write("gh: not found\\n")
     sys.exit(1)
-sys.stdout.write(os.environ["GH_GRAPHQL"] if sys.argv[1] == "api" else os.environ["GH_ANSWER"])
+if sys.argv[1] == "api":
+    sys.stdout.write(os.environ["GH_PERMISSION"] if sys.argv[2].startswith("repos/") else os.environ["GH_GRAPHQL"])
+else:
+    sys.stdout.write(os.environ["GH_ANSWER"])
 """
 
 
@@ -56,7 +59,7 @@ class IntakeCase(unittest.TestCase):
         self.log = self.root / "gh.log"
         self.bodies = self.root / "bodies.log"
         env = patch.dict(os.environ, {"PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"],
-                                      "GH_LOG": str(self.log), "GH_BODIES": str(self.bodies), "GH_ANSWER": "", "GH_GRAPHQL": json.dumps(history()),
+                                      "GH_LOG": str(self.log), "GH_BODIES": str(self.bodies), "GH_ANSWER": "", "GH_GRAPHQL": json.dumps(history()), "GH_PERMISSION": json.dumps({"permission": "write"}),
                                       "FACTORY_GH_TOKEN": ""})
         env.start()
         self.addCleanup(env.stop)
@@ -92,7 +95,8 @@ class GateTests(IntakeCase):
                                "label_actor": "some-owner", "labeled_at": "2026-01-02T00:00:00Z"})
         calls = self.calls()
         self.assertEqual(calls[0], ["issue", "view", "7", "--json", intake.FIELDS])
-        self.assertEqual((len(calls), calls[1][:2], "owner={owner}" in calls[1], "repo={repo}" in calls[1]), (2, ["api", "graphql"], True, True))
+        self.assertEqual((len(calls), calls[1][:2], "owner={owner}" in calls[1], "repo={repo}" in calls[1]), (3, ["api", "graphql"], True, True))
+        self.assertEqual(calls[2], ["api", "repos/{owner}/{repo}/collaborators/some-owner/permission"])
 
     def test_the_issue_input_may_be_text_and_each_workflow_has_its_own_label(self):
         self.answer(issue(labels=("factory:analyze",)))
@@ -160,6 +164,23 @@ class ApprovalTests(IntakeCase):
     def setUp(self):
         super().setUp()
         self.answer(issue())
+
+    def test_only_an_account_with_write_access_orders(self):
+        for permission in ("admin", "write"):
+            os.environ["GH_PERMISSION"] = json.dumps({"permission": permission})
+            self.assertEqual(self.get({"issue": 7})["issue"], 7)
+        for permission in ("read", "triage", "none"):
+            os.environ["GH_PERMISSION"] = json.dumps({"permission": permission})
+            self.refused("label_actor_not_writer", {"issue": 7})
+
+    def test_an_unreadable_permission_or_a_strange_login_refuses(self):
+        for raw in ("not json", json.dumps({"other": 1}), json.dumps([])):
+            os.environ["GH_PERMISSION"] = raw
+            self.refused("issue_unreadable", {"issue": 7})
+        os.environ["GH_PERMISSION"] = json.dumps({"permission": "write"})
+        self.graphql(history(actor="bad/login"))
+        self.refused("issue_unreadable", {"issue": 7})
+        self.assertFalse([c for c in self.calls() if "bad/login" in " ".join(c)])
 
     def test_edits_and_renames_before_the_label_pass_and_the_newest_label_event_counts(self):
         self.graphql(history(edited="2026-01-01T23:59:59Z", extra=[RENAME]))
@@ -275,7 +296,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(refresh.count("workflow: "), 2)
         self.assertIn("kind: pr.lifecycle", refresh)
         self.assertIn("schedule:", refresh)
-        self.assertNotIn("label.actor", text)  # the operator adds the logins with --labellers
+        self.assertNotIn("label.actor", text)  # who may order is checked by the intake gate (write access)
 
     def test_the_request_node_is_on_a_card(self):
         for name in ("rcf-deliver", "rcf-bench", "rcf-analyze"):
