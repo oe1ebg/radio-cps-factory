@@ -70,6 +70,9 @@ The cards of [`.shared/metric-views.json`](.shared/metric-views.json) read numbe
 - **Issues triaged**: the route gate of rcf-triage, with one count per route.
 - **Analysis findings**: the settle gate of rcf-analyze: candidates, grade C, grade E and open questions.
 
+The gate that ends a run of rcf-triage, rcf-deliver, rcf-bench or rcf-analyze also records `rcf.runs`, with the workflow and its outcome as dimensions (for example `rcf-bench/rejected`).
+It has no card: a card cannot split by a dimension. `archon metrics rcf.runs --by-dimension outcome` shows the runs per workflow and outcome.
+
 ## How the map is checked
 
 A stage of the map is a workflow in the pack's flow: a workflow that a binding starts, or either end of a run-ended binding. A step inside a workflow is not a stage.

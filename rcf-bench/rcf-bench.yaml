@@ -675,6 +675,10 @@ nodes:
           type: string
         report:
           type: string
+        metrics:
+          type: array
+        metric_dimensions:
+          type: array
       required: [ok, status, reason]
       additionalProperties: true
 

@@ -1490,7 +1490,9 @@ class RoundTests(Repo):
         result = self.gates.result({})
         self.assertEqual(result["status"], "READY")
         self.assertEqual({r["name"]: r["value"] for r in result["metrics"]},
-                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0, "rcf.deliver_rounds": verdict["round"]})
+                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0, "rcf.deliver_rounds": verdict["round"],
+                          "rcf.runs": 1})
+        self.assertEqual(result["metric_dimensions"][-1], {"workflow": "rcf-deliver", "outcome": "rcf-deliver/ready"})
         published = self.gates.publish({})
         self.assertEqual(published["status"], "PUSHED")
         self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 0})
@@ -1506,7 +1508,9 @@ class RoundTests(Repo):
         self.write("stray.txt", "x\n")
         result = self.gates.result({})
         self.assertEqual((result["ready"], result["status"]), (False, "ESCALATED"))
-        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]}, {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1})
+        self.assertEqual({r["name"]: r["value"] for r in result["metrics"]},
+                         {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 1, "rcf.runs": 1})
+        self.assertEqual(result["metric_dimensions"][-1], {"workflow": "rcf-deliver", "outcome": "rcf-deliver/escalated"})
 
     def test_a_ready_verdict_without_a_round_does_not_raise(self):
         """Issue #369: result() reads the verdict's round with .get, as it reads every other field."""
@@ -1530,6 +1534,18 @@ class RoundTests(Repo):
             self.assertIsNone(record["subject"])
         with self.assertRaises(KeyError):
             rcf.metric_records({"rcf.no_such_metric": 1})
+
+    def test_metric_output_counts_the_run_by_workflow_and_outcome(self):
+        """Issue #369: one dimensions entry per record, at the same position; the run record is last."""
+        out = rcf.metric_output("rcf-bench", "DONE", {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0})
+        self.assertEqual([r["name"] for r in out["metrics"]], ["rcf.deliver_runs", "rcf.deliver_escalated", "rcf.runs"])
+        self.assertEqual(out["metric_dimensions"], [{}, {}, {"workflow": "rcf-bench", "outcome": "rcf-bench/done"}])
+        self.assertEqual(rcf.metric_output("rcf-analyze", "OPEN", {})["metric_dimensions"],
+                         [{"workflow": "rcf-analyze", "outcome": "rcf-analyze/open"}])
+        for status in ("NOT A STATUS", "x" * 64):  # no dimension value: still counted, as other
+            with self.subTest(status=status):
+                self.assertEqual(rcf.metric_output("rcf-bench", status, {})["metric_dimensions"][-1],
+                                 {"workflow": "rcf-bench", "outcome": "rcf-bench/other"})
 
     def remote_refs(self):
         return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=self.root / "origin.git",

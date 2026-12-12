@@ -186,7 +186,7 @@ class TriageGates:
         policy, refused = read_policy(self.cwd)
         import rcf
         out = decide(data.get("classification"), allowed_routes(policy), protected_paths(policy), refused)
-        return {**out, "metrics": rcf.metric_records({
+        return {**out, **rcf.metric_output("rcf-triage", out["route"], {
             "rcf.triage_routed": 1, **{"rcf.triage_to_" + r: int(out["route"] == r) for r in ROUTES}})}
 
     def triage_classify_failed(self, data: dict[str, Any]) -> dict[str, Any]:

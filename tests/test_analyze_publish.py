@@ -355,6 +355,8 @@ class PublishTests(PublishCase):
         self.assertEqual(self.artifact("publication.json")["status"], "PR_OPEN")
         final = self.gates.analyze_result({})
         self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
+        self.assertEqual(([m["name"] for m in final["metrics"]], final["metric_dimensions"]),
+                         (["rcf.runs"], [{"workflow": "rcf-analyze", "outcome": "rcf-analyze/committed"}]))
         self.assertIn(PR_URL, (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
 
     def listed_in_publish(self):
@@ -589,7 +591,9 @@ class PublishTests(PublishCase):
         self.gates.analyze_finish({})
         published = self.publish()
         self.assertEqual((published["status"], self.gh_calls[1:]), ("SKIPPED", []))
-        self.assertEqual(self.gates.analyze_result({})["status"], "OPEN")
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["status"], final["metric_dimensions"]),
+                         ("OPEN", [{"workflow": "rcf-analyze", "outcome": "rcf-analyze/open"}]))
 
 
 class TopicLockTests(PublishCase):

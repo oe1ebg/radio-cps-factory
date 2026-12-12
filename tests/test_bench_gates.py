@@ -476,7 +476,10 @@ class DispatchTests(BenchCase):
                                   "reason": "The owner rejected the batch"})
         self.assertEqual(len(self.stub.calls()), before)
         self.assertEqual(self.state.value["stage"], "REJECTED")
-        self.assertEqual(self.gates.bench_result({})["status"], "REJECTED")
+        final = self.gates.bench_result({})
+        self.assertEqual(final["status"], "REJECTED")
+        self.assertEqual(([m["name"] for m in final["metrics"]], final["metric_dimensions"]),
+                         (["rcf.runs"], [{"workflow": "rcf-bench", "outcome": "rcf-bench/rejected"}]))
 
     def test_the_answer_must_match_archons_record(self):
         self.planned()
@@ -1501,6 +1504,7 @@ class CollectAndFinishTests(BenchCase):
                     "findings": [{"statement": "One block.", "evidence": ["read-1.img"], "confidence": "C"}]}
         final = self.gates.bench_result({"analysis": json.dumps(analysis)})
         self.assertEqual((final["ok"], final["status"]), (True, "DONE"))
+        self.assertEqual(final["metric_dimensions"], [{"workflow": "rcf-bench", "outcome": "rcf-bench/done"}])
         self.assertIn("- [C] One block. (read-1.img)", self.artifact("report.md"))
 
     def test_outputs_that_do_not_match_fail_the_batch(self):

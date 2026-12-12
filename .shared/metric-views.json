@@ -14,7 +14,8 @@
     "rcf.analyze_candidates": "Analysis findings",
     "rcf.analyze_candidates_confirmed": "Findings of grade C",
     "rcf.analyze_candidates_evidence": "Findings of grade E",
-    "rcf.analyze_open": "Open questions"
+    "rcf.analyze_open": "Open questions",
+    "rcf.runs": "Runs"
   },
   "cards": [
     {

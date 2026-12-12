@@ -28,7 +28,7 @@ ALL = ["deliver", "bench", "analyze"]
 
 def plain(routed):
     """A route result without its metric records, which the tests of the route compare apart."""
-    return {k: v for k, v in routed.items() if k != "metrics"}
+    return {k: v for k, v in routed.items() if k not in ("metrics", "metric_dimensions")}
 
 
 def answer(route, reason, paths=()):
@@ -246,7 +246,9 @@ class PolicyRouteTests(unittest.TestCase):
                              {"route": "bench", "reason": "needs_capture", "allowed": ["deliver", "bench"]})
             self.assertEqual({m["name"]: m["value"] for m in routed["metrics"]},
                              {"rcf.triage_routed": 1, "rcf.triage_to_deliver": 0, "rcf.triage_to_bench": 1,
-                              "rcf.triage_to_analyze": 0, "rcf.triage_to_owner": 0})
+                              "rcf.triage_to_analyze": 0, "rcf.triage_to_owner": 0, "rcf.runs": 1})
+            self.assertEqual(dict(zip((m["name"] for m in routed["metrics"]), routed["metric_dimensions"]))["rcf.runs"],
+                             {"workflow": "rcf-triage", "outcome": "rcf-triage/bench"})
             publish({"radio-cps-factory.json": delivery(bench=analyze_tests.bench_policy(), protected_paths=["captures/**"])})
             owned = gates.triage_route(given)
             self.assertEqual({k: owned[k] for k in ("route", "reason", "allowed")},

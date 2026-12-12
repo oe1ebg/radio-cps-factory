@@ -1965,6 +1965,8 @@ nodes:
           type: string
         metrics:
           type: array
+        metric_dimensions:
+          type: array
       required: [ready, detail]
       additionalProperties: true
 
