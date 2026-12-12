@@ -430,6 +430,32 @@ class ToolTokenTests(AppCase):
         with patch.object(rcf, "github_api", self.api_call):
             rcf.use_tool_app_token(self.project, "origin", permissions)
 
+    def settings_file(self, text):
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / ".env").write_text(text, encoding="utf-8")
+
+    def test_settings_come_from_the_archon_env_file_when_the_environment_has_none(self):
+        self.settings_file("GITHUB_APP_ID=555\nexport GITHUB_APP_PRIVATE_KEY_PATH='%s'\nOTHER=1\n" % self.key)
+        for name in ("GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
+            os.environ.pop(name)
+        self.assertEqual(rcf.forge_mode(), "none")
+        rcf.load_tool_settings()
+        self.assertEqual(rcf.forge_mode(), "app")
+        self.assertEqual(os.environ["GITHUB_APP_ID"], "555")
+        self.assertNotIn("OTHER", os.environ)
+
+    def test_the_environment_wins_over_the_archon_env_file(self):
+        self.settings_file("GITHUB_APP_ID=555\n")
+        rcf.load_tool_settings()
+        self.assertEqual(os.environ["GITHUB_APP_ID"], "123")
+
+    def test_a_file_token_with_environment_app_settings_is_refused_naming_the_file_only(self):
+        self.settings_file("FACTORY_GH_TOKEN=ghp_secretvalue\n")
+        with self.assertRaises(ValueError) as caught:
+            rcf.load_tool_settings()
+        self.assertIn(str(self.home / ".env"), str(caught.exception))
+        self.assertNotIn("ghp_secretvalue", str(caught.exception))
+
     def test_a_listing_run_asks_for_read_only_permissions(self):
         for name in ("rcf_ready", "rcf_refresh"):
             with self.subTest(name):

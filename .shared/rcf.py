@@ -410,6 +410,31 @@ def forge_mode() -> str:
     return "app" if app_settings() else "none"
 
 
+# The settings a tool outside a run takes from ~/.archon/.env, where Archon reads them too.
+TOOL_FILE_ENVS = (FORGE_TOKEN_ENV, APP_ID_ENV, *APP_KEY_ENVS, APP_SLUG_ENV, APP_REPO_ENV, APP_URL_ENV, "FACTORY_SIGNING_CONFIG")
+
+
+def load_tool_settings() -> None:
+    """For a tool outside a run: take the names of TOOL_FILE_ENVS that the environment does not set from
+    <ARCHON_HOME>/.env; the environment wins. Raises ValueError, naming the file and no value, when that leaves both
+    a token and App settings."""
+    path = archon_home() / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return
+    for line in lines:
+        name, sep, value = line.strip().removeprefix("export ").partition("=")
+        name, value = name.strip(), value.strip()
+        if sep and name in TOOL_FILE_ENVS and not os.environ.get(name, "").strip():
+            if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            if value:
+                os.environ[name] = value
+    if forge_mode() == "conflict":
+        raise ValueError(FORGE_CONFLICT + " (the environment and " + str(path) + " together set both)")
+
+
 def forge_mode_problem() -> str | None:
     return FORGE_CONFLICT if forge_mode() == "conflict" else None
 
@@ -6349,7 +6374,8 @@ def use_tool_app_token(cwd: Path, remote: str, permissions: dict[str, str]) -> N
     the checkout's repository with these permissions, and use it for every gh, git and archon forge call the tool
     makes. Archon serves tokens only to its own runs. In every other mode this does nothing. The token stays out of
     os.environ, so no command the tool runs inherits it. Raises ValueError, before any forge call, when no token
-    can be minted."""
+    can be minted. The settings come from the environment and ~/.archon/.env (load_tool_settings)."""
+    load_tool_settings()
     if forge_mode() != "app":
         return
     problem = forge_remote_problem(cwd, remote)[1]
