@@ -297,7 +297,7 @@ class Binder:
             what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
             try:
                 if files_differ and inputs:
-                    for folder in (out, self.home / "triggers"):
+                    for folder in (self.home / "triggers", out):  # out last: a failure leaves it differing, so the next run repeats
                         for path, value in self.files(folder, pack, repo):
                             launch = value["binding"].setdefault("launch", {})
                             launch["inputs"] = {**launch.get("inputs", {}), **inputs}

@@ -502,6 +502,40 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
         self.assertIn("org/prod", self.host.state["repos"])
 
+    def test_a_failed_trigger_file_write_is_repaired_by_the_next_apply(self):
+        self.host.add("prod", descriptor=SITE)
+        original = fb.atomic_write
+
+        def failing(path, value):
+            if path.parent == self.home / "triggers":
+                raise OSError(13, "Permission denied", str(path))
+            original(path, value)
+        with patch.object(fb, "atomic_write", failing):
+            with self.assertRaises(fb.Stop):
+                self.run_all()
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
+        written = [json.loads(p.read_text()) for p in (self.home / "triggers").glob("*.json")]
+        self.assertTrue(written and all(v["binding"]["launch"]["inputs"] for v in written))
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
+
+    def test_a_write_error_while_retiring_stops_and_keeps_the_pair_recorded(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        unlink = Path.unlink
+
+        def failing(path, *args, **kwargs):
+            if self.home / "bindings" in path.parents:
+                raise OSError(13, "Permission denied", str(path))
+            unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", failing):
+            with self.assertRaises(fb.Stop) as caught:
+                self.run_all()
+        self.assertIn(str(self.home / "bindings"), str(caught.exception))
+        self.assertIn("Archon removed the triggers", str(caught.exception))
+        self.assertIn("org/prod", self.host.state["repos"])
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "retired")
+
     def test_a_failed_atomic_write_leaves_no_temporary_file_and_names_the_target(self):
         target = self.home / "out" / "x.json"
         with patch.object(os, "replace", side_effect=OSError(28, "No space left on device")):
