@@ -510,7 +510,11 @@ class CommentTests(IntakeCase):
         want = {
             "started": "rcf-bench run abcd1234efgh started for this issue.",
             "waiting": "rcf-bench run abcd1234efgh waits for an owner decision.\n\nApprove: `archon workflow approve abcd1234efgh`\n"
-                       "Reject: `archon workflow reject abcd1234efgh`",
+                       "Reject with text: `archon workflow reject abcd1234efgh \"what to change\"`\n"
+                       "Reject without text: `archon workflow reject abcd1234efgh`\n\n"
+                       "At an rcf-deliver specification review, a reject with text reworks the specification and a reject "
+                       "without text stops the run. What approve and reject do at this wait is in "
+                       "`archon workflow attention abcd1234efgh`.",
             "ended": "rcf-bench run abcd1234efgh ended: completed.",
         }
         for event, text in want.items():
@@ -522,8 +526,12 @@ class CommentTests(IntakeCase):
         with patch.dict(os.environ, APP_MODE):
             text = intake.comment_text("bench", self.RUN, "waiting")
         self.assertIn("Approve: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/approve` on that server", text)
-        self.assertIn("Reject: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/reject` on that server", text)
-        self.assertNotIn("archon workflow", text)
+        self.assertIn("Reject with text: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/reject` "
+                      "with the JSON body `{\"reason\": \"what to change\"}` on that server", text)
+        self.assertIn("Reject without text: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/reject` on that server", text)
+        self.assertIn("a reject with text reworks the specification and a reject without text stops the run", text)
+        self.assertNotIn("archon workflow approve", text)
+        self.assertNotIn("archon workflow reject", text)
 
     def test_the_end_status_is_one_of_two_fixed_words(self):
         base = {"issue": 7, "source": "issue", "event": "ended"}
@@ -616,7 +624,11 @@ class CommentTests(IntakeCase):
                        "batch": mark, "plan": mark, "status": mark, "label_actor": mark, "report": mark})
             body = self.posted()[-1]["body"]
             self.assertNotIn("AGENT-MARKER", body)
-            self.assertNotIn("/", body.replace("`archon workflow approve abcd1234efgh`", "").replace("`archon workflow reject abcd1234efgh`", ""))
+            rest = body
+            for command in (rcf.continue_command("approve", self.RUN), rcf.continue_command("reject", self.RUN, intake.REJECT_PLACEHOLDER),
+                            rcf.continue_command("reject", self.RUN)):
+                rest = rest.replace(command, "")
+            self.assertNotIn("/", rest)
             self.assertEqual(body, intake.comment_text("bench", self.RUN, event, True))
 
     def test_a_run_that_did_not_start_from_an_issue_posts_nothing(self):
