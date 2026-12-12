@@ -1,0 +1,72 @@
+# The merge queue step of the Software Factory (docs/profiles.md, "Merge queue step"). The branch rules of main
+# require the merge queue, and the factory's land stage only merges directly, so GitHub refuses its merge.
+# After a maintainer's approving review, this workflow arms auto-merge for a factory pull request that the land
+# policy allows; the merge queue then tests it against the latest main and merges it with a merge commit.
+# A push, a review that requests changes or a dismissed review disarms it again.
+# tools/land_queue.py and the land policy are checked out from the default branch, never from the pull request.
+# Fork pull requests are skipped. Never add pull_request_target, --admin or another merge method here.
+# Remove this workflow when the forge's land merge step can use the merge queue itself.
+name: land-queue
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request:
+    types: [synchronize]
+
+permissions: {}
+
+concurrency:
+  group: land-queue-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  enqueue:
+    if: >-
+      github.event_name == 'pull_request_review' && github.event.action == 'submitted'
+      && github.event.review.state == 'approved'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Enqueue when the land policy allows it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          APP_LOGIN: ${{ vars.FACTORY_APP_LOGIN }}
+        run: >-
+          python3 tools/land_queue.py enqueue --repo "$REPO" --pr "$PR" --app-login "$APP_LOGIN"
+          --policy profiles/pack/factory/policy/land.md
+
+  disarm:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event_name == 'pull_request'
+      || github.event.action == 'dismissed'
+      || github.event.review.state == 'changes_requested')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Turn auto-merge off and leave the merge queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 tools/land_queue.py disarm --repo "$REPO" --pr "$PR"

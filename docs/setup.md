@@ -8,6 +8,7 @@ Each step is one action. Machine values stay on the machine; repository values a
 - [Machine setup](#machine-setup)
 - [Product repository setup](#product-repository-setup)
 - [Oracle repository setup](#oracle-repository-setup)
+- [Merge queue step (pack repositories)](#merge-queue-step-pack-repositories)
 - [Update Archon or the pack](#update-archon-or-the-pack)
 - [See also](#see-also)
 
@@ -169,6 +170,19 @@ python3 tools/factory_bindings.py --owner <owner> --apply
 ```
 
 The pack installs no timer. Details, and what the tool refuses, are in [Profiles](profiles.md#binding-script).
+
+## Merge queue step (pack repositories)
+
+In a repository whose `main` requires the merge queue, the Software Factory's direct merge is refused. The workflow `.github/workflows/land-queue.yml` then puts a factory pull request that the land policy allows into the queue after a maintainer's approving review ([Merge queue step](profiles.md#merge-queue-step)). Its setup, by the repository owner:
+
+1. [ ] **Allow auto-merge** in the repository settings (General, Pull Requests).
+2. [ ] **Set the repository variable `FACTORY_APP_LOGIN`** (Settings, Secrets and variables, Actions, Variables) to the bot login of the factory's GitHub App, `<app-slug>[bot]`. Without it every enqueue is refused with `app_login_unset`.
+3. [ ] **Keep the merge queue** in the ruleset of `main`, with the merge method "merge" and the required checks. The step leaves the checks and the merge to the queue.
+4. [ ] **Check it** on the next factory pull request: after the approving review, the `land-queue` run log shows `"action": "queued"`, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. The land stage's ask for that item is then answered by hand ([limits](profiles.md#merge-queue-step)).
+
+A refusal shows only in the `land-queue` run log, as reason codes.
+
+**Fallback, not built.** The workflow arms auto-merge with its `GITHUB_TOKEN`. Events made with that token start no new workflow runs. If the queue entry then starts no `merge_group` run of `ci`, the required checks never report and the queue drops the entry. The fix is a follow-up change: mint a token of the factory's App with `actions/create-github-app-token`, from a repository variable with the App's id and a secret with its private key, and pass it as `GH_TOKEN` to the enqueue step.
 
 ## Update Archon or the pack
 

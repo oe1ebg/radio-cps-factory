@@ -8,6 +8,8 @@ One profile per kind of project. A project names its kind in `.archon/factory.js
 - [rcf profiles](#rcf-profiles)
 - [Software Factory profiles](#software-factory-profiles)
 - [Who may order, answer and merge](#who-may-order-answer-and-merge)
+  - [Merge queue step](#merge-queue-step)
+  - [Upstream request: merge-queue mode](#upstream-request-merge-queue-mode)
 - [Binding script](#binding-script)
 - [Status and handoff workflows](#status-and-handoff-workflows)
 - [Roll out](#roll-out)
@@ -54,8 +56,34 @@ A run reads the profile from the pack copy it froze, the descriptor from the tar
 
 - **Order.** Anyone with write access to the repository: the `request` gate of the rcf workflows checks the permission of the account that added the label ([Who may start a run](intake.md#who-may-start-a-run)). The Software Factory's label bindings have no actor list. Both count the label of an account that can label.
 - **Answer.** An rcf run waits for `archon workflow approve` on the host; a Software Factory ask is answered in Archon on the host.
-- **Merge.** With `land_gate: policy`, a maintainer's approving review is the decision to merge. The Software Factory's land stage merges a change only when the pull request has an approving review from an account with write access at its current head and no review that requests changes, every check the branch rules require is green, and it touches no protected path. It merges with a method the branch rules allow, as the automation identity, never with force. Otherwise it asks. No rcf workflow merges.
+- **Merge.** With `land_gate: policy`, a maintainer's approving review is the decision to merge. The Software Factory's land stage merges a change only when the pull request has an approving review from an account with write access at its current head and no review that requests changes, every check the branch rules require is green, and it touches no protected path. It merges with a method the branch rules allow, as the automation identity, never with force. Otherwise it asks. Where the branch rules require the merge queue, the [merge queue step](#merge-queue-step) puts the change into the queue instead. No rcf workflow merges.
 - **Operator check.** An organization's triage role can add labels without write access. Do not grant it to anyone who should not order work: the rcf gate refuses that person's label, and a Software Factory label binding would start from it.
+
+### Merge queue step
+
+The forge's merge is a direct merge. Where the branch rules of `main` require the merge queue, as in this repository, GitHub refuses it (`pr.merge`, HTTP 405), and the land stage asks. Until the forge can use the merge queue, this repository's workflow `.github/workflows/land-queue.yml` puts an allowed factory pull request into the queue. Its setup is in [Merge queue step (pack repositories)](setup.md#merge-queue-step-pack-repositories).
+
+- **When.** On an approving review, it runs `tools/land_queue.py enqueue` from a checkout of `main`. It reads the pull request, its reviews, its files and each approver's permission from GitHub, not from the event.
+- **What it checks.** The rules of the `pack` profile's `land.md`: the author is the factory's GitHub App, an account with write access approved the current head, no reviewer's latest review requests changes, and no changed file (or old name of a renamed file) matches a protected path. It reads the protected paths from the `Protected paths:` line of `land.md` on `main`; that line is their only copy. The pull request must be open, not a draft, and based on the default branch. It refuses when it cannot read the policy or the whole file list.
+- **What it does.** When the rules hold, `gh pr merge --auto --merge --match-head-commit <head>`: auto-merge, pinned to the approved head. The branch rules then wait for the required checks, and the merge queue tests the change against the latest `main` and merges it with a merge commit. Never `--admin`, never another method, never past the branch rules. When a rule fails, it turns auto-merge off and takes the pull request out of the queue.
+- **Over time.** A push, a review that requests changes or a dismissed review runs `tools/land_queue.py disarm`: auto-merge off, out of the queue. A new approval at the new head arms it again.
+- **Where to look.** The run log of `land-queue` holds one JSON line: `action` (`queued`, `refused`, `disarmed`, or `none` when there was nothing to disarm) and the reason codes (`app_login_unset`, `author_not_app`, `pr_not_open`, `changes_requested`, `no_approval_at_head`, `approver_without_write`, `protected_path`, `policy_unreadable`, `files_unreadable`). It never names files or quotes reviews. A refusal shows nowhere on the pull request.
+- **Limits.**
+  - It checks the approval rule a second time, beside the land stage's agent. It does not see the land stage's hold after a red landing branch, its combined-tree check, unchecked commits or rulings.
+  - The land stage still tries its direct merge and ends in its ask. When the queue has merged the change, an operator answers that ask.
+  - `pull_request_review` runs the workflow file of the pull request's merge ref, so a pull request can change `land-queue.yml` for its own run. Such a pull request touches `.github/**`, a protected path; the unchanged helper refuses it. A changed workflow could skip the helper, but only after a maintainer with write access approved that `.github` change, and that maintainer could merge it anyway. The helper and `land.md` always come from `main`.
+  - Fork pull requests are skipped.
+- **End.** Remove the workflow and `tools/land_queue.py` when the forge's land merge step can use the merge queue.
+
+### Upstream request: merge-queue mode
+
+Text to file with the forge plugin:
+
+> **`pr.merge` cannot land a change where the branch requires a merge queue.** When the branch rules of the base branch require the merge queue, `forge pr.merge` gets HTTP 405 and the Software Factory's land stage stops with an ask, although its land policy allows the change.
+>
+> **Ask.** A merge-queue mode in `forge pr.merge` or in the land merge step: when the base branch requires the merge queue, enqueue with the `enqueuePullRequest` GraphQL mutation, pinned with `expectedHeadOid` to the head the land gate checked, and report `queued` instead of `merged`. The item reaches `landed` when the queue merges the pull request, and the land stage asks when the queue removes it.
+>
+> **Why.** The land gate stays the only place that decides, and the item reaches `landed` without a second tool beside the factory that checks the land rules again.
 
 ## Binding script
 
