@@ -198,6 +198,10 @@ class PolicyTests(unittest.TestCase):
             "image tag": whole_policy(rea_image="ghcr.io/example-owner/rea-container:latest"),
             "image elsewhere": whole_policy(rea_image="docker.io/example-owner/rea@sha256:" + "a" * 64),
             "image short digest": whole_policy(rea_image="ghcr.io/example-owner/rea@sha256:abc"),
+            "both image keys": whole_policy(rea_image_env="RCF_TEST_IMAGE"),
+            "no image key": whole_policy(rea_image=None),
+            "lowercase image variable": whole_policy(rea_image=None, rea_image_env="image"),
+            "image variable not text": whole_policy(rea_image=None, rea_image_env=["RCF_TEST_IMAGE"]),
             "max_hypotheses": whole_policy(max_hypotheses=0),
             "max_loops": whole_policy(max_loops=6),
             "max_loops type": whole_policy(max_loops="2"),
@@ -260,6 +264,19 @@ class PolicyTests(unittest.TestCase):
         for name, policy in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 self.check(policy)
+
+    def test_the_image_may_come_from_a_variable_that_names_it_by_digest(self):
+        policy = analyze_policy(rea_image=None, rea_image_env="RCF_TEST_IMAGE")
+        self.check({"analyze": policy, "allow_device_access": not ISOLATED})
+        with patch.dict(os.environ, {"RCF_TEST_IMAGE": IMAGE}):
+            self.assertEqual(analyze.rea_image(policy), IMAGE)
+        for value in (None, "ghcr.io/example-owner/rea:latest"):
+            with patch.dict(os.environ, {"RCF_TEST_IMAGE": value or ""}):
+                if value is None:
+                    os.environ.pop("RCF_TEST_IMAGE")
+                with self.assertRaisesRegex(ValueError, "Variable RCF_TEST_IMAGE") as caught:
+                    analyze.rea_image(policy)
+                self.assertNotIn("latest", str(caught.exception))
 
     def test_the_delivery_policy_validates_the_key_too(self):
         with self.assertRaises(ValueError):

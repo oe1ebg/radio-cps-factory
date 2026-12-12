@@ -505,10 +505,11 @@ class BenchGates:
         if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
             problems.append("Archon 0.19.x is required")
         policy: dict[str, Any] = {}
+        source: dict[str, Any] = {}
         try:
-            whole = json.loads((self.cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
-            if not isinstance(whole, dict) or "bench" not in whole:
-                raise ValueError(rcf.POLICY_FILE + " has no bench key")
+            whole, source = rcf.load_policy(rcf.checkout_reader(self.cwd))
+            if "bench" not in whole:
+                raise ValueError("The project policy has no bench key")
             bench.validate_bench(whole["bench"])
             policy = whole["bench"]
         except (OSError, ValueError) as exc:
@@ -532,7 +533,7 @@ class BenchGates:
         ready = not problems
         commands = [{"id": c["id"], "params": c.get("params", {}), "argv": c["argv"]} for c in policy.get("commands", [])]
         result = {"schema_version": 1, "ready": ready, "problems": problems, "policy_digest": rcf.sha(policy) if policy else None,
-                  "commands": json.dumps(commands, ensure_ascii=False),
+                  "policy_source": source, "commands": json.dumps(commands, ensure_ascii=False),
                   "agents": json.dumps([a["id"] for a in bench.agents(policy)]), "max_steps": bench.setting(policy, "max_steps") if policy else 0,
                   "vm_check": bool(policy.get("vm_env")), "archon": version["stdout"].strip()[:80] if version else None,
                   "checked_at": rcf.now()}

@@ -14,7 +14,7 @@ Rework brief (`none` for the first specification): $spec-decide.output.brief
 
 When the brief is not `none`, this is a rework. Read your previous specification (`previous_specification`) and revise it. Fix every gate `problems` entry. Settle each of your earlier `questions` with the owner's `owner_answers`. Apply `owner_feedback`. When the brief says `keep`, return the previous specification unchanged. Do not ask again what the owner already answered.
 
-Read the project's `AGENTS.md`, its specification file (see `spec_file` in `.archon/radio-cps-factory.json`, default `SPEC.md`), its notes and the code the request touches.
+Read the project's `AGENTS.md`, its specification file (see `spec_file` in `$ARTIFACTS_DIR/policy.json`, default `SPEC.md`), its notes and the code the request touches.
 
 When the policy names a `rulings_file`, read it: it holds the owner's standing rulings, decisions the owner already made for this project. Do not list a decision in `decisions` when a ruling settles it; follow the ruling, and name it in `summary` ("Ruling applied: …"). A ruling never settles a question the request leaves open about this change, a new dependency, or a change to safety or protected paths: those still go to the owner. When the request contradicts a ruling, list it in `decisions`.
 

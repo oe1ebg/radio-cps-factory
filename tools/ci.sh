@@ -21,7 +21,7 @@ copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
 git -C "$copy" init -q
 mkdir -p "$copy/.archon/workflows/rcf"
-cp -R archon-plugin.json .shared docs "$copy/.archon/workflows/rcf/"
+cp -R archon-plugin.json .shared docs profiles "$copy/.archon/workflows/rcf/"
 [ -d .pack ] && cp -R .pack "$copy/.archon/workflows/rcf/"
 workflows=""
 for f in */*.yaml; do

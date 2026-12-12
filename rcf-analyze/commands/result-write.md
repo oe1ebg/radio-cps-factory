@@ -30,7 +30,7 @@ The checkout can already hold your change of an earlier round or of an interrupt
 
 ## Run the checks
 
-After you write the test, run each check of `analyze.checks` in the repository's policy file `.archon/radio-cps-factory.json` with the `run_check` tool (input `{"id": "<check id>"}`), and fix your docs and test until they pass. It refuses a change outside the paths above or with a leak finding. The gate runs every check again and decides.
+After you write the test, run each check of `analyze.checks` in the project policy (`$ARTIFACTS_DIR/policy.json`) with the `run_check` tool (input `{"id": "<check id>"}`), and fix your docs and test until they pass. It refuses a change outside the paths above or with a leak finding. The gate runs every check again and decides.
 
 ## Rules for the test
 

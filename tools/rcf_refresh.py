@@ -45,9 +45,8 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true", help="merge, check and push (default: list only)")
     args = parser.parse_args()
     repo = Path(args.project).resolve()
-    if not (repo / rcf.POLICY_FILE).is_file():
-        raise SystemExit(rcf.POLICY_FILE + " is missing in " + str(repo))
     try:
+        rcf.load_policy(rcf.checkout_reader(repo))
         _, remote, _ = rcf.checkout_target(repo)
         rcf.use_tool_app_token(repo, remote, PERMISSIONS if args.apply else LIST_PERMISSIONS)
     except ValueError as exc:

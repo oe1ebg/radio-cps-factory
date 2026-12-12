@@ -360,12 +360,15 @@ class AnalyzeGates:
             problems.append("Archon 0.19.x is required")
         whole: dict[str, Any] = {}
         policy: dict[str, Any] = {}
+        source: dict[str, Any] = {}
         try:
-            loaded = json.loads((self.cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
+            loaded, source = rcf.load_policy(rcf.checkout_reader(self.cwd))
             analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
             whole, policy = loaded, loaded["analyze"]
         except (OSError, ValueError) as exc:
             problems.append("Analyze policy: " + str(exc))
+        if whole:
+            self.save("policy.json", whole)
         context: dict[str, Any] = {}
         coverage = None
         if policy:
@@ -417,7 +420,7 @@ class AnalyzeGates:
             problems += self.take_repository()
         ready = not problems
         self.save("preflight.json", {"schema_version": 1, "ready": ready, "problems": problems, "coverage": coverage,
-                                     "archon": version["stdout"].strip()[:80] if version else None, "checked_at": rcf.now()})
+                                     "policy_source": source, "archon": version["stdout"].strip()[:80] if version else None, "checked_at": rcf.now()})
         if not ready:
             self.notice("preflight", "Analysis stopped at preflight: " + str(len(problems)) + " problems",
                         stage="preflight", status="refused")
@@ -649,7 +652,11 @@ class AnalyzeGates:
         podman = self.podman or shutil.which("podman")
         if not podman:
             return ["podman is not installed; the static lane runs rea-container with podman"]
-        found = rcf.execute([podman, "image", "exists", policy["rea_image"]], self.cwd, PODMAN_SECONDS)
+        try:
+            image = analyze.rea_image(policy)
+        except ValueError as exc:
+            return [str(exc)]
+        found = rcf.execute([podman, "image", "exists", image], self.cwd, PODMAN_SECONDS)
         if found["exit_code"] != 0:
             return ["The rea-container image (analyze rea_image) is not on this machine. Pull it by its digest first; "
                     "the run never pulls"]
@@ -699,7 +706,7 @@ class AnalyzeGates:
         args = ["run", "-i", "--rm", "--pull=never", "--network=none", "--cap-drop=ALL",
                 "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,size=1g",
                 "--tmpfs", "/home/node:rw,size=512m,mode=1777", "-v", str(self.data_dir(policy)) + ":/samples:ro",
-                "-v", self.volume() + ":/out:U", policy["rea_image"]]
+                "-v", self.volume() + ":/out:U", analyze.rea_image(policy)]
         return {"mcpServers": {REA_SERVER: {"command": str(Path(podman).resolve()), "args": args, "env": {}}}}
 
     def write_rea_config(self) -> None:
@@ -1965,7 +1972,7 @@ def end_codes(status: str, cwd: Path | None) -> set[str]:
     try:
         if cwd is None:
             raise ValueError("No checkout")
-        loaded = json.loads((cwd / rcf.POLICY_FILE).read_text(encoding="utf-8"))
+        loaded, _ = rcf.load_policy(rcf.checkout_reader(cwd))
         analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
         return {c["id"] for c in loaded["analyze"]["checks"]} | {"coverage"}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

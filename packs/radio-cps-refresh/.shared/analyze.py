@@ -35,7 +35,7 @@ ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The rea-container image, pinned by digest. A tag alone can change under the same name.
 REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9](?:[a-z0-9._/-]{0,198}[a-z0-9])?"
                        r"@sha256:[0-9a-f]{64}")
-ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "max_hypotheses", "docs_paths", "test_paths", "bench",
+ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "rea_image_env", "max_hypotheses", "docs_paths", "test_paths", "bench",
                 "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
                 "max_open_questions", "publication", "generated_paths", "new_id", "lock"}
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
@@ -53,8 +53,23 @@ RESERVED_ENVS = {"FACTORY_SIGNING_CONFIG", "FACTORY_GH_TOKEN", "GH_TOKEN", "GITH
                  "SSH_AUTH_SOCK", "HOME", "PATH", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH",
                  "ARCHON_GITHUB_APP_REPO", "ARCHON_GIT_CREDENTIAL", "ARCHON_GIT_CREDENTIAL_PORT",
                  "ARCHON_PORT"}
+
+def rea_image(analyze: dict[str, Any]) -> str:
+    """The rea-container image: the policy's rea_image, or the value of the variable rea_image_env names. It must be
+    pinned by digest. An error names the variable, never its value."""
+    where = "Policy analyze rea_image"
+    image = analyze.get("rea_image")
+    if "rea_image_env" in analyze:
+        where = "Variable " + str(analyze["rea_image_env"]) + " (analyze rea_image_env)"
+        image = os.environ.get(analyze["rea_image_env"])
+    if not isinstance(image, str) or not REA_IMAGE.fullmatch(image):
+        raise ValueError(where + " must be the rea-container image pinned by digest: "
+                         "ghcr.io/<owner>/<name>@sha256:<64 hex digits>. A tag alone is refused")
+    return image
+
+
 # Files the result commit may never touch, whatever docs_paths and test_paths say.
-NEVER_IN_RESULT = (".archon/radio-cps-factory.json", ".claude/settings.json", ".rcf-analyze/rea-mcp.json")
+NEVER_IN_RESULT = (".archon/factory.json", ".archon/radio-cps-factory.json", ".claude/settings.json", ".rcf-analyze/rea-mcp.json")
 
 # The property names and grades of rcf-oracle (rcf-oracle.yaml, answer.facts).
 PROPERTIES = ("offset", "length", "size", "type", "encoding", "enum_values", "range", "scale", "unit", "default",
@@ -209,10 +224,13 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
     timeout = coverage.get("timeout_seconds", 300)
     if type(timeout) is not int or not 1 <= timeout <= 7200:
         raise ValueError("Policy analyze coverage timeout_seconds must be 1..7200")
-    image = analyze.get("rea_image")
-    if not isinstance(image, str) or not REA_IMAGE.fullmatch(image):
-        raise ValueError("Policy analyze rea_image must be the rea-container image pinned by digest: "
-                         "ghcr.io/<owner>/<name>@sha256:<64 hex digits>. A tag alone is refused")
+    if ("rea_image" in analyze) == ("rea_image_env" in analyze):
+        raise ValueError("Policy analyze must set exactly one of rea_image and rea_image_env")
+    if "rea_image_env" in analyze:
+        if not isinstance(analyze["rea_image_env"], str) or not ENV_NAME.fullmatch(analyze["rea_image_env"]):
+            raise ValueError("Policy analyze rea_image_env must name an environment variable (A-Z, 0-9, _)")
+    else:
+        rea_image(analyze)
     for key, (_, low, high) in LIMITS.items():
         if key in analyze and (type(analyze[key]) is not int or not low <= analyze[key] <= high):
             raise ValueError("Policy analyze " + key + " must be a whole number, " + str(low) + ".." + str(high))

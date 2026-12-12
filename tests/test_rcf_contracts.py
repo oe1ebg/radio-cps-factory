@@ -1009,7 +1009,8 @@ class LayoutTests(unittest.TestCase):
                 self.assertRegex(fixture.read_text(encoding="utf-8"), r"(?m)^fixture:$", fixture.name)
 
     def test_no_yaml_outside_the_workflow_folders(self):
-        for folder in ("tests", "docs", "tools", ".shared", "packs/radio-cps-refresh/.shared"):
+        for folder in ("tests", "docs", "tools", ".shared", "profiles", "packs/radio-cps-refresh/.shared",
+                       "packs/radio-cps-refresh/profiles"):
             self.assertEqual([str(p) for p in (ROOT / folder).rglob("*.y*ml")], [], folder)
 
     def test_the_refresh_pack_holds_its_own_copy_of_shared(self):
@@ -1019,6 +1020,12 @@ class LayoutTests(unittest.TestCase):
                     if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
         self.assertEqual(files(REFRESH_PACK / ".shared"), files(ROOT / ".shared"),
                          "run: rsync -a --delete --exclude __pycache__ --exclude '*.pyc' .shared/ packs/radio-cps-refresh/.shared/")
+
+    def test_the_refresh_pack_holds_its_own_copy_of_the_profiles(self):
+        def files(folder):
+            return {p.relative_to(folder): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+        self.assertEqual(files(REFRESH_PACK / "profiles"), files(ROOT / "profiles"),
+                         "run: rsync -a --delete profiles/ packs/radio-cps-refresh/profiles/")
 
     def test_no_pack_file_is_a_symlink(self):
         self.assertEqual([str(p) for p in (ROOT / "packs").rglob("*") if p.is_symlink()], [])

@@ -217,6 +217,18 @@ class PolicyRouteTests(unittest.TestCase):
             answer = {"classification": {"route": "analyze", "reason": "needs_analysis", "affected_paths": []}}
             self.assertEqual(gates.triage_route(answer)["route"], "owner")
 
+    def test_the_gate_reads_a_descriptor_and_refuses_two_sources(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            root = Path(temp)
+            (root / ".archon").mkdir()
+            gates = triage.TriageGates(root)
+            (root / ".archon" / "factory.json").write_text(json.dumps({
+                "schema_version": 1, "profile": "product", "checks": [{"id": "unit", "argv": ["python3", "-V"]}],
+                "qa_allowed_executables": ["python3"]}), encoding="utf-8")
+            self.assertEqual(gates.triage_routes({}), {"routes": "deliver", "count": 1})
+            (root / ".archon" / "radio-cps-factory.json").write_text(json.dumps(delivery()), encoding="utf-8")
+            self.assertEqual(gates.triage_routes({}), {"routes": "none", "count": 0})
+
     def test_the_action_runs_through_rcf_main(self):
         with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
             root = Path(temp)

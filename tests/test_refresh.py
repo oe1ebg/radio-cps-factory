@@ -477,6 +477,23 @@ class RefreshActionTests(RefreshRepo):
         self.assertEqual(set(result), set(declared.split("required: [", 1)[1].split("]", 1)[0].split(", ")))
         self.assertEqual(json.loads(record.read_text())["refreshed"], [URL])
 
+    def descriptor_text(self):
+        argv = ["python3", "-c", "pass"]
+        return json.dumps({"schema_version": 1, "profile": "product", "refresh_prs": True, "publication": "pull-request",
+                           "checks": [{"id": "unit", "argv": argv, "timeout_seconds": 60}], "qa_allowed_executables": ["python3"]})
+
+    def test_a_descriptor_on_the_target_opts_in_through_its_profile(self):
+        self.advance_main({"docs/other.md": "x\n"})  # clones the origin as `other`
+        (self.root / "other" / ".archon" / "radio-cps-factory.json").unlink()
+        self.advance_main({".archon/factory.json": self.descriptor_text()})
+        result, _ = self.action([self.pr()])
+        self.assertEqual((result["opted_in"], result["refreshed"], result["errors"]), (True, 1, 0))
+
+    def test_a_target_with_both_policy_files_is_not_refreshed(self):
+        self.advance_main({".archon/factory.json": self.descriptor_text()})
+        with self.assertRaisesRegex(ValueError, "policy_two_sources"):
+            self.action([self.pr()])
+
     def test_an_error_fails_the_run_after_the_record_is_written(self):
         self.advance_main({".archon/radio-cps-factory.json": json.dumps(checked_policy(refresh_prs=True))})
         with self.assertRaisesRegex(ValueError, "changed while it was checked"):
