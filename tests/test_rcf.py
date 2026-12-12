@@ -1493,7 +1493,7 @@ class RoundTests(Repo):
                          {"rcf.deliver_runs": 1, "rcf.deliver_escalated": 0, "rcf.deliver_rounds": verdict["round"]})
         published = self.gates.publish({})
         self.assertEqual(published["status"], "PUSHED")
-        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_published": 1})
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 0})
         self.assertNotIn("metrics", self.gates.read("publication.json"))
         self.assertIn("rcf-deliver-1", subprocess.run(["git", "branch", "--list"], cwd=self.root / "origin.git",
                                                       capture_output=True, text=True).stdout)
@@ -1960,6 +1960,7 @@ class RoundTests(Repo):
             published = self.gates.publish({})
         self.assertEqual((published["status"], published["base"]), ("PR_OPEN", "main"))
         self.assertEqual(forge.of("pr.create")[0]["base"], "main")
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 1})
 
     def start_on(self, ref, publish_earlier=False, cut_from_main=False, **overrides):
         pol = policy(publication="pull-request", **overrides)
@@ -1998,6 +1999,8 @@ class RoundTests(Repo):
         branch = self.continue_open_pr()
         published, created_base, body = self.publish_with_fake_forge(view=F.open_pr(52))
         self.assertEqual((published["status"], published["pr_url"], created_base), ("PR_UPDATED", F.pr_url(52), None))
+        # A later run on an open PR does not count it as opened again.
+        self.assertEqual({r["name"]: r["value"] for r in published["metrics"]}, {"rcf.deliver_prs_opened": 0})
         self.assertEqual(self.forge.of("pr.view"), [{"selector": {
             "kind": "head", "repo": F.REPO, "headRepo": F.REPO, "head": branch, "state": "open"}}])
         comment, = self.forge.of("comment.upsert")

@@ -63,8 +63,8 @@ A delivery run has these steps. The Console shows them as the phases of the run,
 
 The cards of [`.shared/metric-views.json`](.shared/metric-views.json) read numbers that gates record. A record holds numbers only. It holds no path, no project name and no oracle content.
 
-- **Changes published**, delivery runs and escalated runs: `Gates.publish` and `Gates.result` (rcf-deliver).
-- **Cost per published change**: the cost of the delivery runs divided by the published changes. It is a floor.
+- **Pull requests opened**, delivery runs and escalated runs: `Gates.publish` and `Gates.result` (rcf-deliver). Only a newly opened pull request counts. A later run that updates an open pull request, a plain push and a change kept local count nothing.
+- **Cost per opened pull request**: the cost of the delivery runs divided by the opened pull requests. It is a floor.
 - **Rounds to a ready candidate**: `Gates.result`, for a ready candidate.
 - **Oracle checks passed**: `Gates.checkpoint`, as a share of the oracle checks that ran.
 - **Issues triaged**: the route gate of rcf-triage, with one count per route.

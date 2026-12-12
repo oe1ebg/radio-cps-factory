@@ -148,7 +148,7 @@ METRICS: dict[str, tuple[str, str, str]] = {
     "rcf.deliver_runs": ("count", "runs", "rcf-deliver"),
     "rcf.deliver_escalated": ("count", "runs", "rcf-deliver"),
     "rcf.deliver_rounds": ("score", "rounds", "rcf-deliver"),
-    "rcf.deliver_published": ("count", "changes", "rcf-deliver"),
+    "rcf.deliver_prs_opened": ("count", "prs", "rcf-deliver"),
     "rcf.analyze_candidates": ("count", "findings", "rcf-analyze"),
     "rcf.analyze_candidates_confirmed": ("count", "findings", "rcf-analyze"),
     "rcf.analyze_candidates_evidence": ("count", "findings", "rcf-analyze"),
@@ -6025,7 +6025,9 @@ class Gates:
         self.notice("published", {"PR_OPEN": "Opened ", "PR_UPDATED": "Updated "}.get(result["status"], "Pushed ")
                     + ("draft PR " if result.get("draft") else "PR " if result.get("pr_url") else "branch ")
                     + str(result.get("pr_url") or result["branch"]), stage="publish", status=result["status"].lower())
-        return {**result, "metrics": metric_records({"rcf.deliver_published": int(result["status"] != "KEPT_LOCAL")})}
+        # Only a newly opened PR counts. An update of an open PR (PR_UPDATED), a plain push (PUSHED) and KEPT_LOCAL open
+        # none, so a later run on the same change does not count it again.
+        return {**result, "metrics": metric_records({"rcf.deliver_prs_opened": int(result["status"] == "PR_OPEN")})}
 
     def set_draft(self, result: dict[str, Any], existing: dict[str, Any]) -> None:
         """Put a ready PR back to draft. When the forge cannot, the PR keeps its state and publication.json records
