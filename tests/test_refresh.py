@@ -268,6 +268,13 @@ class RefreshTests(RefreshRepo):
                 checks = [o for a, o in zip(self.calls, self.options) if a[:2] == [T.PY, "-c"]]
                 self.assertEqual([o["isolate"] for o in checks], [not allow_devices])
 
+    def test_a_refresh_check_runs_niced_with_the_gate_marker(self):
+        self.advance_main({".archon/radio-cps-factory.json": json.dumps(checked_policy(check_niceness=3, check_jobs=2))})
+        self.assertEqual(self.refresh()["refreshed"], [URL])
+        check = next(o for a, o in zip(self.calls, self.options) if a[:2] == [T.PY, "-c"])
+        self.assertEqual(check["nice"], 3)
+        self.assertEqual((check["env"]["RCF_GATE_CHECK"], check["env"]["RCF_CHECK_JOBS"]), ("1", "2"))
+
     def test_a_branch_of_a_live_run_is_left_alone(self):
         before = self.remote_head()
         self.advance_main()

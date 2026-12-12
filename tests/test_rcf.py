@@ -547,6 +547,46 @@ class NestedSandboxEnvTests(unittest.TestCase):
         self.assertEqual(rcf.execute(self.MARKER, Path.cwd(), isolate=True)["stdout"].strip(), "1")
 
 
+class CheckLimitsTests(unittest.TestCase):
+    """Gate-run commands run niced, are told they run under the gate, and get the optional job cap."""
+    PROBE = [PY, "-c", "import os; print(os.nice(0), os.environ.get('RCF_GATE_CHECK'), os.environ.get('RCF_CHECK_JOBS'),"
+             " os.environ.get('MAKEFLAGS'), os.environ.get('CARGO_BUILD_JOBS'), os.environ.get('RUST_TEST_THREADS'),"
+             " os.environ.get('PYTEST_XDIST_AUTO_NUM_WORKERS'))"]
+
+    def run_probe(self, policy, **kwargs):
+        limits = rcf.check_limits(policy)
+        with patch.dict(os.environ, {}, clear=False):
+            for name in ("RCF_CHECK_JOBS", "MAKEFLAGS"):
+                os.environ.pop(name, None)
+            return rcf.execute(self.PROBE, Path.cwd(), env=limits["env"], nice=limits["nice"], **kwargs)["stdout"].split()
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX nice")
+    def test_default_is_niceness_10_and_the_marker_without_a_job_cap(self):
+        base = os.nice(0)
+        self.assertEqual(self.run_probe({}), [str(base + 10), "1", "None", "None", "None", "None", "None"])
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX nice")
+    def test_niceness_0_leaves_the_priority_and_keeps_the_marker(self):
+        self.assertEqual(self.run_probe({"check_niceness": 0})[:2], [str(os.nice(0)), "1"])
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX nice")
+    def test_job_cap_sets_the_usual_variables(self):
+        self.assertEqual(self.run_probe({"check_jobs": 3})[2:], ["3", "-j3", "3", "3", "3"])
+
+    @unittest.skipUnless(DARWIN and Path("/usr/bin/sandbox-exec").exists(), "needs macOS sandbox-exec")
+    def test_niceness_applies_inside_the_isolation(self):
+        self.assertEqual(self.run_probe({}, isolate=True)[:2], [str(os.nice(0) + 10), "1"])
+
+    def test_a_missing_nice_command_fails_closed_and_niceness_0_needs_none(self):
+        with patch.object(rcf.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "check_niceness"):
+                rcf.nice_prefix(10)
+            self.assertEqual(rcf.nice_prefix(0), [])
+
+    def test_the_marker_does_not_replace_the_sandbox_marker(self):
+        self.assertNotIn("RCF_NESTED_SANDBOX", rcf.check_limits({})["env"])
+
+
 class LinuxIsolationTests(unittest.TestCase):
     """On Linux, bubblewrap gives gate commands an empty /dev; only the radio port is bound in. Fails closed."""
     def linux(self, which="/usr/bin/bwrap", probe=""):
@@ -4630,6 +4670,26 @@ class SecretDenialTests(Repo):
             self.assertIn(name, out)
         self.assertIn("RCF_TEST_DENY", os.environ)  # the gate itself keeps its environment
 
+    def test_a_gate_run_check_starts_with_the_policy_limits(self):
+        self.start_secret_policy(check_niceness=4, check_jobs=2)
+        seen = []
+        with patch.object(rcf, "execute", lambda argv, cwd, *a, **kw: seen.append(kw) or
+                          {"argv": argv, "exit_code": 0, "stdout": "", "stderr": "", "timed_out": False}):
+            self.gates.run({"id": "unit", "argv": ["tool"]})
+        self.assertEqual(seen[0]["nice"], 4)
+        self.assertEqual((seen[0]["env"]["RCF_GATE_CHECK"], seen[0]["env"]["RCF_CHECK_JOBS"]), ("1", "2"))
+
+    def test_a_radio_check_starts_niced_with_the_limits(self):
+        popen = patch.object(rcf.subprocess, "Popen")
+        with popen as started, patch.object(rcf, "isolation_prefix", return_value=["iso"]):
+            started.return_value.communicate.return_value = ("", "")
+            started.return_value.returncode = 0
+            rcf.run_radio_command(["tool"], self.repo, 30, RADIO_PORT, (), None, rcf.check_limits({"check_jobs": 2}))
+        argv, env = started.call_args.args[0], started.call_args.kwargs["env"]
+        self.assertEqual(argv[:2], ["iso", shutil.which("nice")])
+        self.assertEqual(argv[-1], "tool")
+        self.assertEqual((env["RCF_GATE_CHECK"], env["RCF_CHECK_JOBS"]), ("1", "2"))
+
     def test_oracle_checks_and_generate_commands_get_none_either(self):
         self.start_secret_policy()
         seen = []
@@ -5453,6 +5513,14 @@ class SeveralRadiosTests(Repo):
         record = json.loads((self.gates.artifacts / "rounds/1/radio.json").read_text())
         self.assertEqual([(c["radio"], c["id"], c["exit_code"]) for c in record["checks"]],
                          [("alpha", "alpha-read", 0), ("beta", "beta-read", 0)])
+
+    def test_the_radio_loop_starts_each_local_check_niced_with_the_marker(self):
+        with patch.object(rcf, "run_radio_command", wraps=rcf.run_radio_command) as started:
+            radio, _ = self.run_both()
+        self.assertEqual(radio["status"], "PASS", radio)
+        self.assertEqual(started.call_count, 2)
+        for call in started.call_args_list:
+            self.assertEqual((call.args[-1]["nice"], call.args[-1]["env"]["RCF_GATE_CHECK"]), (rcf.CHECK_NICENESS_DEFAULT, "1"))
 
     def test_a_missing_second_radio_blocks_before_anything_runs(self):
         radio, result = self.run_both({"RCF_PORT_B": "/dev/cu.not-attached"})

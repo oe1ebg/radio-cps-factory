@@ -316,11 +316,12 @@ class Refresh:
         rcf.git(self.cwd, "clone", "--quiet", "--shared", "--no-checkout", common, str(clone))
         rcf.git(clone, "checkout", "--quiet", "--detach", commit)
         failed = []
+        limits = rcf.check_limits(self.policy)
         for item in items:
             rcf.safe_argv(item["argv"])
-            result = rcf.execute(item["argv"], clone, item.get("timeout_seconds", 300), env=env,
+            result = rcf.execute(item["argv"], clone, item.get("timeout_seconds", 300), env={**limits["env"], **env},
                                  isolate=self.policy.get("allow_device_access") is not True,
-                                 secrets=rcf.secrets_for(self.policy, cwd=self.cwd))
+                                 secrets=rcf.secrets_for(self.policy, cwd=self.cwd), nice=limits["nice"])
             if self.logs:
                 log = self.logs / number / (item["id"] + ".log")
                 log.parent.mkdir(parents=True, exist_ok=True)

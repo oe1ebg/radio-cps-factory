@@ -131,7 +131,7 @@ POLICY_KEYS = frozenset((
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
     "ci_checks", "ci_wait_seconds", "always_affected",
-    "commit_trailers", "bench", "analyze"))
+    "commit_trailers", "bench", "analyze", "check_niceness", "check_jobs"))
 
 
 # ---------------------------------------------------------------- utilities
@@ -256,6 +256,39 @@ def sandbox_env(prefix: list[str]) -> dict[str, str]:
     return dict(NESTED_SANDBOX_ENV) if prefix[:1] == ["/usr/bin/sandbox-exec"] else {}
 
 
+# Gate-run commands (checks, generate and qa_setup steps, oracle and radio checks) run at a lower CPU priority, so a
+# parallel build cannot starve the machine. Policy check_niceness lowers it (0 turns it off); check_jobs caps the
+# parallel jobs of the usual tools. RCF_GATE_CHECK tells a project's own command that the gate runs it.
+CHECK_NICENESS_DEFAULT = 10
+CHECK_NICENESS_MAX = 19
+CHECK_JOBS_MAX = 1024
+GATE_CHECK_ENV = "RCF_GATE_CHECK"
+CHECK_JOBS_ENV = "RCF_CHECK_JOBS"
+
+
+def check_limits(policy: dict[str, Any]) -> dict[str, Any]:
+    """The niceness and the extra environment of a gate-run command, from the policy. Refuses a bad value: the
+    analyze and refresh paths do not run validate_policy."""
+    validate_types({k: policy[k] for k in ("check_niceness", "check_jobs") if k in policy})
+    env = {GATE_CHECK_ENV: "1"}
+    jobs = policy.get("check_jobs")
+    if jobs is not None:
+        n = str(jobs)
+        env.update({CHECK_JOBS_ENV: n, "CARGO_BUILD_JOBS": n, "RUST_TEST_THREADS": n, "MAKEFLAGS": "-j" + n,
+                    "PYTEST_XDIST_AUTO_NUM_WORKERS": n})
+    return {"nice": policy.get("check_niceness", CHECK_NICENESS_DEFAULT), "env": env}
+
+
+def nice_prefix(niceness: int) -> list[str]:
+    """The command that lowers the priority of what follows it, inside the isolation prefix; none at 0. Fails closed."""
+    if not niceness:
+        return []
+    found = shutil.which("nice")
+    if not found:
+        raise ValueError("No nice command on this platform; set check_niceness to 0 in the policy")
+    return [found, "-n", str(niceness)]
+
+
 def child_env(secrets: Secrets) -> dict[str, str]:
     """The process environment without the variables of secrets. PATH, HOME, LANG and the rest stay: builds need them."""
     return {k: v for k, v in os.environ.items() if k not in secrets.env}
@@ -313,8 +346,8 @@ ARCHON_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
             isolate: bool | None = None, device: str | None = None, hooks: bool = False,
-            secrets: Secrets | None = None, stdin: str | None = None, mask: bool = True) -> dict[str, Any]:
-    """Run argv (never a shell string). mask=False leaves a forge token in the output, for the one caller that reads it. stdin is text for the command's standard input; without it the command gets none. isolate=True denies device access except the one device given.
+            secrets: Secrets | None = None, stdin: str | None = None, mask: bool = True, nice: int = 0) -> dict[str, Any]:
+    """Run argv (never a shell string). mask=False leaves a forge token in the output, for the one caller that reads it. stdin is text for the command's standard input; without it the command gets none. isolate=True denies device access except the one device given. nice lowers the command's CPU priority.
     secrets takes variables out of the command's environment and denies it reading its paths, also without isolate;
     the record keeps the plain argv. A git command runs no project hooks unless hooks=True: hooks are code from
     the checkout, and only the gate's commit runs them, isolated like the checks."""
@@ -347,7 +380,7 @@ def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] 
     previous = {number: signal.signal(number, end_with_the_gate) for number in ARCHON_SIGNALS} if forward else {}
     timed_out = False
     try:
-        process = subprocess.Popen([*prefix, *run], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix), **(env or {}),
+        process = subprocess.Popen([*prefix, *nice_prefix(nice), *run], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix), **(env or {}),
                                                                 "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", start_new_session=True)
@@ -1164,9 +1197,11 @@ def validate_types(policy: dict[str, Any]) -> None:
     for key in ("allow_device_access", "approve_safety_changes", "stack", "refresh_prs", "ci_checks"):
         if key in policy and type(policy[key]) is not bool:
             raise ValueError("Policy " + key + " must be true or false")
-    for key, low in (("min_free_gb", 0), ("max_worktrees", 0)):
-        if key in policy and (type(policy[key]) is not int or policy[key] < low):
-            raise ValueError("Policy " + key + " must be a whole number, at least " + str(low))
+    for key, low, high in (("min_free_gb", 0, None), ("max_worktrees", 0, None), ("check_niceness", 0, CHECK_NICENESS_MAX),
+                           ("check_jobs", 1, CHECK_JOBS_MAX)):
+        if key in policy and (type(policy[key]) is not int or policy[key] < low or (high and policy[key] > high)):
+            raise ValueError("Policy " + key + " must be a whole number, at least " + str(low)
+                             + (", at most " + str(high) if high else ""))
     longest = NODE_TIMEOUT_SECONDS["ci"] - GATE_MARGIN_SECONDS  # the ci node must outlast its longest wait
     if "ci_wait_seconds" in policy and (type(policy["ci_wait_seconds"]) is not int
                                         or not 0 <= policy["ci_wait_seconds"] <= longest):
@@ -1699,16 +1734,17 @@ class deferred_signals:
 
 
 def run_radio_command(argv: list[str], cwd: Path, timeout: int, device: str, keep_fds: tuple[int, ...],
-                      secrets: Secrets | None = None) -> dict[str, Any]:
+                      secrets: Secrets | None = None, limits: dict[str, Any] | None = None) -> dict[str, Any]:
     """One radio check: only the radio's port open, as execute(isolate=True). Unlike execute(), nothing but its own
     timeout stops it. It runs in its own session, so a signal to the node's process group does not reach it, and it
     holds the radio locks too (keep_fds): the lock stays held while it runs, even when the gate is killed."""
     safe_argv(argv)
     secrets = secrets or Secrets()
+    limits = limits or {"nice": 0, "env": {}}
     prefix = isolation_prefix(False, device, secrets.paths)
     started = now()
-    process = subprocess.Popen([*prefix, *argv], cwd=cwd, env={**child_env(secrets), **sandbox_env(prefix),
-                                                                "GIT_TERMINAL_PROMPT": "0"},
+    process = subprocess.Popen([*prefix, *nice_prefix(limits["nice"]), *argv], cwd=cwd,
+                               env={**child_env(secrets), **sandbox_env(prefix), **limits["env"], "GIT_TERMINAL_PROMPT": "0"},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace", start_new_session=True, pass_fds=keep_fds)
     timed_out = False
@@ -2698,9 +2734,10 @@ class Gates:
 
     def run(self, item: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
         safe_argv(item["argv"])
-        result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300),
+        limits = check_limits(self.policy())
+        result = execute(item["argv"], cwd or self.cwd, item.get("timeout_seconds", 300), env=limits["env"],
                          isolate=not self.policy().get("allow_device_access", False),
-                         secrets=secrets_for(self.policy()))
+                         secrets=secrets_for(self.policy()), nice=limits["nice"])
         return {"id": item["id"], **result}
 
     def run_check(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -5300,7 +5337,7 @@ class Gates:
                                                 for a in check["argv"]]
                                         own = next(r["port_env"] for r in radios(policy) if r["id"] == radio_id)
                                         run = run_radio_command(argv, self.cwd, check.get("timeout_seconds", 600), port, keep,
-                                                                secrets_for(policy, own))
+                                                                secrets_for(policy, own), check_limits(policy))
                                     log = out / "log.txt"
                                     write_command_log(log, check["argv"], run["stdout"], run["stderr"])
                                     result["checks"].append({"id": check["id"], "radio": radio_id, "exit_code": run["exit_code"],
