@@ -25,14 +25,16 @@ class Host:
     def __init__(self, home: Path):
         self.home, self.repos, self.calls, self.check_ok = home, {}, [], True
         self.projects, self.remove_ok = {}, True
+        self.state, self.revision, self.state_ok = None, 0, True
 
-    def add(self, name, descriptor=None, old=None):
+    def add(self, name, descriptor=None, old=None, archived=False):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
-        self.repos[name] = {"branch": "main", "files": {k: v for k, v in files.items() if v is not None}}
+        self.repos[name] = {"branch": "main", "archived": archived, "files": {k: v for k, v in files.items() if v is not None}}
         self.projects["org/" + name] = "/checkouts/" + name
 
-    def __call__(self, argv, cwd=None):
+    def __call__(self, argv, cwd=None, input=None):
         self.calls.append(argv)
+        self.input = input
         if argv[0] == "gh":
             return self.gh(argv)
         return self.archon(argv[1:])
@@ -40,7 +42,7 @@ class Host:
     def gh(self, argv):
         if argv[1:3] == ["repo", "list"]:
             return {"code": 0, "err": "", "out": json.dumps([{"nameWithOwner": "org/" + n, "defaultBranchRef": {"name": r["branch"]}}
-                                                            for n, r in self.repos.items()])}
+                                                            for n, r in self.repos.items() if not r["archived"]])}
         path = argv[-1].split("/contents/")[1].split("?")[0]
         name = argv[-1].split("repos/org/")[1].split("/")[0]
         text = self.repos[name]["files"].get(path)
@@ -52,13 +54,28 @@ class Host:
         files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "resource": resource, "launch": {"inputs": {}}},
                                           "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "a"}},
                  base + "label.json": {"binding": {"bindingId": base + "label", "resource": resource, "launch": {"inputs": {}},
-                                                  "selector": {"repository": {"host": "github.com", "path": repo}}}}}
+                                                  "selector": {"repository": {"host": "github.com", "path": repo}}},
+                                       "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}}
         for name, value in files.items():
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_text(json.dumps(value))
         return files
 
+    def hand_written(self, pack, repo):
+        """A file at a path of the pack that has no provenance."""
+        base = pack + "-" + repo.replace("/", "-") + "-"
+        paths = [self.home / "triggers" / (base + "run-ended.json"), self.home / "bindings" / repo / (base + "label.json"),
+                 self.home / "bindings" / repo / (base + "run-ended.json")]
+        return any(p.exists() and "pack" not in json.loads(p.read_text()) for p in paths)
+
     def archon(self, args):
+        if args[:2] == ["state", "get"]:
+            return {"code": 0 if self.state_ok else 1, "err": "", "out": json.dumps({"revision": self.revision, "value": self.state})}
+        if args[:2] == ["state", "put"]:
+            if not self.state_ok or int(args[args.index("--if-revision") + 1]) != self.revision:
+                return {"code": 3, "out": "", "err": "revision_moved"}
+            self.state, self.revision = json.loads(self.input), self.revision + 1
+            return {"code": 0, "err": "", "out": json.dumps({"revision": self.revision})}
         if args[:2] == ["trigger", "check"]:
             return {"code": 0 if self.check_ok else 1, "out": "", "err": ""}
         if args[:2] == ["project", "list"]:
@@ -72,12 +89,14 @@ class Host:
             return {"code": 0, "out": "", "err": ""}
         if args[:2] == ["pack", "bindings"]:
             pack, repo = args[2], args[args.index("--repo") + 1].split("/", 1)[1]
+            if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
+                return {"code": 1, "out": "", "err": "counts as written by hand"}  # Archon writes nothing
             if "--dry-run" in args:
                 return {"code": 0, "out": "", "err": ""}  # Archon prints the plan and writes nothing
             if "--apply" in args:
                 files = self.written(pack, repo, {}, self.home / "bindings" / repo)
                 for name, value in files.items():
-                    if "pack" in value:
+                    if "selector" not in value["binding"]:
                         (self.home / "triggers").mkdir(parents=True, exist_ok=True)
                         (self.home / "triggers" / name).write_text(json.dumps(value))
             else:
@@ -101,8 +120,8 @@ class BindingTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def binder(self, **kwargs):
-        return fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, **kwargs)
+    def binder(self, apply=True, **kwargs):
+        return fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
 
     def run_all(self, **kwargs):
         lines = []
@@ -196,12 +215,132 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertIn("prod-2", events[0]["bindingId"])
 
-    def test_a_repository_that_left_the_listing_is_retired_too(self):
+    def test_a_repository_that_left_the_listing_is_kept_unless_asked(self):
         self.host.add("prod", descriptor=PRODUCT)
         self.run_all()
         del self.host.repos["prod"]
         code, lines = self.run_all()
-        self.assertEqual(lines["org/prod"]["action"], "retired")
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "kept", ["repo_not_listed"]))
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        self.assertEqual(lines["org/prod"]["profile"], None)
+        self.assertEqual(self.run_all(retire_missing=True)[1]["org/prod"]["action"], "retired")
+        self.assertFalse(list((self.home / "triggers").glob("*.json")))
+
+    def test_an_archived_repository_keeps_its_bindings(self):
+        self.host.add("old", descriptor=PRODUCT)
+        self.run_all()
+        self.host.repos["old"]["archived"] = True
+        code, lines = self.run_all()
+        self.assertEqual((lines["org/old"]["action"], lines["org/old"]["codes"]), ("kept", ["repo_not_listed"]))
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        self.assertEqual(len(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]), 1)
+
+    def test_bindings_the_tool_did_not_record_are_kept(self):
+        self.host.add("web", descriptor=json.dumps({"schema_version": 1, "profile": "site"}))
+        self.run_all()
+        self.host.state, self.host.revision = None, 0  # bound by hand: the same files, no record
+        del self.host.repos["web"]["files"][".archon/factory.json"]
+        code, lines = self.run_all()
+        self.assertEqual((lines["org/web"]["action"], lines["org/web"]["codes"]), ("kept", ["bindings_not_ours"]))
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "remove"]])
+
+    def test_a_hand_written_trigger_file_is_not_the_packs_and_is_never_removed(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        path = next((self.home / "triggers").glob("*.json"))
+        value = json.loads(path.read_text())
+        del value["pack"]
+        path.write_text(json.dumps(value))
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.run_all()
+        self.assertTrue(path.exists())
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "remove"] and value["binding"]["bindingId"] in c])
+
+    def test_a_hand_written_file_at_a_pack_path_refuses_the_repository_without_force(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        base = "radio-cps-factory-org-prod-"
+        mine = self.home / "triggers" / (base + "run-ended.json")
+        mine.parent.mkdir(parents=True)
+        mine.write_text(json.dumps({"binding": {"bindingId": "hand"}}))
+        for apply in (False, True):
+            code, lines = self.run_all(apply=apply)
+            self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "refused", ["archon_refused"]))
+        self.assertEqual(json.loads(mine.read_text()), {"binding": {"bindingId": "hand"}})
+        self.assertFalse(list((self.home / "bindings").rglob("*.json")))
+        self.assertTrue(all("--force" not in c for c in self.host.calls))
+
+    def test_a_hand_written_event_binding_with_a_wanted_id_refuses_and_other_ones_survive(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        mine = {"bindingId": "radio-cps-factory-org-prod-label", "resource": "other"}
+        other = {"bindingId": "hand-other", "resource": "radio-cps-factory:github.com/org/prod:x",
+                 "selector": {"repository": {"host": "github.com", "path": "org/prod"}}}
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [mine, other]}}]}))
+        before = self.sources.read_text()
+        code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
+        self.assertEqual((self.sources.read_text(), self.host.applied(), self.host.state), (before, [], None))
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [other]}}]}))
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "retired")
+        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [other])
+
+    def test_provenance_files_that_match_the_plan_are_adopted_and_later_retired(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        self.host.state, self.host.revision = None, 0  # bound by an earlier version of the tool
+        before = len(self.host.applied())
+        code, lines = self.run_all()
+        self.assertEqual(lines["org/prod"]["action"], "bound")
+        self.assertEqual(len(self.host.applied()), before)
+        self.assertIn("org/prod", self.host.state["repos"])
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "retired")
+        self.assertEqual(self.host.state, {"repos": {}})
+
+    def test_a_refresh_pack_bound_by_hand_is_kept_when_refresh_prs_is_off(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.written("radio-cps-refresh", "org/prod", {}, self.home / "bindings" / "org/prod")
+        self.run_all()
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
+        self.assertTrue(list((self.home / "bindings" / "org/prod").glob("radio-cps-refresh-*")))
+
+    def test_an_unreadable_or_unwritable_record_stops_the_tool(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.state_ok = False
+        with self.assertRaises(fb.Stop):
+            self.run_all()
+        self.assertEqual(self.host.applied(), [])
+        self.host.state_ok = True
+        self.host.state = {"repos": {"org/x": "wrong"}}
+        with self.assertRaises(fb.Stop):
+            self.run_all()
+        self.host.state = None
+        binder = self.binder()
+        binder.record_load()
+        self.host.revision += 1  # another process wrote it first
+        with self.assertRaises(fb.Stop):
+            binder.remember("org/prod", "p", [])
+
+    def test_no_archon_call_uses_force(self):
+        self.host.add("prod", descriptor=PRODUCT_REFRESH)
+        self.run_all()
+        self.host.repos["prod"]["files"][".archon/factory.json"] = PRODUCT
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.run_all()
+        self.assertTrue(all("--force" not in c for c in self.host.calls))
+
+    def test_the_command_line_only_plans_unless_apply_is_given(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        with patch("builtins.print"):
+            self.assertEqual(fb.main(["--owner", "org", "--sources", str(self.sources), "--pack-dir", "/pack"], self.host), 0)
+        self.assertFalse(list(self.home.glob("triggers")) or list(self.home.glob("bindings")))
+        self.assertTrue(all("--dry-run" in c for c in self.host.applied()))
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["state", "put"]])
+        with self.assertRaises(SystemExit):
+            fb.main(["--owner", "org", "--apply", "--dry-run"], self.host)
 
     def test_both_files_are_refused_and_nothing_is_bound(self):
         self.host.add("both", descriptor=PRODUCT, old=PRODUCT)
@@ -247,13 +386,27 @@ class BindingTests(unittest.TestCase):
             self.run_all()
         self.assertEqual(len(self.host.applied()), 1)  # the second repository was not bound
 
-    def test_a_dry_run_changes_nothing(self):
+    def test_a_plan_changes_nothing(self):
         self.host.add("prod", descriptor=PRODUCT)
-        code, lines = self.run_all(dry_run=True)
-        self.assertEqual(lines["org/prod"]["action"], "bound")
+        code, lines = self.run_all(apply=False)
+        self.assertEqual(lines["org/prod"]["action"], "would_bind")
+        self.assertIsNone(self.host.state)
         self.assertTrue(all("--dry-run" in c for c in self.host.applied()))
         self.assertFalse(list((self.home / "triggers").glob("*.json")) if (self.home / "triggers").exists() else [])
         self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [])
+
+    def test_a_plan_keeps_bindings_it_would_retire(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        code, lines = self.run_all(apply=False)
+        self.assertEqual(lines["org/prod"]["action"], "would_retire")
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        self.assertTrue(list((self.home / "bindings").rglob("*.json")))
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "remove"]])
+        del self.host.repos["prod"]
+        self.assertEqual(self.run_all(apply=False, retire_missing=True)[1]["org/prod"]["action"], "would_retire")
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
 
 
 if __name__ == "__main__":

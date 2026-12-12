@@ -157,15 +157,15 @@ Its checklists, for the workflows, CI, labels, bindings and the machine, are in 
 
 ## Bind repositories
 
-`tools/factory_bindings.py` registers the bindings of every repository of an owner that has `.archon/factory.json` on its default branch, and retires the bindings of one that lost it. Run it by hand, dry run first, or from the host's scheduler:
+`tools/factory_bindings.py` registers the bindings of every repository of an owner that has `.archon/factory.json` on its default branch, and retires the bindings of one that lost it. Without `--apply` it only prints its plan. Run it by hand, plan first, or from the host's scheduler:
 
 ```sh
-python3 tools/factory_bindings.py --owner <owner> --dry-run
 python3 tools/factory_bindings.py --owner <owner>
+python3 tools/factory_bindings.py --owner <owner> --apply
 ```
 
 ```cron
-*/30 * * * * cd /path/to/this/checkout && python3 tools/factory_bindings.py --owner <owner>
+*/30 * * * * cd /path/to/this/checkout && python3 tools/factory_bindings.py --owner <owner> --apply
 ```
 
 The pack installs no timer. Details, and what the tool refuses, are in [Profiles](profiles.md#binding-script).
@@ -188,7 +188,7 @@ Update only while no run is active, in this order:
 5. **Clean the settings** (from 0.18 to 0.19): remove `ARCHON_PORT` from `~/.archon/.env` and the shell profile. In App mode remove `GH_TOKEN` and `GITHUB_TOKEN` from them too (Archon 0.19 refuses to start with both), and `WEBHOOK_SECRET` if only runs used it.
 6. **Update the pack.** In a linked checkout: `git pull --ff-only`, then `python3 tools/rcf_release.py --dev` again, which also creates the link of the refresh pack. For installed packs: `archon plugin update` for `oe1ebg/radio-cps-factory` and for `oe1ebg/radio-cps-factory/packs/radio-cps-refresh`.
 7. **Labels.** The label of `rcf-triage` is now `factory:triage` (`archon-triage` belongs to Archon's SDLC pack). Create it with `tools/rcf_labels.py` in each repository that bound `rcf-triage`, and move the waiting issues to it.
-8. **Register the bindings** (`tools/factory_bindings.py --dry-run` first, then without it; [Bind repositories](#bind-repositories), [Setup for a target repository](intake.md#setup-for-a-target-repository)). `--apply` needs `--run-as <user-id>` (the Archon user the runs act as), and `--force` where binding files written by 0.18 exist. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
+8. **Register the bindings** (`tools/factory_bindings.py` prints the plan, then again with `--apply`; [Bind repositories](#bind-repositories), [Setup for a target repository](intake.md#setup-for-a-target-repository)). `--apply` needs `--run-as <user-id>` (the Archon user the runs act as). It never uses `--force`: a binding file that lacks the pack's provenance refuses its repository (`archon_refused`) until the operator removes it. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
 9. **Check `githubApp.tokenRepositories`** in `~/.archon/config.yaml`. It should matter only for a folder project ([Machine setup](#machine-setup), step 6). On the first upgrade, check that no `rcf-deliver` run needs an oracle repository there: if one stops on an oracle token, add that repository and report it on #334.
 10. **Reinstall the launchd jobs** (token mode; in App mode only `archon serve` runs as a service). `brew upgrade` removes the old version's Cellar path, and every job still names it: the wake watcher and each `archon trigger schedule` timer then exit with status 78 or 127, and nothing reports it. Reinstall the wake watcher with your own job file, and each timer from its binding file:
 

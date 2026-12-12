@@ -66,7 +66,9 @@ class MergeTests(unittest.TestCase):
 
     def test_both_files_or_none_are_refused(self):
         self.refused("policy_two_sources", old="{}", descriptor=descriptor())
-        self.refused("policy_missing")
+        message = str(self.refused("policy_missing"))
+        self.assertIn(rcf.DESCRIPTOR_FILE, message)
+        self.assertIn(rcf.POLICY_FILE, message)
 
     def test_unknown_profile_key_or_version_is_refused(self):
         self.refused("profile_unknown", descriptor=json.dumps({"schema_version": 1, "profile": "nonesuch"}))

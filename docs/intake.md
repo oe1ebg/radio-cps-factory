@@ -77,7 +77,7 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 
 ## Who may start a run
 
-Anyone with write access to the repository. The `request` gate reads who added the label last, then asks the forge for that account's permission on the repository (`gh api repos/{owner}/{repo}/collaborators/<login>/permission`). The permission must be `admin` or `write` (GitHub reports the maintain role as `write`). Another permission refuses with `label_actor_not_writer`; an answer the gate cannot read, or a login of another shape, refuses with `issue_unreadable`. On an organization's repository, do not give anyone the triage role: it can add labels without write access, and the gate then refuses that person's label.
+Anyone with write access to the repository. The `request` gate reads who added the label last, then asks the forge for that account's permission on the repository (`gh api repos/{owner}/{repo}/collaborators/<login>/permission`). The permission must be `admin` or `write` (GitHub reports the maintain role as `write`). Another permission refuses with `label_actor_not_writer`, and so does an App account (`<slug>[bot]`), which is no collaborator; an answer the gate cannot read, or a login of another shape, refuses with `issue_unreadable`. On an organization's repository, do not give anyone the triage role: it can add labels without write access, and the gate then refuses that person's label.
 
 ## What the gate checks
 

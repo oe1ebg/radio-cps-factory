@@ -1123,7 +1123,7 @@ def load_policy(read: Callable[[str], str | None]) -> tuple[dict[str, Any], dict
     if old is not None and new is not None:
         raise PolicyRefused("policy_two_sources", "Both " + DESCRIPTOR_FILE + " and " + POLICY_FILE + " exist; keep one")
     if old is None and new is None:
-        raise PolicyRefused("policy_missing", DESCRIPTOR_FILE + " is missing")
+        raise PolicyRefused("policy_missing", "Neither " + DESCRIPTOR_FILE + " nor " + POLICY_FILE + " exists")
     if new is None:
         try:
             policy = json.loads(old)
@@ -2901,7 +2901,7 @@ class Gates:
             policy, source = load_policy(commit_reader(self.cwd, commit["stdout"].strip()))
         except PolicyRefused as exc:
             if exc.code == "policy_missing":
-                raise ValueError(DESCRIPTOR_FILE + " is missing on " + branch) from None
+                raise ValueError("Neither " + DESCRIPTOR_FILE + " nor " + POLICY_FILE + " is on " + branch) from None
             raise ValueError(exc.code + ": " + str(exc)) from None
         policy = validate_policy(policy)
         differs = sorted(k for k in set(policy) | set(checkout) if policy.get(k) != checkout.get(k))
