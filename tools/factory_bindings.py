@@ -50,7 +50,7 @@ RECORD = "rcf/factory-bindings"
 Run = Callable[..., dict[str, Any]]
 
 
-CREDENTIAL_ENVS = frozenset({*rcf.SECRET_ENVS, *rcf.TOOL_FILE_ENVS})
+CREDENTIAL_ENVS = frozenset({*rcf.SECRET_ENVS, *rcf.TOOL_FILE_ENVS, "WEBHOOK_SECRET"})
 
 
 class Stop(Exception):

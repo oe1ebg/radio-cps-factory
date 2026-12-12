@@ -1063,7 +1063,8 @@ def scan_names(*policies: dict[str, Any]) -> list[str]:
     """The deny-list variables the policies name, read without validating their shape."""
     names: set[str] = set()
     for policy in policies:
-        entries = [policy, *(e for e in (policy.get("oracles") or []) if isinstance(e, dict))]
+        oracle_list = policy.get("oracles")
+        entries = [policy, *(e for e in (oracle_list if isinstance(oracle_list, list) else []) if isinstance(e, dict))]
         for entry in entries:
             listed = entry.get("deny_list_env")
             if isinstance(listed, list):
@@ -1114,6 +1115,8 @@ def read_descriptor(text: str, family: str) -> tuple[dict[str, Any], dict[str, A
     else:
         profile, extra = read_sf_profile(kind)
         allowed = SF_DESCRIPTOR_KEYS | {"schema_version"}
+    if "oracles" in descriptor and not isinstance(descriptor["oracles"], list):
+        raise PolicyRefused("descriptor_invalid", "oracles must be a list")
     descriptor_leaks(descriptor, profile, extra)
     body = {k: v for k, v in descriptor.items() if k != "profile"}
     unknown = sorted(set(body) - allowed)
