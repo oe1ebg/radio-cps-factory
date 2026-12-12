@@ -417,30 +417,39 @@ def forge_mode() -> str:
 TOOL_FILE_ENVS = (FORGE_TOKEN_ENV, APP_ID_ENV, *APP_KEY_ENVS, APP_SLUG_ENV, APP_REPO_ENV, APP_URL_ENV, "FACTORY_SIGNING_CONFIG")
 
 
-def load_tool_settings() -> None:
-    """For a tool outside a run: take the names of TOOL_FILE_ENVS that the environment does not set from
-    <ARCHON_HOME>/.env; the environment wins. Raises ValueError, naming the file and no value, when that leaves both
-    a token and App settings, and names the file only when it supplied one of them. A missing file is no file, and the
-    check still runs; one that cannot be read or decoded raises ValueError the same way."""
-    path = archon_home() / ".env"
+def take_archon_env(names, what: str, home: Path | None = None) -> set[str]:
+    """Set each of `names` that the environment does not set (blank counts as unset) from <home or ARCHON_HOME>/.env;
+    the environment wins. Returns the names it set. A missing file is no file; one that cannot be read or decoded
+    raises ValueError naming the file and `what` it sets, never a value."""
+    path = (home or archon_home()) / ".env"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         lines = []
     except (OSError, ValueError):
-        raise ValueError("Cannot read " + str(path) + ", which sets the forge credentials of tools outside a run") from None
-    taken = False
+        raise ValueError("Cannot read " + str(path) + ", which sets " + what) from None
+    took: set[str] = set()
     for line in lines:
         name, sep, value = line.strip().removeprefix("export ").partition("=")
         name, value = name.strip(), value.strip()
-        if sep and name in TOOL_FILE_ENVS and not os.environ.get(name, "").strip():
+        if sep and name in names and not os.environ.get(name, "").strip():
             if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
                 value = value[1:-1]
             if value:
                 os.environ[name] = value
-                taken = taken or name in (FORGE_TOKEN_ENV, APP_ID_ENV, *APP_KEY_ENVS)
+                took.add(name)
+    return took
+
+
+def load_tool_settings() -> None:
+    """For a tool outside a run: take the names of TOOL_FILE_ENVS that the environment does not set from
+    <ARCHON_HOME>/.env; the environment wins. Raises ValueError, naming the file and no value, when that leaves both
+    a token and App settings, and names the file only when it supplied one of them. A missing file is no file, and the
+    check still runs; one that cannot be read or decoded raises ValueError the same way."""
+    took = take_archon_env(TOOL_FILE_ENVS, "the forge credentials of tools outside a run")
+    taken = bool(took & {FORGE_TOKEN_ENV, APP_ID_ENV, *APP_KEY_ENVS})
     if forge_mode() == "conflict":
-        raise ValueError(FORGE_CONFLICT + (" (the environment and " + str(path) + " together set both)" if taken else ""))
+        raise ValueError(FORGE_CONFLICT + (" (the environment and " + str(archon_home() / ".env") + " together set both)" if taken else ""))
 
 
 def forge_mode_problem() -> str | None:
