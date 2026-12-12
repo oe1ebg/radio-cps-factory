@@ -140,6 +140,8 @@ class ExecuteTests(AppCase):
                 self.assertEqual(recorder.of("gh"), [])
                 self.assertEqual(done["exit_code"], 1)
                 self.assertTrue(done["stderr"])
+                if label == "no port":
+                    self.assertIn("trigger fire", done["stderr"])
         silent.unlink()
         recorder = I.Recorder()
         with patch.object(rcf, "execute", recorder):
@@ -251,7 +253,8 @@ class PreflightTests(AppCase, T.Repo):
     def test_a_missing_credential_source_is_a_problem_with_the_hint(self):
         result, saved = self.app_preflight(ARCHON_GIT_CREDENTIAL_PORT="")
         self.assertIsNone(result)
-        self.assertTrue(any("ARCHON_GIT_CREDENTIAL_PORT" in p and "archon serve" in p for p in saved["problems"]), saved["problems"])
+        self.assertTrue(any("ARCHON_GIT_CREDENTIAL_PORT" in p and "archon serve" in p
+                            and "trigger fire" in p and "wake --watch" in p for p in saved["problems"]), saved["problems"])
 
 
 class SecretTests(AppCase, T.Repo):
