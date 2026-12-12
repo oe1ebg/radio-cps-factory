@@ -116,14 +116,23 @@ class Binder:
     def checkouts(self) -> dict[str, Path]:
         got = self.archon("project", "list", "--json")
         try:
-            projects = json.loads(got["out"]) if got["code"] == 0 else []
+            projects = json.loads(got["out"])["projects"] if got["code"] == 0 else []
             return {p["key"]: Path(p["default_cwd"]) for p in projects}
         except (ValueError, KeyError, TypeError):
             raise Stop("archon project list gave no readable answer") from None
 
     # -- the state of a repository
-    def prefix(self, pack: str, repo: str) -> str:
-        return slug(pack) + "-" + slug(repo) + "-"
+    @staticmethod
+    def owned(value: Any, pack: str, repo: str) -> bool:
+        """Archon names the pack and the repository in each binding file; its ids are not derived from them."""
+        if not isinstance(value, dict):
+            return False
+        named = value.get("pack")
+        if isinstance(named, dict):
+            return named.get("key") == pack and named.get("repository") == HOST + "/" + repo
+        binding = value.get("binding")
+        resource = binding.get("resource") if isinstance(binding, dict) else None
+        return isinstance(resource, str) and resource.startswith(pack + ":" + HOST + "/" + repo + ":")
 
     def triggers(self, pack: str, repo: str) -> list[tuple[Path, dict[str, Any]]]:
         return self.files(self.home / "triggers", pack, repo)
@@ -132,8 +141,7 @@ class Binder:
         found = []
         for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
             value = read_json(path)
-            ident = ((value or {}).get("binding") or {}).get("bindingId") if isinstance(value, dict) else None
-            if isinstance(ident, str) and ident.startswith(self.prefix(pack, repo)):
+            if self.owned(value, pack, repo):
                 found.append((path, value))
         return found
 
@@ -164,9 +172,8 @@ class Binder:
         if not isinstance(document, dict):
             raise Stop("The sources file cannot be read")
         bindings = self.source_bindings(document)
-        prefix = self.prefix(pack, repo)
         ids = {b["bindingId"] for b in wanted}
-        keep = [b for b in bindings if not (str(b.get("bindingId", "")).startswith(prefix)
+        keep = [b for b in bindings if not (str(b.get("resource", "")).startswith(pack + ":" + HOST + "/" + repo + ":")
                                             and (b.get("selector") or {}).get("repository") == {"host": HOST, "path": repo})]
         merged = [*keep, *wanted]
         if merged == bindings and not ids - {b.get("bindingId") for b in bindings}:
@@ -219,8 +226,9 @@ class Binder:
             return False
         if self.dry_run:
             return True
-        for path, value in self.triggers(pack, repo):
-            self.archon("trigger", "remove", value["binding"]["bindingId"])
+        for _, value in self.triggers(pack, repo):
+            if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
+                raise Stop("archon trigger remove failed for " + repo)
         for path, _ in self.files(self.home / "bindings" / repo, pack, repo):
             path.unlink()
         self.sync_sources(pack, repo, [])

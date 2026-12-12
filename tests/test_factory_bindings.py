@@ -24,7 +24,7 @@ class Host:
     """gh and archon, as far as the tool uses them. Binding files are written where archon writes them."""
     def __init__(self, home: Path):
         self.home, self.repos, self.calls, self.check_ok = home, {}, [], True
-        self.projects = {}
+        self.projects, self.remove_ok = {}, True
 
     def add(self, name, descriptor=None, old=None):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
@@ -47,10 +47,11 @@ class Host:
         return {"code": 0, "out": text, "err": ""} if text is not None else {"code": 1, "out": "", "err": "gh: Not Found (HTTP 404)"}
 
     def written(self, pack, repo, inputs, out):
-        base = fb.slug(pack) + "-" + fb.slug(repo) + "-"
-        files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "launch": {"inputs": {}}},
+        base = pack + "-" + repo.replace("/", "-") + "-"
+        resource = pack + ":github.com/" + repo + ":x"
+        files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "resource": resource, "launch": {"inputs": {}}},
                                           "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "a"}},
-                 base + "label.json": {"binding": {"bindingId": base + "label", "launch": {"inputs": {}},
+                 base + "label.json": {"binding": {"bindingId": base + "label", "resource": resource, "launch": {"inputs": {}},
                                                   "selector": {"repository": {"host": "github.com", "path": repo}}}}}
         for name, value in files.items():
             (out / name).parent.mkdir(parents=True, exist_ok=True)
@@ -61,8 +62,10 @@ class Host:
         if args[:2] == ["trigger", "check"]:
             return {"code": 0 if self.check_ok else 1, "out": "", "err": ""}
         if args[:2] == ["project", "list"]:
-            return {"code": 0, "err": "", "out": json.dumps([{"key": k, "default_cwd": v} for k, v in self.projects.items()])}
+            return {"code": 0, "err": "", "out": json.dumps({"projects": [{"key": k, "default_cwd": v} for k, v in self.projects.items()]})}
         if args[:2] == ["trigger", "remove"]:
+            if not self.remove_ok:
+                return {"code": 1, "out": "", "err": "no"}
             for path in (self.home / "triggers").glob("*.json"):
                 if json.loads(path.read_text())["binding"]["bindingId"] == args[2]:
                     path.unlink()
@@ -157,6 +160,26 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(list((self.home / "triggers").glob("*.json")))
         self.assertFalse(list((self.home / "bindings").rglob("*.json")))
         self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [])
+
+    def test_a_repository_with_an_underscore_is_bound_and_retired(self):
+        self.host.add("my_repo", descriptor=PRODUCT)
+        self.run_all()
+        self.assertEqual(len(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]), 1)
+        self.run_all()
+        self.assertEqual(len(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]), 1)
+        del self.host.repos["my_repo"]["files"][".archon/factory.json"]
+        self.assertEqual(self.run_all()[1]["org/my_repo"]["action"], "retired")
+        self.assertFalse(list((self.home / "triggers").glob("*.json")))
+
+    def test_a_failed_trigger_remove_stops_before_any_file_is_deleted(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.host.remove_ok = False
+        with self.assertRaises(fb.Stop):
+            self.run_all()
+        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        self.assertTrue(list((self.home / "bindings").rglob("*.json")))
 
     def test_a_repository_that_left_the_listing_is_retired_too(self):
         self.host.add("prod", descriptor=PRODUCT)
