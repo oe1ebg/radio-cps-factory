@@ -228,11 +228,19 @@ class Binder:
             return True
         for _, value in self.triggers(pack, repo):
             if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
-                raise Stop("archon trigger remove failed for " + repo)
+                raise ValueError("archon trigger remove failed")
         for path, _ in self.files(self.home / "bindings" / repo, pack, repo):
             path.unlink()
         self.sync_sources(pack, repo, [])
         return True
+
+    def retire_all(self, repo: str) -> dict[str, Any]:
+        result: dict[str, Any] = {"repo": repo, "profile": None, "action": "unchanged", "codes": []}
+        try:
+            retired = [self.retire_pack(p, repo) for p in (RCF_PACK, REFRESH_PACK, self.sf_pack)]
+        except ValueError:
+            return {**result, "action": "refused", "codes": ["archon_refused"]}
+        return {**result, "action": "retired" if any(retired) else "unchanged"}
 
     # -- one repository
     def sf_inputs(self, kind: str, descriptor: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
@@ -249,8 +257,7 @@ class Binder:
             return {**result, "action": "refused", "codes": ["forge_unreadable"]}
         if new is None:
             if old is None:
-                retired = [self.retire_pack(p, repo) for p in (RCF_PACK, REFRESH_PACK, self.sf_pack)]
-                return {**result, "action": "retired" if any(retired) else "unchanged"}
+                return self.retire_all(repo)
             return result  # the old file only: bound by hand until the project moves
         if old is not None:
             return {**result, "action": "refused", "codes": ["policy_two_sources"]}
@@ -297,9 +304,10 @@ class Binder:
             if result["action"] == "bound" and not self.dry_run:
                 self.check(item["repo"])
         for repo in sorted(self.bound_repos() - names):
-            retired = [self.retire_pack(p, repo) for p in (RCF_PACK, REFRESH_PACK, self.sf_pack)]
-            emit({"repo": repo, "profile": None, "action": "retired" if any(retired) else "unchanged", "codes": []})
-            if any(retired) and not self.dry_run:
+            result = self.retire_all(repo)
+            emit(result)
+            refused += result["action"] == "refused"
+            if result["action"] == "retired" and not self.dry_run:
                 self.check(repo)
         return 1 if refused else 0
 

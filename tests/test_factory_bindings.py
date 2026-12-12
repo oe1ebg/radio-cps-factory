@@ -171,15 +171,30 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.run_all()[1]["org/my_repo"]["action"], "retired")
         self.assertFalse(list((self.home / "triggers").glob("*.json")))
 
-    def test_a_failed_trigger_remove_stops_before_any_file_is_deleted(self):
+    def test_a_failed_trigger_remove_is_refused_and_other_repositories_go_on(self):
         self.host.add("prod", descriptor=PRODUCT)
         self.run_all()
         del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.host.add("other", descriptor=PRODUCT)
         self.host.remove_ok = False
-        with self.assertRaises(fb.Stop):
-            self.run_all()
-        self.assertTrue(list((self.home / "triggers").glob("*.json")))
+        code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "refused", ["archon_refused"]))
+        self.assertIn("org/other", lines)
+        self.assertTrue(list((self.home / "triggers").glob("*prod-*.json")))
         self.assertTrue(list((self.home / "bindings").rglob("*.json")))
+
+    def test_retiring_a_repository_leaves_a_similarly_named_one_alone(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.add("prod-2", descriptor=PRODUCT)
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "retired")
+        left = [json.loads(p.read_text())["pack"]["repository"] for p in (self.home / "triggers").glob("*.json")]
+        self.assertEqual(set(left), {"github.com/org/prod-2"})
+        self.assertTrue(list((self.home / "bindings" / "org/prod-2").rglob("*.json")))
+        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+        self.assertEqual(len(events), 1)
+        self.assertIn("prod-2", events[0]["bindingId"])
 
     def test_a_repository_that_left_the_listing_is_retired_too(self):
         self.host.add("prod", descriptor=PRODUCT)
