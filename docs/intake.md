@@ -9,6 +9,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 - [What the pack gives](#what-the-pack-gives)
 - [Setup for a target repository](#setup-for-a-target-repository)
 - [Breaking change: entrypoint names](#breaking-change-entrypoint-names)
+- [Who may start a run](#who-may-start-a-run)
 - [What the gate checks](#what-the-gate-checks)
 - [Failing baseline checks](#failing-baseline-checks)
 - [Seed lines](#seed-lines)
@@ -43,15 +44,15 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 ## Setup for a target repository
 
 1. Create the labels `factory:triage`, `factory:deliver`, `factory:bench` and `factory:analyze` in the repository (`tools/rcf_labels.py`, [Issue labels](labels.md)).
-2. Write and register the delivery pack's bindings, in every repository. Give the logins that may start work by labelling. Start with `--dry-run`, which writes nothing:
+2. Write and register the delivery pack's bindings, in every repository. `tools/factory_bindings.py` does this for every repository that has `.archon/factory.json` ([Profiles](profiles.md#binding-script)). By hand, start with `--dry-run`, which writes nothing:
 
    ```sh
-   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --dry-run
-   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --labellers <login>,<login> --apply
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --dry-run
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --apply
    ```
 
-   The command adds `label.actor.login` to each label binding. A label that anyone else adds starts nothing. This is the only check of who added the label; the gate does not repeat it. `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
-3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way, without `--labellers` (Archon refuses that flag for a pack with no label binding):
+   The bindings have no actor predicate: the `request` gate checks who added the label ([Who may start a run](#who-may-start-a-run)). `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed event file into that configuration. Without a webhook, `archon tracker sync` observes the label, and `archon trigger schedule install` runs it on a timer.
+3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way:
 
    ```sh
    archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --dry-run
@@ -72,6 +73,10 @@ Without `issue`, the workflows behave as before: the run's message is the reques
 - An installed pack runs as `owner/plugin:<entrypoint key>`, so `oe1ebg/radio-cps-factory:deliver` is now `oe1ebg/radio-cps-factory:rcf-deliver`, and the same for the other three.
 - A linked or project copy runs under the YAML name and does not change.
 
+## Who may start a run
+
+Anyone with write access to the repository. The `request` gate reads who added the label last, then asks the forge for that account's permission on the repository (`gh api repos/{owner}/{repo}/collaborators/<login>/permission`). The permission must be `admin` or `write` (GitHub reports the maintain role as `write`). Another permission refuses with `label_actor_not_writer`; an answer the gate cannot read, or a login of another shape, refuses with `issue_unreadable`. On an organization's repository, do not give anyone the triage role: it can add labels without write access, and the gate then refuses that person's label.
+
 ## What the gate checks
 
 With `issue` set, the gate runs `gh issue view <n> --json number,title,body,state,labels,url` in the run's checkout. It fails the run with a reason code when:
@@ -81,6 +86,7 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `issue_invalid` | `issue` is not a positive whole number (no gh call) |
 | `issue_unreadable` | `gh` fails, its answer is not valid, or it answers for another issue |
 | `issue_not_open` | the issue state is not `OPEN` |
+| `label_actor_not_writer` | the account that added the label has no write access to the repository |
 | `label_missing` | neither the workflow's label nor `factory:triage` is on the issue now |
 | `issue_empty` | the title or the body is empty |
 | `issue_too_long` | the title is over 300 or the body over 20000 characters |
@@ -321,7 +327,6 @@ The time waits of the bench queue and of the VM job (`queue-pause`, `vm-pause`) 
 
 ## What stays in Archon
 
-- Who may start a run: the binding's `label.actor.login` predicate.
 - Every approval and the run's end.
 - The run belongs to the item `issue-<number>`; `overlap: queue` lines up several labels on one issue.
 

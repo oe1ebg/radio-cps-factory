@@ -78,7 +78,8 @@ flowchart TD
 | [docs/oracle-repo-setup.md](docs/oracle-repo-setup.md) | What do I set up in an oracle repository, for the factory and for CI? |
 | [docs/deliver.md](docs/deliver.md) | How do I run `rcf-deliver`, approve, read and continue a run? |
 | [docs/architecture.md](docs/architecture.md) | How does it work: the gates, the trust boundaries, devices, worktrees? |
-| [docs/policy.md](docs/policy.md) | What does each policy key mean? |
+| [docs/policy.md](docs/policy.md) | What does each policy key mean? How do a descriptor and a profile merge? |
+| [docs/profiles.md](docs/profiles.md) | What is a profile, what does each kind hold, and how are repositories bound? |
 | [docs/intake.md](docs/intake.md) | How does a label on an issue start and route a run? |
 | [docs/analyze.md](docs/analyze.md) | How does `rcf-analyze` answer a question in an oracle repository? |
 | [docs/bench.md](docs/bench.md) | How do the bench host, `rcf-bench` and remote radio checks work? |
@@ -112,6 +113,10 @@ archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"       
 - [Analyse a question](docs/analyze.md#run)
 - [Start a run from an issue label](docs/intake.md)
 
+## Projects and profiles
+
+A project holds `.archon/factory.json` and its `AGENTS.md`, nothing else of the factory. The file names a profile (`oracle`, `product`, `site`, `service` or `pack`) and holds the project's own values; this pack holds the profile, so a change to a shared rule is one pull request here. `oracle` and `product` run on the rcf workflows; the others run on the Archon Software Factory with the profile's policy documents. See [Profiles](docs/profiles.md).
+
 ## Maintain
 
 ```sh
@@ -119,6 +124,7 @@ python3 tools/rcf_release.py --dev      # once: link this checkout
 ```
 
 - Run the checks in [AGENTS.md](AGENTS.md#before-you-commit) before each commit. `tools/ci.sh` runs them all.
+- `tools/factory_bindings.py` binds the repositories that have a descriptor ([Bind repositories](docs/setup.md#bind-repositories)).
 - This repository's own changes are built by Archon's SDLC pack (`.archon/packs/sdlc.yaml`). Its run starts only from the owner's `archon-triage` label, pushes its own branch, opens a pull request and never merges ([AGENTS.md](AGENTS.md#git)).
 - The folder layout is in [Layout](docs/architecture.md#layout).
 - To update Archon or the pack, see [Update Archon or the pack](docs/setup.md#update-archon-or-the-pack).

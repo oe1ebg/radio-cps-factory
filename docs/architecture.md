@@ -18,6 +18,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 - [Refresh of open PRs](#refresh-of-open-prs)
 - [Layout](#layout)
 - [Project policy: `.archon/radio-cps-factory.json`](#project-policy-archonradio-cps-factoryjson)
+- [Where each rule comes from](#where-each-rule-comes-from)
 - [Reuse of Archon's bundled workflows](#reuse-of-archons-bundled-workflows)
 - [See also](#see-also)
 
@@ -1014,6 +1015,15 @@ tests/                  gate, filter, contract and tool tests
 
 Preflight refuses a key that the policy table does not name, and a value of the wrong type.
 The table, with the `bench` and `analyze` keys, is in [Project policy reference](policy.md#project-policy-archonradio-cps-factoryjson).
+
+## Where each rule comes from
+
+- **The pack's profile** (`profiles/<kind>/rcf.json`) holds the defaults of a kind of project. A run reads it from the pack copy the run froze at its start, so a profile change reaches only runs that start later.
+- **The project's descriptor** (`.archon/factory.json`) holds the project's own values; a key in both wins over the profile. A run reads it from the target branch, never from its checkout, so an old branch cannot bring weaker rules.
+- **One reader.** `rcf.load_policy` returns the merged policy and its source: the digest of the descriptor, of the profile and of the merged policy. Preflight records all three. Evidence binds to the merged digest, so a profile change makes older evidence stale. Agents read the merged policy from `$ARTIFACTS_DIR/policy.json`.
+- **Two sources stop the run** (`policy_two_sources`): a checkout with both `.archon/factory.json` and the old `.archon/radio-cps-factory.json`. With only the old file, the policy is that file, as before.
+- **The leak filter** runs over the descriptor and the profile before the descriptor is read further (`descriptor_leak`, reason codes only), and the schema refuses a path, a repository reference or a URL as a value.
+- **The Software Factory's rules** (`profiles/<kind>/factory/`) are policy documents that `tools/factory_bindings.py` passes as absolute paths in the bindings' launch inputs. See [Profiles](profiles.md).
 
 ## Reuse of Archon's bundled workflows
 

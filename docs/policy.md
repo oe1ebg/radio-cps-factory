@@ -1,14 +1,34 @@
 # Project policy reference
 
-Every key of a target repository's `.archon/radio-cps-factory.json`, for all workflows.
+Every key of a target repository's policy, for all workflows. The policy is the project's descriptor `.archon/factory.json` merged over its profile ([Descriptor and profiles](#descriptor-and-profiles)), or, until the project has moved, its file `.archon/radio-cps-factory.json`.
 The gates refuse a key that they do not know.
 
 **Contents**
 
+- [Descriptor and profiles](#descriptor-and-profiles)
 - [Project policy: `.archon/radio-cps-factory.json`](#project-policy-archonradio-cps-factoryjson): the top-level keys
 - [Bench key (`bench`)](#bench-key-bench)
 - [Analyze key (`analyze`)](#analyze-key-analyze)
 - [Triage](#triage)
+
+## Descriptor and profiles
+
+A project holds `.archon/factory.json` and its `AGENTS.md`, nothing else of the factory:
+
+```json
+{"schema_version": 1, "profile": "product", "checks": [...], "protected_paths": [...]}
+```
+
+- `profile` is one of `oracle` and `product` (rcf workflows), or `site`, `service` and `pack` (the Archon Software Factory). See [Profiles](profiles.md).
+- For an rcf profile, every other key is a key of the table below (not `schema_version`). A key in the descriptor replaces the profile's value of that key whole: the merge is by top-level key, not deep. A key that the profile has and the descriptor lacks keeps the profile's value.
+- The descriptor holds names of variables, never values, and nothing outside its project. A string (a key included) that is a URL (`https://…`, `git@host:…`), a path outside the project (`/…`, `~`, `..` segments, a drive letter), or a repository reference (`owner/name@ref`, `host.example/owner/name`, a name ending in `.git`) is refused, naming the key path and the rule, never the value. Paths and globs relative to the project (`tools/ci.sh`, `.archon/**`) pass. `seed_sources` entries must be a project's name alone, without `/`. A relative path whose first segment holds a dot and is followed by a slash (`app.v2/**`) reads as a host name and is refused: use the old file until a rule fits it.
+- The rea-container image has a host and an owner in its name, so a descriptor names the variable that holds it: `analyze.rea_image_env` (see [Analyze key](#analyze-key-analyze)).
+- Preflight runs the leak filter over the descriptor and the profile first. A finding stops the run with `descriptor_leak` and the reason codes; a deny-list variable that cannot be read stops it with `descriptor_unscannable`.
+- The descriptor file is always protected: the merged `protected_paths` gain `.archon/factory.json` when no glob of them covers it.
+- An unknown profile (or an rcf profile on the Software Factory side, and the reverse), an unknown key, or another `schema_version` stops the run (`profile_unknown`, `descriptor_invalid`).
+- **One source.** A checkout with both `.archon/factory.json` and `.archon/radio-cps-factory.json` stops with `policy_two_sources`. With only the old file, the policy is that file, as before; that path goes when every project has moved.
+- A run reads the descriptor from the target branch and the profile from the pack copy it froze. It records the digest of each and of the merged policy; evidence binds to the merged digest.
+- A descriptor for the Software Factory (`site`, `service`, `pack`) takes only these keys besides `schema_version` and `profile`: `validate_command`, `in_work_label`, `member_issues`, `land_gate`, `shadows`, `drain`, `drain_size`. They override the profile's settings.
 
 ## Project policy: `.archon/radio-cps-factory.json`
 
@@ -53,7 +73,7 @@ Path globs work as in gitignore: `*`, `?` and `[...]` stay within one path segme
 | `radio` | One radio: `{port_env, setup, checks: [{id, argv with {port} and optionally {out}, timeout_seconds, writes, operator}], lock_wait_seconds}`. See [Physical radio](architecture.md#physical-radio). Needs oracle checks. The timeouts of all radio checks (default 600 each) and every `lock_wait_seconds` (default 1800) together may be at most 21300 seconds. |
 | `radios` | Several radios on several ports: a list of the same objects, each with an `id`. Replaces `radio`. A radio on the bench host adds `host_env` and `checkouts_env` (both or neither): the variables that hold the bench host's SSH alias and its checkouts folder. Its `port_env` then holds the port path on the bench host. See [Bench](bench.md). |
 | `bench` | The bench host and its VM agent, for `rcf-bench`: `{host_env, jobs_env, vm_env, libvirt_uri_env, agents, agent_start_seconds, vm_tools, commands: [{id, argv, params, timeout_seconds}], max_steps, wait_seconds, poll_seconds, lock_wait_seconds, queue_wait_seconds}`. `agents` lists the VM agents, each `{id, task}` (one command agent, for example); `agent_task` is refused (use `agents`). The run then starts the VM and the task of the agent the batch needs. `vm_tools` is a repo-relative WinGet configuration file; `vm-start` checks that the VM has its fingerprint and installs nothing (the helper `tools/bench_vm_tools.py` applies it). `commands` are the only bench-host commands a batch may use; `params` maps each `{name}` in `argv` to the pattern its value must match. See [Bench key](#bench-key-bench) and [Bench](bench.md). |
-| `analyze` | One analysis question in an oracle repository, for `rcf-analyze`: `{data_env, checks, coverage, rea_image, max_hypotheses, docs_paths, test_paths, notes_path or notes_dir, generated_paths, new_id, grading, commit_grades, max_open_questions, bench, max_loops, publication, lock}`. `publication` is `local` (default) or `pull-request`. `lock` is `repository` (default) or `topic`. `rea_image` is pinned by digest. See [Analyze key](#analyze-key-analyze) and [Analysis](analyze.md). |
+| `analyze` | One analysis question in an oracle repository, for `rcf-analyze`: `{data_env, checks, coverage, rea_image or rea_image_env, max_hypotheses, docs_paths, test_paths, notes_path or notes_dir, generated_paths, new_id, grading, commit_grades, max_open_questions, bench, max_loops, publication, lock}`. `publication` is `local` (default) or `pull-request`. `lock` is `repository` (default) or `topic`. `rea_image` is pinned by digest. See [Analyze key](#analyze-key-analyze) and [Analysis](analyze.md). |
 | `min_free_gb`, `max_worktrees` | Default 20 and 30. Whole numbers. |
 | `required_tools` | Executables preflight must find: a list of names. |
 
@@ -149,7 +169,8 @@ For `rcf-analyze`. The contract is in [Analysis](analyze.md).
 | `data_env` | Required. The name of the machine variable that holds the data folder: an absolute path on the Archon host, outside the checkout, without `:` or `,`. The value is in `~/.archon/.env`, never in the policy. |
 | `checks` | Required. The repository's checks as `{id, argv, timeout_seconds}`, with the rules of the policy's `checks` (argv arrays, no shell, 1–7200 s). They run on the real files: the gate sets the `data_env` variable for them. |
 | `coverage` | Required. `{argv, timeout_seconds}`. Prints one JSON object `{"covered": int, "total": int}` on stdout, `0 <= covered <= total`. The run's measure: before (preflight), after each loop, and with the result's change. |
-| `rea_image` | Required. The rea-container image pinned by digest, `ghcr.io/<owner>/<name>@sha256:<64 hex>`. A tag without a digest is refused. The run never pulls: preflight checks that the image is on the machine (`podman image exists`). |
+| `rea_image` | The rea-container image pinned by digest, `ghcr.io/<owner>/<name>@sha256:<64 hex>`. A tag without a digest is refused. The run never pulls: preflight checks that the image is on the machine (`podman image exists`). Exactly one of `rea_image` and `rea_image_env` is required. |
+| `rea_image_env` | The name of a machine variable (A-Z, 0-9, `_`) that holds the image, with the same rules. Use it in a descriptor, which may not name a host. An error names the variable, never its value. |
 | `max_hypotheses` | 1–200, default 50: valid hypotheses per lane and loop. |
 | `docs_paths`, `test_paths` | Required. 1–20 globs inside the repository: the only paths the result commit may touch. They may not cover the policy file, `.claude/settings.json` or `.rcf-analyze/`. |
 | `notes_path` | Exactly one of `notes_path` and `notes_dir` is required: the place where the result records each finding with its grade, location and evidence files ([Result](analyze.md#result)), because the static lane's `C` and `E` always carry a location. `notes_path` is one file path (no glob) inside `docs_paths`; every result adds to this file. |
