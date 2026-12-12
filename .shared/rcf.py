@@ -391,8 +391,10 @@ APP_PORT_HINT = ("App mode needs Archon's git credential source (ARCHON_GIT_CRED
                  "archon serve (a binding or the Console). A CLI run (`archon workflow run`) has none in App mode")
 # Installation tokens this process has seen, so that nothing it stores or raises holds one.
 APP_TOKENS: set[str] = set()
-# Outside a run, in App mode: the one-repository token a tool minted (issue #334); never in os.environ.
-TOOL_APP: dict[str, str] = {}
+# Outside a run, in App mode: the one-repository token a tool minted (issue #334) with the grant to mint it again;
+# never in os.environ. GitHub installation tokens live an hour; a tool that runs longer takes a new one.
+TOOL_APP: dict[str, Any] = {}
+TOOL_TOKEN_LIFE = 50 * 60
 
 
 def app_settings() -> bool:
@@ -439,10 +441,10 @@ def credential_source_env() -> dict[str, str]:
 
 
 def app_token(repo: str, cwd: Path) -> tuple[str | None, str]:
-    """(token, reason): a fresh installation token for repo from Archon's credential helper. Nothing is kept between
-    calls; with no token the reason says why, and no other credential is tried."""
+    """(token, reason): a fresh installation token for repo from Archon's credential helper, or, in a tool outside a
+    run, the tool's own one-repository token. With no token the reason says why, and no other credential is tried."""
     if TOOL_APP:
-        return TOOL_APP["token"], ""
+        return tool_token(), ""
     helper = archon_helper()
     if not repo or not os.environ.get(CREDENTIAL_PORT_ENV) or not os.environ.get(CREDENTIAL_ENV):
         return None, APP_PORT_HINT
@@ -515,7 +517,7 @@ def app_execute(argv: list[str], cwd: Path, host: str | None, cut: Secrets, extr
         return execute(argv, cwd, env={"GH_TOKEN": token, "PATH": path_without_shim()}, secrets=cut, **extra)
     if argv[0] == "git" and TOOL_APP:
         return execute([argv[0], *forge_git_prefix(host), *argv[1:]], cwd,
-                       env={"RCF_FORGE_TOKEN": TOOL_APP["token"], "GIT_SSH_COMMAND": "false"}, secrets=cut, **extra)
+                       env={"RCF_FORGE_TOKEN": tool_token(), "GIT_SSH_COMMAND": "false"}, secrets=cut, **extra)
     if argv[0] == "git":
         return execute([argv[0], *app_git_prefix(host), *argv[1:]], cwd,
                        env={"GIT_SSH_COMMAND": "false", **credential_source_env()}, secrets=cut, **extra)
@@ -6353,7 +6355,15 @@ def use_tool_app_token(cwd: Path, remote: str, permissions: dict[str, str]) -> N
     repo = github_repo_of(got["stdout"].strip()) if got["exit_code"] == 0 else None
     if not repo:
         raise ValueError("The remote " + remote + " is not a GitHub repository")
-    TOOL_APP.update({"repo": repo, "token": repo_token(repo, permissions)})
+    TOOL_APP.update({"repo": repo, "permissions": permissions, "token": repo_token(repo, permissions),
+                     "minted": time.monotonic()})
+
+
+def tool_token() -> str:
+    """The tool's token, minted again through repo_token once it is older than TOOL_TOKEN_LIFE."""
+    if time.monotonic() - TOOL_APP["minted"] > TOOL_TOKEN_LIFE:
+        TOOL_APP.update({"token": repo_token(TOOL_APP["repo"], TOOL_APP["permissions"]), "minted": time.monotonic()})
+    return TOOL_APP["token"]
 
 
 def tool_forge_env() -> dict[str, str] | None:
@@ -6361,7 +6371,7 @@ def tool_forge_env() -> dict[str, str] | None:
     run-identity flag keeps it over a GH_TOKEN in ~/.archon/.env (spike of issue #334)."""
     if not TOOL_APP:
         return None
-    return {"GH_TOKEN": TOOL_APP["token"], "GITHUB_TOKEN": "", "ARCHON_RUN_GITHUB_IDENTITY": "1"}
+    return {"GH_TOKEN": tool_token(), "GITHUB_TOKEN": "", "ARCHON_RUN_GITHUB_IDENTITY": "1"}
 
 
 def oracle_checkout(source: dict[str, str], cache: Path | None = None, allowed: set[str] | None = None) -> tuple[Path, str]:

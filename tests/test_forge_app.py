@@ -437,7 +437,7 @@ class ToolTokenTests(AppCase):
                 permissions = tool_permissions(name)
                 self.mint(permissions)
                 self.assertEqual(self.api[1][2], {"repositories": ["project"], "permissions": permissions})
-                self.assertEqual(rcf.TOOL_APP, {"repo": "owner/project", "token": "ghs_tool"})
+                self.assertEqual((rcf.TOOL_APP["repo"], rcf.TOOL_APP["token"]), ("owner/project", "ghs_tool"))
         self.assertNotIn("ghs_tool", os.environ.values())
 
     def test_calls_carry_the_minted_token_and_never_the_runs_credential_source(self):
@@ -460,6 +460,17 @@ class ToolTokenTests(AppCase):
         self.assertEqual(self.helper_calls(), 0)
         self.assertIsNone(rcf.app_forge_problem(REPO))
         self.assertIn("owner/project", rcf.app_forge_problem({"host": "github.com", "path": "owner/other"}))
+
+    def test_a_call_after_the_token_expires_gets_a_freshly_minted_one(self):
+        self.mint(tool_permissions("rcf_refresh"))
+        self.answers["token"]["token"] = "ghs_second"
+        with patch.object(rcf, "github_api", self.api_call):
+            self.assertEqual(rcf.tool_token(), "ghs_tool")
+            rcf.TOOL_APP["minted"] -= rcf.TOOL_TOKEN_LIFE + 1
+            self.assertEqual(rcf.app_token("owner/project", self.project), ("ghs_second", ""))
+            self.assertEqual(rcf.tool_forge_env()["GH_TOKEN"], "ghs_second")
+        self.assertEqual(self.api[-1][2], {"repositories": ["project"], "permissions": tool_permissions("rcf_refresh")})
+        self.assertEqual(len(self.api), 4)
 
     def test_without_the_app_key_nothing_is_minted_and_nothing_runs(self):
         recorder = I.Recorder()
