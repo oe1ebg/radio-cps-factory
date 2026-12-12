@@ -1,5 +1,5 @@
 name: rcf-triage
-description: "Routes one issue with the label factory:triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner and the paths the change would touch, and a gate checks the route against the repository's policy and its protected paths. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. When the agent fails, the run ends failed with the owner comment. Read-only: the run writes nothing but one fixed comment on the issue."
+description: "Routes one issue with the label factory:triage: the intake gate reads it, an agent proposes rcf-deliver, rcf-bench, rcf-analyze or the owner and the paths the change would touch, and a gate checks the route against the repository's policy and its protected paths. The gate's route is the run's outcome; the pack's run-ended bindings start the next workflow on the issue. When the agent fails, the run ends failed with the owner comment. Read-only: the run writes nothing but one fixed comment on the issue and a fetch of the target branch."
 provider: claude
 mutates_checkout: false
 worktree:
@@ -22,7 +22,7 @@ display:
     - label: "Intake"
       cards:
         - title: "Issue and policy"
-          text: "Reads the issue with the label factory:triage and the routes the repository's policy allows."
+          text: "Reads the issue with the label factory:triage and the routes the repository's policy on its target branch allows."
           icon: check
           kind: gate
           covers:
@@ -93,7 +93,7 @@ nodes:
   - id: routes
     display:
       label: "Policy routes"
-      text: "Reads the repository's policy and lists the routes it allows: deliver, bench, analyze."
+      text: "Reads the repository's policy on its target branch and lists the routes it allows: deliver, bench, analyze."
     depends_on: [request]
     script: routes
     runtime: bun
@@ -140,7 +140,7 @@ nodes:
   - id: route
     display:
       label: "Route gate"
-      text: "Keeps a route the policy allows. A route it does not allow, a protected path, paths it cannot read or an answer that does not parse go to the owner."
+      text: "Keeps a route the policy allows. A policy it cannot read, any other route, a protected path or an unreadable answer go to the owner."
     depends_on: [classify]
     script: route
     runtime: bun
@@ -155,7 +155,7 @@ nodes:
           enum: [deliver, bench, analyze, owner]
         reason:
           type: string
-          enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work, no_policy_for_route, protected_path, paths_unreadable]
+          enum: [clear_change, needs_capture, needs_analysis, unclear, several_workflows, not_factory_work, no_policy_for_route, protected_path, paths_unreadable, policy_unreadable, policy_missing, policy_two_sources, descriptor_invalid, profile_unknown, descriptor_leak, descriptor_unscannable]
         allowed:
           type: array
           items:

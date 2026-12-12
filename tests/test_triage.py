@@ -5,6 +5,7 @@ bodies are invented."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -197,37 +198,121 @@ class PolicyRouteTests(unittest.TestCase):
         got = triage.decide(answer("analyze", "needs_analysis", ["spec/a.md"]), ["deliver"], ["spec/**"])
         self.assertEqual(got, {"route": "owner", "reason": "no_policy_for_route", "allowed": ["deliver"]})
 
-    def test_the_gate_reads_the_policy_of_the_checkout(self):
-        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
-            root = Path(temp)
-            gates = triage.TriageGates(root)
-            answer = {"classification": {"route": "bench", "reason": "needs_capture", "affected_paths": ["captures/a.bin"]}}
-            self.assertEqual(gates.triage_routes({}), {"routes": "none", "count": 0})  # no policy file
-            self.assertEqual(gates.triage_route(answer)["reason"], "no_policy_for_route")
-            (root / ".archon").mkdir()
-            (root / ".archon" / "radio-cps-factory.json").write_text("{not json", encoding="utf-8")
-            self.assertEqual(gates.triage_route(answer)["reason"], "no_policy_for_route")
-            (root / ".archon" / "radio-cps-factory.json").write_text(json.dumps(delivery(bench=analyze_tests.bench_policy())),
-                                                                       encoding="utf-8")
-            self.assertEqual(gates.triage_routes({}), {"routes": "deliver, bench", "count": 2})
-            self.assertEqual(gates.triage_route(answer), {"route": "bench", "reason": "needs_capture", "allowed": ["deliver", "bench"]})
-            (root / ".archon" / "radio-cps-factory.json").write_text(json.dumps(delivery(
-                bench=analyze_tests.bench_policy(), protected_paths=["captures/**"])), encoding="utf-8")
-            self.assertEqual(gates.triage_route(answer), {"route": "owner", "reason": "protected_path", "allowed": ["deliver", "bench"]})
-            answer = {"classification": {"route": "analyze", "reason": "needs_analysis", "affected_paths": []}}
-            self.assertEqual(gates.triage_route(answer)["route"], "owner")
+    def repos(self, temp):
+        """A bare origin, the registered checkout and a second clone that publishes to the origin."""
+        root = Path(temp)
+        def git(cwd, *args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                            *args], cwd=cwd, check=True, capture_output=True)
+        git(root, "init", "-q", "--bare", "-b", "main", "origin.git")
+        git(root, "clone", "-q", "origin.git", "other")
+        other = root / "other"
+        (other / ".archon").mkdir()
+        (other / "README").write_text("x", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "init")
+        git(other, "push", "-q", "origin", "HEAD:main")
+        git(root, "clone", "-q", "origin.git", "checkout")
 
-    def test_the_gate_reads_a_descriptor_and_refuses_two_sources(self):
+        def publish(files):
+            for name, content in files.items():
+                path = other / ".archon" / name
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+            git(other, "add", "-A")
+            git(other, "commit", "-q", "--allow-empty", "-m", "policy")
+            git(other, "push", "-q", "origin", "HEAD:main")
+        return root / "checkout", publish, lambda *args: git(root / "checkout", *args)
+
+    def test_the_gate_reads_the_policy_of_the_target_branch(self):
         with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
-            root = Path(temp)
-            (root / ".archon").mkdir()
-            gates = triage.TriageGates(root)
-            (root / ".archon" / "factory.json").write_text(json.dumps({
-                "schema_version": 1, "profile": "product", "checks": [{"id": "unit", "argv": ["python3", "-V"]}],
-                "qa_allowed_executables": ["python3"]}), encoding="utf-8")
-            self.assertEqual(gates.triage_routes({}), {"routes": "deliver", "count": 1})
-            (root / ".archon" / "radio-cps-factory.json").write_text(json.dumps(delivery()), encoding="utf-8")
+            checkout, publish, git = self.repos(temp)
+            gates = triage.TriageGates(checkout)
+            given = {"classification": {"route": "bench", "reason": "needs_capture", "affected_paths": ["captures/a.bin"]}}
             self.assertEqual(gates.triage_routes({}), {"routes": "none", "count": 0})
+            self.assertEqual(gates.triage_route(given)["reason"], "policy_missing")
+            publish({"radio-cps-factory.json": "{not json"})
+            self.assertEqual(gates.triage_route(given)["reason"], "descriptor_invalid")
+            publish({"radio-cps-factory.json": delivery(bench=analyze_tests.bench_policy())})
+            self.assertEqual(gates.triage_routes({}), {"routes": "deliver, bench", "count": 2})
+            self.assertEqual(gates.triage_route(given), {"route": "bench", "reason": "needs_capture", "allowed": ["deliver", "bench"]})
+            publish({"radio-cps-factory.json": delivery(bench=analyze_tests.bench_policy(), protected_paths=["captures/**"])})
+            self.assertEqual(gates.triage_route(given), {"route": "owner", "reason": "protected_path", "allowed": ["deliver", "bench"]})
+            given = {"classification": {"route": "analyze", "reason": "needs_analysis", "affected_paths": []}}
+            self.assertEqual(gates.triage_route(given)["route"], "owner")
+
+    def test_a_checkout_behind_the_target_branch_reads_the_target(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            checkout, publish, git = self.repos(temp)
+            gates = triage.TriageGates(checkout)
+            clear = {"classification": answer("deliver", "clear_change")}
+            publish({"factory.json": {"schema_version": 1, "profile": "product", "checks": [{"id": "unit", "argv": ["python3", "-V"]}],
+                                      "qa_allowed_executables": ["python3"]}, "radio-cps-factory.json": delivery()})
+            git("pull", "-q", "origin", "main")
+            publish({"radio-cps-factory.json": None})  # the move to the descriptor, merged after the checkout was updated
+            self.assertTrue((checkout / ".archon" / "radio-cps-factory.json").exists())
+            self.assertEqual(gates.triage_routes({}), {"routes": "deliver", "count": 1})
+            self.assertEqual(gates.triage_route(clear), {"route": "deliver", "reason": "clear_change", "allowed": ["deliver"]})
+
+    def test_a_policy_the_target_removed_is_missing_whatever_the_checkout_has(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            checkout, publish, git = self.repos(temp)
+            publish({"radio-cps-factory.json": delivery()})
+            git("pull", "-q", "origin", "main")
+            publish({"radio-cps-factory.json": None})
+            self.assertEqual(triage.TriageGates(checkout).triage_route({"classification": answer("deliver", "clear_change")}),
+                             {"route": "owner", "reason": "policy_missing", "allowed": []})
+
+    def test_a_refused_policy_reports_its_code(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            checkout, publish, git = self.repos(temp)
+            gates = triage.TriageGates(checkout)
+            descriptor = {"schema_version": 1, "profile": "product", "checks": [{"id": "unit", "argv": ["python3", "-V"]}],
+                          "qa_allowed_executables": ["python3"]}
+            publish({"factory.json": descriptor, "radio-cps-factory.json": delivery()})
+            self.assertEqual(gates.triage_routes({}), {"routes": "none", "count": 0})
+            refused = {"route": "owner", "reason": "policy_two_sources", "allowed": []}
+            for given in (answer("deliver", "clear_change"), answer("owner", "not_factory_work"), "not json"):
+                self.assertEqual(gates.triage_route({"classification": given}), refused, given)
+            publish({"factory.json": {**descriptor, "profile": "no-such-kind"}, "radio-cps-factory.json": None})
+            self.assertEqual(gates.triage_route({"classification": answer("deliver", "clear_change")})["reason"], "profile_unknown")
+
+    def test_an_unreadable_target_goes_to_the_owner(self):
+        with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
+            checkout, publish, git = self.repos(temp)
+            publish({"radio-cps-factory.json": delivery()})
+            clear = {"classification": answer("deliver", "clear_change")}
+            gates = triage.TriageGates(checkout)
+            git("remote", "set-url", "origin", str(Path(temp) / "missing.git"))
+            self.assertEqual(gates.triage_route(clear), {"route": "owner", "reason": "policy_unreadable", "allowed": []})
+            git("remote", "set-url", "origin", str(Path(temp) / "origin.git"))
+            git("pull", "-q", "origin", "main")
+            git("remote", "remove", "origin")
+            self.assertEqual(gates.triage_route(clear)["route"], "deliver")  # without the remote, the local target counts
+            git("checkout", "-q", "--detach")
+            git("branch", "-D", "main")
+            self.assertEqual(gates.triage_route(clear)["reason"], "policy_unreadable")
+
+    def test_a_refused_policy_wins_over_the_answer(self):
+        for code in (triage.UNREADABLE_REASON, *triage.POLICY_REFUSED):
+            for reason, route in triage.AGENT_REASONS.items():
+                self.assertEqual(triage.decide(answer(route, reason), ALL, [], code), {"route": "owner", "reason": code, "allowed": []})
+        self.assertEqual(triage.decide(answer("deliver", "clear_change"), ALL, [], None)["route"], "deliver")
+
+    def test_every_policy_refusal_code_has_a_text(self):
+        source = (ROOT / ".shared" / "rcf.py").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'PolicyRefused\("([a-z_]+)"', source)), set(triage.POLICY_REFUSED))
+        for code in triage.POLICY_REFUSED:
+            self.assertIn(code, triage.REASON_TEXT)
+
+    def test_an_unknown_refusal_code_is_unreadable(self):
+        import rcf
+        with mock.patch.object(rcf, "fetched_target", return_value=({}, "main", "refs/heads/main", "abc")), \
+                mock.patch.object(rcf, "commit_reader"), \
+                mock.patch.object(rcf, "load_policy", side_effect=rcf.PolicyRefused("new_code", "x")):
+            self.assertEqual(triage.read_policy(Path(".")), (None, "policy_unreadable"))
 
     def test_the_action_runs_through_rcf_main(self):
         with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
@@ -238,7 +323,7 @@ class PolicyRouteTests(unittest.TestCase):
             done = subprocess.run([sys.executable, "-I", str(ROOT / ".shared" / "rcf.py"), "triage_route"], cwd=root, env=env,
                                   capture_output=True, text=True)
             self.assertEqual((done.returncode, json.loads(done.stdout)),
-                             (0, {"route": "owner", "reason": "no_policy_for_route", "allowed": []}), done.stderr)
+                             (0, {"route": "owner", "reason": "policy_unreadable", "allowed": []}), done.stderr)
 
 
 class ClassifierFailedTests(unittest.TestCase):
@@ -279,7 +364,8 @@ class ReasonTableTests(unittest.TestCase):
         self.assertEqual(set(nodes["classify"]["output_format"]["required"]), triage.ANSWER_KEYS)
         self.assertEqual(gate["reason"]["enum"], list(triage.REASONS))
         self.assertEqual(list(triage.REASONS), list(triage.AGENT_REASONS) + ["no_policy_for_route", "protected_path",
-                                                                             "paths_unreadable"])
+                                                                             "paths_unreadable", "policy_unreadable"]
+                         + list(triage.POLICY_REFUSED))
         self.assertEqual(list(triage.REASON_TEXT), list(triage.REASONS) + ["classifier_failed"])
         self.assertEqual(nodes["issue-unclassified"]["with"]["reason"], triage.CLASSIFIER_REASON)
         self.assertEqual(agent["route"]["enum"], ROUTE_ENUM)
@@ -311,7 +397,7 @@ class CommentTests(base.IntakeCase):
             self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh routed this issue to rcf-" + route
                              + ".\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nrcf-" + route + " starts next.")
         for reason in ("unclear", "several_workflows", "not_factory_work", "no_policy_for_route", "protected_path",
-                       "paths_unreadable", "classifier_failed"):
+                       "paths_unreadable", "classifier_failed", "policy_unreadable", *triage.POLICY_REFUSED):
             self.post({**base_data, "route": "owner", "reason": reason})
             self.assertEqual(self.posted()[-1]["body"], "rcf-triage run abcd1234efgh needs an owner decision for this issue."
                              "\n\nReason: " + triage.REASON_TEXT[reason] + "\n\nNext step: add factory:deliver, factory:bench"
@@ -332,6 +418,7 @@ class CommentTests(base.IntakeCase):
         for changes in ({"route": "AGENT-MARKER"}, {"reason": "AGENT-MARKER"}, {"route": None}, {"reason": None},
                         {"route": "deliver", "reason": "needs_capture"}, {"route": "bench", "reason": "no_policy_for_route"},
                         {"route": "deliver", "reason": "protected_path"}, {"route": "analyze", "reason": "paths_unreadable"},
+                        {"route": "deliver", "reason": "policy_two_sources"}, {"route": "bench", "reason": "policy_unreadable"},
                         {"route": "deliver", "reason": "classifier_failed"},
                         {"event": "started"}, {"event": "ended"}):
             self.assertEqual(self.post({**good, **changes}), {"posted": False, "reason": "issue_comment_failed"}, changes)

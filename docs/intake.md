@@ -167,7 +167,7 @@ flowchart TD
   route -->|"deliver"| b1["run-ended binding deliver-after-triage"]
   route -->|"bench"| b2["run-ended binding bench-after-triage"]
   route -->|"analyze"| b3["run-ended binding analyze-after-triage"]
-  route -->|"owner"| owner["owner: starts nothing. Reasons include protected_path, paths_unreadable, no_policy_for_route, unclear"]
+  route -->|"owner"| owner["owner: starts nothing. Reasons include protected_path, paths_unreadable, no_policy_for_route, policy codes, unclear"]
   b1 --> deliver["rcf-deliver"]
   b2 --> bench["rcf-bench"]
   b3 --> analyze["rcf-analyze"]
@@ -178,7 +178,7 @@ In a repository that registers the delivery pack's bindings ([Setup](#setup)), `
 The run has seven nodes:
 
 1. `request`: the intake gate above, with the label `factory:triage` and the same refusals. A triage run needs an issue; without one it fails with `issue_invalid`.
-2. `routes`: reads the policy (the descriptor `.archon/factory.json` merged over its profile, or the old `.archon/radio-cps-factory.json`, in the run's checkout) and lists the routes it allows. Each route uses the policy loader of its own workflow, so a route is allowed only when that workflow's preflight would accept the policy:
+2. `routes`: reads the policy (the descriptor `.archon/factory.json` merged over its profile, or the old `.archon/radio-cps-factory.json`, on the target branch, fetched from `target_remote` as `rcf-deliver` does; the checkout's copy only names the target) and lists the routes it allows. Each route uses the policy loader of its own workflow, so a route is allowed only when that workflow's preflight would accept the policy:
 
    | Route | The policy has |
    | --- | --- |
@@ -186,9 +186,10 @@ The run has seven nodes:
    | `bench` | a valid `bench` key |
    | `analyze` | a valid `analyze` key |
 
-   A missing or invalid policy allows no route.
+   A policy that cannot be read allows no route; the route gate sends the issue to the owner with the policy's code.
 3. `classify`: an agent with read-only tools (Read, Grep, Glob), project settings only and no network. It gets the request and the allowed routes, and returns `route` and `reason` from fixed enums, and `affected_paths`: the paths the issue names and the paths the change would touch, at most 50, each relative to the repository root. Nothing else.
 4. `route`: the route gate (`.shared/triage.py`). It decides; the agent only proposes.
+   - A policy that cannot be read becomes `owner` with its code, whatever the agent proposed.
    - An answer that does not parse becomes `owner` with `unclear`: not an object, other fields, or a reason code that does not belong to the route.
    - A route the policy does not allow becomes `owner` with `no_policy_for_route`.
    - For `deliver`, `bench` and `analyze`, the gate then reads the paths.
@@ -217,9 +218,16 @@ The run has seven nodes:
 | `no_policy_for_route` | `owner` | The policy of this repository does not allow the workflow that the issue needs. |
 | `protected_path` | `owner` | The change would touch a protected path of this repository, which only the owner may change. |
 | `paths_unreadable` | `owner` | Triage could not read which paths the change would touch, or the protected paths of the policy. |
+| `policy_unreadable` | `owner` | Triage could not read the policy of this repository on its target branch. |
+| `policy_missing` | `owner` | The target branch of this repository has no policy: neither the descriptor nor the old policy file. |
+| `policy_two_sources` | `owner` | The target branch of this repository has both the descriptor and the old policy file. Keep one. |
+| `descriptor_invalid` | `owner` | The policy on the target branch of this repository is not valid. |
+| `profile_unknown` | `owner` | The descriptor on the target branch of this repository names a profile that this pack cannot use. |
+| `descriptor_leak` | `owner` | The policy on the target branch of this repository holds text that the leak filter withholds. |
+| `descriptor_unscannable` | `owner` | The leak filter could not scan the policy on the target branch of this repository. |
 | `classifier_failed` | `owner` | The triage agent returned no valid answer. |
 
-The agent may return the first six. Only the route gate returns `no_policy_for_route`, `protected_path` and `paths_unreadable`; only the comment after a failed classifier carries `classifier_failed`.
+The agent may return the first six. Only the route gate returns `no_policy_for_route`, `protected_path`, `paths_unreadable`, `policy_unreadable`, `policy_missing`, `policy_two_sources`, `descriptor_invalid`, `profile_unknown`, `descriptor_leak` and `descriptor_unscannable`; only the comment after a failed classifier carries `classifier_failed`.
 
 ### Routing after triage
 
