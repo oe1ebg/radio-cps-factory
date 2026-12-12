@@ -28,6 +28,7 @@ class Host:
         self.projects, self.remove_ok = {}, True
         self.state, self.revision, self.state_ok = None, 0, True
         self.missing = set()
+        self.no_events = set()  # packs whose bindings have no event binding
 
     def add(self, name, descriptor=None, old=None, archived=False):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
@@ -58,6 +59,8 @@ class Host:
                  base + "label.json": {"binding": {"bindingId": base + "label", "resource": resource, "launch": {"inputs": {}},
                                                   "selector": {"repository": {"host": "github.com", "path": repo}}},
                                        "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}}
+        if pack in self.no_events:
+            del files[base + "label.json"]
         for name, value in files.items():
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_text(json.dumps(value))
@@ -124,13 +127,41 @@ class BindingTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def binder(self, apply=True, **kwargs):
-        return fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
+    def binder(self, apply=True, sources=True, **kwargs):
+        return fb.Binder("org", self.host, sources=self.sources if sources else None, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
 
     def run_all(self, **kwargs):
         lines = []
         code = self.binder(**kwargs).all(lines.append)
         return code, {line["repo"]: line for line in lines}
+
+    def test_event_bindings_without_a_sources_file_are_reported_and_fail_the_run(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.add("site", descriptor=SITE)
+        before = self.sources.read_text()
+        code, lines = self.run_all(apply=False, sources=False)
+        self.assertEqual(code, 1)
+        self.assertEqual([(lines[r]["action"], lines[r]["codes"]) for r in ("org/prod", "org/site")],
+                         [("would_bind", ["sources_not_set"])] * 2)
+        code, lines = self.run_all(sources=False)
+        self.assertEqual(code, 1)
+        self.assertEqual([(lines[r]["action"], lines[r]["codes"]) for r in ("org/prod", "org/site")],
+                         [("bound", ["sources_not_set"])] * 2)
+        self.assertTrue((self.home / "triggers" / "radio-cps-factory-org-prod-run-ended.json").exists())
+        self.assertTrue((self.home / "bindings" / "org" / "prod" / "radio-cps-factory-org-prod-label.json").exists())
+        self.assertEqual(self.sources.read_text(), before)
+        code, lines = self.run_all(sources=False)  # a repeat run does not hide it
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "unchanged", ["sources_not_set"]))
+        code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["codes"], lines["org/site"]["codes"]), (0, [], []))
+        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+        self.assertIn("radio-cps-factory-org-prod-label", [b["bindingId"] for b in events])
+
+    def test_a_pack_without_event_bindings_needs_no_sources_file(self):
+        self.host.no_events = {"radio-cps-factory"}
+        self.host.add("prod", descriptor=PRODUCT)
+        code, lines = self.run_all(sources=False)
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "bound", []))
 
     def test_a_repository_without_the_descriptor_gets_no_bindings(self):
         self.host.add("plain")
