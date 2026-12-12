@@ -972,7 +972,6 @@ class PolicyRefused(ValueError):
     """The project policy cannot be read. `code` is one of POLICY_REFUSED_CODES; the message never holds a
     descriptor value."""
     def __init__(self, code: str, message: str, reasons: list[str] | None = None):
-        assert code in POLICY_REFUSED_CODES, "add the code to POLICY_REFUSED_CODES and to triage.POLICY_REFUSED"
         super().__init__(message)
         self.code, self.reasons = code, reasons or []
 

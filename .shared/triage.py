@@ -16,6 +16,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import intake  # noqa: E402
+import rcf  # noqa: E402
 
 WORKFLOW = "triage"
 OWNER = "owner"
@@ -36,9 +37,8 @@ PROTECTED_REASON = "protected_path"  # a proposed path overlaps the policy's pro
 PATHS_REASON = "paths_unreadable"  # the proposed paths or the policy's protected_paths cannot be read
 CLASSIFIER_REASON = "classifier_failed"  # the classify node failed; the classify-failed gate, never the route gate
 UNREADABLE_REASON = "policy_unreadable"  # the policy on the target branch cannot be read: no fetch or no branch
-# The codes of rcf.POLICY_REFUSED_CODES (a test keeps the two equal), each its own reason: the owner sees why the policy is refused.
-POLICY_REFUSED = ("policy_missing", "policy_two_sources", "descriptor_invalid", "profile_unknown", "descriptor_leak",
-                  "descriptor_unscannable")
+# Each code a refused policy can carry is its own reason: the owner sees why the policy is refused.
+POLICY_REFUSED = rcf.POLICY_REFUSED_CODES
 GATE_REASONS = (POLICY_REASON, PROTECTED_REASON, PATHS_REASON, UNREADABLE_REASON, *POLICY_REFUSED, CLASSIFIER_REASON)
 UNCLEAR = "unclear"  # also the gate's code for an answer that does not parse
 ANSWER_KEYS = {"route", "reason", "affected_paths"}

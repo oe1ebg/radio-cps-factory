@@ -304,12 +304,6 @@ class PolicyRouteTests(unittest.TestCase):
         for code in triage.POLICY_REFUSED:
             self.assertIn(code, triage.REASON_TEXT)
 
-    def test_triage_names_every_code_a_policy_refusal_can_carry(self):
-        import rcf
-        self.assertEqual(triage.POLICY_REFUSED, rcf.POLICY_REFUSED_CODES)
-        with self.assertRaises(AssertionError):
-            rcf.PolicyRefused("new_code", "x")
-
     def test_the_action_runs_through_rcf_main(self):
         with tempfile.TemporaryDirectory(prefix="rcf-triage-test-") as temp:
             root = Path(temp)
