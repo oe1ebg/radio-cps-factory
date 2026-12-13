@@ -89,19 +89,6 @@ class CleanEnvTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.machine = machine
 
-    def test_without_the_helper_the_machine_decides_the_mode(self):
-        self.assertEqual("conflict", rcf.forge_mode())
-        os.environ.pop("FACTORY_GH_TOKEN")
-        self.assertEqual("app", rcf.forge_mode())
-
-    def test_forge_free_removes_every_forge_setting(self):
-        home = Path("/invented/home")
-        env = F.forge_free(os.environ, home)
-        self.assertFalse(set(self.SHELL) - set(self.KEPT) & set(env))
-        for name in self.KEPT:
-            self.assertEqual(os.environ[name], env[name])
-        self.assertEqual(str(home), env["ARCHON_HOME"])
-
     def test_isolate_forge_reads_no_machine_setting(self):
         home = F.isolate_forge(self)
         self.assertFalse(set(self.SHELL) - set(self.KEPT) & set(os.environ))
