@@ -11,7 +11,7 @@ The colour scheme of the issue labels, and the tool that applies it to a reposit
 - [Change the palette](#change-the-palette)
 - [See also](#see-also)
 
-The labels that the pack writes (`factory:*`) and the GitHub default labels share one colour scheme. `tools/labels.json` holds it. `tools/rcf_labels.py` applies it to a repository. The `archon-*` labels of the retired SDLC pack are not in the palette: the tool neither creates nor recolours them, and you can delete them.
+The start labels (`factory:*` of the rcf packs, `factory` and `factory-review` of the Software Factory) and the GitHub default labels share one colour scheme. `tools/labels.json` holds it. `tools/rcf_labels.py` applies it to a repository. The `archon-*` labels of the retired SDLC pack are not in the palette: the tool neither creates nor recolours them, and you can delete them.
 
 ## The scheme
 
@@ -32,16 +32,21 @@ The labels that the pack writes (`factory:*`) and the GitHub default labels shar
 
 ## The start labels
 
-`factory:triage` is the universal start label. Adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). See [Issue intake](intake.md).
+A repository gets the start labels of its profile's family. The kind in `.archon/factory.json` decides the family ([Profiles](profiles.md)).
+
+- **rcf** (kinds `oracle` and `product`): `factory:triage`, `factory:deliver`, `factory:bench`, `factory:analyze` and `factory:conflict`.
+- **Software Factory** (kinds `site`, `service` and `pack`): `factory` orders an issue from the Software Factory, and `factory-review` asks it to review a pull request. The Software Factory pack's bindings name these labels.
+
+In the rcf family, `factory:triage` is the universal start label. Adding it routes the issue to `rcf-deliver`, `rcf-bench` or `rcf-analyze`, or to the owner. `factory:deliver`, `factory:bench` and `factory:analyze` each start their workflow directly; `factory:conflict` starts nothing: the refresh sets it (see [Refresh of open PRs](architecture.md#refresh-of-open-prs)). See [Issue intake](intake.md).
 
 ## The palette file
 
-`tools/labels.json` is a list of labels. Each has a `family`, a `name`, a `color` (six hex digits), a `description`, a `source` (Pack, GitHub, Dependabot or Repo) and `everywhere`.
+`tools/labels.json` is a list of labels. Each has a `family`, a `name`, a `color` (six hex digits), a `description`, a `source` (Pack, Software Factory, GitHub, Dependabot or Repo) and `create_for`.
 
-- `everywhere: true` marks the pack labels. The tool creates them when a repository lacks them.
-- `everywhere: false` marks the other labels. The tool recolours them only when the repository has them.
+- `create_for` lists the families whose repositories get the label created when they lack it: `rcf` or `sf` (Software Factory). The pack labels have `rcf`, `factory` and `factory-review` have `sf`.
+- An empty `create_for` marks the other labels. The tool recolours them only when the repository has them.
 
-A pack label starts nothing until the repository has its binding.
+A start label starts nothing until the repository has its binding.
 
 ## Run it on a repository
 
@@ -53,11 +58,13 @@ python3 tools/rcf_labels.py <owner>/<repo>             # create and recolour
 python3 tools/rcf_labels.py <owner>/<repo> --check     # exit 1 when the repository drifted
 ```
 
+The tool reads `.archon/factory.json` on the repository's default branch and takes the profile kind. It creates and recolours the labels of that kind's family only. With no descriptor, an invalid one or an unknown kind it creates nothing and says why (`--check` exits 1). It never deletes a label: it lists the labels of the other family that the repository has, so you can delete them by hand when no binding uses them. It never recolours them.
+
 The tool uses `gh` and needs write access to the repository's labels. It prints one line per action and a summary with counts. It never touches or deletes a label outside the palette. Label names match without regard to case, as on GitHub.
 
 ## Change the palette
 
-Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every pack label and holds no `archon-*` label. A new pack label needs an entry.
+Edit `tools/labels.json`. `tests/test_rcf_labels.py` checks that it covers every pack label and holds no `archon-*` label. A new pack label needs an entry. On a machine with the Software Factory pack installed, it also checks that the `sf` start labels are the labels the pack's `order-on-label` and `inspect-on-label` bindings listen to.
 
 ## See also
 
