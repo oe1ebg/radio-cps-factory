@@ -129,7 +129,7 @@ python3 tools/rcf_release.py --dev      # once: link this checkout
 
 - Run the checks in [AGENTS.md](AGENTS.md#before-you-commit) before each commit. `tools/ci.sh` runs them all.
 - `tools/factory_bindings.py` binds the repositories that have a descriptor ([Bind repositories](docs/setup.md#bind-repositories)).
-- This repository's own changes are built by the Archon Software Factory with the `pack` profile ([Profiles](docs/profiles.md)). The `factory` label, added by an account with write access, orders a change; the factory opens a pull request and merges only in its land stage ([AGENTS.md](AGENTS.md#git)).
+- This repository's own changes are built by the Archon Software Factory with the `pack` profile ([Profiles](docs/profiles.md)). The `factory` label, added by an account with write access, orders a change; the factory opens a pull request and merges only in its land stage, or through the merge queue step where `main` requires the merge queue ([AGENTS.md](AGENTS.md#git)).
 - The folder layout is in [Layout](docs/architecture.md#layout).
 - To update Archon or the pack, see [Update Archon or the pack](docs/setup.md#update-archon-or-the-pack).
 
