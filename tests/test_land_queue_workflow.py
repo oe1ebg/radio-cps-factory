@@ -17,7 +17,7 @@ def problems(text: str) -> list[str]:
     head, _, jobs = text.partition("\njobs:\n")
     blocks = dict(re.findall(r"(?ms)^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", jobs))
     if "  pull_request_review:\n    types: [submitted, dismissed]\n" not in head \
-            or "  pull_request:\n    types: [synchronize]\n" not in head:
+            or "  pull_request:\n    types: [synchronize, ready_for_review, converted_to_draft]\n" not in head:
         found.append("triggers")
     if "\npermissions: {}\n" not in head:
         found.append("top-level permissions")
@@ -70,6 +70,7 @@ class LandQueueWorkflow(unittest.TestCase):
                 "    if: github.event.pull_request.head.repo.full_name == github.repository\n", ""),
             "concurrency": self.text.replace("group: land-queue-${{", "group: land-queue-${{ github.run_id }}-${{"),
             "helper": self.text.replace(" || 'profiles/pack/factory/policy/land.md'", ""),
+            "triggers": self.text.replace("[synchronize, ready_for_review, converted_to_draft]", "[synchronize]"),
             "jobs": self.text.replace("  sync:\n", "  enqueue:\n"),
         }
         for code, broken in cases.items():

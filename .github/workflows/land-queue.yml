@@ -1,8 +1,9 @@
 # The merge queue step of the Software Factory (docs/profiles.md, "Merge queue step"). Where the branch rules require
 # the merge queue, the factory's land stage cannot merge, because it only merges directly.
-# On every review and every push of a pull request, this workflow keeps a factory pull request in the merge queue
-# exactly while the land policy allows it: it arms auto-merge after a maintainer's approval, and disarms when a rule
-# fails. The merge queue then tests the change against the latest default branch and merges it with its own method.
+# On every review, every push, and every change between draft and ready of a pull request, this workflow keeps a factory
+# pull request in the merge queue exactly while the land policy allows it: it arms auto-merge after a maintainer's
+# approval, and disarms when a rule fails. The merge queue then tests the change against the latest default branch and
+# merges it with its own method.
 # It never touches a pull request the App did not author, or one that touches a protected path.
 # tools/land_queue.py and the land policy are checked out from the default branch, never from the pull request.
 # One run per pull request at a time, so a run always reads what the runs before it left.
@@ -14,7 +15,7 @@ on:
   pull_request_review:
     types: [submitted, dismissed]
   pull_request:
-    types: [synchronize]
+    types: [synchronize, ready_for_review, converted_to_draft]
 
 permissions: {}
 
