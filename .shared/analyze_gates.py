@@ -44,6 +44,7 @@ LOOPS_MAX = analyze.LIMITS["max_loops"][2]  # max_iterations of the loops group 
 PLAN_ROUNDS = bench_gates.PLAN_ROUNDS  # max_iterations of the planning loop
 VM_WAIT_ITERATIONS = bench_gates.VM_WAIT_ITERATIONS  # max_iterations of the vm-wait loop
 REVIEW_GROUP = "review"  # the loop group of result-write and its review
+REVIEW_GATE = REVIEW_GROUP + ".review-gate"  # the step of analyze_review_gate itself
 REVIEW_ROUNDS = 2  # max_iterations of that group: one write, and one rewrite for what the review keeps
 VERIFIERS = 3
 # Timeouts of the gate nodes (rcf-analyze.yaml, in seconds). The checks and the coverage check run in preflight
@@ -1530,10 +1531,11 @@ class AnalyzeGates:
     def analyze_review_gate(self, data: dict[str, Any]) -> dict[str, Any]:
         """Counts the verifiers' votes and ends the round: PASSED without a kept blocking finding, else REWRITE with
         the kept findings as the brief, and after the last round ASK. A round with a failed node stays open: Archon
-        fails the group, and a resume repeats the round."""
+        fails the group, and a resume repeats the round. Its own outcome is left out: on a resume Archon still lists
+        this gate's earlier failure while it runs again."""
         review, start = self.review_state("diff", "next")
         failed = sorted(str(n.get("node_id")) for n in rcf.node_outcomes() if n.get("state") == "failed"
-                        and str(n.get("node_id")).startswith(REVIEW_GROUP + "."))
+                        and str(n.get("node_id")).startswith(REVIEW_GROUP + ".") and n.get("node_id") != REVIEW_GATE)
         if failed:
             raise ValueError("The review round failed (" + ", ".join(failed) + "); resume the run to repeat it")
         number, current = start["round"], review["current"]
