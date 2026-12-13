@@ -21,7 +21,7 @@ PRODUCT_REFRESH = json.dumps({"schema_version": 1, "profile": "product", "refres
 SITE = json.dumps({"schema_version": 1, "profile": "site"})
 PACK_QUEUE = json.dumps({"schema_version": 1, "profile": "pack", "merge_queue": True})
 LAND_QUEUE = ["land-queue-from-review", "land-queue-from-pr", "land-queue-from-checks"]
-ITEM_TITLE = ["item-title-from-issue-label", "item-title-from-pr-label"]
+ITEM_TITLE = ["item-title-from-issue-label", "item-title-from-pr-label", "item-title-from-member-issue"]
 
 
 class Host:
@@ -678,7 +678,7 @@ class BindingTests(unittest.TestCase):
                 self.assertEqual(binding["launch"]["inputs"], {"app_login": "example-factory[bot]", "profile": "pack"})
                 self.assertEqual((binding["resource"], binding["capacity"]),
                                  ("radio-cps-factory:github.com/org/factory:land-queue", 1))
-            self.assertEqual(len(self.sources_of("org/factory")), 6)  # and the item title's and the Software Factory's label binding
+            self.assertEqual(len(self.sources_of("org/factory")), 7)  # and the item title's and the Software Factory's label binding
             files = sorted(p.name for p in (self.home / "bindings" / "org/factory").glob("radio-cps-factory-*"))
             self.assertEqual(files, sorted("radio-cps-factory-org-factory-" + n + ".json" for n in LAND_QUEUE + ITEM_TITLE))
             self.assertFalse(list((self.home / "triggers").glob("radio-cps-factory-*")))
@@ -690,11 +690,11 @@ class BindingTests(unittest.TestCase):
             code, lines = self.run_all()
             self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]),
                              (0, "bound", ["land_queue_retired"]))
-            self.assertEqual(len(self.sources_of("org/factory")), 3)
+            self.assertEqual(len(self.sources_of("org/factory")), 4)
             files = sorted(p.name for p in (self.home / "bindings" / "org/factory").glob("radio-cps-factory-*"))
             self.assertEqual(files, sorted("radio-cps-factory-org-factory-" + n + ".json" for n in ITEM_TITLE))
-            self.assertEqual(self.recorded_sources("org/factory", "radio-cps-factory"),
-                             ["radio-cps-factory-org-factory-" + n for n in ITEM_TITLE])
+            self.assertEqual(sorted(self.recorded_sources("org/factory", "radio-cps-factory")),
+                             sorted("radio-cps-factory-org-factory-" + n for n in ITEM_TITLE))
 
     def test_a_retired_land_queue_has_its_code_when_the_factory_pack_changes_too(self):
         self.host.add("factory", descriptor=PACK_QUEUE)
@@ -711,7 +711,7 @@ class BindingTests(unittest.TestCase):
         with patch.dict("os.environ", {"GITHUB_APP_SLUG": "example-factory"}):
             code, lines = self.run_all()
         self.assertEqual((code, lines["org/factory"]["codes"]), (0, []))
-        self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title", "rcf-item-title"])
+        self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title"] * 3)
 
     def test_merge_queue_without_the_app_slug_binds_the_factory_and_fails_the_run(self):
         self.host.add("factory", descriptor=PACK_QUEUE)
@@ -720,9 +720,9 @@ class BindingTests(unittest.TestCase):
             code, lines = self.run_all()
         self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]),
                          (1, "bound", ["app_login_unset"]))
-        self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title", "rcf-item-title"])
+        self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title"] * 3)
 
-    def test_an_rcf_repository_never_registers_the_land_queue(self):
+    def test_an_rcf_repository_never_registers_the_land_queue_or_the_item_title(self):
         self.host.add("prod", descriptor=PRODUCT)
         self.run_all()
         self.assertEqual([b["bindingId"] for b in self.sources_of("org/prod")], ["radio-cps-factory-org-prod-label"])
@@ -748,7 +748,7 @@ class BindingTests(unittest.TestCase):
                 self.assertEqual(binding["launch"]["inputs"], {})  # no land-queue input, no Software Factory setting
                 self.assertEqual((binding["resource"], binding["capacity"]),
                                  ("radio-cps-factory:github.com/" + repo + ":item-title", 1))
-            self.assertEqual(self.workflows_of(repo), ["rcf-item-title", "rcf-item-title"])
+            self.assertEqual(self.workflows_of(repo), ["rcf-item-title"] * 3)
             self.assertFalse(list((self.home / "triggers").glob("radio-cps-factory-*")))
         self.assertEqual(self.run_all()[1]["org/web"]["action"], "unchanged")
 
@@ -775,13 +775,7 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(list((self.home / "triggers").glob("radio-cps-factory-org-web-*")))
         files = sorted(p.name for p in (self.home / "bindings" / "org/web").glob("radio-cps-factory-*"))
         self.assertEqual(files, sorted("radio-cps-factory-org-web-" + n + ".json" for n in ITEM_TITLE))
-        self.assertEqual(self.workflows_of("org/web"), ["rcf-item-title", "rcf-item-title"])
-
-    def test_an_rcf_repository_never_registers_the_item_title(self):
-        self.host.add("prod", descriptor=PRODUCT)
-        self.run_all()
-        self.assertNotIn("rcf-item-title", [b["launch"].get("workflowName") for b in self.sources_of("org/prod")])
-        self.assertEqual(self.recorded_sources("org/prod"), ["radio-cps-factory-org-prod-label"])
+        self.assertEqual(self.workflows_of("org/web"), ["rcf-item-title"] * 3)
 
     def test_merge_queue_must_be_a_boolean(self):
         self.host.add("factory", descriptor=json.dumps({"schema_version": 1, "profile": "pack", "merge_queue": "yes"}))

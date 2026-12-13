@@ -301,9 +301,9 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 5)
         self.assertEqual(text.count("issue: { event: subject.number }"), 4)
         # and the merge queue step's three event bindings (tests/test_factory_bindings.py)
-        self.assertEqual(text.count("overlap: queue"), 12)
+        self.assertEqual(text.count("overlap: queue"), 13)
         self.assertEqual(text.count("workflow: rcf-land-queue\n"), 3)
-        self.assertEqual(text.count("workflow: rcf-item-title\n"), 2)
+        self.assertEqual(text.count("workflow: rcf-item-title\n"), 3)
         self.assertNotIn("rcf-refresh", text + " ".join(manifest))  # a binding names only its own pack's workflows
         refresh = (ROOT / "packs" / "radio-cps-refresh" / ".pack" / "pack.yaml").read_text(encoding="utf-8")
         self.assertEqual(refresh.count("workflow: rcf-refresh\n"), 2)
@@ -323,6 +323,13 @@ class RoutingTests(unittest.TestCase):
 
     def test_the_item_title_bindings_take_the_software_factorys_labels_and_items(self):
         titles = [b for b in self.bindings() if b.get("workflow") == "rcf-item-title"]
+        member = [b for b in titles if b["event"]["kind"] == "issue.lifecycle"]
+        self.assertEqual(len(member), 1)
+        self.assertEqual(member[0]["event"]["actions"], ["opened"])
+        self.assertNotIn("item", member[0])  # the run names the member's item itself
+        self.assertEqual(member[0]["inputs"]["action"], {"event": "event.action"})
+        self.assertEqual({(b["resource"], b["capacity"], b["overlap"]) for b in member}, {("item-title", 1, "queue")})
+        titles = [b for b in titles if b not in member]
         self.assertEqual(sorted((b["event"]["kind"], b["event"]["actions"],
                                  sorted((p["field"], p["equals"]) for p in b["event"]["predicates"]), b["item"]) for b in titles),
                          [("label.changed", ["added"], [("label.name", "factory"), ("subject.kind", "issue")],
@@ -1048,6 +1055,24 @@ class ItemTitleActionTests(unittest.TestCase):
         self.answer = {"exit_code": 1, "stdout": "", "stderr": "gh: not found"}
         self.assertEqual(self.run_action(), {"reason": "titled"})
         self.assertEqual(self.calls[-1][-1], "web-12-build")
+
+    def test_a_new_member_issue_titles_the_members_item_with_its_own_number(self):
+        self.answer = {"exit_code": 0, "stdout": json.dumps({"title": "Add the frame list view",
+                                                             "body": "<!-- software-factory:member issue-4-frame-list -->\n\nBrief."})}
+        self.assertEqual(self.run_action(number=15, action="opened"), {"reason": "titled"})
+        self.assertEqual(self.calls[0], ["gh", "issue", "view", "15", "--repo", "org/web_site", "--json", "title,body"])
+        self.assertEqual(self.calls[1][1:], ["workflow", "title", "--item", "issue-4-frame-list", "--text",
+                                             "web-15-build-add-frame-list"])
+
+    def test_a_new_issue_without_the_marker_sets_nothing(self):
+        for body in ("Brief.\n<!-- software-factory:member issue-4-x -->", "<!-- software-factory:member  -->", ""):
+            self.answer = {"exit_code": 0, "stdout": json.dumps({"title": "T", "body": body})}
+            self.assertEqual(self.run_action(action="opened"), {"reason": "title_not_member"}, body)
+        self.assertEqual([c[0] for c in self.calls], ["gh"] * 3)
+        self.answer = {"exit_code": 1, "stdout": "", "stderr": "gh: not found"}
+        with patch("sys.stderr", new_callable=__import__("io").StringIO):
+            self.assertEqual(self.run_action(action="opened"), {"reason": "title_failed"})
+        self.assertEqual([c[0] for c in self.calls], ["gh"] * 4)
 
     def test_an_unknown_subject_or_number_sets_nothing_and_never_fails(self):
         with patch("sys.stderr", new_callable=__import__("io").StringIO):

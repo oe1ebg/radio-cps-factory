@@ -120,9 +120,10 @@ bindings:
       repo: { event: repository.path }
       pr: { event: subject.number }
   # The item title on a Software Factory repository (docs/profiles.md, "Item titles"). tools/factory_bindings.py binds
-  # these two only for a Software Factory repository, and never registers them elsewhere. They fire on the labels that
+  # these three only for a Software Factory repository, and never registers them elsewhere. Two fire on the labels that
   # start Software Factory work; their item prefixes are the Software Factory pack's own (its order and inspect label
-  # bindings), so the title lands on the item it works on. Keep them identical.
+  # bindings), so the title lands on the item it works on. Keep them identical. The third fires on every new issue and
+  # has no item: the run titles the split member's item named by the issue's marker line, and does nothing otherwise.
   item-title-from-issue-label:
     workflow: rcf-item-title
     resource: item-title
@@ -155,3 +156,16 @@ bindings:
       repo: { event: repository.path }
       number: { event: subject.number }
       subject: { event: subject.kind }
+  item-title-from-member-issue:
+    workflow: rcf-item-title
+    resource: item-title
+    capacity: 1
+    overlap: queue
+    event:
+      kind: issue.lifecycle
+      actions: [opened]
+    inputs:
+      repo: { event: repository.path }
+      number: { event: subject.number }
+      subject: { event: subject.kind }
+      action: { event: event.action }

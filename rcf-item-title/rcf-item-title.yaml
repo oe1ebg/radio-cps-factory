@@ -1,5 +1,5 @@
 name: rcf-item-title
-description: "Gives a Software Factory item its title, <project>-<n>-<kind>-<words>, when the factory label starts a build on an issue or the factory-review label starts a review on a PR. It reads the subject's title from GitHub and the short name from the repository's descriptor. A failed title never fails the run. No agent runs."
+description: "Gives a Software Factory item its title, <project>-<n>-<kind>-<words>, when the factory label starts a build on an issue, the factory-review label starts a review on a PR, or the split files a member as a new issue. It reads the subject's title from GitHub and the short name from the repository's descriptor. A failed title never fails the run. No agent runs."
 mutates_checkout: false
 worktree:
   enabled: false
@@ -13,6 +13,9 @@ inputs:
   subject:
     required: true
     description: "issue (kind build) or pr (kind review); the binding takes it from the event."
+  action:
+    default: ""
+    description: "opened for a new issue: the run titles the split member's item that the issue's first line names, and nothing for another issue. The member binding takes it from the event; the label bindings leave it empty."
 display:
   label: Item title
   short: Title
@@ -21,7 +24,7 @@ display:
     - label: "Item title"
       cards:
         - title: "Name the item"
-          text: "Builds the title from the repository's short name, the number, the kind of work and up to three words of the subject's title, and sets it on the item."
+          text: "Builds the title from the short name, the number, the kind and three words of the subject's title, and sets it on the run's item or a new member issue's item."
           icon: check
           kind: gate
           covers:
@@ -39,6 +42,6 @@ nodes:
       properties:
         reason:
           type: string
-          enum: [titled, title_fallback, title_withheld, title_no_run, title_failed]
+          enum: [titled, title_fallback, title_withheld, title_no_run, title_failed, title_not_member]
       required: [reason]
       additionalProperties: false

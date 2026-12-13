@@ -412,8 +412,10 @@ STOP_WORDS = frozenset(("a", "an", "the", "and", "or", "of", "to", "in", "on", "
 COMMIT_PREFIX = re.compile(r"(?i)^\s*[a-z]+(?:\([^)]*\))?!?:\s*")  # feat:, fix(x):, feat!:
 TITLE_TEXT = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TITLE_SECONDS = 60
-TITLE_CODES = ("titled", "title_fallback", "title_withheld", "title_no_run", "title_failed")
+TITLE_CODES = ("titled", "title_fallback", "title_withheld", "title_no_run", "title_failed", "title_not_member")
 SUBJECT_KINDS = {"issue": "build", "pr": "review"}  # rcf-item-title: what the Software Factory starts on the subject
+# The first line of a split member's issue, as the Software Factory's split stage files it: the member's item key.
+MEMBER_MARKER = re.compile(r"\A\s*<!-- software-factory:member ([A-Za-z0-9][A-Za-z0-9._-]{0,127}) -->")
 
 
 def project_name(short_name: Any, repo: str) -> str:
@@ -441,10 +443,11 @@ def item_title(project: str, number: int, kind: str, text: str = "") -> str:
 
 
 def set_title(project: str, number: int, kind: str, text: str, scan: tuple[list[str], list[str], list[str]] | None,
-              cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> str:
-    """Set the run's item title; returns a code of TITLE_CODES and never raises. scan is the outbound leak filter's
-    (terms, allow, literals) of a repository with an rcf policy, None on a Software Factory repository. A title the
-    filter refuses falls back to the one without words; when that is refused too, nothing is set."""
+              cwd: Path, execute: Callable[..., dict[str, Any]] | None = None, item: str = "") -> str:
+    """Set the title of the run's item, or of the item with the key `item`; returns a code of TITLE_CODES and never
+    raises. scan is the outbound leak filter's (terms, allow, literals) of a repository with an rcf policy, None on a
+    Software Factory repository. A title the filter refuses falls back to the one without words; when that is refused
+    too, nothing is set."""
     try:
         import leakguard
         import rcf
@@ -453,11 +456,12 @@ def set_title(project: str, number: int, kind: str, text: str, scan: tuple[list[
         run_id = os.environ.get("WORKFLOW_ID", "")
         if not clean:
             code = "title_withheld"
-        elif not run_id:
+        elif not item and not run_id:
             code = "title_no_run"
         else:
-            got = (execute or rcf.execute)([*rcf.archon_command(), "workflow", "title", "--item-of", run_id, "--text",
-                                            clean[0]], cwd, timeout=TITLE_SECONDS)
+            target = ["--item", item] if item else ["--item-of", run_id]
+            got = (execute or rcf.execute)([*rcf.archon_command(), "workflow", "title", *target, "--text", clean[0]],
+                                           cwd, timeout=TITLE_SECONDS)
             code = "title_failed" if got.get("exit_code") != 0 else "titled" if clean[0] == full else "title_fallback"
     except Exception:  # noqa: BLE001  the title never fails the run
         code = "title_failed"
@@ -489,11 +493,13 @@ def title_request(number: int, workflow: str, text: str, cwd: Path,
 
 def run_item_title(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """The gate action item_title of rcf-item-title, on a Software Factory repository: the title of the item the
-    `factory` label (an issue, kind build) or the `factory-review` label (a PR, kind review) started. It reads the
-    subject's title with gh and the short name from the checkout's descriptor; when either cannot be read, the title
-    goes without it. It never fails the run."""
+    `factory` label (an issue, kind build) or the `factory-review` label (a PR, kind review) started. With the action
+    `opened` (a new issue) it is the title of a split member's item instead, kind build, when the issue's first line is
+    the member marker; any other new issue sets nothing (`title_not_member`). It reads the subject's title with gh and
+    the short name from the checkout's descriptor; when either cannot be read, the title goes without it. It never
+    fails the run."""
     import rcf
-    repo, subject = data.get("repo"), str(data.get("subject"))
+    repo, subject, opened = data.get("repo"), str(data.get("subject")), data.get("action") == "opened"
     try:
         number = issue_number(data.get("number"))
     except ValueError:
@@ -503,15 +509,24 @@ def run_item_title(data: dict[str, Any], execute: Callable[..., dict[str, Any]] 
         return {"reason": "title_failed"}
     cwd = Path.cwd()
     try:
-        got = (execute or rcf.forge_execute)(["gh", subject, "view", str(number), "--repo", repo, "--json", "title"],
-                                             cwd, timeout=GH_SECONDS)
-        text = json.loads(got.get("stdout") or "")["title"] if got.get("exit_code") == 0 else ""
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-        text = ""
+        got = (execute or rcf.forge_execute)(["gh", subject, "view", str(number), "--repo", repo, "--json",
+                                              "title,body" if opened else "title"], cwd, timeout=GH_SECONDS)
+        if got.get("exit_code") != 0:
+            raise ValueError("gh could not read the subject")
+        answer = json.loads(got.get("stdout") or "")
+        text, body = answer.get("title", ""), answer.get("body") if opened else ""
+    except (ValueError, AttributeError, OSError, subprocess.SubprocessError):
+        text, body = "", None
+    member = MEMBER_MARKER.match(body) if opened and isinstance(body, str) else None
+    if opened and not member:
+        if body is None:  # unread: it may have been a member
+            print("item title: title_failed", file=sys.stderr)
+            return {"reason": "title_failed"}
+        return {"reason": "title_not_member"}
     try:
         descriptor, _ = rcf.read_descriptor(rcf.checkout_reader(cwd)(rcf.DESCRIPTOR_FILE) or "", "sf")
     except (ValueError, OSError):
         descriptor = {}
     text = text[:TITLE_LIMIT] if isinstance(text, str) else ""
     return {"reason": set_title(project_name(descriptor.get("short_name"), repo), number, SUBJECT_KINDS[subject], text,
-                                None, cwd, execute)}
+                                None, cwd, execute, member.group(1) if member else "")}
