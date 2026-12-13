@@ -952,7 +952,7 @@ Before the first PR, the gate checks the automation identity as preflight does, 
 - The checks run on the merge commit in a temporary shared clone outside every project, with the device isolation and without the factory's secrets ([Devices](#devices)); the clone is removed.
 - Only a clean merge whose checks all pass is pushed, never with force. Before the push, the gate checks again that the branch has not moved or been deleted and that no run took it.
 - A ready delivery PR goes back to draft first, because the push starts its checks again; the [ready rule](#ready-rule) marks it ready when they pass. A failure to change the draft state is recorded (`draft_errors`) and never blocks the push. A ready analysis PR stays ready: no rule of the pack could mark it ready again.
-- With a GitHub merge queue on `target_branch`, a PR whose merge is clean is left to the queue. The factory never enqueues or merges a PR.
+- With a GitHub merge queue on `target_branch`, a PR whose merge is clean is left to the queue when GitHub reports it mergeable. When GitHub reports a conflict that the target's merge drivers resolve, the refresh merges, checks and pushes it as without a queue. While GitHub has not computed mergeability (`mergeable-unknown`) or gives no value the refresh can read (`unreadable-mergeable`), the PR is skipped and read again next run. The factory never enqueues or merges a PR.
 
 ### When a person must step in
 
