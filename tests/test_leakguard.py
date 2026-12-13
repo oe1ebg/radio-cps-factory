@@ -291,5 +291,77 @@ class DenyListTests(unittest.TestCase):
         self.assertEqual(leakguard.scan_text("nothing here", terms, ("deny_term",)), [])
 
 
+class OutboundAllowlistTests(unittest.TestCase):
+    """The outbound allowlist builds text only from fixed templates and allowlisted values. All names are invented."""
+    ID = __import__("re").compile(r"OB-\d{4}")
+    # Every kind of text that must never leave as a value: free text, a vendor name, a screen title, a field label,
+    # an evidence path, raw evidence, a long number.
+    REFUSED = ("the operator presses read", "Zentrolix", "Fetch Data From Radio", "Squelch Lvl", "ui/screens/x.png",
+               "ab" * 30, 1234567, "OB-0001 and more", "", None, 1.5, True, {"id": "OB-0001"})
+
+    def template(self):
+        return leakguard.Template("Run {count}: {code} {ids}", {
+            "count": leakguard.count(), "code": leakguard.code(("C", "E", "?")),
+            "ids": leakguard.ident(self.ID, many=True, empty="-")})
+
+    def withheld(self, parts, codes, **scan):
+        with self.assertRaises(leakguard.Withheld) as caught:
+            leakguard.compose(parts, **scan)
+        self.assertEqual(caught.exception.codes, codes)
+        return str(caught.exception)
+
+    def test_each_slot_kind_admits_its_values(self):
+        template = self.template()
+        self.assertEqual(leakguard.build(template, {"count": 0, "code": "?", "ids": []}), "Run 0: ? -")
+        self.assertEqual(leakguard.build(template, {"count": leakguard.COUNT_MAX, "code": "C",
+                                                    "ids": ["OB-0001", "OB-0002"]}), "Run 999999: C OB-0001, OB-0002")
+        two = leakguard.compose([(template, {"count": 1, "code": "E", "ids": ("OB-0003",)}),
+                                 (leakguard.Template("Fixed words."), {})])
+        self.assertEqual(two, "Run 1: E OB-0003\nFixed words.")
+        self.assertEqual(leakguard.build(leakguard.Template("{n}", {"n": leakguard.count(empty="-")}), {"n": None}), "-")
+
+    def test_a_value_outside_the_allowlist_withholds_in_every_field(self):
+        good = {"count": 1, "code": "C", "ids": ["OB-0001"]}
+        for name in good:
+            for value in self.REFUSED:
+                if name == "ids" and value in ("", None):
+                    continue  # the empty rendering of the list
+                for given in (value, [value]) if name == "ids" else (value,):
+                    with self.subTest(field=name, value=repr(given)):
+                        message = self.withheld([(self.template(), {**good, name: given})], ("allow_value",))
+                        self.assertEqual(message, "Withheld by the outbound allowlist: allow_value")  # no value
+
+    def test_counts_bounds_and_lists_are_bounded(self):
+        good = {"count": 1, "code": "C", "ids": ["OB-0001"]}
+        for name, value in (("count", -1), ("count", leakguard.COUNT_MAX + 1), ("count", False),
+                            ("ids", ["OB-0001"] * (leakguard.LIST_MAX + 1)), ("ids", "OB-0001")):
+            with self.subTest(name=name, value=repr(value)[:20]):
+                self.withheld([(self.template(), {**good, name: value})], ("allow_value",))
+
+    def test_missing_or_extra_keys_and_a_non_template_withhold(self):
+        template = self.template()
+        self.withheld([(template, {"count": 1, "code": "C"})], ("allow_slot",))
+        self.withheld([(template, {"count": 1, "code": "C", "ids": [], "note": "Zentrolix"})], ("allow_slot",))
+        self.withheld([("Run {count}", {"count": 1})], ("allow_template",))
+        self.withheld([(template, {"count": "x", "code": "C", "ids": []}), ("free text", {})],
+                      ("allow_template", "allow_value"))
+
+    def test_a_template_whose_fields_are_not_its_slots_cannot_be_made(self):
+        for text, slots in (("{a}", {}), ("x", {"a": leakguard.count()}), ("{a} {a}", {"a": leakguard.count()}),
+                            ("{a!r}", {"a": leakguard.count()}), ("{a:>9}", {"a": leakguard.count()}),
+                            ("{a.b}", {"a.b": leakguard.count()}), ("{{literal}}", {})):
+            with self.subTest(text), self.assertRaises(ValueError):
+                leakguard.Template(text, slots)
+        with self.assertRaises(ValueError):
+            leakguard.Slot("text")
+
+    def test_the_deny_list_scan_checks_the_built_text(self):
+        literal = leakguard.Template("The Zentrolix result")
+        self.assertEqual(leakguard.build(literal, {}), "The Zentrolix result")
+        self.withheld([(literal, {})], ("deny_term",), terms=["zentrolix"])
+        self.withheld([(leakguard.Template("See /home/someone/x"), {})], ("path",))
+        self.assertEqual(leakguard.build(literal, {}, terms=["zentrolix"], literals=["Zentrolix"]), "The Zentrolix result")
+
+
 if __name__ == "__main__":
     unittest.main()

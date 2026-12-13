@@ -7,8 +7,8 @@ and a job number per loop. The run state is the native Archon state document rcf
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
 policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
 session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
-pushes the signed result commit and opens a draft PR, after the outbound leak filter (the body holds fixed fields and
-the review's notes and accepted findings, each line filtered alone); one
+pushes the signed result commit and opens a draft PR, after the outbound allowlist (leakguard.compose: the title and
+body hold fixed templates, states, counts and observation IDs only) and the outbound leak filter; one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight), or with
 the policy's lock "topic" one per scope and question (the lock gate after the survey). publish takes a released lock
 back. Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
@@ -73,6 +73,72 @@ PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes", "generated", "new_i
 REFUSED_CODES = (PROBLEM_CODES + ("review",) + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name")
                  + DATA_CODES + ui_workflow.CODES)
 PROBLEMS_MAX = 50
+# What leaves the machine from an analysis run goes through the outbound allowlist (leakguard.compose,
+# docs/analyze.md, Outbound allowlist): the notices, their labels, and the result PR's title and body.
+_n = leakguard.count
+NOTICES = {
+    "preflight": leakguard.Template("Analysis stopped at preflight: {problems} problems", {"problems": _n()}),
+    "intake": leakguard.Template("Analysis intake: {files} files hashed", {"files": _n()}),
+    "lock": leakguard.Template("Analysis stopped at the lock"),
+    "session": leakguard.Template(
+        "Analysis loop {loop}: session {session}, {outputs} outputs taken into the data folder",
+        {"loop": _n(), "session": leakguard.code(s.lower() for s in bench_gates.END_STATUSES), "outputs": _n()}),
+    "verify": leakguard.Template(
+        "Analysis loop {loop}: {candidates} candidates, {open} open, {refused} refused, {downgraded} downgraded; "
+        "checks {checks}", {"loop": _n(), "candidates": _n(), "open": _n(), "refused": _n(), "downgraded": _n(),
+                            "checks": leakguard.code(("pass", "fail"))}),
+    "ui-verify": leakguard.Template("Analysis loop {loop}: {observations} observations, {open} open, {refused} refused",
+                                    {"loop": _n(), "observations": _n(), "open": _n(), "refused": _n()}),
+    "interrupted-first": leakguard.Template(
+        "Loop {loop}: these lanes failed: {lanes}; resume the run to repeat the loop (it does not count toward "
+        "max_loops)", {"loop": _n(), "lanes": leakguard.code(LANES, many=True)}),
+    "interrupted-twice": leakguard.Template("The lanes of loop {loop} failed twice; the loops end", {"loop": _n()}),
+    "settle": leakguard.Template("Analysis loops ended: {candidates} candidates, {open} open questions",
+                                 {"candidates": _n(), "open": _n()}),
+    "ui-settle": leakguard.Template("Analysis loops ended: {observations} observations, {open} open questions",
+                                    {"observations": _n(), "open": _n()}),
+    "review": leakguard.Template("Analysis review round {round}: {kept} kept, {notes} notes, {refused} refused",
+                                 {"round": _n(), "kept": _n(), "notes": _n(), "refused": _n()}),
+    "result-check": leakguard.Template(
+        "Analysis result {outcome}: {confirmed} confirmed, {files} files",
+        {"outcome": leakguard.code(s.lower() for s in END_STATUSES), "confirmed": _n(), "files": _n()}),
+    "publish-open": leakguard.Template("Analysis result: draft PR #{pr} opened", {"pr": _n()}),
+    "publish-open-unnumbered": leakguard.Template("Analysis result: draft PR opened"),
+    "publish-refused": leakguard.Template("Analysis result not published"),
+    "result": leakguard.Template("Analysis ended: {outcome}",
+                                 {"outcome": leakguard.code([s.lower() for s in END_STATUSES] + ["not_published"])}),
+}
+NOTICE_STAGE = leakguard.code(("preflight", "intake", "lock", "session", "verify", "loop", "settle", "review",
+                               "result-check", "publish", "result"))
+NOTICE_STATUS = leakguard.code([s.lower() for s in END_STATUSES + bench_gates.END_STATUSES]
+                               + ["not_published", "pr_open", "hashed", "pass", "fail", "interrupted", "write",
+                                  "passed", "rewrite", "ask"])
+TITLE = leakguard.Template("docs: record {candidates} graded findings of an analysis run", {"candidates": _n()})
+UI_TITLE = leakguard.Template(ui_workflow.COMMIT_SUBJECT)
+_status = leakguard.code(END_STATUSES)
+BODY = {
+    "intro": leakguard.Template("Result of an rcf-analyze run.\n\n| Field | Value |\n|---|---|"),
+    "rows": leakguard.Template(
+        "| Status | {status} |\n| Confirmed findings | {confirmed} |\n"
+        "| Coverage before | {covered_before}/{total_before} |\n| Coverage after | {covered_after}/{total_after} |\n"
+        "| Open questions | {open} |\n| Test files | {tests} |",
+        {"status": _status, "confirmed": _n(), "covered_before": _n("-"), "total_before": _n("-"),
+         "covered_after": _n("-"), "total_after": _n("-"), "open": _n(), "tests": _n()}),
+    "review": leakguard.Template("| Review | rounds: {rounds}, kept: {kept}, notes: {notes}, refused: {refused} |",
+                                 {"rounds": _n(), "kept": _n(), "notes": _n(), "refused": _n()}),
+    "ui-intro": leakguard.Template(
+        "Result of an rcf-analyze run for a UI-workflow question.\n\n| Field | Value |\n|---|---|"),
+    "ui-rows": leakguard.Template(
+        "| Status | {status} |\n| New observations | {new} |\n| Updated observations | {updated} |\n"
+        "| Open observations (grade ?) | {open} |\n| Conflicting entries | {conflicts} |\n",
+        {"status": _status, "new": _n(), "updated": _n(), "open": _n(), "conflicts": _n()}),
+    "ui-note": leakguard.Template("\nThe observations stay in the result file of this repository; this text holds "
+                                  "their IDs, grades, gap kinds and conflicts only."),
+    "draft": leakguard.Template("\nThis PR stays a draft; the owner reviews and merges it."),
+    "fixes": leakguard.Template("\nFixes #{issue}", {"issue": _n()}),
+    "refs": leakguard.Template("\nRefs #{issue}", {"issue": _n()}),
+}
+del _n, _status
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
 # archon/task-<workflow>-<id>) and the repository's lock is one native state document.
 RUN_BRANCH_PREFIX = "archon/task-rcf-analyze-"
@@ -220,8 +286,26 @@ class AnalyzeGates:
         self.state.put(revision, value)
         return value
 
-    def notice(self, key: str, text: str, **labels: Any) -> None:
-        """One Archon notice per key: states and counts only. A notice never fails a gate."""
+    def outbound_scan(self) -> tuple[list[str], list[str], list[str]]:
+        """The deny terms, allow list and literals of the policy for the outbound allowlist's second check: none
+        before the run has a context (a preflight refusal, whose texts hold counts only)."""
+        if not isinstance(self.get()[1].get("context"), dict):
+            return [], [], []
+        gates = self.gates()
+        return gates.terms(), gates.allow(), gates.literals()
+
+    def notice(self, key: str, name: str, stage: str, status: str, **values: Any) -> None:
+        """One Archon notice per key, built by the outbound allowlist from NOTICES[name] and the values, with the stage
+        and status labels it admits. What it refuses is not sent: a notice never fails a gate."""
+        try:
+            text = leakguard.build(NOTICES[name], values, *self.outbound_scan())
+            labels = {"stage": leakguard.admit(NOTICE_STAGE, stage), "status": leakguard.admit(NOTICE_STATUS, status)}
+        except Exception:  # noqa: BLE001 - leakguard.Withheld, a deny list that cannot be read: see the docstring
+            return
+        self.send_notice(key, text, labels)
+
+    def send_notice(self, key: str, text: str, labels: dict[str, str]) -> None:
+        """Sends one built notice once per key."""
         if not self.archon:
             return
         try:
@@ -231,8 +315,7 @@ class AnalyzeGates:
                 return
             argv = [*self.archon, "workflow", "notice", text]
             for name, value in labels.items():
-                if value is not None:
-                    argv += ["--label", name + "=" + str(value)]
+                argv += ["--label", name + "=" + value]
             if rcf.execute(argv, self.cwd, timeout=30)["exit_code"] == 0:
                 state["notices"] = (sent + [key])[-rcf.NOTICES_KEPT:]
                 self.state.put(revision, state)
@@ -454,8 +537,7 @@ class AnalyzeGates:
         self.save("preflight.json", {"schema_version": 1, "ready": ready, "problems": problems, "coverage": coverage,
                                      "policy_source": source, "archon": version["stdout"].strip()[:80] if version else None, "checked_at": rcf.now()})
         if not ready:
-            self.notice("preflight", "Analysis stopped at preflight: " + str(len(problems)) + " problems",
-                        stage="preflight", status="refused")
+            self.notice("preflight", "preflight", "preflight", "refused", problems=len(problems))
             return {"ready": False, "problems": problems[:PROBLEMS_MAX], "bench": False, "max_loops": 0,
                     "max_hypotheses": 0, "covered": 0, "total": 0}
         revision, state = self.get()
@@ -810,8 +892,7 @@ class AnalyzeGates:
                 self.save("ui-manifest.json", ui)
             self.update(intake={"files": manifest["count"], "bytes": manifest["bytes"], "digest": manifest["digest"],
                                 **({"ui_digest": ui["digest"]} if ui else {})}, stage="SURVEY")
-            self.notice("intake", "Analysis intake: " + str(manifest["count"] + (ui["count"] if ui else 0))
-                        + " files hashed", stage="intake", status="hashed")
+            self.notice("intake", "intake", "intake", "hashed", files=manifest["count"] + (ui["count"] if ui else 0))
         return {"files": manifest["count"], "bytes": manifest["bytes"], "manifest": str(self.artifacts / "manifest.json"),
                 "data_dir": str(roots["data"]), "ui_dir": str(roots.get("ui", "")),
                 "ui_manifest": str(self.artifacts / "ui-manifest.json") if ui else ""}
@@ -847,7 +928,7 @@ class AnalyzeGates:
             problems = self.take_and_check(step)
             if problems:
                 self.release_topic() if entries else self.release_lock()
-                self.notice("lock", "Analysis stopped at the lock", stage="lock", status="refused")
+                self.notice("lock", "lock", "lock", "refused")
             self.update(lock_step={**step, "ready": not problems, "problems": problems})
         return {"ready": not problems, "problems": problems[:PROBLEMS_MAX], "mode": mode, "entries": len(entries)}
 
@@ -971,8 +1052,8 @@ class AnalyzeGates:
         self.state.put(revision, state)
         self.save("loops/" + str(number) + "/session-end.json", result)
         if session != "NONE":
-            self.notice("session-" + str(number), "Analysis loop " + str(number) + ": session " + session.lower() + ", "
-                        + str(outputs) + " outputs taken into the data folder", stage="session", status=session.lower())
+            self.notice("session-" + str(number), "session", "session", session.lower(), loop=number,
+                        session=session.lower(), outputs=outputs)
         return result
 
     def take_outputs(self, gates: bench_gates.BenchGates) -> int:
@@ -1073,10 +1154,9 @@ class AnalyzeGates:
         revision, state = self.get()
         state["loops"][str(number)]["verified"] = result
         self.state.put(revision, state)
-        self.notice("verify-" + str(number), "Analysis loop " + str(number) + ": " + str(len(candidates)) + " candidates, "
-                    + str(len(questions)) + " open, " + str(len(problems)) + " refused, " + str(len(downgrades))
-                    + " downgraded; checks "
-                    + ("pass" if not failing else "fail"), stage="verify", status="pass" if not failing else "fail")
+        checks = "pass" if not failing else "fail"
+        self.notice("verify-" + str(number), "verify", "verify", checks, loop=number, candidates=len(candidates),
+                    open=len(questions), refused=len(problems), downgraded=len(downgrades), checks=checks)
         return result
 
     # -- a ui-workflow question (docs/analyze.md, UI-workflow questions)
@@ -1126,8 +1206,8 @@ class AnalyzeGates:
         revision, state = self.get()
         state["loops"][str(number)]["verified"] = result
         self.state.put(revision, state)
-        self.notice("verify-" + str(number), "Analysis loop " + str(number) + ": " + str(changed) + " observations, "
-                    + str(len(questions)) + " open, " + str(len(problems)) + " refused", stage="verify", status="pass")
+        self.notice("verify-" + str(number), "ui-verify", "verify", "pass", loop=number, observations=changed,
+                    open=len(questions), refused=len(problems))
         return result
 
     def ui_closing_line(self, number: int) -> str:
@@ -1217,7 +1297,9 @@ class AnalyzeGates:
             reason = "The lanes of loop " + str(number) + " failed twice; the loops end"
             state["ended"] = state.get("ended") or reason
         self.state.put(revision, state)
-        self.notice("interrupted-" + str(number) + "-" + str(attempts), reason, stage="loop", status="interrupted")
+        self.notice("interrupted-" + str(number) + "-" + str(attempts),
+                    "interrupted-first" if attempts == 1 else "interrupted-twice", "loop", "interrupted", loop=number,
+                    **({"lanes": failed} if attempts == 1 else {}))
         return {"status": "NONE", "continue": False, "batch": "", "reason": reason}
 
     # -- after the loops
@@ -1252,8 +1334,8 @@ class AnalyzeGates:
                   "generated_paths": json.dumps(policy.get("generated_paths") or []),
                   "new_id": policy.get("new_id", "").replace("{issue}", self.question_key())}
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
-        self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
-                    + " open questions", stage="settle", status="write" if candidates else "open")
+        self.notice("settle", "settle", "settle", "write" if candidates else "open", candidates=len(candidates),
+                    open=len(questions))
         return {**result, "metrics": self.settle_metrics()}
 
     def ui_settle(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -1289,8 +1371,8 @@ class AnalyzeGates:
                   "notes_path": path, "notes_new": False, "generated_paths": json.dumps(policy.get("generated_paths") or []),
                   "new_id": ""}
         self.update(settled=result, stage="RESULT" if items else "OPEN")
-        self.notice("settle", "Analysis loops ended: " + str(len(items)) + " observations, " + str(len(questions))
-                    + " open questions", stage="settle", status="write" if items else "open")
+        self.notice("settle", "ui-settle", "settle", "write" if items else "open", observations=len(items),
+                    open=len(questions))
         return {**result, "metrics": self.settle_metrics()}
 
     def settle_metrics(self) -> list[dict[str, Any]]:
@@ -1479,9 +1561,8 @@ class AnalyzeGates:
         reason = (("No blocking finding is kept" if outcome == "PASSED" else
                    str(len(kept)) + " blocking findings are kept after round " + str(number))
                   + "; " + str(len(record["refused"])) + " findings refused")
-        self.notice("review-" + str(number), "Analysis review round " + str(number) + ": " + str(len(kept))
-                    + " kept, " + str(counts["demoted"] + counts["notes"]) + " notes, " + str(len(record["refused"]))
-                    + " refused", stage="review", status=outcome.lower())
+        self.notice("review-" + str(number), "review", "review", outcome.lower(), round=number, kept=len(kept),
+                    notes=counts["demoted"] + counts["notes"], refused=len(record["refused"]))
         return {"rewrite": outcome == "REWRITE", "ask": outcome == "ASK", **counts, "reason": reason}
 
     def review_report(self, review: dict[str, Any]) -> str:
@@ -1527,14 +1608,15 @@ class AnalyzeGates:
                          + self.policy()["ui_workflow"]["result_path"] + ". Their IDs, grades and conflicts are in "
                          + str(self.artifacts / "ui" / "report.md") + ". Nothing is committed or published yet. Approve "
                          "to run the result gate on the file as written: all its rules still apply, and a draft PR, if "
-                         "the policy opens one, holds counts only. Reject to withhold the file. An edit of the file is "
+                         "the policy opens one, holds counts and the observations' IDs, grades, gap kinds and conflicts "
+                         "only. Reject to withhold the file. An edit of the file is "
                          "refused. Your text is recorded, not executed.")
             return {"ask": True, "attention": attention, "kept": 0, "reason": "The owner reviews the observations"}
         attention = ("" if outcome == "PASSED" else
                      "The review of an analysis result keeps " + str(kept) + " blocking findings after the rewrite. "
                      "Read them in " + str(self.artifacts / "review" / "report.md") + ". Nothing is committed or "
                      "published yet. Approve to run the result gate on the change as written: all its rules still "
-                     "apply, and a draft PR, if the policy opens one, lists the findings you accepted. Reject to "
+                     "apply, and a draft PR, if the policy opens one, holds their count only. Reject to "
                      "withhold the change. Your text is recorded, not executed.")
         return {"ask": outcome == "ASK", "attention": attention, "kept": kept,
                 "reason": "The owner decides" if outcome == "ASK" else "No blocking finding is kept"}
@@ -1763,10 +1845,10 @@ class AnalyzeGates:
             if failing:
                 status, reason = "UNCONFIRMED", "With the change in place, these checks fail: " + ", ".join(failing)
             else:
+                subject = self.title(settled)
                 rcf.git(self.cwd, "add", "-A", "--", *names)
                 try:
-                    commit = gates.signed_commit(ui_workflow.COMMIT_SUBJECT if ui else "docs: record " + str(
-                        settled.get("candidates", 0)) + " graded findings of an analysis run")
+                    commit = gates.signed_commit(subject)
                     status, reason = "COMMITTED", "The change passed every check and is committed"
                 except rcf.CommitRejected:
                     rcf.git(self.cwd, "reset", "-q")
@@ -1784,8 +1866,8 @@ class AnalyzeGates:
                   "reason": reason[:600]}
         self.save("result-check.json", {**result, "codes": codes, "names": names, "problems": problems, "leaks": leaks})
         self.update(result_check=result, result_codes=codes, stage=status)
-        self.notice("result-check", "Analysis result " + status.lower() + ": " + str(confirmed) + " confirmed, "
-                    + str(len(names)) + " files", stage="result-check", status=status.lower())
+        self.notice("result-check", "result-check", "result-check", status.lower(), outcome=status.lower(),
+                    confirmed=confirmed, files=len(names))
         return result
 
     def ui_result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
@@ -1875,69 +1957,45 @@ class AnalyzeGates:
                              + ". Or end it: archon workflow abandon " + self.run_id)
 
     # -- publication
-    def review_section(self, state: dict[str, Any]) -> list[str]:
-        """The review's lines in the PR body: the notes and the findings the owner accepted. A reviewer wrote each
-        line, so each passes the outbound leak filter alone: a line with a finding is left out whole, never edited.
-        The lines stand in a code block, where GitHub reads no mention and no closing keyword."""
-        review = state.get("review") or {}
-        rounds = review.get("rounds") or {}
-        if not rounds:
-            return []
-        notes, accepted = self.review_findings_for_owner(state)
-        gates = self.gates(state.get("context"))
-        terms, allow, literals = gates.terms(), gates.allow(), gates.literals()
-        lines: list[str] = []
-        withheld: list[list[str]] = []
-        for title, findings in (("Review notes", notes), ("Review findings the owner accepted", accepted)):
-            clean = []
-            for line in map(finding_line, findings):
-                found = leakguard.scan_outbound({"note": line}, terms, allow, literals)
-                if found:
-                    withheld.append(found[0]["reasons"])
-                else:
-                    clean.append(line)
-            if clean:
-                lines += ["", "**" + title + ":**", "", "```text", *clean, "```"]
-        if withheld:
-            codes = sorted({code for reasons in withheld for code in reasons})
-            lines += ["", str(len(withheld)) + " review notes withheld by the outbound leak filter (" + ", ".join(codes)
-                      + ")"]
-        return lines
+    def title(self, settled: dict[str, Any]) -> str:
+        """The result commit's subject and the PR's title, built by the outbound allowlist."""
+        if self.ui():
+            return leakguard.build(UI_TITLE, {}, *self.outbound_scan())
+        return leakguard.build(TITLE, {"candidates": settled.get("candidates", 0)}, *self.outbound_scan())
 
     def pr_text(self, state: dict[str, Any]) -> tuple[str, str]:
-        """The result PR's title and body: fixed fields, built by the gate, and the review's lines that passed the
-        leak filter. The question is the request the request
-        gate recorded. The last line closes the issue only for a complete result: committed, nothing open."""
+        """The result PR's title and body, built by the outbound allowlist (leakguard.compose) from fixed templates,
+        the status, counts, the issue number, and for a ui-workflow question the run's observation IDs, grades, gap
+        kinds and conflicts. Any other value withholds it (leakguard.Withheld). The last line closes the issue only
+        for a complete result: committed, nothing open."""
         checked, settled = state.get("result_check") or {}, state.get("settled") or {}
-        request = self.read("request.json", {"request": "", "issue": 0})
         issue = (state.get("request") or {}).get("issue") or 0
+        status = checked.get("status", "")
         if self.ui():
-            return ui_workflow.pr_text(str(checked.get("status", "")), ui_workflow.counts(self.ui_inventory()), issue)
-        before = self.coverage_before(state)
-        tests = [n for n in self.read("result-check.json", {"names": []}).get("names") or []
-                 if rcf.matches(n, self.policy()["test_paths"])]
-        question = str(request.get("request") or "").strip()
-        lines = ["Result of an rcf-analyze run.", "", "**Question:**", ""]
-        lines += ["> " + line if line else ">" for line in question.splitlines()] or ["> (none)"]
-        lines += ["", "| Field | Value |", "|---|---|",
-                  "| Status | " + str(checked.get("status", "")) + " |",
-                  "| Confirmed findings | " + str(checked.get("confirmed", 0)) + " |",
-                  "| Coverage before | " + str(before.get("covered", "-")) + "/" + str(before.get("total", "-")) + " |",
-                  "| Coverage after | " + (str(checked["covered"]) + "/" + str(checked["total"])
-                                          if checked.get("total", -1) >= 0 else "-") + " |",
-                  "| Open questions | " + str(settled.get("open", 0)) + " |",
-                  "| Test file | " + (", ".join("`" + n + "`" for n in tests) or "-") + " |"]
-        review = state.get("review") or {}
-        if review.get("rounds"):
-            notes, _ = self.review_findings_for_owner(state)
-            lines += ["| Review | rounds: " + str(review["round"]) + ", kept: " + str(len(review["kept"]))
-                      + ", notes: " + str(len(notes)) + ", refused: " + str(self.refused_findings(review)) + " |"]
-        lines += self.review_section(state) + ["", "This PR stays a draft; the owner reviews and merges it."]
-        if isinstance(issue, int) and issue > 0:
-            complete = checked.get("status") == "COMMITTED" and settled.get("open", 0) == 0
-            lines += ["", ("Fixes #" if complete else "Refs #") + str(issue)]
-        title = "docs: record " + str(settled.get("candidates", 0)) + " graded findings of an analysis run"
-        return title, "\n".join(lines) + "\n"
+            numbers = ui_workflow.counts(self.ui_inventory())
+            parts = [(BODY["ui-intro"], {}), (BODY["ui-rows"], {"status": status, **numbers}),
+                     *ui_workflow.outbound(self.ui_inventory()), (BODY["ui-note"], {})]
+            complete = status == "COMMITTED" and numbers["open"] == 0
+        else:
+            before = self.coverage_before(state)
+            after = checked.get("total", -1) >= 0
+            tests = [n for n in self.read("result-check.json", {"names": []}).get("names") or []
+                     if rcf.matches(n, self.policy()["test_paths"])]
+            parts = [(BODY["intro"], {}), (BODY["rows"], {
+                "status": status, "confirmed": checked.get("confirmed", 0), "covered_before": before.get("covered"),
+                "total_before": before.get("total"), "covered_after": checked.get("covered") if after else None,
+                "total_after": checked.get("total") if after else None, "open": settled.get("open", 0),
+                "tests": len(tests)})]
+            review = state.get("review") or {}
+            if review.get("rounds"):
+                notes, _ = self.review_findings_for_owner(state)
+                parts.append((BODY["review"], {"rounds": review["round"], "kept": len(review["kept"]),
+                                               "notes": len(notes), "refused": self.refused_findings(review)}))
+            complete = status == "COMMITTED" and settled.get("open", 0) == 0
+        parts.append((BODY["draft"], {}))
+        if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
+            parts.append((BODY["fixes" if complete else "refs"], {"issue": issue}))
+        return self.title(settled), leakguard.compose(parts, *self.outbound_scan()) + "\n"
 
     def analyze_publish(self, data: dict[str, Any]) -> dict[str, Any]:
         """After finish. publication local, or no committed result: nothing leaves the machine (KEPT_LOCAL, SKIPPED).
@@ -1975,9 +2033,10 @@ class AnalyzeGates:
             self.save("publication.json", result)
             self.update(publication={k: result[k] for k in ("status", "branch", "pr_url")})
             if result["status"] in ("PR_OPEN", "NOT_PUBLISHED"):
-                self.notice("publish", ("Analysis result: draft PR " + result["pr_url"] if result["status"] == "PR_OPEN"
-                                        else "Analysis result not published"), stage="publish",
-                            status=result["status"].lower())
+                pr = re.search(r"/pull/(\d+)$", result["pr_url"])
+                name, values = (("publish-refused", {}) if result["status"] != "PR_OPEN" else
+                                ("publish-open", {"pr": int(pr.group(1))}) if pr else ("publish-open-unnumbered", {}))
+                self.notice("publish", name, "publish", result["status"].lower(), **values)
         return {"status": result["status"], "pr_url": result["pr_url"], "reason": result["reason"][:600]}
 
     def publish_result(self, state: dict[str, Any], context: dict[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
@@ -2022,7 +2081,11 @@ class AnalyzeGates:
         if unsigned:
             return refuse(str(len(unsigned)) + " commits after the target lack the automation signature", branch=branch,
                           target_sha=target)
-        title, body = self.pr_text(state)
+        try:
+            title, body = self.pr_text(state)
+        except leakguard.Withheld as exc:
+            return refuse("The outbound allowlist withheld the PR (" + ", ".join(exc.codes) + ")", branch=branch,
+                          target_sha=target, leaks=[{"field": "body", "reasons": list(exc.codes)}])
         commits = rcf.git(self.cwd, "log", "--format=%s%n%b", target + "..HEAD")
         leaks = leakguard.scan_outbound({"title": title, "body": body, "commits": commits}, gates.terms(), gates.allow(),
                                         gates.literals())
@@ -2142,7 +2205,7 @@ class AnalyzeGates:
         self.save("report.md", "\n".join(lines))
         if context:
             self.update(result={"ok": ok, "status": status})
-            self.notice("result", "Analysis ended: " + status.lower(), stage="result", status=status.lower())
+            self.notice("result", "result", "result", status.lower(), outcome=status.lower())
         return {"ok": ok, "status": status, "reason": reason, "report": str(self.artifacts / "report.md"),
                 "codes": ",".join(codes), "open": int(settled.get("open", 0)) if status == "OPEN" else 0,
                 **rcf.metric_output("rcf-analyze", status, {})}

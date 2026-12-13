@@ -431,7 +431,7 @@ A result changes code when a changed file matches `test_paths`, or does not matc
 
 **The owner's stop.** `review-owner` waits; nothing is committed or published meanwhile. The findings are in `review/report.md`.
 
-- **Approve:** `result-check` runs on the change as written, with all its rules. A draft PR lists the accepted findings.
+- **Approve:** `result-check` runs on the change as written, with all its rules. A draft PR holds the review's counts only.
 - **Reject:** `result-check` withholds the change (a copy stays in `result/withheld/`): `REFUSED` with `review`.
 - Without an answer of the owner, `result-check` fails and the change stays in the checkout; a resume asks again.
 - The owner's text is written to `report.md`. Nothing executes it, and it goes into no PR.
@@ -502,11 +502,12 @@ With `publication: "pull-request"`:
 - **`publish`** runs after `finish`.
   - It pushes only a `COMMITTED` result, and only when the commit is HEAD, the checkout has no tracked change, the base was fresh, the target has not moved past the commit the fast-forward recorded (it fetches again), every commit after the target carries the automation signature, and the branch is a result branch (`archon/task-rcf-analyze-…`), neither the target branch nor a detached HEAD.
   - A moved target ends as `NOT_PUBLISHED` ("the target moved; the result stays local"): start a new run.
-- **Title and body.** The title is the commit subject.
-  - The gate builds the body. Its fixed fields are the question (the request the request gate recorded), the status, the confirmed count, the coverage before and after, the open question count and the test file.
-  - With a review: its counts (also the refused findings), the notes of every round and, after the owner's approval, the accepted findings, in a code block. Each line names its round; its file line is the one of that round. Each line passes the outbound leak filter alone. A line with a finding is left out whole, and the body says how many were left out, with reason codes only.
+- **Title and body.** The title is the commit subject. The [outbound allowlist](#outbound-allowlist) builds both.
+  - The body's fields are the status, the confirmed count, the coverage before and after, the open question count and the number of test files.
+  - With a review: its counts (rounds, kept, notes, refused). The question, the test file names and the review's lines stay out; reviewers read them in the issue, the PR's diff, `report.md` and `review/report.md`.
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
-  - The outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
+  - A value the allowlist does not admit withholds the PR (`NOT_PUBLISHED`, "The outbound allowlist withheld the PR", reason codes only).
+  - Then the outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
 - **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then a draft PR to `target_branch` with the typed forge call `pr.create`. Before the push, the run's repository must be the one the remote pushes to and, when `FACTORY_GH_TOKEN` is set, the forge's account must be the token's ([Forge credentials](architecture.md#forge-credentials)). Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
 - **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. With a topic, `publication.json` also has `topic_lock` (the release) and, when the run pushed or tried to, `scope_record`. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
 
@@ -536,6 +537,25 @@ With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; 
 
 - The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `review/` (hypothesis IDs, per round the diff, findings and brief, and `report.md`), `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the notes of every review round, the refused count, the owner's text, the search notes and how many were left out). With `publication: "local"` the review's notes stay in these files.
 - Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
+
+## Outbound allowlist
+
+One shared primitive in `.shared/leakguard.py` (`compose`, `build`) builds outbound text only from fixed templates and allowlisted values. A deny list stops only wording someone already knows about; the allowlist is closed by construction.
+
+- **Templates.** Each output has fixed text in the code, with one place per slot. A template whose places are not its slots cannot be made.
+- **What a slot admits.**
+  - A count: an integer from 0 to 999999.
+  - A code from an explicit set: grades (`C`, `E`, `?`), gap kinds, status words, lane names.
+  - An ID that its pattern matches whole, at most 16 characters: an observation ID such as `UI-0001`.
+  - A list of up to 50 codes or IDs.
+  - A slot may render an absent value as a fixed mark (`-`).
+- **Refusal.** Any other value, a missing or extra field, or something that is not a template withholds the whole text before any of it is built: `allow_value`, `allow_slot`, `allow_template`. The text is withheld, never redacted, and the refusal carries reason codes only, never the value.
+- **Second check.** The deny-list scan (the outbound codes of the leak filter, with the policy's deny lists, `leak_allow` and `leak_allow_literals`) then checks the built text. A finding withholds it too.
+- **Who uses it.**
+  - Every notice of `rcf-analyze` and its `stage` and `status` labels. A notice the allowlist withholds is not sent; a notice never fails a gate.
+  - The result commit's subject, and the result PR's title and body ([Publication](#publication)).
+  - The UI-workflow result's outbound table: per observation of the run its ID, grade, gap kind and conflicting IDs ([Who sees the result](#who-sees-the-result)).
+- **Not yet.** The oracle, bench, deliver, triage and refresh workflows, the bench notices of a session inside an analysis run, the issue comments and the owner's attention text keep their own outbound paths. Their move to the primitive is a later issue.
 
 ## Check the result commit's signature
 
@@ -601,7 +621,7 @@ A gap of kind `capture` or `bench_change` goes to the existing bench session ([S
 ### Who sees the result
 
 - The file is committed on the run's branch of the oracle repository, a private repository, and stays there: as a local commit, or in a draft PR with `publication: "pull-request"`.
-- Until the factory has one shared outbound allowlist, nothing about the observations leaves the oracle repository: node outputs and notices hold counts, the issue comments their fixed templates, and the PR title and body only the status and the counts of new, updated, open and conflicting observations. No observation text, no vendor wording, no evidence path.
+- What leaves the oracle repository about the observations goes through the [outbound allowlist](#outbound-allowlist) only. Node outputs and notices hold counts, the issue comments their fixed templates. The PR title and body hold the status, the counts of new, updated, open and conflicting observations, and a table of the run's observations: ID, grade, gap kind and the IDs it conflicts with. No observation text, no vendor wording, no evidence path.
 - The handoff to Rigpack and to the application built on it is a maintainer's task outside the workflow. A maintainer turns observations into requirements; a requirement that depends on an observation graded `?` stays out.
 
 ## Decisions

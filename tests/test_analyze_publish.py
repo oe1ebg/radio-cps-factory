@@ -415,7 +415,7 @@ class PublishTests(PublishCase):
         self.assertIn(analyze_gates.LOCK_HELD, published["reason"])
         self.assertFalse(self.remote_has_branch())
 
-    def test_the_body_holds_fixed_fields_only(self):
+    def test_the_body_holds_fixed_fields_and_counts_only(self):
         self.started()
         self.gates.analyze_request({"message": "How long is the header block?"})
         self.one_loop()
@@ -429,11 +429,11 @@ class PublishTests(PublishCase):
         self.gates.analyze_finish({})
         self.assertEqual(self.publish()["status"], "PR_OPEN")
         body = (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8")
-        for words in ("> How long is the header block?", "| Status | COMMITTED |", "| Confirmed findings | 1 |",
-                      "| Coverage before | 1/2 |", "| Coverage after | 2/2 |", "| Open questions | 0 |",
-                      "`tests/test_header.py`"):
+        for words in ("| Status | COMMITTED |", "| Confirmed findings | 1 |", "| Coverage before | 1/2 |",
+                      "| Coverage after | 2/2 |", "| Open questions | 0 |", "| Test files | 1 |"):
             self.assertIn(words, body)
-        self.assertNotIn(base.LOCATION, body)  # no finding text, no notes
+        for words in (base.LOCATION, "header block?", "test_header.py"):  # no finding text, question or test name
+            self.assertNotIn(words, body)
         self.assertNotIn("#", body.splitlines()[-1])  # no issue: no closing line
 
     def reviewed_result(self, *rounds):
@@ -449,22 +449,23 @@ class PublishTests(PublishCase):
         self.assertEqual(self.publish()["status"], "PR_OPEN")
         return (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8")
 
-    def test_a_review_note_the_leak_filter_finds_is_left_out_whole(self):
-        notes = [base.finding(severity="note", text="Fixes #7 would read better."),
+    def test_the_body_holds_the_review_counts_and_no_review_text(self):
+        notes = [base.finding(severity="note", text="The title could be shorter."),
                  base.finding(severity="note", text="Compare /home/someone/x.")]
-        body = self.reviewed_result(notes)
-        self.assertIn("```text\nR1 (round 1) docs/header.md:3 overclaim (H1): Fixes #7 would read better.\n```", body)
-        self.assertIn("1 review notes withheld by the outbound leak filter (path)", body)
+        body = self.reviewed_result([base.finding(), *notes, base.finding(line=99)], [])
+        self.assertIn("| Review | rounds: 2, kept: 1, notes: 2, refused: 1 |", body)
         for text in (body, json.dumps(self.artifact("publication.json"))):
-            self.assertNotIn("someone", text)
-            self.assertNotIn("Compare", text)
+            for words in ("shorter", "someone", "docs/header.md", "R1 (round 1)"):
+                self.assertNotIn(words, text)
 
-    def test_the_body_lists_the_findings_the_owner_accepted(self):
-        note = base.finding(severity="note", text="The title could be shorter.")
-        body = self.reviewed_result([base.finding(), note, base.finding(line=99)], [])
-        self.assertIn("| Review | rounds: 2, kept: 1, notes: 1, refused: 1 |", body)
-        self.assertIn("**Review notes:**\n\n```text\nR2 (round 1) docs/header.md:3", body)  # from before the rewrite
-        self.assertIn("**Review findings the owner accepted:**\n\n```text\nR1 (round 1) docs/header.md:3", body)
+    def test_a_body_the_allowlist_withholds_pushes_nothing(self):
+        self.committed()
+        state = self.state.value
+        state["result_check"]["confirmed"] = "16 bytes from the Zentrolix tool"
+        published = self.refused("The outbound allowlist withheld the PR (allow_value)")
+        record = self.artifact("publication.json")
+        self.assertEqual(record["leaks"], [{"field": "body", "reasons": ["allow_value"]}])
+        self.assertNotIn("Zentrolix", json.dumps([record, published]))
 
     def test_fixes_only_for_a_complete_result_from_an_issue(self):
         self.committed()
@@ -517,7 +518,7 @@ class PublishTests(PublishCase):
         self.state.put(revision, value)
         self.refused("lack the automation signature")
 
-    def test_the_leak_filter_withholds_the_pr_with_reason_codes_only(self):
+    def test_the_deny_list_scan_withholds_the_built_pr_with_reason_codes_only(self):
         self.started()
         self.gates.analyze_request({"message": "Why does /home/someone/data hold it?"})
         self.one_loop()
@@ -529,12 +530,12 @@ class PublishTests(PublishCase):
         self.reviewed()
         self.gates.analyze_result_check({})
         self.gates.analyze_finish({})
-        published = self.refused("leak filter")
+        with patch.object(rcf.Gates, "terms", lambda gates: ["graded find"]):  # a deny term in the built title
+            published = self.refused("The outbound allowlist withheld the PR (deny_term)")
         self.assertEqual(self.typed.writes(), [])
-        self.assertNotIn("someone", published["reason"])
         record = self.artifact("publication.json")
-        self.assertEqual(record["leaks"][0]["field"], "body")
-        self.assertNotIn("someone", json.dumps(record))
+        self.assertEqual(record["leaks"], [{"field": "body", "reasons": ["deny_term"]}])
+        self.assertNotIn("graded find", json.dumps([record, published]))
 
     def test_a_tracked_change_is_not_published(self):
         self.committed()
