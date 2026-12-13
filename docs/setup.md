@@ -119,7 +119,7 @@ flowchart TD
 
 The repository holds two packs.
 
-- The repository root is the delivery pack: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze`, `rcf-triage` and `rcf-land-queue` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+- The repository root is the delivery pack: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze`, `rcf-triage`, `rcf-land-queue` and `rcf-item-title` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 - `packs/radio-cps-refresh/` is the refresh pack with the entrypoint `rcf-refresh` and its two bindings. A pack binding may name only its own pack's workflows, and `archon pack bindings --apply` registers a pack's whole set, so the refresh bindings are in their own pack: register them only where `refresh_prs` is true.
 - Each pack holds its own copy of `.shared` and of `profiles/`, because a pack is installed alone.
 

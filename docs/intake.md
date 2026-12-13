@@ -102,6 +102,8 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `kind_line_invalid` | `rcf-analyze` only: the `Question kind:` line is given more than once, or its value is not `protocol` or `ui-workflow` ([Question kind line](#question-kind-line)) |
 | `ui_workflow_not_admitted` | `rcf-analyze` only: the request asks a `ui-workflow` question, and the policy has no `analyze.ui_workflow` key |
 
+When the gate accepts the issue, it sets the title of the run's item from the issue title, with the workflow as its kind ([Item titles](profiles.md#item-titles)). A title that cannot be set never fails the gate.
+
 ### Why the history is checked
 
 - A stranger can open an issue, the owner reads it and adds the label, and the author can then edit the body.

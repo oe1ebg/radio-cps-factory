@@ -13,6 +13,7 @@
     "rcf-bench": "rcf-bench/rcf-bench.yaml",
     "rcf-analyze": "rcf-analyze/rcf-analyze.yaml",
     "rcf-triage": "rcf-triage/rcf-triage.yaml",
-    "rcf-land-queue": "rcf-land-queue/rcf-land-queue.yaml"
+    "rcf-land-queue": "rcf-land-queue/rcf-land-queue.yaml",
+    "rcf-item-title": "rcf-item-title/rcf-item-title.yaml"
   }
 }

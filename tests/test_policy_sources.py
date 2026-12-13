@@ -92,6 +92,21 @@ class MergeTests(unittest.TestCase):
                 rcf.read_descriptor(json.dumps({"schema_version": 1, "profile": "service", **bad}), "sf")
             self.assertEqual(caught.exception.code, "descriptor_invalid")
 
+    def test_the_short_name_is_a_key_of_both_families(self):
+        found, _ = rcf.read_descriptor(json.dumps({"schema_version": 1, "profile": "site", "short_name": "web2"}), "sf")
+        self.assertEqual(found["short_name"], "web2")
+        policy, _ = rcf.load_policy(reader(descriptor=descriptor(short_name="acme")))
+        self.assertEqual(rcf.validate_policy(policy)["short_name"], "acme")
+        for bad in ("", "Acme", "ac-me", "a" * 25, 7, None):
+            with self.subTest(value=bad):
+                with self.assertRaises(rcf.PolicyRefused) as caught:
+                    rcf.read_descriptor(json.dumps({"schema_version": 1, "profile": "site", "short_name": bad}), "sf")
+                self.assertEqual(caught.exception.code, "descriptor_invalid")
+                self.assertIn("short_name must be", str(caught.exception))
+                policy, _ = rcf.load_policy(reader(descriptor=descriptor(short_name=bad)))
+                with self.assertRaisesRegex(ValueError, "short_name must be"):
+                    rcf.validate_policy(policy)
+
     def test_every_profile_of_the_pack_passes_its_own_leak_filter(self):
         for kind in rcf.SF_PROFILES:
             rcf.read_descriptor(json.dumps({"schema_version": 1, "profile": kind}), "sf")

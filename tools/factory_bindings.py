@@ -11,12 +11,14 @@ default branch, the tool binds the pack that runs the descriptor's profile: the 
 applies them with `archon pack bindings --apply`, never with `--force`: a file at a pack path without the pack's
 provenance is hand-written, Archon refuses it, and the repository is refused with `archon_refused`.
 
-The delivery pack's land-queue bindings (the workflow rcf-land-queue, the merge queue step of docs/profiles.md) are
-bound only for a Software Factory repository whose descriptor has `merge_queue: true` and whose merged settings have
-`land_gate: policy`, with the App's bot login (from GITHUB_APP_SLUG) and the profile as launch inputs; without the
-slug the repository gets `app_login_unset`. They are event bindings only, and Archon 0.19 refuses `--apply --only`, so
-the tool writes their binding files and source entries itself. Every other repository never gets them in its source
-entries; when the switch goes off they are retired (`land_queue_retired`).
+Two workflows of the delivery pack run only on a Software Factory repository, which gets nothing else of that pack.
+Its item-title bindings (rcf-item-title, "Item titles" in docs/profiles.md) are bound for every Software Factory
+repository. Its land-queue bindings (rcf-land-queue, the merge queue step of docs/profiles.md) are bound only where the
+descriptor has `merge_queue: true` and the merged settings have `land_gate: policy`, with the App's bot login (from
+GITHUB_APP_SLUG) and the profile as launch inputs of rcf-land-queue only; without the slug the repository gets
+`app_login_unset`. Both are event bindings only, and Archon 0.19 refuses `--apply --only`, so the tool writes their
+binding files and source entries itself. An rcf repository never gets them in its source entries; when the merge queue
+switch goes off, or the slug is unset, the land-queue bindings are retired (`land_queue_retired`).
 
 The tool changes only what it wrote. A file is the pack's only with the pack's provenance for the repository. The pairs
 of repository and pack the tool manages, and the source entries it wrote, are in its own record, the install-scope state
@@ -54,6 +56,7 @@ import rcf  # noqa: E402
 
 RCF_PACK, REFRESH_PACK = "radio-cps-factory", "radio-cps-refresh"
 LAND_QUEUE_WORKFLOW = "rcf-land-queue"  # its bindings in .pack/pack.yaml are the merge queue step's
+ITEM_TITLE_WORKFLOW = "rcf-item-title"  # its bindings in .pack/pack.yaml title the Software Factory's items
 SF_PACK = "dynamous-community.archon-software-factory"
 HOST = "github.com"
 POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test_policy": "tests.md",
@@ -104,15 +107,25 @@ def atomic_write(path: Path, value: Any) -> None:
         raise OSError(exc.errno, exc.strerror, str(path)) from None
 
 
-def land_queue(value: dict[str, Any]) -> bool:
-    """Whether a binding file of the delivery pack is one of the merge queue step's."""
+def workflow_of(value: dict[str, Any]) -> Any:
     binding = value.get("binding")
     launch = binding.get("launch") if isinstance(binding, dict) else None
-    return isinstance(launch, dict) and launch.get("workflowName") == LAND_QUEUE_WORKFLOW
+    return launch.get("workflowName") if isinstance(launch, dict) else None
 
 
-def not_land_queue(value: dict[str, Any]) -> bool:
-    return not land_queue(value)
+def land_queue(value: dict[str, Any]) -> bool:
+    """Whether a binding file of the delivery pack is one of the merge queue step's."""
+    return workflow_of(value) == LAND_QUEUE_WORKFLOW
+
+
+def item_title(value: dict[str, Any]) -> bool:
+    """Whether a binding file of the delivery pack is one of the item title's."""
+    return workflow_of(value) == ITEM_TITLE_WORKFLOW
+
+
+def not_sf_only(value: dict[str, Any]) -> bool:
+    """The delivery pack's bindings of an rcf repository: all but those that run only on a Software Factory repository."""
+    return not land_queue(value) and not item_title(value)
 
 
 def read_json(path: Path) -> Any:
@@ -294,16 +307,17 @@ class Binder:
         atomic_write(self.sources, document)
 
     # -- binding one pack
-    def bind_pack(self, pack: str, repo: str, cwd: Path, inputs: dict[str, Any] | None = None,
+    def bind_pack(self, pack: str, repo: str, cwd: Path,
+                  inputs: Callable[[dict[str, Any]], dict[str, Any]] = lambda value: {},
                   keep: Callable[[dict[str, Any]], bool] = lambda value: True,
                   subset: bool = False) -> tuple[bool, list[str]]:
         """(changed, codes): changed is True when it changed, or in a plan would change, something; codes holds
         sources_not_set when the pack has event bindings and no sources file is known, so they were skipped.
-        Inputs go into every binding of the pack's launch (docs/profiles.md). Only the bindings `keep` accepts are
-        compared and get source entries. Without `subset` Archon's `--apply` writes the pack's whole set; with it the
-        tool writes the kept binding files itself, because Archon refuses `--apply --only`, and they must all be
-        event bindings."""
-        inputs = inputs or {}
+        `inputs` gives the launch inputs added to each binding file (docs/profiles.md). Only the bindings `keep`
+        accepts are compared and get source entries. Without `subset` Archon's `--apply` writes the pack's whole set;
+        with it the tool writes the kept binding files itself, because Archon refuses `--apply --only`, and they must
+        all be event bindings. The kept files are then the pack's whole set for the repository: the tool removes its
+        other binding files and triggers."""
         out = self.home / "bindings" / repo
         with tempfile.TemporaryDirectory(prefix="rcf-bindings-") as scratch:
             plan = Path(scratch)
@@ -316,16 +330,18 @@ class Binder:
             for path in sorted(plan.glob("*.json")):
                 value = read_json(path)
                 if isinstance(value, dict) and isinstance(value.get("binding"), dict) and keep(value):
-                    value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}), **inputs}
+                    value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}),
+                                                                           **inputs(value)}
                     new[path.name] = value
             if subset and any("selector" not in v["binding"] for v in new.values()):
                 raise ValueError("only event bindings can be bound without archon pack bindings --apply")
-            old = {p.name: v for p, v in self.files(out, pack, repo) if keep(v)}
+            old = {p.name: v for p, v in self.files(out, pack, repo) if subset or keep(v)}
+            stale = self.triggers(pack, repo) if subset else []  # of a whole set bound before
             recorded = self.recorded(repo, pack)
             events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
             codes = [SOURCES_NOT_SET] if events and self.sources is None else []
             sources = self.plan_sources(pack, repo, events)
-            files_differ = new != old
+            files_differ = new != old or bool(stale)
             if not files_differ and recorded is not None and (sources is None or sources[2] == sources[1]):
                 return False, codes
             if files_differ and not subset:
@@ -337,16 +353,20 @@ class Binder:
             what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
             try:
                 if files_differ and subset:
+                    for _, value in stale:
+                        if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
+                            raise ValueError("archon trigger remove failed")
                     for name, value in new.items():
                         atomic_write(out / name, value)
                     for name in set(old) - set(new):
                         (out / name).unlink()
-                elif files_differ and inputs:
+                elif files_differ:
                     for folder in (self.home / "triggers", out):  # out last: a failure leaves it differing, so the next run repeats
                         for path, value in self.files(folder, pack, repo):
-                            launch = value["binding"].setdefault("launch", {})
-                            launch["inputs"] = {**launch.get("inputs", {}), **inputs}
-                            atomic_write(path, value)
+                            if inputs(value):
+                                launch = value["binding"].setdefault("launch", {})
+                                launch["inputs"] = {**launch.get("inputs", {}), **inputs(value)}
+                                atomic_write(path, value)
                 self.write_sources(sources)
             except OSError as exc:
                 raise Stop(self.write_failed(what, repo, exc)) from None
@@ -403,7 +423,8 @@ class Binder:
     def sf_inputs(self, kind: str, descriptor: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
         folder = self.pack_dir / "profiles" / kind / "factory" / "policy"
         inputs: dict[str, Any] = {name: str(folder / file) for name, file in POLICY_INPUTS.items()}
-        settings = {**profile, **{k: v for k, v in descriptor.items() if k not in ("profile", "schema_version", "merge_queue")}}
+        settings = {**profile, **{k: v for k, v in descriptor.items()
+                                  if k not in ("profile", "schema_version", "merge_queue", "short_name")}}
         return {**inputs, **settings}
 
     def load_deny_lists(self, descriptor: Any, family: str) -> bool:
@@ -460,7 +481,7 @@ class Binder:
             return {**result, "action": "refused", "codes": ["project_not_registered"]}
         try:
             if family == "rcf":
-                changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd, keep=not_land_queue)
+                changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd, keep=not_sf_only)
                 retired, retire_codes = False, []
                 if policy.get("refresh_prs") is True:
                     more_changed, more = self.bind_pack(REFRESH_PACK, repo, cwd)
@@ -469,19 +490,21 @@ class Binder:
                 else:
                     retired, retire_codes = self.retire_pack(REFRESH_PACK, repo)
             else:
-                changed, bind_codes = self.bind_pack(self.sf_pack, repo, cwd, self.sf_inputs(kind, descriptor, profile))
-                retired, retire_codes = False, []
+                settings = self.sf_inputs(kind, descriptor, profile)
+                changed, bind_codes = self.bind_pack(self.sf_pack, repo, cwd, lambda value: settings)
+                retire_codes, login = [], None
                 if descriptor.get("merge_queue") is True and {**profile, **descriptor}.get("land_gate") == "policy":
                     login = self.app_login()
                     if login is None:
                         bind_codes.append("app_login_unset")
-                    else:
-                        more_changed, more = self.bind_pack(RCF_PACK, repo, cwd, {"app_login": login, "profile": kind},
-                                                            keep=land_queue, subset=True)
-                        changed = more_changed or changed
-                        bind_codes += [c for c in more if c not in bind_codes]
-                else:
-                    retired, retire_codes = self.retire_pack(RCF_PACK, repo)
+                queue = {"app_login": login, "profile": kind}
+                retired = login is None and any(land_queue(v) for _, v in self.files(self.home / "bindings" / repo, RCF_PACK, repo))
+                # one subset of the delivery pack: the item title always, the merge queue step when it is on
+                more_changed, more = self.bind_pack(
+                    RCF_PACK, repo, cwd, lambda value: queue if land_queue(value) else {},
+                    keep=lambda value: item_title(value) or (login is not None and land_queue(value)), subset=True)
+                changed = more_changed or changed
+                bind_codes += [c for c in more if c not in bind_codes]
         except Refused as exc:
             return {**result, "action": "refused", "codes": [exc.code]}
         except ValueError:
