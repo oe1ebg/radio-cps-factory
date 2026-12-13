@@ -28,7 +28,7 @@ A project holds `.archon/factory.json` and its `AGENTS.md`, nothing else of the 
 - An unknown profile (or an rcf profile on the Software Factory side, and the reverse), an unknown key, or another `schema_version` stops the run (`profile_unknown`, `descriptor_invalid`).
 - **One source.** A checkout with both `.archon/factory.json` and `.archon/radio-cps-factory.json` stops with `policy_two_sources`. With only the old file, the policy is that file, as before; that path goes when every project has moved.
 - A run reads the descriptor from the target branch and the profile from the pack copy it froze. It records the digest of each and of the merged policy; evidence binds to the merged digest.
-- A descriptor for the Software Factory (`site`, `service`, `pack`) takes only these keys besides `schema_version` and `profile`: `validate_command`, `in_work_label`, `member_issues`, `land_gate`, `shadows`, `drain`, `drain_size`. They override the profile's settings.
+- A descriptor for the Software Factory (`site`, `service`, `pack`) takes only these keys besides `schema_version` and `profile`: `validate_command`, `in_work_label`, `member_issues`, `land_gate`, `shadows`, `drain`, `drain_size`, `merge_queue`. They override the profile's settings, except `merge_queue` (`true` or `false`), which only says whether the binding script binds the [merge queue step](profiles.md#merge-queue-step).
 
 ## Project policy: `.archon/radio-cps-factory.json`
 

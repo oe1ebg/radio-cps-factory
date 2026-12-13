@@ -1069,9 +1069,10 @@ def validate_policy(policy: Any) -> dict[str, Any]:
 DESCRIPTOR_FILE = ".archon/factory.json"
 RCF_PROFILES = ("oracle", "product")
 SF_PROFILES = ("site", "service", "pack")
-# The Software Factory settings that are values; its policy documents come only from the profile.
+# The Software Factory settings that are values; its policy documents come only from the profile. merge_queue is no
+# setting of the Software Factory: it says whether tools/factory_bindings.py binds the merge queue step (rcf-land-queue).
 SF_DESCRIPTOR_KEYS = frozenset(("validate_command", "in_work_label", "member_issues", "land_gate", "shadows",
-                                "drain", "drain_size"))
+                                "drain", "drain_size", "merge_queue"))
 LAND_GATES = ("shadow", "policy")
 URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|^git@|^[\w.-]+@[\w.-]+:")
 OUTSIDE_PATH = re.compile(r"^(?:[/~]|\\\\|[A-Za-z]:[\\/])")
@@ -1231,6 +1232,8 @@ def read_descriptor(text: str, family: str) -> tuple[dict[str, Any], dict[str, A
     problems = descriptor_value_problems(descriptor)
     if family == "sf" and descriptor.get("land_gate", "shadow") not in LAND_GATES:
         problems.append("land_gate must be shadow or policy")
+    if family == "sf" and not isinstance(descriptor.get("merge_queue", False), bool):
+        problems.append("merge_queue must be true or false")
     if problems:
         raise PolicyRefused("descriptor_invalid", "; ".join(problems[:10]))
     return descriptor, profile
@@ -7031,6 +7034,9 @@ def main() -> int:
         elif action.startswith("refresh_"):
             import refresh  # the rcf-refresh workflow (docs/architecture.md); loaded only for its actions
             result = refresh.run_action(action, data)
+        elif action.startswith("land_queue_"):
+            import land_queue  # the rcf-land-queue workflow (docs/profiles.md); loaded only for its action
+            result = land_queue.run_action(action, data)
         elif action.startswith("analyze_"):
             import analyze_gates  # the rcf-analyze workflow (docs/analyze.md); loaded only for its actions
             result = analyze_gates.run_action(action, data)
