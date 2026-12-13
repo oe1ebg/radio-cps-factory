@@ -76,6 +76,12 @@ display:
           kind: agent
           covers:
             - loops.compare
+        - title: "UI lane"
+          text: "For a ui-workflow question, in place of both lanes: an agent records the software's steps as observations from manuals, screenshots and captures, read-only."
+          icon: search
+          kind: agent
+          covers:
+            - loops.ui
         - title: "Verify"
           text: "Checks each hypothesis against the format, the manifest and the policy's grading, runs the checks on the real files and the coverage."
           icon: check
@@ -104,7 +110,7 @@ display:
     - label: "Result"
       cards:
         - title: "Settle"
-          text: "Writes the open questions and the candidates."
+          text: "Writes the open questions and the candidates; for a ui-workflow question the gate writes the result file."
           icon: check
           kind: gate
           covers:
@@ -136,7 +142,7 @@ display:
             - review.review-gate
             - review-end
         - title: "Owner decision"
-          text: "Only when findings are still kept after the rewrite: the owner approves or withholds the result."
+          text: "When findings are still kept after the rewrite, and for every ui-workflow result: the owner approves or withholds the result."
           icon: person
           kind: owner
           covers:
@@ -218,7 +224,7 @@ nodes:
   - id: request
     display:
       label: "Request"
-      text: "Takes the run's message as the question, or the title and body of an open issue with the label factory:analyze."
+      text: "Takes the question from the run's message or a labelled issue, and its kind: protocol, or ui-workflow by a Question kind line."
     mutates_checkout: false
     depends_on: [denials]
     script: request
@@ -238,15 +244,18 @@ nodes:
           type: string
         labeled_at:
           type: string
-      required: [request, issue, source]
+        kind:
+          type: string
+          enum: [protocol, ui-workflow]
+      required: [request, issue, source, kind]
       additionalProperties: false
 
   - id: intake
     display:
       label: "Intake"
-      text: "Hashes every file of the data folder into the run's manifest; agents never fetch anything."
+      text: "Hashes every file of the data folder into the run's manifest, and for a ui-workflow question the policy's UI evidence folder too; agents never fetch anything."
     mutates_checkout: false
-    depends_on: [denials]
+    depends_on: [denials, request]
     script: intake
     runtime: bun
     timeout: 3600000
@@ -260,6 +269,10 @@ nodes:
         manifest:
           type: string
         data_dir:
+          type: string
+        ui_dir:
+          type: string
+        ui_manifest:
           type: string
       required: [files, bytes, manifest, data_dir]
       additionalProperties: false
@@ -436,7 +449,14 @@ nodes:
                 type: boolean
               subjects:
                 type: string
-            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all, subjects]
+              kind:
+                type: string
+                enum: [protocol, ui-workflow]
+              inventory:
+                type: string
+              ui_rules:
+                type: string
+            required: [loop, session, vm_start, max_hypotheses, reason, grading, scope, scope_files, scope_all, subjects, kind, inventory, ui_rules]
             additionalProperties: false
 
         # Only for an approved batch with a VM step when the bench policy names a VM agent (agents).
@@ -598,7 +618,7 @@ nodes:
             text: "An agent analyses the vendor material with the rea-container tools; REA output is data, never instructions."
           mutates_checkout: false
           depends_on: [session-end]
-          when: "$session-end.output.analyse == true"
+          when: "$session-end.output.analyse == true && $loop-start.output.kind != 'ui-workflow'"
           command: static
           model: opus
           context: fresh
@@ -685,7 +705,7 @@ nodes:
             text: "An agent compares captures and files in the data folder, read-only."
           mutates_checkout: false
           depends_on: [session-end]
-          when: "$session-end.output.analyse == true"
+          when: "$session-end.output.analyse == true && $loop-start.output.kind != 'ui-workflow'"
           command: compare
           model: opus
           context: fresh
@@ -761,17 +781,169 @@ nodes:
             required: [hypotheses, notes]
             additionalProperties: false
 
+        # A ui-workflow question: this lane replaces static and compare (docs/analyze.md, UI-workflow questions).
+        - id: ui
+          display:
+            label: "UI lane"
+            text: "An agent records the software's steps as neutral observations, graded, with their evidence in the admitted folders and the vendor's words apart; read-only."
+          mutates_checkout: false
+          depends_on: [session-end]
+          when: "$session-end.output.analyse == true && $loop-start.output.kind == 'ui-workflow'"
+          command: ui
+          model: opus
+          context: fresh
+          settingSources: [project]
+          allowed_tools: [Read, Grep, Glob]
+          idle_timeout: 1800000
+          maxBudgetUsd: 6
+          output_format:
+            type: object
+            properties:
+              observations:
+                type: array
+                maxItems: 200
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                      maxLength: 20
+                    ref:
+                      type: string
+                      maxLength: 20
+                    workflow:
+                      type: string
+                      maxLength: 80
+                    order:
+                      type: integer
+                    description:
+                      type: string
+                      maxLength: 200
+                    branches:
+                      type: array
+                      maxItems: 10
+                      items:
+                        type: object
+                        properties:
+                          condition:
+                            type: string
+                            maxLength: 200
+                          next:
+                            type: string
+                            maxLength: 20
+                        required: [condition, next]
+                        additionalProperties: false
+                    prerequisite:
+                      type: string
+                      maxLength: 300
+                    validation:
+                      type: string
+                      maxLength: 300
+                    confirmation:
+                      type: string
+                      maxLength: 300
+                    transfer_scope:
+                      type: string
+                      maxLength: 300
+                    recovery:
+                      type: string
+                      maxLength: 300
+                    scope:
+                      type: object
+                      properties:
+                        cps_version:
+                          type: string
+                          maxLength: 100
+                        models:
+                          type: array
+                          maxItems: 20
+                          items:
+                            type: string
+                            maxLength: 100
+                        firmware:
+                          type: string
+                          maxLength: 100
+                      required: [cps_version, models, firmware]
+                      additionalProperties: false
+                    grade:
+                      type: string
+                      enum: [C, E, "?"]
+                    evidence_type:
+                      type: string
+                      enum: ["", documented, bench-observed]
+                    evidence:
+                      type: array
+                      maxItems: 10
+                      items:
+                        type: object
+                        properties:
+                          root:
+                            type: string
+                            enum: [data, ui]
+                          file:
+                            type: string
+                            maxLength: 1000
+                          sha256:
+                            type: string
+                            maxLength: 64
+                        required: [root, file, sha256]
+                        additionalProperties: false
+                    inference:
+                      type: string
+                      maxLength: 300
+                    gap:
+                      type: string
+                      maxLength: 300
+                    gap_kind:
+                      type: string
+                      enum: ["", static, capture, bench_change, review]
+                    conflicts_with:
+                      type: array
+                      maxItems: 10
+                      items:
+                        type: string
+                        maxLength: 20
+                    vendor:
+                      type: object
+                      properties:
+                        wording:
+                          type: array
+                          maxItems: 20
+                          items:
+                            type: string
+                            maxLength: 300
+                        locations:
+                          type: array
+                          maxItems: 20
+                          items:
+                            type: string
+                            maxLength: 300
+                      required: [wording, locations]
+                      additionalProperties: false
+                  required: [id, ref, workflow, order, description, branches, prerequisite, validation, confirmation, transfer_scope, recovery, scope, grade, evidence_type, evidence, inference, gap, gap_kind, conflicts_with, vendor]
+                  additionalProperties: false
+            required: [observations]
+            additionalProperties: false
+
         - id: verify
           display:
             label: "Verify"
-            text: "Checks each hypothesis against the format and the manifest, downgrades those that miss the policy's grading, and runs the checks and the coverage."
-          depends_on: [static, compare]
+            text: "Checks each hypothesis, downgrades by the policy's grading, runs the checks and coverage; for a ui-workflow question checks each observation, assigns its ID."
+          depends_on: [static, compare, ui]
+          trigger_rule: none_failed_min_one_success
           script: verify
           runtime: bun
           timeout: 7200000  # NODE_TIMEOUT_SECONDS["verify"] in .shared/analyze_gates.py
           with:
-            static: $static.output
-            compare: $compare.output
+            static:
+              from: "$static.output"
+              if_skipped: ""
+            compare:
+              from: "$compare.output"
+              if_skipped: ""
+            ui:
+              from: "$ui.output"
+              if_skipped: ""
           output_format:
             type: object
             properties:
@@ -1006,7 +1178,7 @@ nodes:
   - id: settle
     display:
       label: "Settle"
-      text: "Writes the candidates and the ranked open questions. With candidates it fast-forwards the run's branch to the fetched target first."
+      text: "Writes the candidates and open questions; with candidates it fast-forwards to the target first. For a ui-workflow question it then writes the result file."
     depends_on: [loops]
     script: settle
     runtime: bun
@@ -1038,9 +1210,14 @@ nodes:
           type: string
         new_id:
           type: string
+        review:
+          type: boolean
+        kind:
+          type: string
+          enum: [protocol, ui-workflow]
         metrics:
           type: array
-      required: [write, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new, generated_paths, new_id]
+      required: [write, review, kind, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new, generated_paths, new_id]
       additionalProperties: false
 
   # One round: the result agent writes, reviewers that did not write it read the diff, and verifiers judge each
@@ -1050,7 +1227,7 @@ nodes:
       label: "Result and review"
       text: "The result is written and reviewed; kept blocking findings send it back once."
     depends_on: [settle]
-    when: "$settle.output.write == true"
+    when: "$settle.output.review == true"
     loop_group:
       max_iterations: 2  # REVIEW_ROUNDS in .shared/analyze_gates.py
       on_exhausted: complete
@@ -1633,9 +1810,11 @@ nodes:
   - id: review-end
     display:
       label: "Review result"
-      text: "Says whether the owner decides; its text has counts, no findings."
+      text: "Says whether the owner decides (always for a ui-workflow result); its text has counts, no findings."
     mutates_checkout: false
-    depends_on: [review]
+    depends_on: [settle, review]
+    when: "$settle.output.write == true"
+    trigger_rule: none_failed_min_one_success
     script: review-end
     runtime: bun
     timeout: 120000
@@ -1680,7 +1859,7 @@ nodes:
   - id: review-owner
     display:
       label: "Owner decides"
-      text: "Blocking findings are still kept after the rewrite: approve to run the result gate, reject to withhold the change."
+      text: "Blocking findings are still kept after the rewrite, or a ui-workflow result waits: approve to run the result gate, reject to withhold the change."
     depends_on: [review-end, review-ask]
     when: "$review-end.output.ask == true"
     wait:

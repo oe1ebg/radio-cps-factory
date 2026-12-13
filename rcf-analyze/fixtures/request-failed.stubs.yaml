@@ -3,7 +3,7 @@
 # tests/; this fixture shows that the node is reached when `request` fails.
 fixture:
   expect: failed
-  fail-node: [request, intake, issue-end]
+  fail-node: [request, issue-end]
   inputs: {issue: "7"}
   reached: [issue-failed]
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}

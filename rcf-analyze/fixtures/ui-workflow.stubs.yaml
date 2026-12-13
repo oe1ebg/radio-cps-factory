@@ -1,0 +1,202 @@
+# A ui-workflow question (Question kind: ui-workflow): the UI lane replaces the static and compare lanes, settle writes
+# the result file, the owner reviews it without the agent review, and result-check commits it. The ui stub holds one
+# workflow of four ordered steps, a branch from step 2 to step 4, two entries that differ by model, grades C, E and ?,
+# a conflicting entry and an open question (a capture gap); tests/test_ui_workflow.py runs it through the real gate.
+# Names, models and hashes are invented.
+fixture:
+  expect: completed
+  reached: [preflight, denials, request, intake, survey, lock, loop-start, session-end, ui, verify, plan-result, settle, review-end, review-ask, review-owner, result-check, finish, publish, result, issue-end]
+  resolved-text-contains:
+    ui: UI-MANIFEST-FILE
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+request: {request: "How does the operator read the radio?\nQuestion kind: ui-workflow", issue: 0, source: message, label_actor: "", labeled_at: "", kind: ui-workflow}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR, ui_dir: UI-DIR, ui_manifest: UI-MANIFEST-FILE}
+survey:
+  subjects: []
+  summary: The repository records nothing about the read dialog yet.
+  hypotheses: []
+  scope: []
+  scope_note: A ui-workflow question has no data scope.
+lock: {ready: true, problems: [], mode: none, entries: 0}
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE, kind: ui-workflow, inventory: INVENTORY-FILE, ui_rules: UI-RULES-TEXT}
+session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+ui:
+  observations:
+    - id: ""
+      ref: new-1
+      workflow: Read from radio
+      order: 1
+      description: The operator connects the radio and opens the read dialog.
+      branches: []
+      prerequisite: The radio is switched on and connected by its cable.
+      validation: ""
+      confirmation: ""
+      transfer_scope: ""
+      recovery: ""
+      scope:
+        cps_version: "2.1"
+        models: [Model A1, Model A2]
+        firmware: ""
+      grade: C
+      evidence_type: documented
+      evidence:
+        - root: ui
+          file: manual/read.txt
+          sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      inference: ""
+      gap: ""
+      gap_kind: ""
+      conflicts_with: []
+      vendor:
+        wording: [Fetch Data]
+        locations: [manual page 4]
+    - id: ""
+      ref: new-2
+      workflow: Read from radio
+      order: 2
+      description: The software asks which memory groups to read.
+      branches:
+        - condition: The operator chooses every group
+          next: new-4
+      prerequisite: ""
+      validation: ""
+      confirmation: ""
+      transfer_scope: The chosen groups only.
+      recovery: ""
+      scope:
+        cps_version: "2.1"
+        models: [Model A1]
+        firmware: ""
+      grade: E
+      evidence_type: documented
+      evidence:
+        - root: ui
+          file: screens/groups.png
+          sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      inference: The dialog lists groups with check boxes, so a partial read is likely.
+      gap: ""
+      gap_kind: ""
+      conflicts_with: []
+      vendor:
+        wording: [Select Groups]
+        locations: [screenshot top left]
+    - id: ""
+      ref: new-3
+      workflow: Read from radio
+      order: 2
+      description: The software reads every group without asking.
+      branches: []
+      prerequisite: ""
+      validation: ""
+      confirmation: ""
+      transfer_scope: Every group.
+      recovery: ""
+      scope:
+        cps_version: "2.1"
+        models: [Model A2]
+        firmware: "1.0"
+      grade: C
+      evidence_type: bench-observed
+      evidence:
+        - root: data
+          file: bench-run1/read-a2.txt
+          sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+      inference: ""
+      gap: ""
+      gap_kind: ""
+      conflicts_with: []
+      vendor:
+        wording: []
+        locations: []
+    - id: ""
+      ref: new-4
+      workflow: Read from radio
+      order: 3
+      description: The software shows its progress and a completion message.
+      branches: []
+      prerequisite: ""
+      validation: ""
+      confirmation: A completion message the operator closes.
+      transfer_scope: ""
+      recovery: ""
+      scope:
+        cps_version: "2.1"
+        models: [Model A1]
+        firmware: ""
+      grade: "?"
+      evidence_type: ""
+      evidence: []
+      inference: ""
+      gap: Whether a failed read keeps the open file unchanged is not known.
+      gap_kind: capture
+      conflicts_with: []
+      vendor:
+        wording: []
+        locations: []
+    - id: ""
+      ref: new-5
+      workflow: Read from radio
+      order: 4
+      description: The software writes the read data into the open file.
+      branches: []
+      prerequisite: ""
+      validation: ""
+      confirmation: The software asks before it replaces the open file.
+      transfer_scope: Overwrites every channel of the open file.
+      recovery: ""
+      scope:
+        cps_version: "2.1"
+        models: [Model A1]
+        firmware: ""
+      grade: E
+      evidence_type: documented
+      evidence: []
+      inference: The manual says the read data replaces the current data.
+      gap: ""
+      gap_kind: ""
+      conflicts_with: []
+      vendor:
+        wording: [Replace current data?]
+        locations: [manual page 5]
+    - id: ""
+      ref: new-6
+      workflow: Read from radio
+      order: 4
+      description: The software opens the read data as a new file.
+      branches: []
+      prerequisite: ""
+      validation: ""
+      confirmation: ""
+      transfer_scope: A new file; the open file stays unchanged.
+      recovery: Close the new file to discard the read.
+      scope:
+        cps_version: "2.1"
+        models: [Model A1]
+        firmware: "1.0"
+      grade: C
+      evidence_type: bench-observed
+      evidence:
+        - root: data
+          file: bench-run1/read-a1.txt
+          sha256: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+      inference: ""
+      gap: ""
+      gap_kind: ""
+      conflicts_with: [new-5]
+      vendor:
+        wording: [Untitled 2]
+        locations: [window title after the read]
+verify: {loop: 1, valid: 6, refused: 0, downgraded: 0, candidates: 6, open: 1, checks_pass: true, failing: [], covered: -1, total: -1, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, batch: "", reason: "The policy does not use the bench; open-questions.json holds what stays open"}
+settle: {write: true, review: false, kind: ui-workflow, candidates: 6, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The loops ended, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: records/ui-workflow.json, notes_new: false, generated_paths: '[]', new_id: ""}
+review-end: {ask: true, attention: "UI-REVIEW-TEXT", kept: 0, reason: The owner reviews the observations}
+review-ask: {posted: false, reason: not_from_issue}
+review-owner: {decision: approve, text: ""}
+result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 6, files: 1, failing: [], covered: -1, total: -1, reason: The change passed every check and is committed}
+finish: {}
+publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch}
+result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}
+issue-failed: {posted: false, reason: not_failed}

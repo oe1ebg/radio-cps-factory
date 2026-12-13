@@ -756,8 +756,15 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         agents = {n["id"]: n for n in nodes(doc["nodes"]) if "command" in n or "prompt" in n}
         lenses = ["review-" + lens for lens in self.gates().analyze.LENSES]
         verifiers = ["review-verify-" + str(n) for n in range(1, self.gates().VERIFIERS + 1)]
-        self.assertEqual(sorted(agents), sorted(["compare", "experiment", "result-write", "static", "survey",
+        self.assertEqual(sorted(agents), sorted(["compare", "experiment", "result-write", "static", "survey", "ui",
                                                  "review-route", *lenses, *verifiers]))
+        # The ui lane returns what ui_workflow.merge_proposals reads.
+        import ui_workflow
+        item = agents["ui"]["output_format"]["properties"]["observations"]["items"]
+        self.assertEqual(set(item["required"]), ui_workflow.PROPOSAL_KEYS)
+        self.assertEqual(tuple(item["properties"]["evidence"]["items"]["properties"]["root"]["enum"]), ui_workflow.ROOTS)
+        self.assertEqual(tuple(item["properties"]["gap_kind"]["enum"]), ("", *self.gates().analyze.OBSERVATION_KINDS))
+        self.assertEqual(tuple(item["properties"]["evidence_type"]["enum"]), ("", *ui_workflow.EVIDENCE_TYPES))
         for node in agents.values():
             self.assertEqual(node.get("settingSources"), ["project"], node["id"])
             if node["id"] == "result-write":
@@ -781,7 +788,7 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual([i for i, n in top.items() if n.get("always_run")], ["denials"])
         self.assertEqual(top["denials"]["depends_on"], ["preflight"])
         self.assertEqual(top["denials"]["when"], "$preflight.output.ready == true")
-        self.assertEqual(top["intake"]["depends_on"], ["denials"])
+        self.assertEqual(top["intake"]["depends_on"], ["denials", "request"])  # the question kind names its folders
         self.assertEqual(top["request"]["depends_on"], ["denials"])
         self.assertEqual(top["survey"]["depends_on"], ["intake", "request"])
 
@@ -829,7 +836,16 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertIn("$plan-result.output.continue", loops["loop_group"]["until_bash"])
         self.assertEqual(by_id["session-end"]["trigger_rule"], "all_done")
         # the gate names a failed lane by these node ids
-        self.assertEqual(tuple(n["id"] for n in body if n.get("when") == "$session-end.output.analyse == true"), gates.LANES)
+        lanes = tuple(n["id"] for n in body if str(n.get("when", "")).startswith("$session-end.output.analyse == true"))
+        self.assertEqual(lanes, gates.LANES)
+        # The question kind picks the lanes: the ui lane, or the protocol lanes.
+        for lane in lanes:
+            kind = "== 'ui-workflow'" if lane not in gates.PROTOCOL_LANES else "!= 'ui-workflow'"
+            self.assertEqual(by_id[lane]["when"], "$session-end.output.analyse == true && $loop-start.output.kind " + kind)
+        self.assertEqual((by_id["verify"]["depends_on"], by_id["verify"]["trigger_rule"]),
+                         (list(gates.LANES), "none_failed_min_one_success"))
+        self.assertEqual({k: v["from"] for k, v in by_id["verify"]["with"].items()},
+                         {lane: "$" + lane + ".output" for lane in gates.LANES})
 
     def test_finish_follows_every_node_and_the_result_decides(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
@@ -842,7 +858,10 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(top["publish"]["output_format"]["properties"]["status"]["enum"],
                          ["KEPT_LOCAL", "SKIPPED", "PR_OPEN", "NOT_PUBLISHED"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
-        self.assertEqual(top["review"]["when"], "$settle.output.write == true")
+        # The agent review runs for a protocol result; a ui-workflow result goes to the owner's wait (review-end).
+        self.assertEqual(top["review"]["when"], "$settle.output.review == true")
+        self.assertEqual((top["review-end"]["depends_on"], top["review-end"]["when"], top["review-end"]["trigger_rule"]),
+                         (["settle", "review"], "$settle.output.write == true", "none_failed_min_one_success"))
 
     def test_the_review_gates_pick_the_lenses_and_the_result_gate_reads_the_owners_answer(self):
         gates = self.gates()

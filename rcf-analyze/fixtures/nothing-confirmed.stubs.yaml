@@ -7,7 +7,7 @@ fixture:
   reached: [preflight, request, intake, loop-start, session-end, static, compare, verify, plan-result, settle, finish, publish, result]
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
-request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: "", kind: protocol}
 intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 survey:
   subjects: []
@@ -16,7 +16,7 @@ survey:
   scope: []
   scope_note: The survey could not tell which files apply.
 lock: {ready: true, problems: [], mode: none, entries: 0}
-loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE}
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE, kind: protocol, inventory: "", ui_rules: ""}
 session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
 static:
   notes: []
@@ -33,7 +33,7 @@ compare:
   hypotheses: []
 verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 0, open: 1, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
 plan-result: {status: NONE, continue: false, batch: "", reason: The policy does not use the bench; open-questions.json holds what stays open}
-settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: ""}
+settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The policy does not use the bench, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: "", review: false, kind: protocol}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: true, status: OPEN, reason: "Nothing confirmed: the policy does not use the bench", report: REPORT-FILE}

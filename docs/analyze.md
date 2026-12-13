@@ -28,6 +28,7 @@ This page describes its nodes, its gates, its result and its publication.
 - [Publication](#publication)
 - [Evidence and outputs](#evidence-and-outputs)
 - [Check the result commit's signature](#check-the-result-commits-signature)
+- [UI-workflow questions](#ui-workflow-questions)
 - [Decisions](#decisions)
 - [See also](#see-also)
 
@@ -37,6 +38,7 @@ This page describes its nodes, its gates, its result and its publication.
 - With `publication: "local"` (the default) a run pushes nothing and opens no PR.
 - A bench session that the owner approved uses the bench: the bench host gets the lock, the job files and the approved bench commands, and its approved [input files](bench.md#inputs) go to the bench host and the VM.
 - With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
+- A question of the kind `ui-workflow` records how the programming software behaves for the operator instead, in one private result file ([UI-workflow questions](#ui-workflow-questions)).
 
 This document is the contract between the pack, the oracle repository's policy and the machine. It names no repository, host, path, radio or oracle content.
 
@@ -50,6 +52,7 @@ The `analyze` key, with every setting, its default and its limits, is in [Projec
 - `podman`, with the rea-container image pulled by its digest.
 - The automation identity (`FACTORY_SIGNING_CONFIG`), as for `rcf-deliver`: the result commit is signed with it.
 - With `bench: true`: the bench variables of [bench.md](bench.md).
+- With `ui_workflow`: the variable that `ui_workflow.evidence_env` names, for [UI-workflow questions](#ui-workflow-questions).
 - With `publication: "pull-request"`: `gh` and push access to `target_remote`, as for `rcf-deliver` (`FACTORY_GH_TOKEN` when the machine sets it), and [Archon's forge config](setup.md#machine-setup) (setup step 7).
 
 ## Data folder layout
@@ -99,7 +102,7 @@ In App mode, approve, reject and resume through `archon serve`: its Console or i
 
 ## Nodes
 
-The diagram shows one analysis run. A failed preflight and a busy lock go straight to `finish` and `result`.
+The diagram shows one analysis run of a protocol question. A failed preflight and a busy lock go straight to `finish` and `result`. A [UI-workflow question](#ui-workflow-questions) runs the `ui` agent in place of `static` and `compare`, and goes from `settle` straight to `review-end` and the owner's wait, without the `review` group.
 
 ```mermaid
 flowchart TD
@@ -146,22 +149,22 @@ flowchart TD
    - Without the restart, every step the server executes fails with "The machine variable … is not set": `preflight` when the server started the run, or the first step after an approval when the CLI started it.
    - Not ready: no agent runs; `finish` and `result` do, and the run is cancelled with the problems.
 2. `denials` (always, also on every resume): the agents' read denials as in `rcf-bench` (the delivery denials and `~/.ssh`), and the static lane's MCP configuration (see below).
-3. `intake` (gate): hashes every file of the data folder into `manifest.json` (relative path, sha256, size). A symbolic link that leaves the folder, a broken link and a special file are refused. A link inside the folder is hashed as its target. Agents never fetch anything.
+3. `intake` (gate, after `request`): hashes every file of the data folder into `manifest.json` (relative path, sha256, size), and for a [UI-workflow question](#ui-workflow-questions) every file of the UI evidence folder into `ui-manifest.json`. A symbolic link that leaves the folder, a broken link and a special file are refused. A link inside the folder is hashed as its target. Agents never fetch anything.
 4. `survey` (agent, read-only): what the repository already knows about the question, the canonical subjects ([Subjects](#subjects)), hypotheses for the lanes, and the scope: the data files the question applies to ([Scope](#scope)).
 5. `lock` (gate): with `lock: "topic"`, takes the lock of the survey's scope and checks the open result PRs ([One analysis per topic](#one-analysis-per-topic)). Busy: no loop runs; `finish` and `result` do, and the run is cancelled as `LOCKED`. Otherwise it passes and does nothing.
 6. `loops` (at most `max_loops`): each loop
    - `loop-start`: the loop number, whether a batch of the previous loop waits for its session, the policy's grading rules as text for the lanes, the file of canonical subjects, and (first loop) the survey's scope checked against the manifest.
    - the session of that batch, with rcf-bench's gates: `vm-start`, `dispatch`, `vm-wait`/`vm-check`, `collect`, then `session-end`. See [Sessions](#sessions).
-   - `static` and `compare` (agents, in parallel): typed hypotheses and search notes.
+   - `static` and `compare` (agents, in parallel): typed hypotheses and search notes. For a UI-workflow question, `ui` (agent) in their place: observations.
    - `verify` (gate): checks the hypotheses and the search notes, applies the grading rules, runs the checks on the real files and the coverage check.
    - `planning` (only with an open question that is bench work, `bench: true` and loops left): `plan-start`, `experiment` (agent, the rcf-bench plan format), `plan-check` (rcf-bench's plan gate), at most four plans; a plan with no steps stops the planning at once.
    - `plan-result`: the batch as plain text for the owner, or the end of the loops. A plan with a VM step also ends the loops when the [job signing key](bench.md#job-signing-key) is not set or cannot sign; the run's end reason names the key. A loop whose `static` or `compare` node failed stays open and does not count toward `max_loops` ([Interrupted loop](#interrupted-loop)).
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
-7. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)).
-8. `review` (only with candidates, at most two rounds). Each round:
+7. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)). For a UI-workflow question it then writes the result file itself.
+8. `review` (only with candidates of a protocol question, at most two rounds). Each round:
    - `result-write` (agent): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
    - the review of that change by agents that did not write it, and the `review-gate` ([Review](#review)).
-9. `review-end` (gate), then, only when blocking findings are still kept, `review-ask` (issue comment) and `review-owner` (wait, approval form).
+9. `review-end` (gate), then, only when blocking findings are still kept or for every UI-workflow result, `review-ask` (issue comment) and `review-owner` (wait, approval form).
 10. `result-check` (gate): the review, paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
 11. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
@@ -546,12 +549,68 @@ git log --show-signature -1
 
 The e-mail and the public key are those of the automation identity (`FACTORY_SIGNING_CONFIG`: its `email` and `public_key`). `%G?` then shows `G` for the result commit.
 
+## UI-workflow questions
+
+A question of the kind `ui-workflow` asks how existing programming software behaves for the operator: its ordered steps, branches, prerequisites, validation, confirmations, what a transfer overwrites, and how the operator recovers from a failure. Product design for the shared Rigpack UI and for the application built on it reads these observations. The run records them in one private file of the oracle repository. It writes no docs with grade markers and needs no test.
+
+### Kind and policy
+
+- The request sets the kind with one line, `Question kind: ui-workflow`, in the run's message or the issue body (the label's case does not matter, the value may stand in backticks). Without the line the question is a protocol question, as before. A repeated line or another value refuses the request (`kind_line_invalid`, [Question kind line](intake.md#question-kind-line)).
+- The policy admits the kind with `analyze.ui_workflow: {evidence_env, result_path}` ([Analyze key](policy.md#analyze-key-analyze)). Without the key, a UI-workflow request is refused (`ui_workflow_not_admitted`).
+- `evidence_env` names the variable of a second data folder: manuals, screenshots and captures of the software's UI. It follows the data folder's rules: an absolute folder outside the checkout, not a link, and neither it nor the data folder holds the other. The policy admits it; no run asks for it. `intake` hashes it into `ui-manifest.json`, and the run refuses a change of either folder.
+- `result_path` is the one JSON file that a UI-workflow result commits, outside `docs_paths`, `test_paths` and `generated_paths`.
+- A UI-workflow run always takes the repository's lock (with `lock: "topic"` too): every such run writes the same file and the same ID sequence.
+
+### Observations
+
+The `ui` lane proposes one observation per step. The file holds, per observation:
+
+| Field | Meaning |
+|---|---|
+| `id` | `UI-0001`, `UI-0002`, …: one sequence per oracle repository. The gate assigns it once and never renumbers it, across loops, resumes and later runs. |
+| `workflow`, `order` | The task the step belongs to and its position in it. A later survey (navigation, grid and form editing, bulk operations, import and export, defaults) is another `workflow` value. |
+| `description`, `branches` | What happens, and each branch as `{condition, next}`, where `next` names another observation's ID. |
+| `prerequisite`, `validation`, `confirmation`, `transfer_scope`, `recovery` | The step's conditions, checks and confirmations, what a transfer transfers or overwrites, and how the operator recovers. |
+| `scope` | `{cps_version, models, firmware}`. A model-specific difference is a second observation with its own `models`. |
+| `grade`, `evidence_type`, `evidence`, `inference`, `gap`, `gap_kind` | The grade, `documented` or `bench-observed`, the evidence files (`{root, file, sha256}`, root `data` or `ui`, as the manifests list them), the inference, and what stays open with its kind (`static`, `capture`, `bench_change`, `review`). |
+| `conflicts_with` | The IDs of observations this one contradicts. |
+
+Every field above is neutral. The file keeps the vendor's own words apart: `vendor` maps an ID to `{wording, locations}`, the screen titles, field labels and messages and where each is in the evidence (page, screenshot region, timestamp). Images stay in the evidence folder; the file names them by root, path and hash.
+
+### The gate
+
+`verify` takes an observation into the run's inventory only when it passes; `result-check` checks the whole file again against HEAD. Both fail closed, and their problems name rule codes and numbers, never text.
+
+- `C` needs at least one evidence file, an `evidence_type` and a scope that names a model or a CPS version. `E` needs an `evidence_type` and a stated `inference`. `?` needs a stated `gap`. A gap needs its `gap_kind` (`ui_grade`).
+- Each evidence file is in the manifest of an admitted root, with its hash (`ui_evidence`). Nothing else is admitted.
+- A branch and a conflict name another known ID (`ui_branch`, `ui_conflict`). A proposal that names a proposal the gate refused is refused too.
+- IDs are well formed and unique; every ID at HEAD stays; the new IDs follow HEAD's highest without a gap; an ID this run assigned is not taken at HEAD (`ui_id`). Two UI-workflow results that were not merged one after the other fail here: merge one before the next run, as for [Item IDs](#item-ids).
+- An observation graded `C` never changes; the lane can update one graded `E` or `?` (`ui_update`). A different observation is a new entry with `conflicts_with`: both stay for review, and no value is dropped.
+- The leak filter scans the neutral fields with the deny lists and for paths, e-mail addresses and raw data (`ui_neutral`), and the vendor fields and the scope for raw data (`ui_raw`). The file references evidence; it never holds it.
+
+### Bench
+
+A gap of kind `capture` or `bench_change` goes to the existing bench session ([Sessions](#sessions)): the open question's subject is the observation's ID. The batch the owner approves ends with the line `This batch is meant to close: UI-0003, UI-0007.`: the IDs, never the gap's text. The next loop's lane can then update those observations from the session's outputs.
+
+### Review and commit
+
+- `settle` gives the result a fresh base, then the gate writes the file from the run's inventory. No agent writes it.
+- The agent review does not run. `review-end` always asks the owner: the attention text has counts, the file's path in the checkout and `ui/report.md` in the run's artifacts (the run's IDs, grades and conflict pairs). The owner reads the file in the checkout.
+- Approve runs `result-check`: the owner's answer and the change the owner read (an edit is refused), the file as the only change, the gate above, and the policy's checks (no coverage). Then one commit with the automation identity, `docs: record UI-workflow observations of an analysis run`. Reject withholds the file.
+
+### Who sees the result
+
+- The file is committed on the run's branch of the oracle repository, a private repository, and stays there: as a local commit, or in a draft PR with `publication: "pull-request"`.
+- Until the factory has one shared outbound allowlist, nothing about the observations leaves the oracle repository: node outputs and notices hold counts, the issue comments their fixed templates, and the PR title and body only the status and the counts of new, updated, open and conflicting observations. No observation text, no vendor wording, no evidence path.
+- The handoff to Rigpack and to the application built on it is a maintainer's task outside the workflow. A maintainer turns observations into requirements; a requirement that depends on an observation graded `?` stays out.
+
 ## Decisions
 
 The owner decided on 2026-12-07 not to add three points of the design.
 
 - **No export of synthetic fixtures for now.** The product repositories get no test fixtures from an oracle repository through this workflow. When a product repository needs such fixtures, that is a new, separate issue.
 - **No `archon-investigate` or `archon-plan` for the survey and the experiment plan.** The `survey` and `experiment` nodes are bound to this workflow's gates (manifest, grading, scope, the rcf-bench plan format and approval) and to the leak filter. Archon's generic workflows do not know them.
+- **The owner reviews a UI-workflow result, not the agent review (2026-12-13).** The review lenses are built around hypothesis IDs and a written docs change; a file that the gate writes gives them nothing to review. The owner already reads every UI-workflow result before it is committed.
 - **No policy key that narrows the agents' tools.** `rcf-analyze.yaml` fixes each agent node's tools as part of its contract (read-only lanes, MCP only in the static lane). A policy key would make this behaviour depend on the target repository and would weaken the contract tests (`tests/test_rcf_contracts.py`).
 
 ## See also

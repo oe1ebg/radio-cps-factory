@@ -13,6 +13,7 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 - [What the gate checks](#what-the-gate-checks)
 - [Failing baseline checks](#failing-baseline-checks)
 - [Seed lines](#seed-lines)
+- [Question kind line](#question-kind-line)
 - [Triage with factory:triage](#triage-with-factorytriage)
 - [The delivery PR closes the issue](#the-delivery-pr-closes-the-issue)
 - [Comments on the issue](#comments-on-the-issue)
@@ -98,6 +99,8 @@ With `issue` set, the gate runs `gh issue view <n> --json number,title,body,stat
 | `baseline_line_invalid` | `rcf-deliver` only: the `Baseline failing:` line is given more than once, has an empty entry or names a check twice |
 | `baseline_check_unknown` | `rcf-deliver` only: the line names a check the policy does not have (the message lists the policy's check IDs) |
 | `seed_line_invalid` | `rcf-deliver` only: a `Seed:` line without a `Seed paths:` line or the reverse, a line given more than once, an empty value or an empty path entry ([Seed lines](#seed-lines)) |
+| `kind_line_invalid` | `rcf-analyze` only: the `Question kind:` line is given more than once, or its value is not `protocol` or `ui-workflow` ([Question kind line](#question-kind-line)) |
+| `ui_workflow_not_admitted` | `rcf-analyze` only: the request asks a `ui-workflow` question, and the policy has no `analyze.ui_workflow` key |
 
 ### Why the history is checked
 
@@ -151,6 +154,19 @@ Seed paths: src/shell/**, schemas/*.json
 - Both lines come together, once each. The labels' case does not matter, and spaces or tabs before them are allowed. A line in a code block counts too.
 - The request gate reads the lines from the text the label approved, before any agent starts. It exports the seed with the same checks as the inputs: the policy's `seed_sources`, a full commit SHA, files that exist at that commit, and the file and size limits. A refused seed stops the run and records nothing.
 - A run that has the inputs `seed` and `seed_paths` and the lines is refused: give one of them. A typed message is not read.
+
+## Question kind line
+
+An `rcf-analyze` request asks a protocol question unless it says otherwise. One line in the run's message or the issue body sets the kind:
+
+```text
+Question kind: ui-workflow
+```
+
+- The values are `protocol` (the same as no line) and `ui-workflow` ([UI-workflow questions](analyze.md#ui-workflow-questions)). A value may stand in backticks.
+- The label's case does not matter, and spaces or tabs before it are allowed. A line in a code block counts too.
+- A repeated line or another value refuses the request (`kind_line_invalid`): a line that is read wrongly must not pass as no line.
+- The request gate records the kind in the run's `request.json`; every gate of the run reads it there. The node's output has it as `kind`.
 
 ## Triage with factory:triage
 

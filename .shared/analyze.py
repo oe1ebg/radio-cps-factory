@@ -37,7 +37,8 @@ REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "rea_image_env", "max_hypotheses", "docs_paths", "test_paths", "bench",
                 "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
-                "max_open_questions", "publication", "generated_paths", "new_id", "lock"}
+                "max_open_questions", "publication", "generated_paths", "new_id", "lock", "ui_workflow"}
+UI_WORKFLOW_KEYS = {"evidence_env", "result_path"}  # analyze.ui_workflow: the evidence folder and the result file
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
 LIMITS = {"max_hypotheses": (50, 1, 200), "max_loops": (2, 1, 5), "max_open_questions": (3, 0, 20)}
@@ -185,6 +186,30 @@ def validate_notes_dir(value: Any, docs_paths: list[str], matches: Any) -> None:
         raise ValueError("Policy analyze notes_dir must not be " + value)
 
 
+def validate_ui_workflow(analyze: dict[str, Any], matches: Any) -> None:
+    """analyze.ui_workflow: {evidence_env, result_path}. evidence_env names the variable of the second data folder
+    (manuals, screenshots, captures of the software's UI); result_path is the one JSON file a UI-workflow result
+    commits, outside the paths the protocol result writes and the files the run itself owns."""
+    value = analyze["ui_workflow"]
+    if not isinstance(value, dict) or set(value) != UI_WORKFLOW_KEYS:
+        raise ValueError("Policy analyze ui_workflow must be {evidence_env, result_path}")
+    name = value["evidence_env"]
+    if (not isinstance(name, str) or not ENV_NAME.fullmatch(name) or name in RESERVED_ENVS
+            or name == analyze.get("data_env")):
+        raise ValueError("Policy analyze ui_workflow evidence_env must name an environment variable (A-Z, 0-9, _) "
+                         "other than data_env that holds the UI evidence folder")
+    path = value["result_path"]
+    if (not isinstance(path, str) or not path or len(path) > NOTES_PATH_MAX or path.startswith("/") or "\\" in path
+            or {"", ".", ".."} & set(path.split("/")) or GLOB_CHARS.search(path) or CONTROL.search(path)
+            or not path.endswith(".json")):
+        raise ValueError("Policy analyze ui_workflow result_path must be one .json file path inside the repository, "
+                         "no glob, at most " + str(NOTES_PATH_MAX) + " characters")
+    if (path in NEVER_IN_RESULT or path.split("/")[0] in {p.split("/")[0] for p in NEVER_IN_RESULT}
+            or any(matches(path, analyze.get(k) or []) for k in ("docs_paths", "test_paths", "generated_paths"))):
+        raise ValueError("Policy analyze ui_workflow result_path must be outside docs_paths, test_paths, "
+                         "generated_paths, .archon, .claude and .rcf-analyze")
+
+
 def notes_file(analyze: dict[str, Any], key: str, run_id: str) -> str:
     """The notes file of one run: notes_path, or the run's own new file in notes_dir."""
     if "notes_dir" in analyze:
@@ -281,6 +306,8 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         if key in policy and (not isinstance(policy[key], str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", policy[key])
                               or ".." in policy[key] or policy[key].startswith("-")):
             raise ValueError("Invalid " + key)
+    if "ui_workflow" in analyze:
+        validate_ui_workflow(analyze, matches)
     if "bench" in analyze:
         if type(analyze["bench"]) is not bool:
             raise ValueError("Policy analyze bench must be true or false")

@@ -33,10 +33,12 @@ import bench_gates  # noqa: E402
 import intake  # noqa: E402
 import leakguard  # noqa: E402
 import rcf  # noqa: E402
+import ui_workflow  # noqa: E402
 
 STATE_PREFIX = "rcf/analyze/"
 LOOP_GROUP = "loops"
-LANES = ("static", "compare")  # the agent nodes of each loop
+PROTOCOL_LANES = ("static", "compare")  # the agent nodes of a loop of a protocol question
+LANES = PROTOCOL_LANES + ("ui",)  # every lane node: the ui lane replaces both for a ui-workflow question
 APPROVE_NODE = LOOP_GROUP + ".approve"  # the step name Archon records the owner's answer under
 LOOPS_MAX = analyze.LIMITS["max_loops"][2]  # max_iterations of the loops group in rcf-analyze.yaml
 PLAN_ROUNDS = bench_gates.PLAN_ROUNDS  # max_iterations of the planning loop
@@ -69,7 +71,7 @@ LANE_TEXT_CODES = leakguard.DIFF_CODES + DATA_CODES  # what a lane's observation
 END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INCOMPLETE", "LOCKED")
 PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes", "generated", "new_id")
 REFUSED_CODES = (PROBLEM_CODES + ("review",) + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name")
-                 + DATA_CODES)
+                 + DATA_CODES + ui_workflow.CODES)
 PROBLEMS_MAX = 50
 # Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
 # archon/task-<workflow>-<id>) and the repository's lock is one native state document.
@@ -127,11 +129,11 @@ def as_object(value: Any) -> Any:
     return bench_gates.as_object(value)
 
 
-def data_folder(name: str, environ: Any, cwd: Path) -> Path:
+def data_folder(name: str, environ: Any, cwd: Path, role: str = "analyze data_env") -> Path:
     """The folder that the variable name holds: absolute and outside the checkout at cwd."""
     value = str(environ.get(name, "")).strip()
     if not value:
-        raise ValueError(rcf.unset_machine_variable(name, "analyze data_env"))
+        raise ValueError(rcf.unset_machine_variable(name, role))
     path = Path(value).expanduser()
     if not path.is_absolute() or any(c in value for c in ":,\n\r\0"):
         raise ValueError(name + " must hold an absolute path without : or ,")
@@ -283,6 +285,33 @@ class AnalyzeGates:
         variable, never its value."""
         policy = policy or self.policy()
         return data_folder(policy["data_env"], self.environ, self.cwd)
+
+    def kind(self) -> str:
+        """The question kind the request gate recorded: protocol or ui-workflow. Every gate reads it here."""
+        return str(self.read("request.json", {}).get("kind") or intake.QUESTION_KINDS[0])
+
+    def ui(self) -> bool:
+        return self.kind() == ui_workflow.KIND
+
+    def roots(self) -> dict[str, Path]:
+        """The admitted evidence folders: the data folder, and for a ui-workflow question the folder that the
+        policy's ui_workflow.evidence_env names. Neither may hold the other."""
+        policy = self.policy()
+        roots = {"data": self.data_dir(policy)}
+        if self.ui():
+            name = policy["ui_workflow"]["evidence_env"]
+            folder = data_folder(name, self.environ, self.cwd, "analyze ui_workflow evidence_env")
+            if analyze.inside(folder, roots["data"]) or analyze.inside(roots["data"], folder):
+                raise ValueError(name + " and " + policy["data_env"] + " must name folders that do not hold each other")
+            roots["ui"] = folder
+        return roots
+
+    def manifests(self) -> dict[str, dict[str, str]]:
+        """The manifest of each admitted root, path -> sha256."""
+        found = {"data": analyze.manifest_index(self.read("manifest.json"))}
+        if self.ui():
+            found["ui"] = analyze.manifest_index(self.read("ui-manifest.json"))
+        return found
 
     def run_command(self, item: dict[str, Any], label: str, folder: str,
                     context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -752,37 +781,48 @@ class AnalyzeGates:
         """The question of the run for the agents: the run's message, or the title and body of the issue the intake gate
         checked (.shared/intake.py). The agents read this output, never the issue tracker."""
         found = intake.request(data, "analyze", self.cwd)
+        kind = intake.question_kind(found["request"])
+        if kind == ui_workflow.KIND and "ui_workflow" not in self.policy():
+            raise intake.refuse("ui_workflow_not_admitted")
         # The question goes into a result PR's body (publish); the text stays in the artifacts, the state keeps the number.
         self.save("request.json", {"schema_version": 1, "request": found["request"], "issue": found["issue"],
-                                   "source": found["source"]})
+                                   "source": found["source"], "kind": kind})
+        found["kind"] = kind
         if self.get()[1].get("context"):
             self.update(request={"issue": found["issue"], "source": found["source"]})
         return found
 
     # -- intake
     def analyze_intake(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Hash every file of the data folder into manifest.json in the run's artifacts. On a resume the folder must
-        still match the manifest."""
-        folder = self.data_dir()
-        manifest = analyze.build_manifest(folder)
+        """Hash every file of the data folder into manifest.json in the run's artifacts, and for a ui-workflow question
+        every file of the UI evidence folder into ui-manifest.json. On a resume the folders must still match."""
+        roots = self.roots()
+        manifest = analyze.build_manifest(roots["data"])
+        ui = analyze.build_manifest(roots["ui"]) if "ui" in roots else None
         state = self.get()[1]
         if state.get("intake"):
-            if manifest["digest"] != state["intake"]["digest"]:
+            if manifest["digest"] != state["intake"]["digest"] or (ui and ui["digest"] != state["intake"].get("ui_digest")):
                 raise ValueError("The data folder changed since this run started; start a new run")
         else:
             self.save("manifest.json", manifest)
             self.save("loops/0/manifest.json", manifest)
-            self.update(intake={"files": manifest["count"], "bytes": manifest["bytes"], "digest": manifest["digest"]},
-                        stage="SURVEY")
-            self.notice("intake", "Analysis intake: " + str(manifest["count"]) + " files hashed", stage="intake",
-                        status="hashed")
+            if ui:
+                self.save("ui-manifest.json", ui)
+            self.update(intake={"files": manifest["count"], "bytes": manifest["bytes"], "digest": manifest["digest"],
+                                **({"ui_digest": ui["digest"]} if ui else {})}, stage="SURVEY")
+            self.notice("intake", "Analysis intake: " + str(manifest["count"] + (ui["count"] if ui else 0))
+                        + " files hashed", stage="intake", status="hashed")
         return {"files": manifest["count"], "bytes": manifest["bytes"], "manifest": str(self.artifacts / "manifest.json"),
-                "data_dir": str(folder)}
+                "data_dir": str(roots["data"]), "ui_dir": str(roots.get("ui", "")),
+                "ui_manifest": str(self.artifacts / "ui-manifest.json") if ui else ""}
 
     def check_data(self) -> dict[str, Any]:
-        """The data folder must match the manifest of this run (intake, plus the outputs of its sessions)."""
+        """The data folder (and the UI evidence folder) must match the manifests of this run (intake, plus the outputs
+        of its sessions)."""
         manifest = self.read("manifest.json")
-        if analyze.build_manifest(self.data_dir())["digest"] != manifest["digest"]:
+        roots = self.roots()
+        if (analyze.build_manifest(roots["data"])["digest"] != manifest["digest"]
+                or ("ui" in roots and analyze.build_manifest(roots["ui"])["digest"] != self.read("ui-manifest.json")["digest"])):
             raise ValueError("The data folder changed outside this run; start a new run")
         return manifest
 
@@ -798,7 +838,8 @@ class AnalyzeGates:
         problems: list[str] = []
         if mode == "repository" and analyze.lock_mode(policy) == "topic":
             scope = self.survey_scope(data.get("survey"))
-            if not scope["all"] and len(json.dumps(scope["entries"])) <= TOPIC_RECORD_MAX:
+            # Every ui-workflow run writes one file and one ID sequence: it takes the repository's lock.
+            if not self.ui() and not scope["all"] and len(json.dumps(scope["entries"])) <= TOPIC_RECORD_MAX:
                 mode, entries = "topic", scope["entries"]
             step = {"entries": entries, "question": self.question_key(), "ready": None, "problems": []}
             # Recorded before the take, so publish releases also what a failed node left.
@@ -843,7 +884,9 @@ class AnalyzeGates:
                             else "Loop " + str(number) + " analyses the data folder"),
                  "grading": analyze.grading_text(policy), "scope": str(self.artifacts / "scope.json"),
                  "subjects": str(self.artifacts / "subjects.json"),
-                 "scope_files": scope["files"], "scope_all": scope["all"]}
+                 "scope_files": scope["files"], "scope_all": scope["all"], "kind": self.kind(),
+                 "inventory": self.ui_current() if self.ui() else "",
+                 "ui_rules": ui_workflow.RULES_TEXT if self.ui() else ""}
         loops[str(number)] = {"start": start}
         state.update(loop=number, loop_open=number, loops=loops, stage="LOOP")
         self.state.put(revision, state)
@@ -979,6 +1022,8 @@ class AnalyzeGates:
         number, state, entry = self.loop_state()
         if entry.get("verified"):
             return entry["verified"]
+        if self.ui():
+            return self.ui_verify(number, data)
         policy = self.policy()
         manifest = self.check_data()
         files = analyze.manifest_index(manifest)
@@ -994,7 +1039,7 @@ class AnalyzeGates:
         def scan(text: str) -> list[str]:
             return leakguard.scan_text(text, terms, LANE_TEXT_CODES, literals=literals)
 
-        for lane in LANES:
+        for lane in PROTOCOL_LANES:
             output = as_object(data.get(lane))
             valid, refused, lowered, withheld = analyze.lane_results(output, files, limit,
                                                                      need_location=lane == "static",
@@ -1033,6 +1078,64 @@ class AnalyzeGates:
                     + " downgraded; checks "
                     + ("pass" if not failing else "fail"), stage="verify", status="pass" if not failing else "fail")
         return result
+
+    # -- a ui-workflow question (docs/analyze.md, UI-workflow questions)
+    def ui_head(self) -> dict[str, Any]:
+        """The result file at HEAD, which must pass its own gate; no file is an empty document."""
+        path = self.policy()["ui_workflow"]["result_path"]
+        try:
+            head = ui_workflow.parse(self.gates().earlier_content(path, None)[0])
+        except ValueError:
+            head = None
+        if head is None or ui_workflow.validate(head, ui_workflow.empty(), None):
+            raise ValueError("The UI-workflow result at HEAD does not pass its gate; repair it before the next run")
+        return head
+
+    def ui_inventory(self) -> dict[str, Any]:
+        return self.read("ui/inventory.json", ui_workflow.new_inventory())
+
+    def ui_current(self) -> str:
+        """ui/current.json for the ui lane: the result file at HEAD with this run's entries in place."""
+        return str(self.save("ui/current.json", ui_workflow.merged(self.ui_head(), self.ui_inventory())))
+
+    def ui_verify(self, number: int, data: dict[str, Any]) -> dict[str, Any]:
+        """verify of a ui-workflow loop: the ui lane's proposals through ui_workflow.merge_proposals against the
+        admitted roots' manifests, the leak filter on the neutral fields and raw data anywhere. The accepted ones get
+        their IDs in the run's inventory; the gaps become the loop's open questions, bench work first."""
+        policy = self.policy()
+        self.check_data()
+        gates = self.gates()
+        terms, literals = gates.terms(), gates.literals()
+        output = as_object(data.get("ui"))
+        inventory, problems, accepted = ui_workflow.merge_proposals(
+            self.ui_inventory(), self.ui_head(), output.get("observations") if isinstance(output, dict) else None,
+            self.manifests(), lambda text: leakguard.scan_text(text, terms, LANE_TEXT_CODES, literals=literals),
+            lambda text: leakguard.scan_text(text, [], DATA_CODES), analyze.setting(policy, "max_hypotheses"))
+        folder = "loops/" + str(number)
+        bench_kinds = analyze.BENCH_KINDS if analyze.bench_on(policy) else ()
+        questions = ui_workflow.open_questions(list(inventory["observations"].values()),
+                                               analyze.setting(policy, "max_open_questions"), bench_kinds)
+        plan = any(q["kind"] in bench_kinds for q in questions) and number < analyze.setting(policy, "max_loops")
+        self.save(folder + "/ui.json", {"accepted": accepted, "problems": problems})
+        self.save(folder + "/open-questions.json", {"schema_version": 1, "loop": number, "questions": questions})
+        self.save("ui/inventory.json", inventory)
+        changed = len(inventory["observations"])
+        result = {"loop": number, "valid": accepted, "refused": len(problems), "downgraded": 0, "candidates": changed,
+                  "open": len(questions), "checks_pass": True, "failing": [], "covered": -1, "total": -1,
+                  "plan": plan, "questions": str(self.artifacts / folder / "open-questions.json")}
+        revision, state = self.get()
+        state["loops"][str(number)]["verified"] = result
+        self.state.put(revision, state)
+        self.notice("verify-" + str(number), "Analysis loop " + str(number) + ": " + str(changed) + " observations, "
+                    + str(len(questions)) + " open, " + str(len(problems)) + " refused", stage="verify", status="pass")
+        return result
+
+    def ui_closing_line(self, number: int) -> str:
+        """The line the owner's batch approval adds for a ui-workflow loop: the IDs of the observations the batch is
+        meant to close. IDs only, never the gap's text."""
+        questions = self.read("loops/" + str(number) + "/open-questions.json")["questions"]
+        ids = [q["subject"] for q in questions if q["kind"] in analyze.BENCH_KINDS]
+        return "\n\nThis batch is meant to close: " + ", ".join(ids) + "." if ids else ""
 
     # -- the experiment plan: rcf-bench's plan gate, per loop
     def analyze_plan_start(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1088,7 +1191,8 @@ class AnalyzeGates:
             planned_result = self.bench(number).bench_plan_result({})
             if planned_result["status"] == "PASS":
                 planned = True
-                result = {"status": "PASS", "continue": True, "batch": planned_result["batch"],
+                closing = self.ui_closing_line(number) if self.ui() else ""
+                result = {"status": "PASS", "continue": True, "batch": planned_result["batch"] + closing,
                           "reason": "A batch waits for the owner's approval"}
             else:
                 ended = ended or "The experiment plan stopped: " + planned_result["reason"]
@@ -1125,6 +1229,8 @@ class AnalyzeGates:
         state = self.get()[1]
         if state.get("settled"):
             return {**state["settled"], "metrics": self.settle_metrics()}
+        if self.ui():
+            return self.ui_settle(state)
         policy = self.policy()
         merged = self.read("hypotheses.json", [])
         candidates = [h for h in merged if h["status"] == "candidate"]
@@ -1137,7 +1243,8 @@ class AnalyzeGates:
             self.update(fresh_base=fresh)
         reason = str(state.get("ended") or "The loops ended")
         notes_file = analyze.notes_file(policy, self.question_key(), self.run_id)
-        result = {"write": bool(candidates), "candidates": len(candidates), "open": len(questions),
+        result = {"write": bool(candidates), "review": bool(candidates), "kind": self.kind(),
+                  "candidates": len(candidates), "open": len(questions),
                   "hypotheses": str(self.artifacts / "candidates.json"),
                   "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
                   "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
@@ -1147,6 +1254,43 @@ class AnalyzeGates:
         self.update(settled=result, stage="RESULT" if candidates else "OPEN")
         self.notice("settle", "Analysis loops ended: " + str(len(candidates)) + " candidates, " + str(len(questions))
                     + " open questions", stage="settle", status="write" if candidates else "open")
+        return {**result, "metrics": self.settle_metrics()}
+
+    def ui_settle(self, state: dict[str, Any]) -> dict[str, Any]:
+        """settle of a ui-workflow question: the gate writes the result file itself, from the run's inventory on the
+        fresh base, and the owner reviews it (the review stage's owner wait, without the agent review). No change: the
+        run ends with what stays open."""
+        policy = self.policy()
+        inventory = self.ui_inventory()
+        items = list(inventory["observations"].values())
+        questions = ui_workflow.open_questions(items, analyze.setting(policy, "max_open_questions"))
+        self.save("open-questions.json", {"schema_version": 1, "questions": questions})
+        self.save("candidates.json", {"schema_version": 1, "candidates": items})
+        path = policy["ui_workflow"]["result_path"]
+        if items:
+            if not state.get("fresh_base"):
+                fresh = self.fresh_base()
+                self.save("fresh-base.json", fresh)
+                self.update(fresh_base=fresh)
+            target = self.cwd / path
+            if not analyze.inside(target.parent.resolve(), self.cwd) or target.is_symlink():
+                raise ValueError("The UI-workflow result path leaves the checkout")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            head = self.ui_head()
+            target.write_bytes(ui_workflow.render(head, inventory))
+            self.save("ui/report.md", ui_workflow.report(ui_workflow.merged(head, inventory), inventory))
+            self.update(review={"outcome": "ASK", "kept": [], "open": None, "ui": True,
+                                "snapshot": list(self.gates().snapshot())})
+        reason = str(state.get("ended") or "The loops ended")
+        result = {"write": bool(items), "review": False, "kind": self.kind(), "candidates": len(items),
+                  "open": len(questions), "hypotheses": str(self.artifacts / "candidates.json"),
+                  "questions": str(self.artifacts / "open-questions.json"), "reason": reason[:300],
+                  "docs_paths": json.dumps(policy["docs_paths"]), "test_paths": json.dumps(policy["test_paths"]),
+                  "notes_path": path, "notes_new": False, "generated_paths": json.dumps(policy.get("generated_paths") or []),
+                  "new_id": ""}
+        self.update(settled=result, stage="RESULT" if items else "OPEN")
+        self.notice("settle", "Analysis loops ended: " + str(len(items)) + " observations, " + str(len(questions))
+                    + " open questions", stage="settle", status="write" if items else "open")
         return {**result, "metrics": self.settle_metrics()}
 
     def settle_metrics(self) -> list[dict[str, Any]]:
@@ -1375,6 +1519,17 @@ class AnalyzeGates:
         if review.get("open") or outcome not in ("PASSED", "ASK"):
             raise ValueError("The review has no result")
         kept = len(review["kept"])
+        if review.get("ui"):
+            numbers = ui_workflow.counts(self.ui_inventory())
+            attention = ("An analysis run of a UI-workflow question wrote " + str(numbers["new"]) + " new and "
+                         + str(numbers["updated"]) + " updated observations (" + str(numbers["open"]) + " graded ?, "
+                         + str(numbers["conflicts"]) + " with a conflict) into its result file in the run's checkout, "
+                         + self.policy()["ui_workflow"]["result_path"] + ". Their IDs, grades and conflicts are in "
+                         + str(self.artifacts / "ui" / "report.md") + ". Nothing is committed or published yet. Approve "
+                         "to run the result gate on the file as written: all its rules still apply, and a draft PR, if "
+                         "the policy opens one, holds counts only. Reject to withhold the file. An edit of the file is "
+                         "refused. Your text is recorded, not executed.")
+            return {"ask": True, "attention": attention, "kept": 0, "reason": "The owner reviews the observations"}
         attention = ("" if outcome == "PASSED" else
                      "The review of an analysis result keeps " + str(kept) + " blocking findings after the rewrite. "
                      "Read them in " + str(self.artifacts / "review" / "report.md") + ". Nothing is committed or "
@@ -1589,9 +1744,12 @@ class AnalyzeGates:
         settled = state.get("settled") or {}
         gates = self.gates(context)
         gates.clear_sandbox_leftovers()
+        ui = self.ui()
         unreviewed = self.review_refusal(data.get("decision"))
         if unreviewed:
             names, problems, problem_codes, leaks = rcf.changed(self.cwd), [unreviewed], {"review"}, []
+        elif ui:
+            names, problems, problem_codes, leaks = self.ui_result_changes(gates)
         else:
             names, problems, problem_codes, leaks = self.result_changes(gates, settled["notes_path"])
         status, commit, failing, coverage, codes = "REFUSED", "", [], None, []
@@ -1600,15 +1758,15 @@ class AnalyzeGates:
             reason = "; ".join(problems + ([str(len(leaks)) + " files withheld by the leak filter"] if leaks else []))
         else:
             checks = self.run_checks("result/checks")
-            coverage = self.coverage("result/checks")
-            failing = [c["id"] for c in checks if c["exit_code"] != 0] + ([] if coverage else ["coverage"])
+            coverage = None if ui else self.coverage("result/checks")
+            failing = [c["id"] for c in checks if c["exit_code"] != 0] + ([] if coverage or ui else ["coverage"])
             if failing:
                 status, reason = "UNCONFIRMED", "With the change in place, these checks fail: " + ", ".join(failing)
             else:
                 rcf.git(self.cwd, "add", "-A", "--", *names)
                 try:
-                    commit = gates.signed_commit("docs: record " + str(settled.get("candidates", 0))
-                                                 + " graded findings of an analysis run")
+                    commit = gates.signed_commit(ui_workflow.COMMIT_SUBJECT if ui else "docs: record " + str(
+                        settled.get("candidates", 0)) + " graded findings of an analysis run")
                     status, reason = "COMMITTED", "The change passed every check and is committed"
                 except rcf.CommitRejected:
                     rcf.git(self.cwd, "reset", "-q")
@@ -1629,6 +1787,26 @@ class AnalyzeGates:
         self.notice("result-check", "Analysis result " + status.lower() + ": " + str(confirmed) + " confirmed, "
                     + str(len(names)) + " files", stage="result-check", status=status.lower())
         return result
+
+    def ui_result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
+        """result_changes of a ui-workflow question: the one change is the result file, and it passes
+        ui_workflow.validate against HEAD (after the fresh base), the admitted roots' manifests and the IDs this run
+        assigned. The file holds the vendor mapping by design, so the added-line leak filter of a protocol result does
+        not apply to it; verify scanned every field before an observation entered the inventory."""
+        path = self.policy()["ui_workflow"]["result_path"]
+        names = rcf.changed(self.cwd)
+        if not names:
+            return names, ["The result file was not written"], {"empty"}, []
+        if names != [path]:
+            return names, [str(len([n for n in names if n != path])) + " changed files are not the result file"], {"scope"}, []
+        target = self.cwd / path
+        try:
+            doc = ui_workflow.parse(target.read_bytes() if target.is_file() and not target.is_symlink() else b"")
+        except ValueError:
+            return names, ["The result file is not a UI-workflow result"], {"ui_shape"}, []
+        found = ui_workflow.validate(doc, self.ui_head(), self.manifests(), self.ui_inventory()["new"])
+        codes = {f["rule"] for f in found}
+        return names, ["The result file breaks " + ", ".join(sorted(codes))] if found else [], codes, []
 
     # -- end of run
     def analyze_finish(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1733,6 +1911,8 @@ class AnalyzeGates:
         checked, settled = state.get("result_check") or {}, state.get("settled") or {}
         request = self.read("request.json", {"request": "", "issue": 0})
         issue = (state.get("request") or {}).get("issue") or 0
+        if self.ui():
+            return ui_workflow.pr_text(str(checked.get("status", "")), ui_workflow.counts(self.ui_inventory()), issue)
         before = self.coverage_before(state)
         tests = [n for n in self.read("result-check.json", {"names": []}).get("names") or []
                  if rcf.matches(n, self.policy()["test_paths"])]
