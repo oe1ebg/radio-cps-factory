@@ -6,6 +6,8 @@ $request.output.request
 
 The open questions, as JSON (`subject`, `property`, what is `unknown`, a suggested `observation` and its `kind`): $plan-start.output.questions
 
+For a question of the UI-workflow kind, `subject` is the ID of an observation (`UI-0001`) and `unknown` its gap: plan steps that observe the software doing that step. The owner's approval names the IDs the batch is meant to close.
+
 Bench work is a question of one of these kinds: $plan-start.output.bench_kinds. Plan steps for these questions only. Leave every other question out and name it in `summary`.
 
 The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value):

@@ -6,6 +6,8 @@ $request.output.request
 
 The data folder holds $intake.output.files files. Their relative paths and SHA-256 hashes are in the manifest: $intake.output.manifest
 
+The question's kind is `$request.output.kind`. For `ui-workflow` (how the programming software behaves for the operator), report in `summary` what the repository already records about it, and return `[]` for `subjects`, `hypotheses` and `scope`: the UI lane records observations, not hypotheses.
+
 Read the repository's notes, docs, decoders and tests that the question touches. Report what the repository already knows about it, name the data files the question applies to, and list hypotheses that the lanes should confirm or refute.
 
 ## Output rules
