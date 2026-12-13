@@ -26,6 +26,8 @@ POSITIVE = re.compile(r"[1-9][0-9]{0,9}")
 BASELINE_LINE = re.compile(r"(?im)^[ \t]*baseline failing:(.*)$")
 SEED_LINE = re.compile(r"(?im)^[ \t]*seed:(.*)$")
 SEED_PATHS_LINE = re.compile(r"(?im)^[ \t]*seed paths:(.*)$")
+KIND_LINE = re.compile(r"(?im)^[ \t]*question kind:(.*)$")
+QUESTION_KINDS = ("protocol", "ui-workflow")  # rcf-analyze: protocol without the line
 
 REASONS = {
     "issue_invalid": "The issue input is not a positive whole number",
@@ -42,6 +44,9 @@ REASONS = {
                              "check twice",
     "baseline_check_unknown": "The issue's Baseline failing line names a check the policy does not have",
     "seed_line_invalid": "The issue's Seed and Seed paths lines must come together, once each, and not be empty",
+    "kind_line_invalid": "The request's Question kind line is given more than once, or its value is not protocol or "
+                         "ui-workflow",
+    "ui_workflow_not_admitted": "The request asks a ui-workflow question, but the policy has no analyze ui_workflow key",
 }
 # One read-only GraphQL call: when the body was last edited, and the newest label and rename events. gh fills {owner}
 # and {repo} from the checkout's remote.
@@ -216,6 +221,18 @@ def seed_lines(text: str) -> tuple[str, str] | None:
     if len(seeds) != 1 or len(paths) != 1 or not unquote(seeds[0]) or not entries or "" in entries:
         raise refuse("seed_line_invalid")
     return unquote(seeds[0]), ",".join(entries)
+
+
+def question_kind(text: str) -> str:
+    """rcf-analyze: the kind of the request's question, from its `Question kind: <kind>` line; protocol without the
+    line. A line that is read wrongly must not pass as no line, so a repeated line or another value is refused."""
+    lines = KIND_LINE.findall(text)
+    if not lines:
+        return QUESTION_KINDS[0]
+    value = re.sub(r"^`(.*)`$", r"\1", lines[0].strip()).strip()
+    if len(lines) > 1 or value not in QUESTION_KINDS:
+        raise refuse("kind_line_invalid")
+    return value
 
 
 # -- comments back on the issue (docs/intake.md)
