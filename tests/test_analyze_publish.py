@@ -90,10 +90,7 @@ class PublishCase(base.AnalyzeCase):
 
     def setUp(self):
         super().setUp()
-        token = patch.dict(os.environ)
-        token.start()
-        self.addCleanup(token.stop)
-        os.environ.pop(rcf.FORGE_TOKEN_ENV, None)
+        F.isolate_forge(self)
         self.origin = self.root / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.git("remote", "add", "origin", str(self.origin))
@@ -109,11 +106,6 @@ class PublishCase(base.AnalyzeCase):
         self.gh_calls: list[list[str]] = []
         self.typed = F.Forge()
         rcf.FORGE_MEMO.clear()
-        env = patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        for ambient in ("ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN"):
-            os.environ.pop(ambient, None)
         self.gates = self.make()
 
     def make(self):

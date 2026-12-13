@@ -10,6 +10,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgefake as F  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 
 STUB = r"""
@@ -315,11 +318,8 @@ def stub_env(root):
     for name, code in (("gh", GH_STUB), ("archon", ARCHON_STUB)):
         (bin_dir / name).write_text("#!" + sys.executable + "\n" + code)
         (bin_dir / name).chmod(0o755)
-    env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(root)}
-    for name in ("ARCHON_CLI_COMMAND", "ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY",
-                 "GITHUB_APP_PRIVATE_KEY_PATH", "GH_TOKEN"):
-        env.pop(name, None)
-    return env
+    return F.forge_free({**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "GH_STUB_HOME": str(root)},
+                        root / "archon-home")
 
 
 class ReadyTests(unittest.TestCase):

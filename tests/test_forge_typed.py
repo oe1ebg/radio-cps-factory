@@ -84,10 +84,7 @@ class RepositoryTests(unittest.TestCase):
         self.repo = Path(temp.name)
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         subprocess.run(["git", "remote", "add", "origin", self.URL], cwd=self.repo, check=True)
-        env = patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        os.environ.pop("ARCHON_RUN_REPOSITORY", None)
+        F.isolate_forge(self)
 
     def find(self, source=None, remote="origin", repos=None, **forge):
         rcf.FORGE_MEMO.clear()
@@ -139,6 +136,7 @@ class RepositoryTests(unittest.TestCase):
 
 class ActorTests(unittest.TestCase):
     def setUp(self):
+        F.isolate_forge(self)
         rcf.FORGE_MEMO.clear()
         self.addCleanup(rcf.FORGE_MEMO.clear)
 

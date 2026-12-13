@@ -323,9 +323,7 @@ class ReadyGreenPrTests(unittest.TestCase):
 
     def setUp(self):
         rcf.FORGE_MEMO.clear()
-        env = patch.dict(os.environ, {"FACTORY_GH_TOKEN": ""})
-        env.start()
-        self.addCleanup(env.stop)
+        F.isolate_forge(self)
 
     def sweep(self, prs, views=None, apply=True, ready_exit=0, listed_exit=0, **kwargs):
         self.calls = []

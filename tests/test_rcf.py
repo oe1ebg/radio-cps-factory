@@ -76,10 +76,8 @@ RADIO_PORT, SECOND_PORT = (("/dev/cu.debug-console", "/dev/cu.Bluetooth-Incoming
                            else ("/dev/ttyUSB90", "/dev/ttyUSB91"))
 
 
-# App settings that turn on App mode for a test (invented values), and the names a test base pops so that the machine's
-# shell does not decide the mode.
+# App settings that turn on App mode for a test (invented values).
 APP_MODE = {"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY": "invented-key"}
-APP_ENVS = (rcf.APP_ID_ENV, *rcf.APP_KEY_ENVS)
 
 
 class MemoryState:
@@ -160,8 +158,7 @@ class Repo(unittest.TestCase):
         env = patch.dict(os.environ, {"FACTORY_SIGNING_CONFIG": str(signing), "RCF_TEST_DENY": str(deny)})
         env.start()
         self.addCleanup(env.stop)
-        for ambient in ("ARCHON_RUN_REPOSITORY", "FACTORY_GH_TOKEN", *APP_ENVS):
-            os.environ.pop(ambient, None)  # a test that wants one sets it; env.stop puts the machine's back
+        F.isolate_forge(self)  # a test that wants a forge setting sets it
         rcf.FORGE_MEMO.clear()
         self.write("SPEC.md", "# Spec\n\nR1 Read channels. R10 Never write without a backup.\n")
         self.write(".gitignore", "__pycache__/\n")  # build output stays out, as in a real project (Linux Python writes it here)

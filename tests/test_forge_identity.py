@@ -67,8 +67,53 @@ class SecretTests(T.Repo):
         self.assertIn("PATH", out)
 
 
+class CleanEnvTests(unittest.TestCase):
+    """forgefake.isolate_forge (issue #380): a test reads none of this machine's forge settings, from its shell or from
+    its Archon home."""
+    SHELL = {"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY_PATH": "/invented/key.pem", "GITHUB_APP_SLUG": "invented-app",
+             "GITHUB_APP_FUTURE_SETTING": "x", "ARCHON_GITHUB_APP_REPO": "owner/project", "ARCHON_GIT_CREDENTIAL": "invented",
+             "ARCHON_GIT_CREDENTIAL_PORT": "4321", "GH_TOKEN": "ghs_invented", "GITHUB_TOKEN": "ghs_invented",
+             "FACTORY_GH_TOKEN": "tok-invented", "GIT_CONFIG_PARAMETERS": "'credential.helper'='!invented'",
+             "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "!invented",
+             "GIT_CONFIG_GLOBAL": "/invented/gitconfig"}
+    KEPT = ("GIT_CONFIG_GLOBAL", "PATH")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-clean-")
+        self.addCleanup(temp.cleanup)
+        machine = Path(temp.name) / "machine-home"  # an Archon home with App settings, as on an App-mode machine
+        machine.mkdir()
+        (machine / ".env").write_text("GITHUB_APP_ID=123\nGITHUB_APP_PRIVATE_KEY=invented-key\n", encoding="utf-8")
+        patcher = patch.dict(os.environ, {**self.SHELL, "ARCHON_HOME": str(machine)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.machine = machine
+
+    def test_without_the_helper_the_machine_decides_the_mode(self):
+        self.assertEqual("conflict", rcf.forge_mode())
+        os.environ.pop("FACTORY_GH_TOKEN")
+        self.assertEqual("app", rcf.forge_mode())
+
+    def test_forge_free_removes_every_forge_setting(self):
+        home = Path("/invented/home")
+        env = F.forge_free(os.environ, home)
+        self.assertFalse(set(self.SHELL) - set(self.KEPT) & set(env))
+        for name in self.KEPT:
+            self.assertEqual(os.environ[name], env[name])
+        self.assertEqual(str(home), env["ARCHON_HOME"])
+
+    def test_isolate_forge_reads_no_machine_setting(self):
+        home = F.isolate_forge(self)
+        self.assertFalse(set(self.SHELL) - set(self.KEPT) & set(os.environ))
+        self.assertEqual(str(home), os.environ["ARCHON_HOME"])
+        self.assertNotEqual(self.machine, home)
+        self.assertEqual(set(), rcf.take_archon_env(rcf.TOOL_FILE_ENVS, "the forge settings"))
+        self.assertEqual("none", rcf.forge_mode())
+
+
 class HelperTests(unittest.TestCase):
     def setUp(self):
+        F.isolate_forge(self)
         self.temp = tempfile.TemporaryDirectory(prefix="rcf-forge-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
