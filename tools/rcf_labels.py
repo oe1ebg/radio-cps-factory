@@ -5,8 +5,8 @@
     python3 tools/rcf_labels.py <owner>/<repo> --dry-run   # print the plan, change nothing
     python3 tools/rcf_labels.py <owner>/<repo> --check     # exit 1 on drift, change nothing
 
-The palette is tools/labels.json. A label marked "everywhere" (Archon and pack labels) is created when the repository
-lacks it. Every other palette label is recoloured only when the repository already has it. A label outside the
+The palette is tools/labels.json. A label marked "everywhere" (the pack labels) is created when the repository lacks
+it. Every other palette label is recoloured only when the repository already has it. A label outside the
 palette is never touched or deleted. Label names match without regard to case, as on GitHub. The tool needs `gh`
 with write access to the repository's labels. It exits with 1 on drift (--check) or when gh failed.
 """
