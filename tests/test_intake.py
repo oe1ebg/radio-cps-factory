@@ -3,6 +3,8 @@ gh is a fake script on PATH; titles and bodies are invented."""
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -307,6 +309,22 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("kind: pr.lifecycle", refresh)
         self.assertIn("schedule:", refresh)
         self.assertNotIn("label.actor", text)  # who may order is checked by the intake gate (write access)
+
+    def test_the_land_queue_bindings_cover_the_events_on_one_resource_of_capacity_one(self):
+        # Parsed as YAML (Bun's parser; tools/ci.sh needs bun), not counted by line: the bindings use flow mappings.
+        self.assertTrue(shutil.which("bun"), "bun is needed to parse .pack/pack.yaml")
+        script = "console.log(JSON.stringify(Bun.YAML.parse(require('fs').readFileSync(process.argv[1], 'utf8'))))"
+        done = subprocess.run(["bun", "-e", script, str(ROOT / ".pack" / "pack.yaml")], capture_output=True, text=True,
+                              encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        queue = [b for b in json.loads(done.stdout)["bindings"].values() if b.get("workflow") == "rcf-land-queue"]
+        self.assertEqual(sorted((b["event"]["kind"], sorted(b["event"]["actions"])) for b in queue),
+                         [("checks.settled", ["settled"]), ("pr.lifecycle", ["drafted", "head_updated", "ready"]),
+                          ("review.changed", ["dismissed", "submitted"])])
+        self.assertEqual({(b["resource"], b["capacity"], b["overlap"]) for b in queue}, {("land-queue", 1, "queue")})
+        for binding in queue:
+            self.assertEqual(binding["inputs"], {"repo": {"event": "repository.path"}, "pr": {"event": "subject.number"}})
+            self.assertNotIn("item", binding)
 
     def test_the_request_node_is_on_a_card(self):
         for name in ("rcf-deliver", "rcf-bench", "rcf-analyze"):
