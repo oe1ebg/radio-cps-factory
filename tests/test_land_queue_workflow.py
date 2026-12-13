@@ -1,12 +1,14 @@
-"""The merge queue step's workflow: its triggers, its scopes, the default-branch checkout of the helper, the guards that
-pick enqueue or disarm (disarm only for the App's pull requests), one concurrency group per job, and nothing that
-merges past the branch rules."""
+"""The merge queue step's workflow: its triggers, its scopes, the default-branch checkout of the helper, one job in one
+concurrency group per pull request, the policy path as a variable with this repository's default, no merge method, and
+nothing that merges past the branch rules."""
 import re
 import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "land-queue.yml"
-APPROVED = "      && github.event.review.state == 'approved'\n"
+GROUP = ("    concurrency:\n      group: land-queue-${{ github.event.pull_request.number }}\n"
+         "      cancel-in-progress: false\n")
+POLICY = "POLICY: ${{ vars.FACTORY_LAND_POLICY || 'profiles/pack/factory/policy/land.md' }}\n"
 
 
 def problems(text: str) -> list[str]:
@@ -19,41 +21,28 @@ def problems(text: str) -> list[str]:
         found.append("triggers")
     if "\npermissions: {}\n" not in head:
         found.append("top-level permissions")
-    code = re.sub(r"(?m)^\s*#.*\n", "", text)
-    for word in ("pull_request_target", "--admin", "--squash", "--rebase", "secrets."):
-        if word in code:
-            found.append("forbidden: " + word)
-    if sorted(blocks) != ["disarm", "enqueue"]:
-        return found + ["jobs"]
-    same_repo = "github.event.pull_request.head.repo.full_name == github.repository"
-    for name, block in blocks.items():
-        scopes = re.search(r"(?m)^    permissions:\n((?:      .+\n)+)", block)
-        if not scopes or scopes.group(1) != "      contents: write\n      pull-requests: write\n":
-            found.append(name + ": permissions")
-        if "ref: ${{ github.event.repository.default_branch }}\n          persist-credentials: false\n" not in block:
-            found.append(name + ": checkout")
-        if same_repo not in block:
-            found.append(name + ": same repository")
-    enqueue = blocks["enqueue"]
-    if "github.event.action == 'submitted'" not in enqueue or APPROVED not in enqueue:
-        found.append("enqueue: approved review")
-    if "tools/land_queue.py enqueue" not in enqueue or "--policy profiles/pack/factory/policy/land.md" not in enqueue \
-            or "--app-login \"$APP_LOGIN\"" not in enqueue or "APP_LOGIN: ${{ vars.FACTORY_APP_LOGIN }}" not in enqueue:
-        found.append("enqueue: helper")
-    disarm = blocks["disarm"]
-    if "vars.FACTORY_APP_LOGIN != '' && github.event.pull_request.user.login == vars.FACTORY_APP_LOGIN" not in disarm:
-        found.append("disarm: App author")
-    for name, block in blocks.items():
-        if "      group: land-queue-%s-${{ github.event.pull_request.number }}\n" % name not in block:
-            found.append(name + ": concurrency")
     if re.search(r"(?m)^concurrency:", head):
-        found.append("shared concurrency")
-    for guard in ("github.event_name == 'pull_request'", "github.event.action == 'dismissed'",
-                  "github.event.review.state == 'changes_requested'"):
-        if guard not in disarm:
-            found.append("disarm: " + guard)
-    if "tools/land_queue.py disarm" not in disarm:
-        found.append("disarm: helper")
+        found.append("workflow concurrency")
+    code = re.sub(r"(?m)^\s*#.*\n", "", text)
+    for word in ("pull_request_target", "--admin", "--merge ", "--squash", "--rebase", "secrets."):
+        if word in code:
+            found.append("forbidden: " + word.strip())
+    if sorted(blocks) != ["sync"]:
+        return found + ["jobs"]
+    sync = blocks["sync"]
+    if not sync.startswith("    if: github.event.pull_request.head.repo.full_name == github.repository\n"):
+        found.append("same repository")
+    if GROUP not in sync:
+        found.append("concurrency")
+    scopes = re.search(r"(?m)^    permissions:\n((?:      .+\n)+)", sync)
+    if not scopes or scopes.group(1) != "      contents: write\n      pull-requests: write\n":
+        found.append("permissions")
+    if "ref: ${{ github.event.repository.default_branch }}\n          persist-credentials: false\n" not in sync:
+        found.append("checkout")
+    if POLICY not in sync or "APP_LOGIN: ${{ vars.FACTORY_APP_LOGIN }}\n" not in sync \
+            or 'tools/land_queue.py sync --repo "$REPO" --pr "$PR" --app-login "$APP_LOGIN" --policy "$POLICY"' \
+            not in sync:
+        found.append("helper")
     return found
 
 
@@ -70,22 +59,18 @@ class LandQueueWorkflow(unittest.TestCase):
         self.assertEqual(pins, set(re.findall(r"uses: (actions/checkout@\S+ # \S+)", ci)))
 
     def test_a_broken_copy_is_caught(self):
-        def last(old, new):
-            before, found, after = self.text.rpartition(old)
-            return before + new + after if found else self.text
-
         cases = {
-            "enqueue: approved review": self.text.replace(APPROVED, ""),
-            "forbidden: --admin": self.text.replace("enqueue --repo", "enqueue --admin --repo"),
+            "forbidden: --admin": self.text.replace("sync --repo", "sync --admin --repo"),
+            "forbidden: --merge": self.text.replace("sync --repo", "sync --merge --repo"),
             "forbidden: pull_request_target": self.text.replace("  pull_request:\n", "  pull_request_target:\n"),
-            "enqueue: checkout": self.text.replace("persist-credentials: false", "persist-credentials: true", 1),
-            "disarm: permissions": last("      pull-requests: write\n",
-                                        "      pull-requests: write\n      actions: write\n"),
-            "disarm: App author": self.text.replace("&& vars.FACTORY_APP_LOGIN != '' && "
-                                                    "github.event.pull_request.user.login == vars.FACTORY_APP_LOGIN\n", ""),
-            "disarm: concurrency": self.text.replace("land-queue-disarm-", "land-queue-enqueue-"),
-            "disarm: github.event_name == 'pull_request'": self.text.replace("github.event_name == 'pull_request'\n",
-                                                                             "false\n"),
+            "checkout": self.text.replace("persist-credentials: false", "persist-credentials: true"),
+            "permissions": self.text.replace("      pull-requests: write\n",
+                                             "      pull-requests: write\n      actions: write\n"),
+            "same repository": self.text.replace(
+                "    if: github.event.pull_request.head.repo.full_name == github.repository\n", ""),
+            "concurrency": self.text.replace("group: land-queue-${{", "group: land-queue-${{ github.run_id }}-${{"),
+            "helper": self.text.replace(" || 'profiles/pack/factory/policy/land.md'", ""),
+            "jobs": self.text.replace("  sync:\n", "  enqueue:\n"),
         }
         for code, broken in cases.items():
             self.assertNotEqual(broken, self.text, code)

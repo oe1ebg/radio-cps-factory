@@ -1,6 +1,7 @@
-"""land_queue enqueues a factory pull request only when the land policy allows it, refuses with one code per broken
-rule, and a refusal never undoes what a person armed. The rules run offline on dicts shaped like GitHub's REST answers;
-the command line runs against a gh stub on PATH that answers from files and logs every call. All logins are invented."""
+"""land_queue arms a factory pull request only when the land policy allows it, refuses with one code per broken rule,
+reads again right before it arms, and disarms only what it could have armed. The rules run offline on dicts shaped like
+GitHub's REST answers; the command line runs against a gh stub on PATH that answers from files and logs every call.
+All logins are invented."""
 import json
 import os
 from pathlib import Path
@@ -28,8 +29,8 @@ def pr(**changes):
     return value
 
 
-def review(login, state, commit=HEAD):
-    return {"user": {"login": login}, "state": state, "commit_id": commit}
+def review(login, state, commit=HEAD, kind="User"):
+    return {"user": {"login": login, "type": kind}, "state": state, "commit_id": commit}
 
 
 def decide(pull=None, reviews=None, permissions=None, files=None, land=POLICY, app=APP):
@@ -66,6 +67,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(decide(reviews=[review("reader", "APPROVED"), review("maintainer-one", "APPROVED")],
                                 permissions={"reader": "read", "maintainer-one": "write"}), [])
 
+    def test_only_a_person_s_approval_counts(self):
+        self.assertEqual(decide(reviews=[review("helper-bot[bot]", "APPROVED", kind="Bot")],
+                                permissions={}), ["no_approval_at_head"])
+        self.assertEqual(decide(reviews=[review(APP, "APPROVED", kind="Bot")], permissions={}), ["no_approval_at_head"])
+        both = [review("helper-bot[bot]", "APPROVED", kind="Bot"), review("maintainer-one", "APPROVED")]
+        self.assertEqual(decide(reviews=both, permissions={"maintainer-one": "write"}), [])
+        self.assertEqual(L.approvers_at_head(pr(), both), ["maintainer-one"])
+
     def test_a_change_request_refuses_until_its_author_approves(self):
         requested = [review("maintainer-one", "APPROVED"), review("maintainer-two", "CHANGES_REQUESTED")]
         self.assertEqual(decide(reviews=requested), ["changes_requested"])
@@ -92,11 +101,21 @@ class Rules(unittest.TestCase):
         self.assertEqual(L.decide(pr(), [review("maintainer-one", "APPROVED")], {"maintainer-one": "write"}, None,
                                   POLICY, APP), ["files_unreadable"])
 
-    def test_the_real_land_policy_parses(self):
-        self.assertEqual(L.protected_paths(LAND.read_text(encoding="utf-8")),
+    def test_the_real_land_policy_parses_and_protects_the_gate(self):
+        land = LAND.read_text(encoding="utf-8")
+        self.assertEqual(L.protected_paths(land),
                          [".archon/**", ".github/**", "AGENTS.md", ".archon/factory.json", ".shared/**", ".pack/**",
-                          "archon-plugin.json", "tools/ci.sh"])
+                          "archon-plugin.json", "tools/ci.sh", "tools/land_queue.py"])
+        for gate in ("tools/land_queue.py", ".github/workflows/land-queue.yml"):
+            self.assertEqual(decide(files=[{"filename": gate}], land=land), ["protected_path"], gate)
 
+    def test_only_the_steps_own_pull_requests_are_disarmed(self):
+        self.assertTrue(L.ours(["no_approval_at_head", "changes_requested", "files_unreadable"]))
+        for code in ("app_login_unset", "author_not_app", "protected_path"):
+            self.assertFalse(L.ours(["no_approval_at_head", code]), code)
+
+
+ARMED = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": {"id": "q"}}
 
 STUB = r"""
 import json, os, sys
@@ -119,7 +138,9 @@ if args[:2] == ["api", "graphql"]:
         print("{}")
     sys.exit(0)
 path = args[-1].split("?")[0]
-for page in answers[path] if "--paginate" in args else [answers[path]]:
+seen = sum(1 for line in open(home / "calls.log", encoding="utf-8") if json.loads(line)[-1].split("?")[0] == path)
+answer = answers.get(path + "#2", answers[path]) if seen > 1 else answers[path]
+for page in answer if "--paginate" in args else [answer]:
     print(json.dumps(page))
 """
 
@@ -146,12 +167,10 @@ class CommandLine(unittest.TestCase):
             "state": {"id": "PR_node", "autoMergeRequest": None, "mergeQueueEntry": None},
         }
 
-    def run_tool(self, command="enqueue"):
+    def run_tool(self):
         (self.home / "answers.json").write_text(json.dumps(self.answers), encoding="utf-8")
-        args = ["--repo", "owner/repo", "--pr", "7"]
-        if command == "enqueue":
-            args += ["--app-login", APP, "--policy", str(self.home / "land.md")]
-        return subprocess.run([sys.executable, str(TOOL), command, *args], env=self.env, capture_output=True,
+        args = ["--repo", "owner/repo", "--pr", "7", "--app-login", APP, "--policy", str(self.home / "land.md")]
+        return subprocess.run([sys.executable, str(TOOL), "sync", *args], env=self.env, capture_output=True,
                               text=True, encoding="utf-8")
 
     def calls(self):
@@ -162,69 +181,99 @@ class CommandLine(unittest.TestCase):
         return [call for call in self.calls() if call[:2] == ["pr", "merge"]
                 or (call[:2] == ["api", "graphql"] and any(a.startswith("query=mutation") for a in call))]
 
-    def test_an_allowed_pull_request_is_armed_at_its_head(self):
-        done = self.run_tool()
+    def result(self, done):
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), {"pr": 7, "head": HEAD, "action": "queued", "codes": []})
-        self.assertEqual(self.writes(), [["pr", "merge", "7", "--repo", "owner/repo", "--auto", "--merge",
+        return json.loads(done.stdout)
+
+    def test_an_allowed_pull_request_is_armed_at_its_head_with_the_queue_s_method(self):
+        self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "queued", "codes": []})
+        self.assertEqual(self.writes(), [["pr", "merge", "7", "--repo", "owner/repo", "--auto",
                                           "--match-head-commit", HEAD]])
+        reads = [call for call in self.calls() if call[-1].startswith("repos/owner/repo/pulls/7/reviews")]
+        self.assertEqual(len(reads), 2)  # read again right before arming
 
-    def test_a_refusal_merges_nothing_and_names_codes_only(self):
-        self.answers["repos/owner/repo/pulls/7/files"] = [[{"filename": "docs/a.md"}], [{"filename": ".github/x"}]]
-        done = self.run_tool()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout)["action"], "refused")
-        self.assertEqual(json.loads(done.stdout)["codes"], ["protected_path"])
-        self.assertNotIn(".github", done.stdout)
+    def test_a_queued_pull_request_is_left_in_the_queue(self):
+        self.answers["state"] = {"id": "PR_node", "autoMergeRequest": None, "mergeQueueEntry": {"id": "q"}}
+        self.assertEqual(self.result(self.run_tool())["action"], "armed")
         self.assertEqual(self.writes(), [])
 
-    def test_an_incomplete_file_list_refuses(self):
-        self.answers["repos/owner/repo/pulls/7"] = pr(changed_files=3001)
-        done = self.run_tool()
-        self.assertEqual(json.loads(done.stdout)["codes"], ["files_unreadable"])
+    def test_auto_merge_armed_earlier_is_armed_again_at_the_head(self):
+        self.answers["state"] = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": None}
+        self.assertEqual(self.result(self.run_tool())["action"], "queued")
+        writes = self.writes()
+        self.assertIn("disablePullRequestAutoMerge", writes[0][3])
+        self.assertEqual(writes[1:], [["pr", "merge", "7", "--repo", "owner/repo", "--auto", "--match-head-commit", HEAD]])
+
+    def test_a_change_request_that_comes_in_while_a_run_checks_stops_the_arming(self):
+        # approve, then a change request lands while the approval's run checks: its second read sees it
+        self.answers["repos/owner/repo/pulls/7/reviews#2"] = [[review("maintainer-one", "APPROVED"),
+                                                               review("maintainer-two", "CHANGES_REQUESTED")]]
+        self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "refused",
+                                                        "codes": ["changes_requested"]})
         self.assertEqual(self.writes(), [])
 
-    def test_a_refusal_never_disarms_what_a_person_armed(self):
-        armed = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": {"id": "q"}}
-        cases = {
-            "protected_path": ("repos/owner/repo/pulls/7/files",
-                               [[{"filename": "docs/a.md"}], [{"filename": "AGENTS.md"}]]),
-            "author_not_app": ("repos/owner/repo/pulls/7", pr(changed_files=2, user={"login": "someone", "type": "User"})),
-            "no_approval_at_head": ("repos/owner/repo/pulls/7/reviews", [[review("maintainer-one", "APPROVED", OLD)]]),
-        }
-        for code, (path, answer) in cases.items():
-            with self.subTest(code):
-                self.setUp()
-                self.answers["state"], self.answers[path] = armed, answer
-                done = self.run_tool()
-                self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertEqual(json.loads(done.stdout)["action"], "refused")
-                self.assertEqual(json.loads(done.stdout)["codes"], [code])
-                self.assertEqual(self.writes(), [])
-
-    def test_disarm_turns_auto_merge_off_and_leaves_the_queue(self):
-        self.answers["state"] = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": {"id": "q"}}
-        done = self.run_tool("disarm")
-        self.assertEqual(json.loads(done.stdout), {"pr": 7, "action": "disarmed", "codes": []})
+    def test_the_run_of_a_change_request_disarms_what_an_earlier_run_armed(self):
+        # approve, change request, and the approval's run arms last: the change request's run comes after it
+        # (one group per pull request) and takes the pull request out again
+        self.answers["state"] = ARMED
+        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED"),
+                                                             review("maintainer-two", "CHANGES_REQUESTED")]]
+        self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "disarmed",
+                                                        "codes": ["changes_requested"]})
         mutations = [next(a for a in call if a.startswith("query=")) for call in self.writes()]
         self.assertEqual(len(mutations), 2)
         self.assertIn("disablePullRequestAutoMerge", mutations[0])
         self.assertIn("dequeuePullRequest", mutations[1])
         self.assertTrue(all(["-f", "id=PR_node"] == call[-2:] for call in self.writes()))
 
-    def test_disarm_does_nothing_when_nothing_is_armed(self):
-        done = self.run_tool("disarm")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout)["action"], "none")
+    def test_a_push_disarms_the_step_s_own_pull_request(self):
+        self.answers["state"] = ARMED
+        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED", OLD)]]
+        self.assertEqual(self.result(self.run_tool())["action"], "disarmed")
+
+    def test_a_refusal_merges_nothing_and_names_codes_only(self):
+        self.answers["repos/owner/repo/pulls/7/files"] = [[{"filename": "docs/a.md"}], [{"filename": ".github/x"}]]
+        done = self.run_tool()
+        self.assertEqual(self.result(done)["codes"], ["protected_path"])
+        self.assertNotIn(".github", done.stdout)
         self.assertEqual(self.writes(), [])
+
+    def test_an_incomplete_file_list_refuses(self):
+        self.answers["repos/owner/repo/pulls/7"] = pr(changed_files=3001)
+        self.assertEqual(self.result(self.run_tool())["codes"], ["files_unreadable"])
+        self.assertEqual(self.writes(), [])
+
+    def test_a_pull_request_the_step_could_not_have_armed_is_never_disarmed(self):
+        cases = {
+            "protected_path": ("repos/owner/repo/pulls/7/files",
+                               [[{"filename": "docs/a.md"}], [{"filename": "AGENTS.md"}]]),
+            "author_not_app": ("repos/owner/repo/pulls/7",
+                               pr(changed_files=2, user={"login": "someone", "type": "User"})),
+        }
+        for code, (path, answer) in cases.items():
+            with self.subTest(code):
+                self.setUp()
+                self.answers["state"], self.answers[path] = ARMED, answer
+                self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "refused",
+                                                                "codes": [code]})
+                self.assertEqual(self.writes(), [])
+
+    def test_a_bot_approval_neither_counts_nor_fails_the_run(self):
+        # the stub has no permission answer for the bot: a lookup would fail the run
+        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("helper-bot[bot]", "APPROVED", kind="Bot")]]
+        self.assertEqual(self.result(self.run_tool())["codes"], ["no_approval_at_head"])
+        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("helper-bot[bot]", "APPROVED", kind="Bot"),
+                                                             review("maintainer-one", "APPROVED")]]
+        (self.home / "calls.log").unlink()
+        self.assertEqual(self.result(self.run_tool())["action"], "queued")
+        self.assertNotIn("helper-bot", json.dumps(self.calls()))
 
     def test_a_gh_error_exits_non_zero_and_merges_nothing(self):
         (self.home / "fail").write_text("", encoding="utf-8")
-        for command in ("enqueue", "disarm"):
-            done = self.run_tool(command)
-            self.assertNotEqual(done.returncode, 0)
-            self.assertEqual(done.stdout, "")
-            self.assertIn("HTTP 502", done.stderr)
+        done = self.run_tool()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("HTTP 502", done.stderr)
         self.assertEqual(self.writes(), [])
 
 

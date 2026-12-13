@@ -192,12 +192,14 @@ The pack installs no timer. Details, and what the tool refuses, are in [Profiles
 
 ## Merge queue step (pack repositories)
 
-In a repository whose `main` requires the merge queue, the Software Factory's direct merge is refused. The workflow `.github/workflows/land-queue.yml` then puts a factory pull request that the land policy allows into the queue after a maintainer's approving review ([Merge queue step](profiles.md#merge-queue-step)). Its setup, by the repository owner:
+In a repository whose default branch requires the merge queue, the Software Factory's direct merge is refused. The workflow `.github/workflows/land-queue.yml` then puts a factory pull request that the land policy allows into the queue after a maintainer's approving review ([Merge queue step](profiles.md#merge-queue-step)). Another repository uses it by copying the workflow and `tools/land_queue.py`. Its setup, by the repository owner:
 
 1. [ ] **Allow auto-merge** in the repository settings (General, Pull Requests).
-2. [ ] **Set the repository variable `FACTORY_APP_LOGIN`** (Settings, Secrets and variables, Actions, Variables) to the bot login of the factory's GitHub App, `<app-slug>[bot]`. Without it every enqueue is refused with `app_login_unset`, and nothing is disarmed.
-3. [ ] **Keep the merge queue** in the ruleset of `main`, with the merge method "merge" and the required checks. The step leaves the checks and the merge to the queue.
-4. [ ] **Check it** on the next factory pull request: after the approving review, the `land-queue` run log shows `"action": "queued"`, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. Do not answer the land stage's ask with `drop` or `reshape` ([limits](profiles.md#merge-queue-step)). Check the `ci` run of the push to `main`. The live check also finds out the following; record the answers in this section and in [Merge queue step](profiles.md#merge-queue-step):
+2. [ ] **Set the repository variable `FACTORY_APP_LOGIN`** (Settings, Secrets and variables, Actions, Variables) to the bot login of the factory's GitHub App, `<app-slug>[bot]`. Without it every run refuses with `app_login_unset` and changes nothing.
+3. [ ] **Keep the merge queue** in the ruleset of the default branch, with the required checks and the merge method the repository wants (this one: merge). The step passes no merge method and leaves the checks and the merge to the queue.
+4. [ ] **Name the land policy,** only when it is not `profiles/pack/factory/policy/land.md`: set the repository variable `FACTORY_LAND_POLICY` to its path in the repository. Its `Protected paths:` line must hold `.github/**` and `tools/land_queue.py`.
+5. [ ] **Check it** on the next factory pull request: after the approving review, the `land-queue` run log shows `"action": "queued"`, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. Do not answer the land stage's ask with `drop` or `reshape` ([limits](profiles.md#merge-queue-step)). Check the `ci` run of the push to `main`. The live check also finds out the following; record the answers in this section and in [Merge queue step](profiles.md#merge-queue-step):
+   - whether `gh pr merge --auto` without a merge method armed the pull request (gh needs no method when the branch requires the merge queue);
    - whether the queue entry started a `merge_group` run of `ci` (if not, see the fallback below);
    - whether `GITHUB_TOKEN` may read the collaborator permission, so the run did not stop on an error;
    - what the land ask's `land` answer does on a pull request that is already merged;
@@ -205,7 +207,7 @@ In a repository whose `main` requires the merge queue, the Software Factory's di
 
 A refusal shows only in the `land-queue` run log, as reason codes.
 
-**Fallback, not built.** The workflow arms auto-merge with its `GITHUB_TOKEN`. Events made with that token start no new workflow runs. If the queue entry then starts no `merge_group` run of `ci`, the required checks never report and the queue drops the entry. The fix is a follow-up change: mint a token of the factory's App with `actions/create-github-app-token`, from a repository variable with the App's id and a secret with its private key, and pass it as `GH_TOKEN` to the enqueue step.
+**Fallback, not built.** The workflow arms auto-merge with its `GITHUB_TOKEN`. Events made with that token start no new workflow runs. If the queue entry then starts no `merge_group` run of `ci`, the required checks never report and the queue drops the entry. The fix is a follow-up change: mint a token of the factory's App with `actions/create-github-app-token`, from a repository variable with the App's id and a secret with its private key, and pass it as `GH_TOKEN` to the step that runs `tools/land_queue.py`.
 
 ## Update Archon or the pack
 
