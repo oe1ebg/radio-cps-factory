@@ -11,12 +11,17 @@ default branch, the tool binds the pack that runs the descriptor's profile: the 
 applies them with `archon pack bindings --apply`, never with `--force`: a file at a pack path without the pack's
 provenance is hand-written, Archon refuses it, and the repository is refused with `archon_refused`.
 
-The delivery pack's land-queue bindings (the workflow rcf-land-queue, the merge queue step of docs/profiles.md) are
-bound only for a Software Factory repository whose descriptor has `merge_queue: true` and whose merged settings have
-`land_gate: policy`, with the App's bot login (from GITHUB_APP_SLUG) and the profile as launch inputs; without the
-slug the repository gets `app_login_unset`. They are event bindings only, and Archon 0.19 refuses `--apply --only`, so
-the tool writes their binding files and source entries itself. Every other repository never gets them in its source
-entries; when the switch goes off they are retired (`land_queue_retired`).
+The merge queue step (the workflow rcf-land-queue, docs/profiles.md) starts from one run-ended trigger: when the
+Software Factory's land run on the repository ends `stop`, it starts rcf-land-queue with the pull request from the land
+result. The tool writes that trigger itself, because a binding in .pack/pack.yaml cannot name another pack's workflow.
+It takes the host, the run-as user, the checkout and the land workflow's name from Archon's rendering of the Software
+Factory pack's own land trigger for the repository, installs the file with `archon trigger add`, and keeps it only when
+`archon trigger check` reports no problem with it; otherwise it removes it again and reports `land_queue_refused`, as
+it does when the rendering has no land trigger. It writes the trigger only for a Software Factory repository whose
+descriptor has `merge_queue: true` and whose merged settings have `land_gate: policy`, with the App's bot login (from
+GITHUB_APP_SLUG), the profile and the repository as launch inputs; without the slug the repository gets
+`app_login_unset`. Binding files and source entries of the delivery pack left from the step's earlier event bindings are
+removed then. When the switch goes off the trigger is retired (`land_queue_retired`).
 
 The tool changes only what it wrote. A file is the pack's only with the pack's provenance for the repository. The pairs
 of repository and pack the tool manages, and the source entries it wrote, are in its own record, the install-scope state
@@ -53,14 +58,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".shared"))
 import rcf  # noqa: E402
 
 RCF_PACK, REFRESH_PACK = "radio-cps-factory", "radio-cps-refresh"
-LAND_QUEUE_WORKFLOW = "rcf-land-queue"  # its bindings in .pack/pack.yaml are the merge queue step's
+LAND_QUEUE_WORKFLOW = "rcf-land-queue"  # the merge queue step; started by the trigger bind_land_queue writes
+LAND_QUEUE_BINDING = "land-queue-after-land"  # the trigger's binding name in its pack provenance
+LAND_ENDED = "stop"  # GitHub refuses the land run's merge with HTTP 405 under a merge queue rule, and land ends `stop`
+LAND_PR = "/change"  # the land result's `change` is the pull request's URL
+LAND_QUEUE_REFUSED = "land_queue_refused"
 SF_PACK = "dynamous-community.archon-software-factory"
 HOST = "github.com"
 POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test_policy": "tests.md",
                  "review_policy": "review.md", "land_policy": "land.md"}
 RECORD = "rcf/factory-bindings"
 SOURCES_NOT_SET = "sources_not_set"
-FAILING_CODES = frozenset({SOURCES_NOT_SET, "app_login_unset"})  # codes that fail the run without refusing the repository
+FAILING_CODES = frozenset({SOURCES_NOT_SET, "app_login_unset", LAND_QUEUE_REFUSED})  # codes that fail the run without refusing the repository
 Run = Callable[..., dict[str, Any]]
 
 
@@ -102,17 +111,6 @@ def atomic_write(path: Path, value: Any) -> None:
         if temporary:
             Path(temporary).unlink(missing_ok=True)
         raise OSError(exc.errno, exc.strerror, str(path)) from None
-
-
-def land_queue(value: dict[str, Any]) -> bool:
-    """Whether a binding file of the delivery pack is one of the merge queue step's."""
-    binding = value.get("binding")
-    launch = binding.get("launch") if isinstance(binding, dict) else None
-    return isinstance(launch, dict) and launch.get("workflowName") == LAND_QUEUE_WORKFLOW
-
-
-def not_land_queue(value: dict[str, Any]) -> bool:
-    return not land_queue(value)
 
 
 def read_json(path: Path) -> Any:
@@ -294,65 +292,117 @@ class Binder:
         atomic_write(self.sources, document)
 
     # -- binding one pack
-    def bind_pack(self, pack: str, repo: str, cwd: Path, inputs: dict[str, Any] | None = None,
-                  keep: Callable[[dict[str, Any]], bool] = lambda value: True,
-                  subset: bool = False) -> tuple[bool, list[str]]:
-        """(changed, codes): changed is True when it changed, or in a plan would change, something; codes holds
-        sources_not_set when the pack has event bindings and no sources file is known, so they were skipped.
-        Inputs go into every binding of the pack's launch (docs/profiles.md). Only the bindings `keep` accepts are
-        compared and get source entries. Without `subset` Archon's `--apply` writes the pack's whole set; with it the
-        tool writes the kept binding files itself, because Archon refuses `--apply --only`, and they must all be
-        event bindings."""
-        inputs = inputs or {}
-        out = self.home / "bindings" / repo
+    def render(self, pack: str, repo: str, cwd: Path) -> dict[str, dict[str, Any]]:
+        """Archon's binding files of the pack for the repository, by file name; nothing is applied."""
         with tempfile.TemporaryDirectory(prefix="rcf-bindings-") as scratch:
-            plan = Path(scratch)
-            wrote = self.archon(*self.pack_args(pack, repo, cwd), "--out", str(plan))
+            wrote = self.archon(*self.pack_args(pack, repo, cwd), "--out", scratch)
             if wrote["code"] != 0:
                 if pack == self.sf_pack and "No workflow pack" in wrote["err"]:
                     raise Refused("sf_pack_missing")
                 raise ValueError("archon pack bindings failed")
-            new = {}
-            for path in sorted(plan.glob("*.json")):
-                value = read_json(path)
-                if isinstance(value, dict) and isinstance(value.get("binding"), dict) and keep(value):
-                    value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}), **inputs}
-                    new[path.name] = value
-            if subset and any("selector" not in v["binding"] for v in new.values()):
-                raise ValueError("only event bindings can be bound without archon pack bindings --apply")
-            old = {p.name: v for p, v in self.files(out, pack, repo) if keep(v)}
-            recorded = self.recorded(repo, pack)
-            events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
-            codes = [SOURCES_NOT_SET] if events and self.sources is None else []
-            sources = self.plan_sources(pack, repo, events)
-            files_differ = new != old
-            if not files_differ and recorded is not None and (sources is None or sources[2] == sources[1]):
-                return False, codes
-            if files_differ and not subset:
-                call = [*self.pack_args(pack, repo, cwd), "--apply"] + ([] if self.apply else ["--dry-run"])
-                if self.archon(*call)["code"] != 0:
-                    raise ValueError("archon pack bindings --apply failed")
-            if not self.apply:
-                return True, codes
-            what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
-            try:
-                if files_differ and subset:
-                    for name, value in new.items():
-                        atomic_write(out / name, value)
-                    for name in set(old) - set(new):
-                        (out / name).unlink()
-                elif files_differ and inputs:
-                    for folder in (self.home / "triggers", out):  # out last: a failure leaves it differing, so the next run repeats
-                        for path, value in self.files(folder, pack, repo):
-                            launch = value["binding"].setdefault("launch", {})
-                            launch["inputs"] = {**launch.get("inputs", {}), **inputs}
-                            atomic_write(path, value)
-                self.write_sources(sources)
-            except OSError as exc:
-                raise Stop(self.write_failed(what, repo, exc)) from None
-            # without the sources file its entries cannot be seen or changed, so the ids recorded for them stay
-            self.remember(repo, pack, [e["bindingId"] for e in events] if self.sources else (recorded or []))
+            found = {path.name: read_json(path) for path in sorted(Path(scratch).glob("*.json"))}
+        return {name: value for name, value in found.items()
+                if isinstance(value, dict) and isinstance(value.get("binding"), dict)}
+
+    def bind_pack(self, pack: str, repo: str, cwd: Path, inputs: dict[str, Any] | None = None) -> tuple[bool, list[str]]:
+        """(changed, codes): changed is True when it changed, or in a plan would change, something; codes holds
+        sources_not_set when the pack has event bindings and no sources file is known, so they were skipped.
+        Inputs go into every binding of the pack's launch (docs/profiles.md)."""
+        inputs = inputs or {}
+        out = self.home / "bindings" / repo
+        new = self.render(pack, repo, cwd)
+        for value in new.values():
+            value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}), **inputs}
+        old = {p.name: v for p, v in self.files(out, pack, repo)}
+        recorded = self.recorded(repo, pack)
+        events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
+        codes = [SOURCES_NOT_SET] if events and self.sources is None else []
+        sources = self.plan_sources(pack, repo, events)
+        files_differ = new != old
+        if not files_differ and recorded is not None and (sources is None or sources[2] == sources[1]):
+            return False, codes
+        if files_differ:
+            call = [*self.pack_args(pack, repo, cwd), "--apply"] + ([] if self.apply else ["--dry-run"])
+            if self.archon(*call)["code"] != 0:
+                raise ValueError("archon pack bindings --apply failed")
+        if not self.apply:
+            return True, codes
+        what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
+        try:
+            if files_differ and inputs:
+                for folder in (self.home / "triggers", out):  # out last: a failure leaves it differing, so the next run repeats
+                    for path, value in self.files(folder, pack, repo):
+                        launch = value["binding"].setdefault("launch", {})
+                        launch["inputs"] = {**launch.get("inputs", {}), **inputs}
+                        atomic_write(path, value)
+            self.write_sources(sources)
+        except OSError as exc:
+            raise Stop(self.write_failed(what, repo, exc)) from None
+        # without the sources file its entries cannot be seen or changed, so the ids recorded for them stay
+        self.remember(repo, pack, [e["bindingId"] for e in events] if self.sources else (recorded or []))
         return True, codes
+
+    def land_queue_trigger(self, repo: str, cwd: Path, inputs: dict[str, Any]) -> dict[str, Any] | None:
+        """The run-ended trigger of the merge queue step, in the envelope of the Software Factory's land trigger for
+        the repository; None when that rendering has no land trigger, or more than one land workflow."""
+        lands = [v for v in self.render(self.sf_pack, repo, cwd).values()
+                 if "on" in v and str(v["binding"].get("launch", {}).get("workflowName", "")).endswith(":land")]
+        names = {v["binding"]["launch"]["workflowName"] for v in lands}
+        if len(names) != 1:
+            return None
+        envelope = lands[0]["binding"]
+        binding_id = RCF_PACK + "-" + slug(repo) + "-" + LAND_QUEUE_BINDING
+        return {
+            "version": 1,
+            "sourceInstanceId": binding_id,
+            "binding": {
+                "bindingId": binding_id, "hostId": envelope.get("hostId"), "runAsUserId": envelope.get("runAsUserId"),
+                "resource": RCF_PACK + ":" + HOST + "/" + repo + ":land-queue", "capacity": 1, "overlap": "queue",
+                "launch": {"cwd": envelope["launch"].get("cwd"), "workflowName": LAND_QUEUE_WORKFLOW,
+                           "inputs": {"repo": repo, **inputs}, "isolation": envelope["launch"].get("isolation")},
+                "bindingRevision": None},
+            "on": {"runEnded": {"workflowName": names.pop(), "outcome": LAND_ENDED, "inputs": {"pr": {"result": LAND_PR}}}},
+            "pack": {"key": RCF_PACK, "repository": HOST + "/" + repo, "binding": LAND_QUEUE_BINDING},
+        }
+
+    def bind_land_queue(self, repo: str, cwd: Path, inputs: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Install the merge queue step's run-ended trigger for the repository and remove what the step's earlier event
+        bindings left. (changed, codes): codes holds land_queue_refused when there is no land trigger to follow or
+        `archon trigger check` reports a problem with the trigger, which is then removed again."""
+        value = self.land_queue_trigger(repo, cwd, inputs)
+        if value is None:
+            return False, [LAND_QUEUE_REFUSED]
+        name = value["binding"]["bindingId"] + ".json"
+        recorded = self.recorded(repo, RCF_PACK)
+        stranded = self.sources is None and bool(recorded)
+        codes = [SOURCES_NOT_SET] if stranded else []
+        leftovers = bool(self.files(self.home / "bindings" / repo, RCF_PACK, repo)) or (bool(recorded) and not stranded)
+        current = {path.name: old for path, old in self.triggers(RCF_PACK, repo)}.get(name)
+        changed = current != value or leftovers or recorded is None
+        if not changed or not self.apply:
+            return changed, codes
+        self.remove_files_and_sources(RCF_PACK, repo, "The tool removed the old merge queue bindings of " + RCF_PACK)
+        with tempfile.TemporaryDirectory(prefix="rcf-bindings-") as scratch:
+            path = Path(scratch) / name
+            atomic_write(path, value)
+            added = self.archon("trigger", "add", str(path))["code"] == 0
+        if added and self.trigger_problems(value["binding"]["bindingId"]):
+            if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
+                raise ValueError("archon trigger remove failed")
+            added = False
+        # without the sources file the old entries cannot be removed, so the ids recorded for them stay
+        self.remember(repo, RCF_PACK, recorded if stranded else [])
+        return True, codes + ([] if added else [LAND_QUEUE_REFUSED])
+
+    def trigger_problems(self, binding_id: str) -> list[Any]:
+        """The problems `archon trigger check` reports for a run-ended trigger; one when it does not list it."""
+        got = self.archon("trigger", "check")
+        try:
+            entries = json.loads(got["out"])["runEnded"]
+            found = [e for e in entries if e.get("bindingId") == binding_id]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Stop("archon trigger check gave no readable answer") from None
+        return [p for e in found for p in e.get("problems") or []] if found else ["not_listed"]
 
     @staticmethod
     def write_failed(what: str, repo: str, exc: OSError) -> str:
@@ -375,15 +425,19 @@ class Binder:
         for _, value in self.triggers(pack, repo):
             if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
                 raise ValueError("archon trigger remove failed")
+        self.remove_files_and_sources(pack, repo, "Archon removed the triggers of " + pack)
+        if not stranded:
+            self.forget(repo, pack)
+        return changed, codes
+
+    def remove_files_and_sources(self, pack: str, repo: str, what: str) -> None:
+        """Remove the pack's binding files of the repository and the source entries the tool recorded for the pair."""
         try:
             for path, _ in self.files(self.home / "bindings" / repo, pack, repo):
                 path.unlink()
             self.write_sources(self.plan_sources(pack, repo, []))
         except OSError as exc:
-            raise Stop(self.write_failed("Archon removed the triggers of " + pack, repo, exc)) from None
-        if not stranded:
-            self.forget(repo, pack)
-        return changed, codes
+            raise Stop(self.write_failed(what, repo, exc)) from None
 
     def retire_all(self, repo: str) -> dict[str, Any]:
         result: dict[str, Any] = {"repo": repo, "profile": None, "action": "unchanged", "codes": []}
@@ -460,7 +514,7 @@ class Binder:
             return {**result, "action": "refused", "codes": ["project_not_registered"]}
         try:
             if family == "rcf":
-                changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd, keep=not_land_queue)
+                changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd)
                 retired, retire_codes = False, []
                 if policy.get("refresh_prs") is True:
                     more_changed, more = self.bind_pack(REFRESH_PACK, repo, cwd)
@@ -476,8 +530,7 @@ class Binder:
                     if login is None:
                         bind_codes.append("app_login_unset")
                     else:
-                        more_changed, more = self.bind_pack(RCF_PACK, repo, cwd, {"app_login": login, "profile": kind},
-                                                            keep=land_queue, subset=True)
+                        more_changed, more = self.bind_land_queue(repo, cwd, {"app_login": login, "profile": kind})
                         changed = more_changed or changed
                         bind_codes += [c for c in more if c not in bind_codes]
                 else:

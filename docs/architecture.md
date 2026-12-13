@@ -997,7 +997,7 @@ assets/how-it-works.svg the picture at the top of README.md
 .shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
 .shared/refresh.py      the gate of rcf-refresh: keeps open factory PRs current with a signed merge of the target
 .shared/land_queue.py   the gate of rcf-land-queue: the merge queue step's land rules, enqueue and dequeue
-.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; reviews, PR changes and settled checks start rcf-land-queue (bound only where merge_queue is on); (the refresh bindings are in packs/radio-cps-refresh/.pack/pack.yaml)
+.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one (rcf-land-queue has none: tools/factory_bindings.py writes its run-ended trigger where merge_queue is on) (the refresh bindings are in packs/radio-cps-refresh/.pack/pack.yaml)
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
