@@ -50,10 +50,10 @@ class AppCase(unittest.TestCase):
         self.helper = self.helper_script('n=$(($(cat "%s" 2>/dev/null || echo 0)+1)); echo $n > "%s"; '
                                          'cat > "%s.in"; echo "$ARCHON_GIT_CREDENTIAL_PORT $ARCHON_GIT_CREDENTIAL" > "%s.env"; '
                                          'echo username=x-access-token; echo password=ghs_fresh-$n' % (self.count, self.count, self.count, self.count))
-        env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_GH_TOKEN", *KEY_NAMES)}
+        env = F.forge_free(os.environ, self.home)
         env.update({"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY_PATH": str(self.key), "GITHUB_APP_SLUG": "rcf-test",
                     "GH_TOKEN": "ghs_dispatch", "ARCHON_GIT_CREDENTIAL_PORT": "4321", "ARCHON_GIT_CREDENTIAL": "run-secret",
-                    "ARCHON_GITHUB_APP_URL": "https://github.com", "ARCHON_GITHUB_APP_REPO": APP_REPO, "ARCHON_HOME": str(self.home)})
+                    "ARCHON_GITHUB_APP_URL": "https://github.com", "ARCHON_GITHUB_APP_REPO": APP_REPO})
         patcher = patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
