@@ -119,7 +119,7 @@ flowchart TD
 
 The repository holds two packs.
 
-- The repository root is the delivery pack: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze` and `rcf-triage` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
+- The repository root is the delivery pack: `archon-plugin.json` declares the entrypoints `rcf-deliver`, `rcf-oracle`, `rcf-bench`, `rcf-analyze`, `rcf-triage` and `rcf-land-queue` (each named like its workflow, so `.pack/pack.yaml` can bind it); folders without a workflow YAML (`tests/`, `docs/`, `tools/`) are not loaded.
 - `packs/radio-cps-refresh/` is the refresh pack with the entrypoint `rcf-refresh` and its two bindings. A pack binding may name only its own pack's workflows, and `archon pack bindings --apply` registers a pack's whole set, so the refresh bindings are in their own pack: register them only where `refresh_prs` is true.
 - Each pack holds its own copy of `.shared` and of `profiles/`, because a pack is installed alone.
 
@@ -192,22 +192,20 @@ The pack installs no timer. Details, and what the tool refuses, are in [Profiles
 
 ## Merge queue step (pack repositories)
 
-In a repository whose default branch requires the merge queue, the Software Factory's direct merge is refused. The workflow `.github/workflows/land-queue.yml` then puts a factory pull request that the land policy allows into the queue after a maintainer's approving review ([Merge queue step](profiles.md#merge-queue-step)). Another repository uses it by copying the workflow and `tools/land_queue.py`. Its setup, by the repository owner:
+In a repository whose default branch requires the merge queue, the Software Factory's direct merge is refused. The delivery pack's workflow `rcf-land-queue` then puts a factory pull request that the land policy allows into the queue after a maintainer's approving review. `archon serve` runs it as the factory's GitHub App ([Merge queue step](profiles.md#merge-queue-step)). Its setup, by the repository owner and the operator of the Archon host:
 
-1. [ ] **Allow auto-merge** in the repository settings (General, Pull Requests).
-2. [ ] **Set the repository variable `FACTORY_APP_LOGIN`** (Settings, Secrets and variables, Actions, Variables) to the bot login of the factory's GitHub App, `<app-slug>[bot]`. Without it every run refuses with `app_login_unset` and changes nothing.
-3. [ ] **Keep the merge queue** in the ruleset of the default branch, with the required checks and the merge method the repository wants (this one: merge). The step passes no merge method and leaves the checks and the merge to the queue.
-4. [ ] **Name the land policy,** only when it is not `profiles/pack/factory/policy/land.md`: set the repository variable `FACTORY_LAND_POLICY` to its path in the repository. Its `Protected paths:` line must hold `.github/**` and `tools/land_queue.py`.
-5. [ ] **Check it** on the next factory pull request: after the approving review, the `land-queue` run log shows `"action": "queued"`, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. Do not answer the land stage's ask with `drop` or `reshape` ([limits](profiles.md#merge-queue-step)). Check the `ci` run of the push to `main`. The live check also finds out the following; record the answers in this section and in [Merge queue step](profiles.md#merge-queue-step):
-   - whether `gh pr merge --auto` without a merge method armed the pull request (gh needs no method when the branch requires the merge queue);
-   - whether the queue entry started a `merge_group` run of `ci` (if not, see the fallback below);
-   - whether `GITHUB_TOKEN` may read the collaborator permission, so the run did not stop on an error;
+1. [ ] **Keep the merge queue** in the ruleset of the default branch, with the required checks and the merge method the repository wants (this one: merge). The step passes no merge method and leaves the checks and the merge to the queue.
+2. [ ] **Turn the step on** in the repository's `.archon/factory.json`: `"merge_queue": true`. The step needs `land_gate: policy`, from the profile (every Software Factory profile sets it) or the descriptor.
+3. [ ] **Run the gates as the App** on the Archon host ([Machine setup](#machine-setup), step 6), with `GITHUB_APP_SLUG` in `~/.archon/.env`: the binding script writes `<slug>[bot]` into the bindings. The App needs Contents and Pull requests read and write on the repository, as App mode already asks; reading an approver's permission needs only the Metadata read access every App has.
+4. [ ] **Bind it:** run `tools/factory_bindings.py --owner <owner> --apply --sources <sources file> --host <trigger host>` ([Binding script](profiles.md#binding-script)). The repository's line reads `bound`, and the sources file gains three entries for `rcf-land-queue`. Without `GITHUB_APP_SLUG` the line carries `app_login_unset` and the step is not bound.
+5. [ ] **Remove what the old GitHub Actions step needed,** where it is still set: the repository variables `FACTORY_APP_LOGIN` and `FACTORY_LAND_POLICY` are no longer read, and "Allow auto-merge" is no longer needed. Check that no open factory pull request still has auto-merge armed from the old step.
+6. [ ] **Check it** on the next factory pull request: after the approving review and green checks, the `sync` node of the `rcf-land-queue` run shows `"action": "queued"`, the pull request's timeline shows it added to the merge queue by the App, the queue runs `ci` on `merge_group`, and the pull request shows as merged by the queue. Do not answer the land stage's ask with `drop` or `reshape` ([limits](profiles.md#merge-queue-step)). Check the `ci` run of the push to `main`. The live check also finds out the following; record the answers in this section and in [Merge queue step](profiles.md#merge-queue-step):
+   - whether the App's installation token may call `enqueuePullRequest` with `expectedHeadOid` and read the collaborator permission, so the run did not stop on an error;
+   - whether the queue entry started a `merge_group` run of `ci`;
    - what the land ask's `land` answer does on a pull request that is already merged;
    - whether `archon workflow merged --item <key> --change <pull request URL> --at <ISO time> --commit <merge commit>` takes the item to `landed` and starts the after-merge check.
 
-A refusal shows only in the `land-queue` run log, as reason codes.
-
-**Fallback, not built.** The workflow arms auto-merge with its `GITHUB_TOKEN`. Events made with that token start no new workflow runs. If the queue entry then starts no `merge_group` run of `ci`, the required checks never report and the queue drops the entry. The fix is a follow-up change: mint a token of the factory's App with `actions/create-github-app-token`, from a repository variable with the App's id and a secret with its private key, and pass it as `GH_TOKEN` to the step that runs `tools/land_queue.py`.
+A refusal shows only in the output of the run's `sync` node, as reason codes.
 
 ## Update Archon or the pack
 

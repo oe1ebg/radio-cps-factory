@@ -1,7 +1,7 @@
-"""land_queue arms a factory pull request only when the land policy allows it, refuses with one code per broken rule,
-reads again right before it arms, and disarms only what it could have armed. The rules run offline on dicts shaped like
-GitHub's REST answers; the command line runs against a gh stub on PATH that answers from files and logs every call.
-All logins are invented."""
+"""land_queue queues a factory pull request only when the land policy allows it and its checks are green, refuses with
+one code per broken rule, reads again right before it queues, and dequeues only what it could have queued. The rules run
+offline on dicts shaped like GitHub's REST answers; the gate action runs through rcf.py against a gh stub on PATH that
+answers from files and logs every call, with the land policy of a temporary pack. All logins are invented."""
 import json
 import os
 from pathlib import Path
@@ -9,11 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOL = ROOT / "tools" / "land_queue.py"
+GATE = ROOT / ".shared" / "rcf.py"
 LAND = ROOT / "profiles" / "pack" / "factory" / "policy" / "land.md"
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / ".shared"))
 import land_queue as L  # noqa: E402
 
 APP = "example-factory[bot]"
@@ -105,17 +106,47 @@ class Rules(unittest.TestCase):
         land = LAND.read_text(encoding="utf-8")
         self.assertEqual(L.protected_paths(land),
                          [".archon/**", ".github/**", "AGENTS.md", ".archon/factory.json", ".shared/**", ".pack/**",
-                          "archon-plugin.json", "tools/ci.sh", "tools/land_queue.py"])
-        for gate in ("tools/land_queue.py", ".github/workflows/land-queue.yml"):
+                          "archon-plugin.json", "tools/ci.sh", "rcf-land-queue/**"])
+        for gate in (".shared/land_queue.py", "rcf-land-queue/rcf-land-queue.yaml", "rcf-land-queue/scripts/sync.ts",
+                     ".pack/pack.yaml"):
             self.assertEqual(decide(files=[{"filename": gate}], land=land), ["protected_path"], gate)
 
-    def test_only_the_steps_own_pull_requests_are_disarmed(self):
+    def test_the_land_policy_comes_from_the_frozen_pack_only(self):
+        with tempfile.TemporaryDirectory(prefix="land-pack-") as pack:
+            folder = Path(pack) / "profiles" / "pack" / "factory" / "policy"
+            folder.mkdir(parents=True)
+            (folder / "land.md").write_text(POLICY, encoding="utf-8")
+            with patch.dict(os.environ, {"PACK_DIR": pack}):
+                self.assertEqual(L.land_policy("pack"), POLICY)
+                self.assertIsNone(L.land_policy("site"))  # a profile of the pack without the file
+                self.assertIsNone(L.land_policy("product"))  # not a Software Factory profile
+                self.assertIsNone(L.land_policy("../pack"))
+                self.assertEqual(decide(land=L.land_policy("site")), ["policy_unreadable"])
+
+    def test_checks_must_be_green_at_the_head(self):
+        def state(rollup, oid=HEAD):
+            return {"commits": {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": rollup and {"state": rollup}}}]}}
+        self.assertIsNone(L.checks_code(state("SUCCESS"), HEAD))
+        for rollup in ("FAILURE", "ERROR"):
+            self.assertEqual(L.checks_code(state(rollup), HEAD), "checks_red")
+        for rollup in ("PENDING", "EXPECTED", None):
+            self.assertEqual(L.checks_code(state(rollup), HEAD), "checks_pending")
+        self.assertEqual(L.checks_code(state("SUCCESS", OLD), HEAD), "checks_pending")  # a newer head than checked
+        self.assertEqual(L.checks_code({"commits": None}, HEAD), "checks_pending")
+
+    def test_only_the_steps_own_pull_requests_are_dequeued(self):
         self.assertTrue(L.ours(["no_approval_at_head", "changes_requested", "files_unreadable"]))
         for code in ("app_login_unset", "author_not_app", "protected_path"):
             self.assertFalse(L.ours(["no_approval_at_head", code]), code)
 
 
-ARMED = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": {"id": "q"}}
+QUEUED = {"id": "PR_node", "mergeQueueEntry": {"id": "q"}}
+
+
+def state(queued=False, rollup="SUCCESS", oid=HEAD):
+    return {"id": "PR_node", "mergeQueueEntry": {"id": "q"} if queued else None,
+            "commits": {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": rollup and {"state": rollup}}}]}}
+
 
 STUB = r"""
 import json, os, sys
@@ -128,8 +159,6 @@ if (home / "fail").exists():
     sys.stderr.write("HTTP 502: bad gateway\n")
     sys.exit(1)
 answers = json.loads((home / "answers.json").read_text(encoding="utf-8"))
-if args[:2] == ["pr", "merge"]:
-    sys.exit(0)
 if args[:2] == ["api", "graphql"]:
     query = next(a for a in args if a.startswith("query="))
     if query.startswith("query=query"):
@@ -145,7 +174,7 @@ for page in answer if "--paginate" in args else [answer]:
 """
 
 
-class CommandLine(unittest.TestCase):
+class Gate(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="land-queue-")
         self.addCleanup(temp.cleanup)
@@ -155,95 +184,121 @@ class CommandLine(unittest.TestCase):
         (self.home / "stub.py").write_text(STUB, encoding="utf-8")
         (bin_dir / "gh").write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, self.home / "stub.py"))
         (bin_dir / "gh").chmod(0o755)
-        (self.home / "land.md").write_text(POLICY, encoding="utf-8")
-        self.env = {**os.environ, "GH_STUB_HOME": str(self.home),
-                    "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
+        policy = self.home / "pack" / "profiles" / "pack" / "factory" / "policy"
+        policy.mkdir(parents=True)
+        (policy / "land.md").write_text(POLICY, encoding="utf-8")
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("FACTORY_GH_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH")}
+        self.env.update({"GH_STUB_HOME": str(self.home), "PACK_DIR": str(self.home / "pack"),
+                         "ARCHON_HOME": str(self.home / "archon"),
+                         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]})
         base = "repos/owner/repo/pulls/7"
         self.answers = {
             base: pr(changed_files=2),
             base + "/reviews": [[review("maintainer-one", "COMMENTED")], [review("maintainer-one", "APPROVED")]],
             base + "/files": [[{"filename": "docs/a.md"}], [{"filename": "docs/b.md"}]],
             "repos/owner/repo/collaborators/maintainer-one/permission": {"permission": "write"},
-            "state": {"id": "PR_node", "autoMergeRequest": None, "mergeQueueEntry": None},
+            "state": state(),
         }
+        self.data = {"repo": "owner/repo", "pr": 7, "app_login": APP, "profile": "pack"}
 
-    def run_tool(self):
+    def run_gate(self):
         (self.home / "answers.json").write_text(json.dumps(self.answers), encoding="utf-8")
-        args = ["--repo", "owner/repo", "--pr", "7", "--app-login", APP, "--policy", str(self.home / "land.md")]
-        return subprocess.run([sys.executable, str(TOOL), "sync", *args], env=self.env, capture_output=True,
-                              text=True, encoding="utf-8")
+        return subprocess.run([sys.executable, "-I", str(GATE), "land_queue_sync"], cwd=self.home,
+                              env={**self.env, "INPUTS_DATA": json.dumps(self.data)}, capture_output=True, text=True,
+                              encoding="utf-8")
 
     def calls(self):
         path = self.home / "calls.log"
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
     def writes(self):
-        return [call for call in self.calls() if call[:2] == ["pr", "merge"]
-                or (call[:2] == ["api", "graphql"] and any(a.startswith("query=mutation") for a in call))]
+        return [call for call in self.calls()
+                if call[:2] == ["api", "graphql"] and any(a.startswith("query=mutation") for a in call)]
+
+    def mutation(self, call):
+        return next(a for a in call if a.startswith("query="))
 
     def result(self, done):
         self.assertEqual(done.returncode, 0, done.stderr)
-        return json.loads(done.stdout)
+        lines = done.stdout.splitlines()
+        self.assertEqual(len(lines), 1)
+        return json.loads(lines[0])
 
-    def test_an_allowed_pull_request_is_armed_at_its_head_with_the_queue_s_method(self):
-        self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "queued", "codes": []})
-        self.assertEqual(self.writes(), [["pr", "merge", "7", "--repo", "owner/repo", "--auto",
-                                          "--match-head-commit", HEAD]])
+    def test_an_allowed_pull_request_with_green_checks_is_queued_at_its_head(self):
+        self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "queued", "codes": []})
+        writes = self.writes()
+        self.assertEqual(len(writes), 1)
+        self.assertIn("enqueuePullRequest", self.mutation(writes[0]))
+        self.assertIn("expectedHeadOid", self.mutation(writes[0]))
+        self.assertEqual(writes[0][-4:], ["-f", "id=PR_node", "-f", "head=" + HEAD])
         reads = [call for call in self.calls() if call[-1].startswith("repos/owner/repo/pulls/7/reviews")]
-        self.assertEqual(len(reads), 2)  # read again right before arming
+        self.assertEqual(len(reads), 2)  # read again right before queueing
 
     def test_a_queued_pull_request_is_left_in_the_queue(self):
-        self.answers["state"] = {"id": "PR_node", "autoMergeRequest": None, "mergeQueueEntry": {"id": "q"}}
-        self.assertEqual(self.result(self.run_tool())["action"], "armed")
+        self.answers["state"] = state(queued=True)
+        self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "in_queue", "codes": []})
         self.assertEqual(self.writes(), [])
 
-    def test_auto_merge_armed_earlier_is_armed_again_at_the_head(self):
-        self.answers["state"] = {"id": "PR_node", "autoMergeRequest": {"enabledAt": "x"}, "mergeQueueEntry": None}
-        self.assertEqual(self.result(self.run_tool())["action"], "queued")
-        writes = self.writes()
-        self.assertIn("disablePullRequestAutoMerge", writes[0][3])
-        self.assertEqual(writes[1:], [["pr", "merge", "7", "--repo", "owner/repo", "--auto", "--match-head-commit", HEAD]])
+    def test_pending_or_red_checks_wait_and_change_nothing(self):
+        for rollup, code in (("PENDING", "checks_pending"), (None, "checks_pending"), ("FAILURE", "checks_red")):
+            with self.subTest(rollup):
+                self.setUp()
+                self.answers["state"] = state(rollup=rollup)
+                self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "waiting",
+                                                                "codes": [code]})
+                self.assertEqual(self.writes(), [])
 
-    def test_a_change_request_that_comes_in_while_a_run_checks_stops_the_arming(self):
+    def test_a_change_request_that_comes_in_while_a_run_checks_stops_the_enqueue(self):
         # approve, then a change request lands while the approval's run checks: its second read sees it
         self.answers["repos/owner/repo/pulls/7/reviews#2"] = [[review("maintainer-one", "APPROVED"),
                                                                review("maintainer-two", "CHANGES_REQUESTED")]]
-        self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "refused",
+        self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "refused",
                                                         "codes": ["changes_requested"]})
         self.assertEqual(self.writes(), [])
 
-    def test_the_run_of_a_change_request_disarms_what_an_earlier_run_armed(self):
-        # approve, change request, and the approval's run arms last: the change request's run comes after it
-        # (one group per pull request) and takes the pull request out again
-        self.answers["state"] = ARMED
+    def test_a_change_request_dequeues_what_an_earlier_run_queued(self):
+        self.answers["state"] = state(queued=True)
         self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED"),
                                                              review("maintainer-two", "CHANGES_REQUESTED")]]
-        self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "disarmed",
+        self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "dequeued",
                                                         "codes": ["changes_requested"]})
-        mutations = [next(a for a in call if a.startswith("query=")) for call in self.writes()]
-        self.assertEqual(len(mutations), 2)
-        self.assertIn("disablePullRequestAutoMerge", mutations[0])
-        self.assertIn("dequeuePullRequest", mutations[1])
-        self.assertTrue(all(["-f", "id=PR_node"] == call[-2:] for call in self.writes()))
+        writes = self.writes()
+        self.assertEqual(len(writes), 1)
+        self.assertIn("dequeuePullRequest", self.mutation(writes[0]))
+        self.assertEqual(writes[0][-2:], ["-f", "id=PR_node"])
 
-    def test_a_push_disarms_the_step_s_own_pull_request(self):
-        self.answers["state"] = ARMED
+    def test_a_push_dequeues_the_step_s_own_pull_request(self):
+        self.answers["state"] = state(queued=True)
         self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED", OLD)]]
-        self.assertEqual(self.result(self.run_tool())["action"], "disarmed")
+        self.assertEqual(self.result(self.run_gate())["action"], "dequeued")
 
-    def test_a_refusal_merges_nothing_and_names_codes_only(self):
+    def test_a_refusal_with_nothing_queued_changes_nothing_and_names_codes_only(self):
+        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED", OLD)]]
+        self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "refused",
+                                                        "codes": ["no_approval_at_head"]})
+        self.assertEqual(self.writes(), [])
+        self.setUp()
         self.answers["repos/owner/repo/pulls/7/files"] = [[{"filename": "docs/a.md"}], [{"filename": ".github/x"}]]
-        done = self.run_tool()
-        self.assertEqual(self.result(done)["codes"], ["protected_path"])
+        self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("maintainer-one", "APPROVED", OLD)],
+                                                            [review("maintainer-two", "CHANGES_REQUESTED")]]
+        done = self.run_gate()
+        self.assertEqual(sorted(self.result(done)), ["action", "codes", "head", "pr"])
         self.assertNotIn(".github", done.stdout)
+        self.assertNotIn("maintainer", done.stdout)
         self.assertEqual(self.writes(), [])
 
     def test_an_incomplete_file_list_refuses(self):
         self.answers["repos/owner/repo/pulls/7"] = pr(changed_files=3001)
-        self.assertEqual(self.result(self.run_tool())["codes"], ["files_unreadable"])
+        self.assertEqual(self.result(self.run_gate())["codes"], ["files_unreadable"])
         self.assertEqual(self.writes(), [])
 
-    def test_a_pull_request_the_step_could_not_have_armed_is_never_disarmed(self):
+    def test_an_unknown_profile_refuses_with_policy_unreadable(self):
+        self.data["profile"] = "site"  # the temporary pack has no land policy for it
+        self.assertEqual(self.result(self.run_gate())["codes"], ["policy_unreadable"])
+        self.assertEqual(self.writes(), [])
+
+    def test_a_pull_request_the_step_could_not_have_queued_is_never_dequeued(self):
         cases = {
             "protected_path": ("repos/owner/repo/pulls/7/files",
                                [[{"filename": "docs/a.md"}], [{"filename": "AGENTS.md"}]]),
@@ -253,28 +308,40 @@ class CommandLine(unittest.TestCase):
         for code, (path, answer) in cases.items():
             with self.subTest(code):
                 self.setUp()
-                self.answers["state"], self.answers[path] = ARMED, answer
-                self.assertEqual(self.result(self.run_tool()), {"pr": 7, "head": HEAD, "action": "refused",
+                self.answers["state"], self.answers[path] = state(queued=True), answer
+                self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "refused",
                                                                 "codes": [code]})
                 self.assertEqual(self.writes(), [])
+        self.setUp()
+        self.data["app_login"] = ""
+        self.answers["state"] = state(queued=True)
+        self.assertEqual(self.result(self.run_gate())["codes"], ["app_login_unset", "author_not_app"])
+        self.assertEqual(self.writes(), [])
 
     def test_a_bot_approval_neither_counts_nor_fails_the_run(self):
         # the stub has no permission answer for the bot: a lookup would fail the run
         self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("helper-bot[bot]", "APPROVED", kind="Bot")]]
-        self.assertEqual(self.result(self.run_tool())["codes"], ["no_approval_at_head"])
+        self.assertEqual(self.result(self.run_gate())["codes"], ["no_approval_at_head"])
         self.answers["repos/owner/repo/pulls/7/reviews"] = [[review("helper-bot[bot]", "APPROVED", kind="Bot"),
                                                              review("maintainer-one", "APPROVED")]]
         (self.home / "calls.log").unlink()
-        self.assertEqual(self.result(self.run_tool())["action"], "queued")
+        self.assertEqual(self.result(self.run_gate())["action"], "queued")
         self.assertNotIn("helper-bot", json.dumps(self.calls()))
 
-    def test_a_gh_error_exits_non_zero_and_merges_nothing(self):
+    def test_a_gh_error_exits_non_zero_and_changes_nothing(self):
         (self.home / "fail").write_text("", encoding="utf-8")
-        done = self.run_tool()
+        done = self.run_gate()
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(done.stdout, "")
         self.assertIn("HTTP 502", done.stderr)
         self.assertEqual(self.writes(), [])
+
+    def test_bad_inputs_fail_without_a_gh_call(self):
+        for data in ({"repo": "owner/repo", "pr": "x"}, {"repo": "owner", "pr": 7}, {"repo": "owner/repo", "pr": True}):
+            with self.subTest(data):
+                self.data = data
+                self.assertNotEqual(self.run_gate().returncode, 0)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

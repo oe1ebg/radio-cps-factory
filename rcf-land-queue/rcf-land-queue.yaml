@@ -1,0 +1,55 @@
+name: rcf-land-queue
+description: "The merge queue step: keeps one factory PR in the merge queue exactly while the land policy of the pack this run froze allows it. It adds the PR to the queue as the factory's GitHub App, pinned to its head, after a maintainer's approval at that head and with green checks, and takes it out when a rule fails. It never touches a PR the App did not author or one that touches a protected path. No agent runs."
+mutates_checkout: false
+worktree:
+  enabled: false
+inputs:
+  repo:
+    required: true
+    description: "The repository of the pull request, <owner>/<name>; the binding takes it from the event."
+  pr:
+    required: true
+    description: "The number of the pull request; the binding takes it from the event."
+  app_login:
+    default: ""
+    description: "The bot login of the factory's GitHub App, <slug>[bot]; tools/factory_bindings.py writes it into the binding. Empty refuses everything."
+  profile:
+    default: ""
+    description: "The Software Factory profile of the repository, whose land policy applies; tools/factory_bindings.py writes it into the binding."
+display:
+  label: Land queue
+  short: Queue
+  blurb: "Puts an approved factory PR into the merge queue as the factory's App, and takes it out when a land rule fails."
+  phases:
+    - label: "Merge queue"
+      cards:
+        - title: "Keep the PR in step with the queue"
+          text: "Checks the land rules on the PR as GitHub has it now; queues it at its head, waits for its checks, or takes it out of the queue."
+          icon: check
+          kind: gate
+          covers:
+            - sync
+nodes:
+  - id: sync
+    display:
+      label: "Sync the queue"
+      text: "Reads the PR, its reviews, files and approvers' access, checks the land rules and queues, waits, dequeues or refuses. A gh error fails the run."
+    script: sync
+    runtime: bun
+    timeout: 300000
+    output_format:
+      type: object
+      properties:
+        pr:
+          type: integer
+        head:
+          type: string
+        action:
+          type: string
+          enum: [queued, in_queue, waiting, dequeued, refused]
+        codes:
+          type: array
+          items:
+            type: string
+      required: [pr, head, action, codes]
+      additionalProperties: false
