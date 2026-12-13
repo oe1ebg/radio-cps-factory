@@ -2016,6 +2016,24 @@ class ReviewTests(AnalyzeCase):
         with self.assertRaisesRegex(ValueError, "has no"):
             self.gates.analyze_review_gate({})
 
+    def test_a_resumed_round_ignores_the_gates_own_earlier_failure(self):
+        self.written()
+        self.gates.analyze_review_start({})
+        self.gates.analyze_review_diff({})
+        self.gates.analyze_review_lenses({"route": ""})
+        self.gates.analyze_review_findings({lens: {"findings": [], "resolved": []} for lens in analyze.LENSES})
+        own = {"node_id": "review.review-gate", "state": "failed"}
+        with patch.object(rcf, "node_outcomes", return_value=[own, {"node_id": "review.review-evidence",
+                                                                     "state": "failed"}]):
+            with self.assertRaisesRegex(ValueError, r"review\.review-evidence") as refused:
+                self.gates.analyze_review_gate({})
+        self.assertNotIn("review.review-gate", str(refused.exception))
+        with patch.object(rcf, "node_outcomes", return_value=[own, {"node_id": "review.review-evidence",
+                                                                     "state": "completed"}]):
+            result = self.gates.analyze_review_gate({})
+        self.assertEqual((result["rewrite"], result["ask"], result["kept"]), (False, False, 0))
+        self.assertEqual(self.state.value["review"]["outcome"], "PASSED")
+
     def test_the_result_gate_commits_only_the_reviewed_change(self):
         for case in ("changed", "unreviewed"):
             with self.subTest(case):
