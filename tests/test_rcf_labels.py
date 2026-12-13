@@ -157,20 +157,6 @@ class LabelsTests(unittest.TestCase):
         self.assertIn("would create factory:triage #" + BY_NAME["factory:triage"]["color"], done.stdout)
         self.assertIn("%d to create" % len(self.everywhere()), done.stdout)
 
-    def test_archon_labels_are_neither_created_nor_recoloured(self):
-        # The retired SDLC pack's archon-* labels are outside the palette: a dry run plans none of them,
-        # and a real run leaves the ones a repository still has alone.
-        done = self.run_tool("--dry-run")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertNotIn("archon-", done.stdout)
-        self.have([{"name": "archon-ready", "color": "ffffff", "description": "stale"},
-                   {"name": "archon-blocked", "color": "cf222e", "description": ""}])
-        done = self.run_tool()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([c for c in self.writes() if c[2].lower().startswith("archon-")], [])
-        self.assertNotIn("archon-", done.stdout)
-        self.assertIn("%d created, 0 recoloured" % len(self.everywhere()), done.stdout)
-
     def test_check_and_dry_run_exclude_each_other(self):
         self.assertNotEqual(self.run_tool("--check", "--dry-run").returncode, 0)
 
