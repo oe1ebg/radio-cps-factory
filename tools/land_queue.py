@@ -3,15 +3,15 @@
 
     python3 tools/land_queue.py sync --repo <owner>/<repo> --pr <n> --app-login <login> --policy <land.md>
 
-`.github/workflows/land-queue.yml` runs it from a checkout of the default branch on every review and every push of a
-pull request, one run per pull request at a time, so a pull request cannot change the rules it is checked by. It reads
-the pull request, its reviews, its files and each approver's permission from GitHub (never from the event) and checks
-the land rules. When they hold, it reads everything again and, when they still hold and nothing is armed yet, arms
-auto-merge pinned to the head: `gh pr merge --auto --match-head-commit <sha>`, with no merge method, so the merge
-queue's own method applies. The branch rules then wait for the required checks and put the pull request into the queue.
-When a rule fails on a pull request the step could have armed (the App's, with no protected path), it turns auto-merge
-off and takes the pull request out of the queue. It never touches another pull request. The protected paths are read
-from the `Protected paths:` line of the land policy; that file is their only copy.
+`.github/workflows/land-queue.yml` runs it from a checkout of the default branch on every review, every push, and every
+change between draft and ready of a pull request, one run per pull request at a time, so a pull request cannot change
+the rules it is checked by. It reads the pull request, its reviews, its files and each approver's permission from GitHub
+(never from the event) and checks the land rules. When they hold, it reads everything again and, when they still hold
+and nothing is armed yet, arms auto-merge pinned to the head: `gh pr merge --auto --match-head-commit <sha>`, with no
+merge method, so the merge queue's own method applies. The branch rules then wait for the required checks and put the
+pull request into the queue. When a rule fails on a pull request the step could have armed (the App's, with no protected
+path), it turns auto-merge off and takes the pull request out of the queue. It never touches another pull request. The
+protected paths are read from the `Protected paths:` line of the land policy; that file is their only copy.
 
 It prints one JSON line: {"pr", "head", "action", "codes"}, with reason codes only, never file names or review text.
 `action` is `queued` (armed now at the head), `armed` (in the queue already), `refused` (nothing to undo, or not the step's) or

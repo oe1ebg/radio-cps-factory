@@ -15,17 +15,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "rcf_labels.py"
 PALETTE = json.loads((ROOT / "tools" / "labels.json").read_text(encoding="utf-8"))
+
+BY_NAME = {p["name"]: p for p in PALETTE}
 sys.path.insert(0, str(ROOT / ".shared"))
 import rcf  # noqa: E402
-
-# The labels Archon 0.19 declares, except the retired archon-triage (#337). Archon creates a missing label with its own colour and never recolours one,
-# so the palette must carry all of them to set the colours first.
-ARCHON_LABELS = {
-    "archon-ready", "archon-plan", "archon-investigate", "archon-split", "archon-prd", "archon-needs-contract",
-    "archon-blocked", "archon-close", "archon-type-bug", "archon-type-feature", "archon-type-refactor",
-    "archon-type-maintenance", "archon-type-docs", "archon-type-question", "archon-size-s", "archon-size-m",
-    "archon-size-l", "archon-needs-maintainer",
-}
 # The pack labels. .shared/intake.py does not exist on this branch yet; when it does, compare with its LABELS.
 PACK_LABELS = {"factory:triage", "factory:deliver", "factory:bench", "factory:analyze", "factory:conflict"}
 # The Software Factory's start labels; test_sf_labels_match_installed_pack checks them against the pack's bindings.
@@ -109,28 +102,29 @@ class LabelsTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         names = [call[2] for call in self.writes()]
         self.assertEqual(sorted(names), sorted(p["name"] for p in self.created()))
-        sample = next(call for call in self.writes() if call[2] == "archon-ready")
-        self.assertEqual(sample[3:], ["-R", "owner/repo", "--color", "1A7F37", "--description",
-                                      "Triage: ready to deliver", "--force"])
+        sample = next(call for call in self.writes() if call[2] == "factory:triage")
+        self.assertEqual(sample[3:], ["-R", "owner/repo", "--color", BY_NAME["factory:triage"]["color"],
+                                      "--description", BY_NAME["factory:triage"]["description"], "--force"])
         self.assertIn("%d created, 0 recoloured" % len(self.created()), done.stdout)
         self.assertIn("profile oracle: labels of the rcf family", done.stdout)
         self.assertEqual(len(done.stdout.strip().splitlines()), len(self.created()) + 2)
 
     def test_some_labels_exist(self):
         self.have([
-            {"name": "archon-ready", "color": "0e8a16", "description": "old"},      # recolour
-            {"name": "bug", "color": "d73a4a", "description": "Something isn't working"},  # recolour, not everywhere
-            {"name": "archon-plan", "color": "0969da", "description": "Triage: ready; a plan comes before delivery"},
+            {"name": "factory:triage", "color": "000000", "description": "old"},    # recolour
+            {"name": "bug", "color": "d73a4a", "description": "Something isn't working"},  # recolour only
+            {"name": "factory:deliver", "color": BY_NAME["factory:deliver"]["color"].lower(),
+             "description": BY_NAME["factory:deliver"]["description"]},              # matches
             {"name": "my-own-label", "color": "123456", "description": ""},          # outside the palette
         ])
         done = self.run_tool()
         self.assertEqual(done.returncode, 0, done.stderr)
         names = [call[2] for call in self.writes()]
-        self.assertIn("archon-ready", names)
+        self.assertIn("factory:triage", names)
         self.assertIn("bug", names)
-        self.assertNotIn("archon-plan", names)
+        self.assertNotIn("factory:deliver", names)
         self.assertNotIn("my-own-label", names)
-        self.assertNotIn("rust", names)  # not everywhere and absent: not created
+        self.assertNotIn("rust", names)  # recolour only and absent: not created
         self.assertEqual([c for c in self.calls() if c[:2] not in (["label", "list"], ["label", "create"])
                           and c[0] != "api"], [])
         self.assertIn("%d created, 2 recoloured" % (len(self.created()) - 2), done.stdout)
@@ -140,18 +134,19 @@ class LabelsTests(unittest.TestCase):
         done = self.run_tool()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.writes(), [])
-        self.assertIn("0 created, 0 recoloured, %d unchanged, 2 absent (not created here), 0 of the other family"
-                      % (len(PALETTE) - len(SF_LABELS)), done.stdout)
+        self.assertIn("0 created, 0 recoloured, %d unchanged, %d absent (not created here), 0 of the other family"
+                      % (len(PALETTE) - len(SF_LABELS), len(SF_LABELS)), done.stdout)
 
     def test_case_of_names_and_colours_is_ignored(self):
-        self.have([{"name": "Archon-Ready", "color": "1a7f37", "description": "Triage: ready to deliver"}])
+        triage = BY_NAME["factory:triage"]
+        self.have([{"name": "Factory:Triage", "color": triage["color"].lower(), "description": triage["description"]}])
         self.run_tool()
-        self.assertNotIn("archon-ready", [call[2] for call in self.writes()])
+        self.assertNotIn("factory:triage", [call[2].lower() for call in self.writes()])
 
     def test_description_drift_is_recoloured(self):
-        self.have([{"name": "archon-ready", "color": "1A7F37", "description": None}])
+        self.have([{"name": "factory:triage", "color": BY_NAME["factory:triage"]["color"], "description": None}])
         self.run_tool()
-        self.assertIn("archon-ready", [call[2] for call in self.writes()])
+        self.assertIn("factory:triage", [call[2] for call in self.writes()])
 
     def test_check_passes_without_drift(self):
         self.have(self.exact(p["name"] for p in self.created()))
@@ -160,10 +155,10 @@ class LabelsTests(unittest.TestCase):
         self.assertEqual(self.writes(), [])
 
     def test_check_reports_missing_label(self):
-        self.have(self.exact(p["name"] for p in self.created() if p["name"] != "archon-prd"))
+        self.have(self.exact(p["name"] for p in self.created() if p["name"] != "factory:conflict"))
         done = self.run_tool("--check")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("drift: create archon-prd", done.stdout)
+        self.assertIn("drift: create factory:conflict", done.stdout)
         self.assertEqual(self.writes(), [])
 
     def test_check_reports_wrong_colour_and_description(self):
@@ -185,7 +180,7 @@ class LabelsTests(unittest.TestCase):
         done = self.run_tool("--dry-run")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.writes(), [])
-        self.assertIn("would create archon-ready #1A7F37", done.stdout)
+        self.assertIn("would create factory:triage #" + BY_NAME["factory:triage"]["color"], done.stdout)
         self.assertIn("%d to create" % len(self.created()), done.stdout)
 
     def test_check_and_dry_run_exclude_each_other(self):
@@ -277,24 +272,21 @@ class LabelsTests(unittest.TestCase):
 
 
 class PaletteTests(unittest.TestCase):
-    def test_palette_covers_every_archon_label_in_both_families(self):
-        by_name = {p["name"]: p for p in PALETTE}
-        for name in ARCHON_LABELS:
-            self.assertIn(name, by_name)
-            self.assertEqual(by_name[name]["create_for"], ["rcf", "sf"], name)
+    def test_palette_holds_no_archon_label(self):
+        # The SDLC pack is retired (#361); its archon-* labels must not be created again.
+        self.assertEqual([p["name"] for p in PALETTE if p["name"].lower().startswith("archon-")], [])
 
     def test_palette_covers_every_pack_label_for_rcf(self):
-        by_name = {p["name"]: p for p in PALETTE}
         for name in PACK_LABELS:
-            self.assertEqual(by_name[name]["create_for"], ["rcf"], name)
+            self.assertEqual(BY_NAME[name]["create_for"], ["rcf"], name)
         self.assertEqual({p["name"] for p in PALETTE if p["source"] == "Pack"}, PACK_LABELS)
 
     def test_software_factory_labels_are_for_sf(self):
         self.assertEqual({p["name"] for p in PALETTE if p["create_for"] == ["sf"]}, SF_LABELS)
         self.assertEqual({p["name"] for p in PALETTE if p["source"] == "Software Factory"}, SF_LABELS)
 
-    def test_only_archon_pack_and_factory_labels_are_created(self):
-        self.assertEqual({p["name"] for p in PALETTE if p["create_for"]}, ARCHON_LABELS | PACK_LABELS | SF_LABELS)
+    def test_only_pack_and_factory_labels_are_created(self):
+        self.assertEqual({p["name"] for p in PALETTE if p["create_for"]}, PACK_LABELS | SF_LABELS)
         for p in PALETTE:
             if p["source"] in ("Repo", "GitHub", "Dependabot"):
                 self.assertEqual(p["create_for"], [], p["name"])
