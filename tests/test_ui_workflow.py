@@ -1,5 +1,5 @@
 """rcf-analyze UI-workflow questions (docs/analyze.md, UI-workflow questions): the result file's gate, the question
-kind, the admitted evidence folders, the owner's review and the counts-only outbound texts. Names, models, screens and
+kind, the admitted evidence folders, the owner's review and the allowlisted outbound texts. Names, models, screens and
 hashes are invented."""
 from __future__ import annotations
 
@@ -207,6 +207,28 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(accepted, 1)
         self.assertEqual([(p["proposal"], p["rules"]) for p in problems],
                          [(1, ["ui_grade"]), (2, ["ui_branch"]), (3, ["ui_conflict"])])
+
+
+class OutboundTests(unittest.TestCase):
+    """outbound(): the run's observations as an allowlisted table of IDs, grades, gap kinds and conflicts."""
+
+    def test_the_fixtures_inventory_serializes_to_its_table(self):
+        inventory = merge(fixture_observations())[0]
+        self.assertEqual(leakguard.compose(ui.outbound(inventory)), "\n".join([
+            "| Observation | Grade | Gap kind | Conflicts with |", "|---|---|---|---|",
+            "| UI-0001 | C | - | - |", "| UI-0002 | E | - | - |", "| UI-0003 | C | - | - |",
+            "| UI-0004 | ? | capture | - |", "| UI-0005 | E | - | - |", "| UI-0006 | C | - | UI-0005 |"]))
+
+    def test_vendor_wording_in_any_field_withholds_the_table(self):
+        inventory = merge(fixture_observations())[0]
+        for key, value in (("id", SCREEN), ("grade", FIELD), ("gap_kind", VENDOR), ("conflicts_with", [EVIDENCE_PATH]),
+                           ("conflicts_with", ["UI-0001", "ab" * 30])):
+            with self.subTest(key=key):
+                tampered = deepcopy(inventory)
+                tampered["observations"]["UI-0002"][key] = value
+                with self.assertRaises(leakguard.Withheld) as caught:
+                    leakguard.compose(ui.outbound(tampered))
+                self.assertEqual(caught.exception.codes, ("allow_value",))
 
 
 class LeakTests(unittest.TestCase):
@@ -531,6 +553,8 @@ class UiOutboundTests(publish.PublishCase):
             for word in planted:
                 self.assertNotIn(word, text)
         self.assertIn("| New observations | 5 |", created["body"])
+        self.assertIn("| UI-0001 | C | - | - |\n| UI-0002 | E | - | - |\n| UI-0003 | ? | capture | - |\n"
+                      "| UI-0004 | C | - | - |\n| UI-0005 | E | - | UI-0004 |\n", created["body"])
         self.assertEqual(created["title"], ui.COMMIT_SUBJECT)
         self.assertIn(SCREEN, (self.repo / RESULT).read_text(encoding="utf-8"))  # the private file holds it
 

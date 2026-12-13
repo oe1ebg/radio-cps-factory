@@ -24,6 +24,7 @@ from sshstub import SshStub  # noqa: E402
 import analyze  # noqa: E402
 import analyze_gates  # noqa: E402
 import bench_gates  # noqa: E402
+import leakguard  # noqa: E402
 import rcf  # noqa: E402
 
 _contracts = importlib.util.spec_from_file_location("contracts_for_analyze", HERE / "test_rcf_contracts.py")
@@ -876,6 +877,50 @@ class DataNameTests(unittest.TestCase):
                 self.assertFalse(self.names(text))
 
 
+class NoticeTests(unittest.TestCase):
+    """The notices of rcf-analyze are built by the outbound allowlist (docs/analyze.md, Outbound allowlist)."""
+
+    def setUp(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "repo").mkdir()
+        subprocess.run(["git", "init", "-q", str(root / "repo")], check=True)
+        self.sent = []
+        self.gates = analyze_gates.AnalyzeGates(cwd=root / "repo", artifacts=root / "artifacts", run_id=RUN_ID,
+                                                state=MemoryState(), archon=None)
+        self.gates.send_notice = lambda key, text, labels: self.sent.append((key, text, labels))
+
+    def test_every_notice_builds_from_every_value_its_slots_admit(self):
+        for name, template in analyze_gates.NOTICES.items():
+            choices = {k: (sorted(slot.allowed) if slot.kind == "code" and not slot.many else
+                           [sorted(slot.allowed)] if slot.kind == "code" else [0, 3, leakguard.COUNT_MAX])
+                       for k, slot in template.slots.items()}
+            for field, values in choices.items() or [(None, [None])]:
+                for value in values:
+                    with self.subTest(name=name, field=field, value=value):
+                        sample = {k: v[0] for k, v in choices.items()}
+                        if field:
+                            sample[field] = value
+                        text = leakguard.build(template, sample)
+                        self.assertEqual(leakguard.scan_text(text, [], leakguard.OUTBOUND_CODES), [])
+
+    def test_a_value_outside_the_allowlist_sends_nothing(self):
+        for name, stage, status, values in (
+                ("result", "result", "committed", {"outcome": "Zentrolix Fetch"}),
+                ("result", "result", "Zentrolix", {"outcome": "committed"}),
+                ("result", "Zentrolix", "committed", {"outcome": "committed"}),
+                ("preflight", "preflight", "refused", {"problems": "ui/screens/x.png"}),
+                ("preflight", "preflight", "refused", {"problems": 3, "note": "Squelch Lvl"}),
+                ("interrupted-first", "loop", "interrupted", {"loop": 1, "lanes": ["static", "Read Screen"]})):
+            with self.subTest(name=name, status=status):
+                self.gates.notice("k", name, stage, status, **values)
+                self.assertEqual(self.sent, [])
+        self.gates.notice("k", "interrupted-first", "loop", "interrupted", loop=2, lanes=["static", "compare"])
+        self.assertEqual(self.sent, [("k", "Loop 2: these lanes failed: static, compare; resume the run to repeat the "
+                                           "loop (it does not count toward max_loops)",
+                                      {"stage": "loop", "status": "interrupted"})])
+
+
 def bench_work(files):
     """An open hypothesis whose observation a bench session can make."""
     return {**hypothesis(files, grade="E"), "observation": {"kind": "capture", "text": "Record one reply."}}
@@ -947,7 +992,7 @@ class AnalyzeCase(unittest.TestCase):
                                            live=lambda run: True, sleep=sleep,
                                            bench_state=lambda n: self.benches.setdefault(n, MemoryState()),
                                            podman=str(self.podman))
-        gates.notice = lambda key, text, **labels: self.notices.append(text)
+        gates.send_notice = lambda key, text, labels: self.notices.append(text)
         return gates
 
     def git(self, *args):

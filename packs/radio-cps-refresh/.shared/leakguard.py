@@ -3,13 +3,17 @@
 Confidential: names of vendor tools, raw captures, personal data from radio memories, and how something
 was found. The filter fails closed: one hit withholds the whole item. It never redacts or rewrites.
 Findings carry reason codes and locations only, never the matched text.
+
+Outbound allowlist: text built only from fixed templates and allowlisted values, with the deny-list scan as a second
+check over the built text (docs/analyze.md, Outbound allowlist).
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import re
-from typing import Any, Iterable
+import string
+from typing import Any, Iterable, Mapping
 
 # Raw data: byte dumps and encoded blobs.
 HEX_DUMP = re.compile(r"(?:\b[0-9A-Fa-f]{2}[\s:,.-]?){24,}")
@@ -342,3 +346,131 @@ def scan_outbound(fields: dict[str, str], terms: list[str], allow: Iterable[str]
     literals = tuple(literals)
     return [{"field": name, "reasons": found} for name, text in fields.items()
             if (found := scan_text(text, terms, OUTBOUND_CODES, allow, literals))]
+
+
+# -- Outbound allowlist (docs/analyze.md, Outbound allowlist)
+ALLOW_CODES = ("allow_template", "allow_slot", "allow_value")  # the refusal codes of the allowlist itself
+COUNT_MAX = 999999  # six digits: below LONG_NUMBER (seven or more)
+ID_MAX = 16  # characters of the longest admitted ID
+LIST_MAX = 50  # members of the longest admitted list
+SLOT_KINDS = ("count", "code", "id")
+FIELD_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+class Withheld(ValueError):
+    """An outbound text was withheld. It carries reason codes only, never a value."""
+
+    def __init__(self, codes: Iterable[str]):
+        self.codes = tuple(sorted(set(codes)))
+        super().__init__("Withheld by the outbound allowlist: " + ", ".join(self.codes))
+
+
+class Slot:
+    """What one field of a template admits. count: an int from 0 to COUNT_MAX. code: a member of allowed. id: a
+    string of at most ID_MAX characters that pattern matches whole. many: a list of at most LIST_MAX such values,
+    joined with ", ". empty: what an absent value (None, "" or an empty list) renders as; "" admits none."""
+
+    def __init__(self, kind: str, allowed: Iterable[str] = (), pattern: re.Pattern[str] | None = None,
+                 many: bool = False, empty: str = ""):
+        self.kind, self.allowed, self.pattern, self.many, self.empty = kind, frozenset(allowed), pattern, many, empty
+        if (kind not in SLOT_KINDS or (kind == "code") != bool(self.allowed) or (kind == "id") != (pattern is not None)):
+            raise ValueError("Invalid outbound slot")
+
+
+def count(empty: str = "") -> Slot:
+    return Slot("count", empty=empty)
+
+
+def code(allowed: Iterable[str], many: bool = False, empty: str = "") -> Slot:
+    return Slot("code", allowed=allowed, many=many, empty=empty)
+
+
+def ident(pattern: re.Pattern[str], many: bool = False, empty: str = "") -> Slot:
+    return Slot("id", pattern=pattern, many=many, empty=empty)
+
+
+class Template:
+    """Fixed text with {field} places, one per slot. Its literal text is part of the code, never a value."""
+
+    def __init__(self, text: str, slots: Mapping[str, Slot] | None = None):
+        self.text, self.slots = text, dict(slots or {})
+        names = []
+        for literal, name, spec, conversion in string.Formatter().parse(text):
+            if "{" in literal or "}" in literal or spec or conversion:
+                raise ValueError("Invalid outbound template")
+            if name is not None:
+                if not FIELD_NAME.fullmatch(name):
+                    raise ValueError("Invalid outbound template")
+                names.append(name)
+        if len(names) != len(set(names)) or set(names) != set(self.slots):
+            raise ValueError("Invalid outbound template")
+
+    def render(self, rendered: Mapping[str, str]) -> str:
+        return "".join(literal + (rendered[name] if name is not None else "")
+                       for literal, name, _, _ in string.Formatter().parse(self.text))
+
+
+def admit_one(slot: Slot, value: Any) -> str | None:
+    if slot.kind == "count":
+        return str(value) if type(value) is int and 0 <= value <= COUNT_MAX else None
+    if slot.kind == "code":
+        return value if isinstance(value, str) and value in slot.allowed else None
+    ok = isinstance(value, str) and len(value) <= ID_MAX and slot.pattern.fullmatch(value)  # type: ignore[union-attr]
+    return value if ok else None
+
+
+def admit(slot: Slot, value: Any) -> str:
+    """The rendered value of an admitted value. Anything else raises Withheld(["allow_value"])."""
+    if slot.empty and (value is None or (value == "" if not slot.many else isinstance(value, (list, tuple)) and not value)):
+        return slot.empty
+    if slot.many:
+        if not isinstance(value, (list, tuple)) or not 0 < len(value) <= LIST_MAX:
+            raise Withheld(["allow_value"])
+        members = [admit_one(slot, v) for v in value]
+        if any(m is None for m in members):
+            raise Withheld(["allow_value"])
+        return ", ".join(members)  # type: ignore[arg-type]
+    rendered = admit_one(slot, value)
+    if rendered is None:
+        raise Withheld(["allow_value"])
+    return rendered
+
+
+def compose(parts: Iterable[tuple[Template, Mapping[str, Any]]], terms: Iterable[str] = (),
+            allow: Iterable[str] = (), literals: Iterable[str] = ()) -> str:
+    """Outbound text from templates and their values, the parts joined by newlines. A part that is no Template
+    (allow_template), values whose keys are not the template's slots (allow_slot), or a value its slot does not admit
+    (allow_value) withholds the whole text, before any of it is built. Then the deny-list scan (OUTBOUND_CODES, the
+    deny terms, the allow list and literals of the policy) checks the built text; a finding withholds it too.
+    Withheld carries the codes only, never a value. Nothing is ever redacted."""
+    codes: set[str] = set()
+    built = []
+    for part in parts:
+        template, values = part if isinstance(part, tuple) and len(part) == 2 else (None, None)
+        if not isinstance(template, Template):
+            codes.add("allow_template")
+            continue
+        if not isinstance(values, Mapping) or set(values) != set(template.slots):
+            codes.add("allow_slot")
+            continue
+        rendered = {}
+        for name, slot in template.slots.items():
+            try:
+                rendered[name] = admit(slot, values[name])
+            except Withheld:
+                codes.add("allow_value")
+        if not codes:
+            built.append(template.render(rendered))
+    if codes:
+        raise Withheld(codes)
+    text = "\n".join(built)
+    found = scan_text(text, list(terms), OUTBOUND_CODES, allow, literals)
+    if found:
+        raise Withheld(found)
+    return text
+
+
+def build(template: Template, values: Mapping[str, Any], terms: Iterable[str] = (),
+          allow: Iterable[str] = (), literals: Iterable[str] = ()) -> str:
+    """One template's outbound text: compose of one part."""
+    return compose([(template, values)], terms, allow, literals)

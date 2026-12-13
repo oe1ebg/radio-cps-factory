@@ -25,6 +25,9 @@ import and export, defaults); a model-specific difference is an entry that diffe
 A lane proposes an observation as the same fields without `id`, with exactly one of `ref` (`new-<n>`: a new entry)
 and `id` (an update of an entry graded E or ?), and with its own `vendor: {wording, locations}`. Branches and conflicts
 may name the refs of the same output. Problems name rule codes and numbers, never text.
+
+What leaves the oracle repository about a run's observations is outbound(): their IDs, grades, gap kinds and
+conflicts, as parts for leakguard.compose (the outbound allowlist), which refuses any other value.
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import re
 from typing import Any, Callable
 
 from analyze import BENCH_KINDS, GRADES, OBSERVATION_KINDS, one_line  # noqa: F401 - BENCH_KINDS for the gates
+import leakguard
 
 KIND = "ui-workflow"
 SCHEMA_VERSION = 1
@@ -303,26 +307,25 @@ def open_questions(items: list[dict[str, Any]], limit: int | None = None,
 
 
 def counts(inventory: dict[str, Any]) -> dict[str, int]:
-    """What may leave the oracle repository about a run's observations: counts, never text."""
+    """The counts of a run's observations: new, updated, graded ? and with a conflict."""
     items = list(inventory["observations"].values())
     return {"new": len(inventory["new"]), "updated": len(items) - len(inventory["new"]),
             "open": sum(e["grade"] == "?" for e in items), "conflicts": sum(bool(e["conflicts_with"]) for e in items)}
 
 
-def pr_text(status: str, numbers: dict[str, int], issue: Any) -> tuple[str, str]:
-    """The result PR's title and body for a UI-workflow run: fixed words and counts only. The observations, the
-    vendor's words and the evidence stay in the result file of the oracle repository."""
-    lines = ["Result of an rcf-analyze run for a UI-workflow question.", "", "| Field | Value |", "|---|---|",
-             "| Status | " + status + " |", "| New observations | " + str(numbers["new"]) + " |",
-             "| Updated observations | " + str(numbers["updated"]) + " |",
-             "| Open observations (grade ?) | " + str(numbers["open"]) + " |",
-             "| Conflicting entries | " + str(numbers["conflicts"]) + " |", "",
-             "The observations stay in the result file of this repository; this text holds counts only.", "",
-             "This PR stays a draft; the owner reviews and merges it."]
-    if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
-        complete = status == "COMMITTED" and numbers["open"] == 0
-        lines += ["", ("Fixes #" if complete else "Refs #") + str(issue)]
-    return COMMIT_SUBJECT, "\n".join(lines) + "\n"
+HEADER = leakguard.Template("| Observation | Grade | Gap kind | Conflicts with |\n|---|---|---|---|")
+ROW = leakguard.Template("| {id} | {grade} | {gap_kind} | {conflicts} |",
+                         {"id": leakguard.ident(ID), "grade": leakguard.code(GRADES),
+                          "gap_kind": leakguard.code(OBSERVATION_KINDS, empty="-"),
+                          "conflicts": leakguard.ident(ID, many=True, empty="-")})
+
+
+def outbound(inventory: dict[str, Any]) -> list[tuple[leakguard.Template, dict[str, Any]]]:
+    """The run's observations as parts for leakguard.compose: a table of ID, grade, gap kind and conflicts, in ID
+    order. The values go in as the entries hold them, so the allowlist refuses a bad one; nothing is cleaned here."""
+    rows = [(ROW, {"id": e["id"], "grade": e["grade"], "gap_kind": e["gap_kind"], "conflicts": e["conflicts_with"]})
+            for _, e in sorted(inventory["observations"].items(), key=lambda kv: number(kv[0]) if ID.fullmatch(kv[0]) else 0)]
+    return [(HEADER, {}), *rows]
 
 
 def report(doc: dict[str, Any], inventory: dict[str, Any]) -> str:
