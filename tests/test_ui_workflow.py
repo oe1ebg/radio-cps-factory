@@ -368,14 +368,18 @@ class UiGateTests(UiCase):
         self.assertEqual(base.conforms("settle", settled), [])
         self.assertEqual((settled["write"], settled["review"], settled["kind"]), (True, False, "ui-workflow"))
         self.assertEqual(rcf.changed(self.repo), [RESULT])
+        started = self.gates.analyze_review_start({})  # the review group runs without a write
+        self.assertEqual((base.conforms("review-start", started), started["write"], started["done"]), ([], False, False))
         ended = self.gates.analyze_review_end({})
         self.assertEqual(base.conforms("review-end", ended), [])
-        self.assertTrue(ended["ask"])
+        self.assertEqual((ended["ask"], ended["check"]), (True, False))
+        self.assertEqual(self.gates.analyze_review_end({})["check"], True)  # the next iteration runs result-check
         with self.assertRaises(ValueError):  # no answer: a resume asks again
             self.gates.analyze_result_check({"decision": ""})
         checked = self.gates.analyze_result_check({"decision": {"decision": "approve", "text": ""}})
         self.assertEqual(base.conforms("result-check", checked), [])
         self.assertEqual((checked["status"], checked["files"]), ("COMMITTED", 1), checked["reason"])
+        self.assertTrue(self.gates.analyze_review_start({})["done"])
         self.assertEqual(self.git("show", "--name-only", "--format=%s", "HEAD").split(),
                          ui.COMMIT_SUBJECT.split() + [RESULT])
         doc = ui.parse((self.repo / RESULT).read_bytes())
