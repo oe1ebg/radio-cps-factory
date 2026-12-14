@@ -82,43 +82,9 @@ bindings:
       outcome: analyze
     inputs:
       issue: { input: issue }
-  # The merge queue step (docs/profiles.md, "Merge queue step"). tools/factory_bindings.py binds these three only for a
-  # Software Factory repository with merge_queue and land_gate policy, and writes app_login and profile into them; it
-  # never registers them elsewhere. One resource of capacity 1: one run per repository at a time, so a run reads what
-  # the runs before it left. archon serve runs them as the factory's GitHub App.
-  land-queue-from-review:
-    workflow: rcf-land-queue
-    resource: land-queue
-    capacity: 1
-    overlap: queue
-    event:
-      kind: review.changed
-      actions: [submitted, dismissed]
-    inputs:
-      repo: { event: repository.path }
-      pr: { event: subject.number }
-  land-queue-from-pr:
-    workflow: rcf-land-queue
-    resource: land-queue
-    capacity: 1
-    overlap: queue
-    event:
-      kind: pr.lifecycle
-      actions: [ready, drafted, head_updated]
-    inputs:
-      repo: { event: repository.path }
-      pr: { event: subject.number }
-  land-queue-from-checks:
-    workflow: rcf-land-queue
-    resource: land-queue
-    capacity: 1
-    overlap: queue
-    event:
-      kind: checks.settled
-      actions: [settled]
-    inputs:
-      repo: { event: repository.path }
-      pr: { event: subject.number }
+  # The merge queue step (rcf-land-queue, docs/profiles.md "Merge queue step") has no binding here: it starts when the
+  # Software Factory's land run ends, and a binding here cannot name another pack's workflow. tools/factory_bindings.py
+  # writes that run-ended trigger.
   # The item title on a Software Factory repository (docs/profiles.md, "Item titles"). tools/factory_bindings.py binds
   # these three only for a Software Factory repository, and never registers them elsewhere. Two fire on the labels that
   # start Software Factory work; their item prefixes are the Software Factory pack's own (its order and inspect label

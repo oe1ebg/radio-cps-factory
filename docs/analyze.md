@@ -102,7 +102,7 @@ In App mode, approve, reject and resume through `archon serve`: its Console or i
 
 ## Nodes
 
-The diagram shows one analysis run of a protocol question. A failed preflight and a busy lock go straight to `finish` and `result`. A [UI-workflow question](#ui-workflow-questions) runs the `ui` agent in place of `static` and `compare`, and goes from `settle` straight to `review-end` and the owner's wait, without the `review` group.
+The diagram shows one analysis run of a protocol question. A failed preflight and a busy lock go straight to `finish` and `result`. A [UI-workflow question](#ui-workflow-questions) runs the `ui` agent in place of `static` and `compare`, and goes through the `review` group without a write or an agent review: `review-end`, the owner's wait, then `result-check`.
 
 ```mermaid
 flowchart TD
@@ -126,15 +126,16 @@ flowchart TD
   approve -->|"next loop"| loopstart
   planresult -->|"no more loops"| settle["settle gate: candidates, open questions, fresh base"]
   settle -->|"candidates"| write
-  subgraph review["review: at most two rounds"]
+  subgraph review["review: until result-check decides"]
     write["result-write agent"] --> lenses["route agent, lens agents"]
     lenses --> verifiers["three verifiers per blocking finding"]
     verifiers --> reviewgate["review-gate: pass, rewrite or ask"]
+    reviewgate -->|"pass"| check["result-check gate: review, paths, markers, leak filter, checks, commit"]
+    reviewgate -->|"still kept"| owner["review-owner: approve or reject"]
   end
   reviewgate -->|"rewrite, once"| write
-  reviewgate -->|"pass"| check["result-check gate: review, paths, markers, leak filter, checks, commit"]
-  reviewgate -->|"still kept"| owner["review-owner: approve or reject"]
-  owner --> check
+  owner -->|"next iteration"| check
+  check -->|"first refusal, fixable codes only: rework, once"| write
   check --> finish["finish"]
   settle -->|"nothing confirmed"| finish
   finish --> publish["publish gate: pull-request mode pushes and opens a draft PR, local mode keeps it"]
@@ -161,12 +162,13 @@ flowchart TD
    - `plan-result`: the batch as plain text for the owner, or the end of the loops. A plan with a VM step also ends the loops when the [job signing key](bench.md#job-signing-key) is not set or cannot sign; the run's end reason names the key. A loop whose `static` or `compare` node failed stays open and does not count toward `max_loops` ([Interrupted loop](#interrupted-loop)).
    - `approve` (wait, approval form): the owner's answer. Archon requires a wait to end a loop body, so the next loop runs the session.
 7. `settle` (gate): `candidates.json` and `open-questions.json` (at most `max_open_questions`). With candidates, it gives the result a fresh base ([Fresh base](#fresh-base)). For a UI-workflow question it then writes the result file itself.
-8. `review` (only with candidates of a protocol question, at most two rounds). Each round:
-   - `result-write` (agent): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)).
-   - the review of that change by agents that did not write it, and the `review-gate` ([Review](#review)).
-9. `review-end` (gate), then, only when blocking findings are still kept or for every UI-workflow result, `review-ask` (issue comment) and `review-owner` (wait, approval form).
-10. `result-check` (gate): the review, paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit.
-11. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
+8. `review` (only with a result to write; at most `RESULT_ITERATIONS`, six, in `.shared/analyze_gates.py`): the loop that carries the result until `result-check` decides. Archon requires a wait to end a loop body, so each iteration first decides about the previous one. Each iteration:
+   - `review-start` (gate) reads the run state: a write round, nothing to write (a finished review waits for the owner's answer or for `result-check`), or done.
+   - In a write round, `result-write` (agent): the docs change with grade markers, the notes, and one data-free test; it can run the checks ([Result](#result)). Then the review of that change by agents that did not write it, and the `review-gate` ([Review](#review)).
+   - `review-end` (gate): after a finished review, `review-ask` (issue comment) and `review-owner` (wait, approval form) when blocking findings are still kept, or for every UI-workflow result. The owner's answer goes to `result-check` in the next iteration.
+   - `result-check` (gate), when the review passed or the owner answered: the review, paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit. A first refusal with [fixable codes](#rework-round) only opens one rework round.
+   For a UI-workflow question the loop runs without a write: `review-end` asks the owner, and the next iteration runs `result-check`.
+9. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
 
 The run state is the native state document `rcf/analyze/<run id>`; each loop's bench records are in `rcf/analyze/<run id>/bench/<loop>`.
 
@@ -374,7 +376,7 @@ What the gate cannot check:
 - The test check reads the lines the change adds to a test file only. It does not see a path built at run time from pieces, a docs file read through code outside the test, or a test that reads the docs through a helper module. A docs glob that starts with a wildcard (`**/*.md`) gives no fixed folder; then only the notes path or notes folder and the `.md` rule apply.
 - Whether the test fails when the documented layout changes. The gate cannot change the layout and rerun the test. The prompt asks for a test built from the same layout facts the docs state (offsets, lengths, bits, scale), that puts known values at those positions in synthetic bytes and decodes them; the owner checks this in review.
 
-Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (a rule before the checks; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes).
+Otherwise the change leaves the checkout (a copy stays in `result/withheld/`) and nothing is confirmed: status `REFUSED` (a rule before the checks; the run is cancelled) or `UNCONFIRMED` (a check failed; the run completes). A first refusal with fixable codes only is not final: it opens the [rework round](#rework-round).
 
 A run with nothing confirmed ends `OPEN`, without a commit (`INCOMPLETE` when no loop was verified, see [Interrupted loop](#interrupted-loop)).
 
@@ -384,9 +386,21 @@ A `REFUSED` result records its reason codes in `result-check.json` (`codes`): `r
 
 The ended comment on the issue posts them ([intake.md](intake.md)).
 
+### Rework round
+
+A first refusal whose every code is fixable by the result agent does not end the run. The fixable codes are `test`, `data_name`, `scope`, `new_id` and `facts` (`FIXABLE_CODES` in `.shared/analyze_gates.py`). `result-check` then answers `REWORK`, posts the notice "Analysis result sent back once", and records the rework in the run state (`result_rework`). It keeps a copy of the refused files in `result/rework/withheld/` and takes the change out of the checkout.
+
+- The next iteration of the `review` group opens one more write round. `review-start` puts back the refused files that are inside `docs_paths` and `test_paths` and not generated, so `result-write` continues from its change. It gets `result/rework/brief.json`: the reason codes, the problem lines, the leak findings as file and reason codes, and which files came back (`restored`) and which did not (`left_out`). Never matched text or file content.
+- The review reads the reworked change as for any write. Its round number follows the last one, so kept findings go to the owner, not to a rewrite. A passed or approved review binds to the reworked change; an edit after it is refused with `review`, as always.
+- `result-check` then decides again, and that decision is final. A second refusal ends the run, also with fixable codes only.
+- A refusal with any other code ends the run at once: `review`, `empty`, `notes`, `generated`, `binary`, any leak code, or a mix of fixable and other codes. A UI-workflow result gets no rework: the gate writes that file. `UNCONFIRMED` is no refusal and gets no rework.
+- The run state allows one rework round per run. A resume does not grant a second one, and `result-check` returns the recorded `REWORK` until the rework round's review has finished.
+- The rework round is a new run of `result-write`, with its own `maxBudgetUsd`, as for a rewrite round.
+- `report.md` names the rework round and its codes. `result/rework/refusal.json` holds the first refusal.
+
 ## Review
 
-`result-check` cannot tell whether the text says what the evidence supports. The `review` group does that before it, one round per write. The four lenses share one prompt (`review-lens`), and each node names its lens. None of its agents wrote the result. Each runs in a fresh session with `Read`, `Grep` and `Glob` only, under the workflow's sandbox: no network, no device, no write access, and it posts nothing.
+`result-check` cannot tell whether the text says what the evidence supports. The `review` group does that before it, one round per write; the [rework round](#rework-round) is one more write. The four lenses share one prompt (`review-lens`), and each node names its lens. None of its agents wrote the result. Each runs in a fresh session with `Read`, `Grep` and `Glob` only, under the workflow's sandbox: no network, no device, no write access, and it posts nothing.
 
 ```text
 review-start -> result-write -> review-diff -> review-route -> review-lenses -> lenses
@@ -425,15 +439,15 @@ A result changes code when a changed file matches `test_paths`, or does not matc
 
 - No kept blocking finding: the review passes.
 - Kept findings after round 1: `result-write` runs once more, with `review/1/brief.json` as its brief.
-- Kept findings after round 2: the owner decides.
+- Kept findings after round 2, or after the rework round: the owner decides.
 
 **Round 2** checks each finding that round 1 kept. Its lens runs again and resolves it when it is fixed. A finding that its lens does not resolve stays kept, without a second vote, with the file and line of round 1. A new finding, also a note, closes no earlier one.
 
-**The owner's stop.** `review-owner` waits; nothing is committed or published meanwhile. The findings are in `review/report.md`.
+**The owner's stop.** `review-owner` waits; nothing is committed or published meanwhile. The findings are in `review/report.md`. The wait ends the iteration; `result-check` reads the answer in the next one.
 
 - **Approve:** `result-check` runs on the change as written, with all its rules. A draft PR holds the review's counts only.
 - **Reject:** `result-check` withholds the change (a copy stays in `result/withheld/`): `REFUSED` with `review`.
-- Without an answer of the owner, `result-check` fails and the change stays in the checkout; a resume asks again.
+- Without an answer of the owner, `result-check` fails and the change stays in the checkout; on a resume `review-end` asks again.
 - The owner's text is written to `report.md`. Nothing executes it, and it goes into no PR.
 
 **Failure.** A failed review agent fails the `review` group, and the run fails through `finish` and `result`. The round stays open. A resume repeats it: `result-write` continues from its own change.
@@ -535,7 +549,7 @@ With `publication: "local"`, `publish` returns `KEPT_LOCAL` and pushes nothing; 
 
 ## Evidence and outputs
 
-- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `review/` (hypothesis IDs, per round the diff, findings and brief, and `report.md`), `result-check.json`, `result/`, `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the notes of every review round, the refused count, the owner's text, the search notes and how many were left out). With `publication: "local"` the review's notes stay in these files.
+- The run's artifacts hold `preflight.json`, `request.json`, `manifest.json` (and `loops/<n>/manifest.json`), `scope.json`, `subjects.json` (the canonical subjects), `hypotheses.json`, `loops/<n>/` (hypotheses, problems, downgrades, search notes and what was left out, checks, open questions, session records), `candidates.json`, `open-questions.json`, `review/` (hypothesis IDs, per round the diff, findings and brief, and `report.md`), `result-check.json`, `result/` (with `result/rework/` after a [rework round](#rework-round)), `fresh-base.json`, `finish.json`, `publication.json` (with `pr-body.md` when a PR was due) and `report.md` (with the notes of every review round, the refused count, the owner's text, the search notes and how many were left out). With `publication: "local"` the review's notes stay in these files.
 - Node outputs and notices carry states and counts, never radio, vendor or tool-output content.
 
 ## Outbound allowlist
@@ -615,8 +629,8 @@ A gap of kind `capture` or `bench_change` goes to the existing bench session ([S
 ### Review and commit
 
 - `settle` gives the result a fresh base, then the gate writes the file from the run's inventory. No agent writes it.
-- The agent review does not run. `review-end` always asks the owner: the [ask](architecture.md#ask-format) has counts and the file's path in the checkout, and ends with `Full detail: run artifact ui/report.md` (the run's IDs, grades and conflict pairs). The owner reads the file in the checkout.
-- Approve runs `result-check`: the owner's answer and the change the owner read (an edit is refused), the file as the only change, the gate above, and the policy's checks (no coverage). Then one commit with the automation identity, `docs: record UI-workflow observations of an analysis run`. Reject withholds the file.
+- The agent review does not run: the `review` group runs without a write. `review-end` always asks the owner: the [ask](architecture.md#ask-format) has counts and the file's path in the checkout, and ends with `Full detail: run artifact ui/report.md` (the run's IDs, grades and conflict pairs). The owner reads the file in the checkout.
+- Approve runs `result-check` in the next iteration: the owner's answer and the change the owner read (an edit is refused), the file as the only change, the gate above, and the policy's checks (no coverage). Then one commit with the automation identity, `docs: record UI-workflow observations of an analysis run`. Reject withholds the file.
 
 ### Who sees the result
 

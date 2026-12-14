@@ -804,7 +804,10 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(by_id["loops"]["loop_group"]["max_iterations"], gates.LOOPS_MAX)
         self.assertEqual(by_id["planning"]["loop_group"]["max_iterations"], gates.PLAN_ROUNDS)
         self.assertEqual(by_id["vm-wait"]["loop_group"]["max_iterations"], gates.VM_WAIT_ITERATIONS)
-        self.assertEqual(by_id["review"]["loop_group"]["max_iterations"], gates.REVIEW_ROUNDS)
+        self.assertEqual(by_id["review"]["loop_group"]["max_iterations"], gates.RESULT_ITERATIONS)
+        # A rework is offered only for codes of a REFUSED result, and the result gate may answer REWORK.
+        self.assertLessEqual(set(gates.FIXABLE_CODES), set(gates.REFUSED_CODES))
+        self.assertIn("REWORK", by_id["result-check"]["output_format"]["properties"]["status"]["enum"])
         for node, seconds in gates.NODE_TIMEOUT_SECONDS.items():
             self.assertEqual(by_id[node]["timeout"], seconds * 1000, node)
         # The result agent's tool runs one check, so it allows what result-check allows for all of them.
@@ -824,13 +827,14 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         loops = {n["id"]: n for n in doc["nodes"]}["loops"]
         body = loops["loop_group"]["nodes"]
         waits = [n["id"] for n in nodes(doc["nodes"]) if "wait" in n]
-        # Archon refuses a wait nested below another loop group, so the review's owner wait follows its group.
         self.assertEqual(waits, ["approve", "review-owner"])
-        self.assertIn("review-owner", [n["id"] for n in doc["nodes"]])
-        self.assertEqual(body[-1]["id"], "approve")
-        self.assertEqual(body[-1]["wait"]["form"], "approval")
-        used = {d for n in body for d in n.get("depends_on") or []}
-        self.assertEqual([n["id"] for n in body if n["id"] not in used], ["approve"])  # the body's only sink
+        # Each wait ends the body of its loop group, as its only sink; the next iteration reads the answer.
+        for group, wait in (("loops", "approve"), ("review", "review-owner")):
+            members = {n["id"]: n for n in doc["nodes"]}[group]["loop_group"]["nodes"]
+            self.assertEqual(members[-1]["id"], wait)
+            self.assertEqual(members[-1]["wait"]["form"], "approval")
+            used = {d for n in members for d in n.get("depends_on") or []}
+            self.assertEqual([n["id"] for n in members if n["id"] not in used], [wait])
         self.assertIn(gates.APPROVE_NODE, list(step_ids(doc["nodes"])))
         by_id = {n["id"]: n for n in body}
         for node in ("vm-start", "dispatch"):
@@ -863,10 +867,9 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(top["publish"]["output_format"]["properties"]["status"]["enum"],
                          ["KEPT_LOCAL", "SKIPPED", "PR_OPEN", "NOT_PUBLISHED"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")
-        # The agent review runs for a protocol result; a ui-workflow result goes to the owner's wait (review-end).
-        self.assertEqual(top["review"]["when"], "$settle.output.review == true")
-        self.assertEqual((top["review-end"]["depends_on"], top["review-end"]["when"], top["review-end"]["trigger_rule"]),
-                         (["settle", "review"], "$settle.output.write == true", "none_failed_min_one_success"))
+        # Every result runs through the review group; a ui-workflow result runs it without a write.
+        self.assertEqual(top["review"]["when"], "$settle.output.write == true")
+        self.assertEqual(top["finish"]["depends_on"][-1], "review")
 
     def test_the_review_gates_pick_the_lenses_and_the_result_gate_reads_the_owners_answer(self):
         gates = self.gates()
@@ -875,7 +878,14 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         top = {n["id"]: n for n in doc["nodes"]}
         body = {n["id"]: n for n in top["review"]["loop_group"]["nodes"]}
         self.assertEqual({n["id"].split("-")[0] for n in body.values()}, {"review", "result"})
-        self.assertIn("$review-gate.output.rewrite", top["review"]["loop_group"]["until_bash"])
+        # review-start routes each iteration from the run state: the group ends when it says done, and every node of
+        # a write round runs only when it says write.
+        self.assertIn("$review-start.output.done", top["review"]["loop_group"]["until_bash"])
+        for node in ("result-write", "review-lenses", "review-findings", "review-gate"):
+            self.assertEqual(body[node]["when"], "$review-start.output.write == true", node)
+        self.assertEqual((body["review-end"]["depends_on"], body["review-end"]["when"], body["review-end"]["trigger_rule"]),
+                         (["review-start", "review-gate"], "$review-start.output.done != true",
+                          "none_failed_min_one_success"))
         for lens in analyze.LENSES:
             node = body["review-" + lens]
             self.assertEqual(node["when"], "$review-lenses.output." + lens + " == true")
@@ -903,10 +913,16 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs("review-findings"), {lens: "$review-" + lens + ".output" for lens in analyze.LENSES})
         self.assertEqual(inputs("review-gate"), {"votes" + str(n): "$review-verify-" + str(n) + ".output"
                                                  for n in range(1, gates.VERIFIERS + 1)})
-        self.assertEqual(top["review-owner"]["wait"]["form"], "approval")
-        self.assertEqual(top["review-owner"]["when"], "$review-end.output.ask == true")
-        self.assertEqual(top["result-check"]["depends_on"], ["review-end", "review-owner"])
-        self.assertEqual(top["result-check"]["with"]["decision"]["from"], "$review-owner.output")
+        self.assertEqual(body["review-owner"]["wait"]["form"], "approval")
+        self.assertEqual(body["review-owner"]["when"], "$review-end.output.ask == true")
+        self.assertEqual((body["result-check"]["depends_on"], body["result-check"]["when"]),
+                         (["review-end"], "$review-end.output.check == true"))
+        # The owner's answer ends an iteration; the result gate reads it in the next one.
+        self.assertEqual(body["result-check"]["with"], {"decision": "$LOOP_PREV.review-owner.output"})
+        self.assertEqual(gates.REVIEW_TAIL, tuple("review." + n for n in ("review-end", "review-ask", "review-owner",
+                                                                          "result-check")))
+        self.assertEqual([n["id"] for n in top["review"]["loop_group"]["nodes"]][-4:],
+                         ["review-end", "review-ask", "result-check", "review-owner"])
 
     def test_the_lanes_get_the_grading_and_the_scope_and_the_static_lane_returns_a_location(self):
         """issue #222: the static lane's C and E need a location (verify refuses one without), the survey names the
@@ -1224,8 +1240,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn("exit", map_)
 
     def test_the_delivery_flow_leaves_the_child_run_out(self):
-        self.assertEqual(flow_stages(ROOT), {"rcf-triage", "rcf-bench", "rcf-analyze", "rcf-deliver", "rcf-land-queue",
-                                            "rcf-item-title"})
+        self.assertEqual(flow_stages(ROOT), {"rcf-triage", "rcf-bench", "rcf-analyze", "rcf-deliver", "rcf-item-title"})
         self.assertNotIn("rcf-oracle", flow_stages(ROOT))
 
     def test_the_check_finds_each_map_problem(self):

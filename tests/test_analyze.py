@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -928,8 +929,10 @@ def bench_work(files):
 
 class AnalyzeCase(unittest.TestCase):
     """A git checkout with the analyze policy and its checks, a data folder outside it, an automation identity, a
-    podman stand-in and a state in memory."""
+    podman stand-in and a state in memory. REWORK_USED: the run's one rework round is spent before the review, so
+    result-check's first decision is final (the tests of each result rule; ReworkTests covers the rework)."""
     BENCH = False
+    REWORK_USED = False
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="rcf-analyze-test-")
@@ -1051,6 +1054,8 @@ class AnalyzeCase(unittest.TestCase):
     def reviewed(self, findings=None, votes=(), resolved=None, route=""):
         """One round of the review on the checkout as it is: findings and resolved per lens, votes per verifier.
         Without them the review passes."""
+        if self.REWORK_USED and "result_rework" not in self.state.value:
+            self.gates.update(result_rework={"round": 0, "codes": [], "brief": "", "result": {}})
         self.gates.analyze_review_start({})
         self.gates.analyze_review_diff({})
         lenses = self.gates.analyze_review_lenses({"route": route})
@@ -1485,6 +1490,7 @@ TEST_SOURCE = ("HEADER_LENGTH = 16\n\n\ndef decode(data):\n    return data[:HEAD
 
 
 class ResultTests(AnalyzeCase):
+    REWORK_USED = True
     def ready_to_write(self):
         self.started()
         self.one_loop()
@@ -1956,7 +1962,7 @@ class ReviewTests(AnalyzeCase):
         end = self.gates.analyze_review_end({})
         self.assertEqual((end["ask"], end["kept"]), (True, 1))
         self.assertNotIn("not confirmed", end["attention"])
-        self.assertIn("keeps 1 blocking findings after the rewrite.", end["attention"])
+        self.assertIn("keeps 1 blocking findings after its last round.", end["attention"])
         self.assertTrue(end["attention"].endswith(" Full detail: run artifact review/report.md"), end["attention"])
         self.assertNotIn(str(self.gates.artifacts), end["attention"])
         self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
@@ -1966,6 +1972,7 @@ class ReviewTests(AnalyzeCase):
         with self.assertRaisesRegex(ValueError, "no answer"):
             self.check("")
         self.assertNotIn("decision", self.state.value["review"])
+        self.assertTrue(self.gates.analyze_review_end({})["ask"])  # the resumed iteration asks again
         self.assertNotEqual(rcf.changed(self.repo), [])
         result = self.check(json.dumps({"decision": "reject", "text": "The length is wrong."}))
         self.assertEqual((result["status"], result["commit"]), ("REFUSED", ""))
@@ -1984,8 +1991,8 @@ class ReviewTests(AnalyzeCase):
         self.write_result(docs="# Header\n\nThe header block is 16 bytes long.\n")  # no grade marker
         self.reviewed({"evidence": [finding()]})
         self.reviewed()
-        self.assertEqual(self.check({"decision": "approve"})["status"], "REFUSED")
-        self.assertEqual(self.artifact("result-check.json")["codes"], ["facts"])
+        self.assertEqual(self.check({"decision": "approve"})["status"], "REWORK")  # fixable: ReworkTests
+        self.assertEqual(self.artifact("result/rework/refusal.json")["codes"], ["facts"])
 
     def test_a_mode_change_after_the_owner_was_asked_is_not_committed(self):
         self.kept_after_the_rewrite()
@@ -2091,7 +2098,197 @@ class ReviewTests(AnalyzeCase):
                 self.assertEqual(rcf.changed(self.repo), [])
 
 
+class ReworkTests(AnalyzeCase):
+    """One rework round after a first refusal of the result gate whose codes are all fixable (FIXABLE_CODES)."""
+    ready_to_write = ResultTests.ready_to_write
+    write_result = ResultTests.write_result
+    WRITTEN = ["docs/header.md", "docs/notes.md", "tests/test_header.py"]
+    PLANTED = "INVENTED-PLANTED-TERM"
+    READER = TEST_SOURCE + "# " + PLANTED + "\nTEXT = open('docs/header.md').read()\n"
+
+    def check(self, decision=""):
+        return self.gates.analyze_result_check({"decision": decision})
+
+    def to_check(self):
+        """review-end of a passed review: the result gate runs in this iteration."""
+        end = self.gates.analyze_review_end({})
+        self.assertEqual((conforms("review-end", end), end["ask"], end["check"]), ([], False, True))
+
+    def refused_once(self, test=None):
+        self.ready_to_write()
+        self.write_result(test=test or self.READER)
+        self.reviewed()
+        self.to_check()
+        return self.check()
+
+    def rework_started(self):
+        start = self.gates.analyze_review_start({})
+        self.assertEqual(conforms("review-start", start), [])
+        self.assertEqual((start["round"], start["write"], start["done"]), (2, True, False))
+        return start, json.loads(Path(start["rework"]).read_text(encoding="utf-8"))
+
+    def assertFinal(self, result, codes):
+        self.assertEqual((result["status"], self.state.value["result_check"]), ("REFUSED", result))
+        self.assertEqual(self.state.value["result_codes"], codes)
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertTrue(self.gates.analyze_review_start({})["done"])
+
+    def test_a_fixable_refusal_gets_one_rework_round_and_the_new_review_binds_the_commit(self):
+        first = self.refused_once()
+        self.assertEqual(conforms("result-check", first), [])
+        self.assertEqual((first["status"], first["commit"], first["files"]), ("REWORK", "", 3))
+        state = self.state.value
+        self.assertNotIn("result_check", state)
+        self.assertNotIn("result_codes", state)
+        self.assertEqual((state["result_rework"]["round"], state["result_rework"]["codes"]), (1, ["test"]))
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertTrue((self.root / "artifacts" / "result" / "rework" / "withheld" / "tests" / "test_header.py").is_file())
+        self.assertIn("Analysis result sent back once: test", self.notices)
+        self.assertEqual(self.check(), first)  # recorded: the same answer, and the checkout stays as it is
+        self.assertEqual(rcf.changed(self.repo), [])
+        start, brief = self.rework_started()
+        self.assertEqual((brief["codes"], brief["restored"], brief["left_out"]), (["test"], self.WRITTEN, []))
+        self.assertEqual((self.repo / "tests" / "test_header.py").read_text(encoding="utf-8"), self.READER)
+        self.assertEqual(self.gates.analyze_review_start({}), start)  # a resumed round restores nothing twice
+        self.write("tests/test_header.py", TEST_SOURCE)
+        _, _, gate = self.reviewed()
+        self.assertEqual((gate["rewrite"], gate["ask"]), (False, False))
+        self.to_check()
+        result = self.check()
+        self.assertEqual(result["status"], "COMMITTED", result["reason"])
+        self.assertEqual(self.state.value["review"]["round"], 2)
+        self.assertEqual(self.git("show", "HEAD:tests/test_header.py"), TEST_SOURCE)
+        self.assertTrue(self.gates.analyze_review_start({})["done"])
+        self.gates.analyze_finish({})
+        self.assertEqual(self.gates.analyze_result({})["status"], "COMMITTED")
+        self.assertIn("- Rework: round 2 after the result gate refused test",
+                      (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_a_second_refusal_ends_the_run(self):
+        self.refused_once()
+        self.rework_started()
+        self.reviewed()
+        self.to_check()
+        self.assertFinal(self.check(), ["test"])
+        self.assertEqual(self.gates.analyze_result({})["codes"], "test")
+
+    def test_a_reworked_change_the_new_review_did_not_read_is_refused(self):
+        self.refused_once()
+        self.rework_started()
+        self.write("tests/test_header.py", TEST_SOURCE)
+        self.reviewed()
+        self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C]. More.\n")
+        self.to_check()
+        self.assertFinal(self.check(), ["review"])
+
+    def test_a_scope_refusal_leaves_the_outside_file_out_of_the_rework(self):
+        self.ready_to_write()
+        self.write_result()
+        self.write("check.py", "open('ran', 'w')\n")
+        self.reviewed()
+        self.to_check()
+        self.assertEqual(self.check()["status"], "REWORK")
+        _, brief = self.rework_started()
+        self.assertEqual((brief["codes"], brief["restored"], brief["left_out"]), (["scope"], self.WRITTEN, ["check.py"]))
+        self.assertEqual(rcf.changed(self.repo), self.WRITTEN)
+
+    def test_the_rework_input_holds_codes_problem_lines_and_paths_only(self):
+        self.refused_once(test=TEST_SOURCE + "# " + self.PLANTED + "\nNAME = 'sample-a.bin'\n")
+        _, brief = self.rework_started()
+        self.assertEqual((brief["codes"], brief["leaks"]), (["data_name"], [{"file": "tests/test_header.py",
+                                                                             "reasons": ["data_name"]}]))
+        for name in ("brief.json", "refusal.json"):
+            text = (self.root / "artifacts" / "result" / "rework" / name).read_text(encoding="utf-8")
+            for matched in (self.PLANTED, "sample-a.bin", "open(", SECRET):
+                self.assertNotIn(matched, text, name)
+        self.assertNotIn(self.PLANTED, json.dumps(self.state.value["result_rework"]))
+
+    def test_a_refusal_with_a_code_outside_the_fixable_set_ends_the_run_at_once(self):
+        def unreviewed():
+            self.write_result()
+        def rejected():
+            self.write_result(test=self.READER)
+            self.reviewed({"evidence": [finding()]})
+            self.reviewed()
+            return {"decision": "reject", "text": ""}
+        def binary_and_test():
+            self.write_result(test=self.READER)
+            (self.repo / "docs" / "blob.bin").write_bytes(b"\0\1")
+            self.reviewed()
+        def leak_and_test():
+            self.write_result(test=self.READER + "# See /home/someone/data\n")
+            self.reviewed()
+        def empty():
+            self.reviewed()
+        def found(codes):
+            def change():
+                self.write_result()
+                self.reviewed()
+                names, _, _, _ = self.gates.result_changes(self.gates.gates(), "docs/notes.md")
+                self.found = (names, ["A problem line"], set(codes), [])
+            return change
+        cases = {"review": (unreviewed, ["review"]), "owner reject": (rejected, ["review"]),
+                 "binary with test": (binary_and_test, ["binary", "test"]),
+                 "leak with test": (leak_and_test, ["path", "test"]), "empty": (empty, ["empty"]),
+                 "notes": (found({"notes"}), ["notes"]), "generated": (found({"generated", "facts"}), ["facts", "generated"]),
+                 "unknown code with test": (found({"test", "invented"}), ["test"])}
+        for name, (change, codes) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.found = None
+                self.ready_to_write()
+                decision = change() or ""
+                with patch.object(self.gates, "result_changes", side_effect=lambda *a: self.found) if self.found \
+                        else contextlib.nullcontext():
+                    self.assertFinal(self.check(decision), codes)
+                self.assertNotIn("result_rework", self.state.value)
+
+    def test_the_rework_round_sends_kept_findings_to_the_owner_and_a_resume_grants_no_second_round(self):
+        self.ready_to_write()
+        self.write_result(test=self.READER)
+        self.reviewed({"evidence": [finding()]})
+        self.reviewed()
+        asked = self.gates.analyze_review_end({})
+        self.assertEqual((asked["ask"], asked["check"]), (True, False))
+        idle = self.gates.analyze_review_start({})  # the iteration after the owner's wait writes nothing
+        self.assertEqual(conforms("review-start", idle), [])
+        self.assertEqual((idle["write"], idle["done"], idle["round"]), (False, False, 2))
+        self.to_check()
+        self.assertEqual(self.check({"decision": "approve", "text": ""})["status"], "REWORK")
+        start = self.gates.analyze_review_start({})
+        self.assertEqual((start["round"], start["write"], start["consistency"], start["code"]), (3, True, False, False))
+        _, _, gate = self.reviewed()  # the earlier finding stays kept: the last round asks the owner
+        self.assertEqual((gate["rewrite"], gate["ask"]), (False, True))
+        self.assertTrue(self.gates.analyze_review_end({})["ask"])
+        self.assertFalse(self.gates.analyze_review_start({})["write"])
+        self.to_check()
+        self.assertFinal(self.check({"decision": "approve", "text": ""}), ["test"])  # still fixable, but the second
+        self.assertEqual(self.gates.analyze_result_check({"decision": ""}), self.state.value["result_check"])
+
+    def test_the_review_gate_ignores_a_failed_step_after_it(self):
+        self.ready_to_write()
+        self.write_result()
+        self.gates.analyze_review_start({})
+        self.gates.analyze_review_diff({})
+        self.gates.analyze_review_lenses({"route": ""})
+        self.gates.analyze_review_findings({lens: {"findings": [], "resolved": []} for lens in analyze.LENSES})
+        tail = [{"node_id": node, "state": "failed"} for node in analyze_gates.REVIEW_TAIL]
+        with patch.object(rcf, "node_outcomes", return_value=tail):
+            self.assertEqual(self.gates.analyze_review_gate({})["rewrite"], False)
+
+    def test_review_end_routes_each_review_outcome(self):
+        self.ready_to_write()
+        self.write_result()
+        self.gates.analyze_review_start({})
+        with self.assertRaisesRegex(ValueError, "no result"):
+            self.gates.analyze_review_end({})
+        self.reviewed({"evidence": [finding()]})
+        end = self.gates.analyze_review_end({})
+        self.assertEqual((conforms("review-end", end), end["ask"], end["check"]), ([], False, False))  # REWRITE
+
+
 class NotesDirResultTests(AnalyzeCase):
+    REWORK_USED = True
     """analyze.notes_dir: each result adds one new notes file and touches no other file of that folder."""
     EARLIER = "docs/notes/earlier.md"
 

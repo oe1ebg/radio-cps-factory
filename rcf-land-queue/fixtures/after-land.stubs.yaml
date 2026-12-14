@@ -1,0 +1,6 @@
+# Started by the run-ended trigger after the factory's land run stopped: pr is the PR's URL from the land result.
+fixture:
+  expect: completed
+  inputs: {repo: "example/demo", pr: "https://github.com/example/demo/pull/1", app_login: "example-factory[bot]", profile: pack}
+  reached: [sync]
+sync: {pr: 1, head: "0123456789abcdef0123456789abcdef01234567", action: queued, codes: []}

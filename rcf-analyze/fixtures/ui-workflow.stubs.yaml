@@ -1,11 +1,12 @@
 # A ui-workflow question (Question kind: ui-workflow): the UI lane replaces the static and compare lanes, settle writes
-# the result file, the owner reviews it without the agent review, and result-check commits it. The ui stub holds one
+# the result file, and the review group asks the owner without a write or the agent review. The wait ends the
+# iteration, so result-check does not run in it (no stub; ui-workflow-pull-request.stubs.yaml reaches it). The ui stub holds one
 # workflow of four ordered steps, a branch from step 2 to step 4, two entries that differ by model, grades C, E and ?,
 # a conflicting entry and an open question (a capture gap); tests/test_ui_workflow.py runs it through the real gate.
 # Names, models and hashes are invented.
 fixture:
   expect: completed
-  reached: [preflight, denials, request, intake, survey, lock, loop-start, session-end, ui, verify, plan-result, settle, review-end, review-ask, review-owner, result-check, finish, publish, result, issue-end]
+  reached: [preflight, denials, request, intake, survey, lock, loop-start, session-end, ui, verify, plan-result, settle, review-start, review-end, review-ask, review-owner, finish, publish, result, issue-end]
   resolved-text-contains:
     ui: UI-MANIFEST-FILE
     review-owner: "Their IDs, grades and conflicts are in the full detail. Full detail: run artifact ui/report.md"
@@ -191,10 +192,10 @@ ui:
 verify: {loop: 1, valid: 6, refused: 0, downgraded: 0, candidates: 6, open: 1, checks_pass: true, failing: [], covered: -1, total: -1, plan: false, questions: QUESTIONS-FILE}
 plan-result: {status: NONE, continue: false, ask: "", reason: "The policy does not use the bench; open-questions.json holds what stays open"}
 settle: {write: true, review: false, kind: ui-workflow, candidates: 6, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The loops ended, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: records/ui-workflow.json, notes_new: false, generated_paths: '[]', new_id: ""}
-review-end: {ask: true, attention: "An analysis run of a UI-workflow question wrote observations into its result file in the run's checkout, docs/ui-workflows.json. Nothing is committed or published yet. Approve to run the result gate on the file as written: all its rules still apply, and a draft PR, if the policy opens one, holds counts and the observations' IDs, grades, gap kinds and conflicts only. Reject to withhold the file. An edit of the file is refused. Your text is recorded, not executed. 2 observations are new and 0 updated; 1 are graded ? and 0 have a conflict. Their IDs, grades and conflicts are in the full detail. Full detail: run artifact ui/report.md", kept: 0, reason: The owner reviews the observations}
+review-start: {round: 0, brief: "none: nothing is written in this iteration", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false, write: false, done: false, rework: "none: this is no rework round"}
+review-end: {ask: true, check: false, attention: "An analysis run of a UI-workflow question wrote observations into its result file in the run's checkout, docs/ui-workflows.json. Nothing is committed or published yet. Approve to run the result gate on the file as written: all its rules still apply, and a draft PR, if the policy opens one, holds counts and the observations' IDs, grades, gap kinds and conflicts only. Reject to withhold the file. An edit of the file is refused. Your text is recorded, not executed. 2 observations are new and 0 updated; 1 are graded ? and 0 have a conflict. Their IDs, grades and conflicts are in the full detail. Full detail: run artifact ui/report.md", kept: 0, reason: The owner reviews the observations}
 review-ask: {posted: false, reason: not_from_issue}
 review-owner: {decision: approve, text: ""}
-result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 6, files: 1, failing: [], covered: -1, total: -1, reason: The change passed every check and is committed}
 finish: {}
 publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch}
 result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
