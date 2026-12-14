@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
@@ -410,6 +411,8 @@ STOP_WORDS = frozenset(("a", "an", "the", "and", "or", "of", "to", "in", "on", "
                         "is", "are", "be", "it", "its", "this", "that", "into", "when", "not", "no", "every", "each",
                         "all", "one"))
 COMMIT_PREFIX = re.compile(r"(?i)^\s*[a-z]+(?:\([^)]*\))?!?:\s*")  # feat:, fix(x):, feat!:
+# German letters with a fixed ASCII spelling. Capitals reach it through lower(); "ẞ".lower() is "ß".
+TITLE_FOLD = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 TITLE_TEXT = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TITLE_SECONDS = 60
 TITLE_CODES = ("titled", "title_fallback", "title_withheld", "title_no_run", "title_failed", "title_not_member")
@@ -427,9 +430,15 @@ def project_name(short_name: Any, repo: str) -> str:
 
 
 def title_words(text: str) -> list[str]:
-    """At most TITLE_WORDS words of an issue title: lower case, without a conventional-commit prefix or stop words."""
-    words = re.split(r"[^a-z0-9]+", COMMIT_PREFIX.sub("", text, count=1).lower())
-    return [w for w in words if w and w not in STOP_WORDS][:TITLE_WORDS]
+    """At most TITLE_WORDS words of an issue title: lower case, without a conventional-commit prefix or stop words.
+
+    Words are folded to ASCII: ä, ö, ü and ß are spelled out (TITLE_FOLD), other accents are removed. A word with a
+    letter that has no ASCII form is left out whole. Marks go before the split, since \\W would split a word at a mark.
+    """
+    folded = unicodedata.normalize("NFC", COMMIT_PREFIX.sub("", text, count=1)).lower().translate(TITLE_FOLD)
+    bare = "".join(c for c in unicodedata.normalize("NFKD", folded) if not unicodedata.combining(c))
+    return [w for w in re.split(r"[\W_]+", bare)
+            if w and re.fullmatch(r"[a-z0-9]+", w) and w not in STOP_WORDS][:TITLE_WORDS]
 
 
 def item_title(project: str, number: int, kind: str, text: str = "") -> str:
