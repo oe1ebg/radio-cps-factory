@@ -164,6 +164,25 @@ class FakeGh:
         return len([a for a in self.calls if a[1:3] == ["pr", "view"]])
 
 
+class WaitTests(unittest.TestCase):
+    def test_prs_settle_one_by_one_under_one_deadline(self):
+        pending = view(statusCheckRollup=[check("build", "QUEUED", "")])
+        answers = {"1": [view(number=1)], "2": [pending, pending, view(number=2)], "3": [pending]}
+        reads, fake = [], FakeGh([None])
+
+        def read(cwd, url):
+            reads.append(url)
+            return (answers[url].pop(0) if len(answers[url]) > 1 else answers[url][0]), ""
+        with patch.object(rcf, "read_pr", read):
+            found = rcf.wait_for_ready(Path("."), {"1": HEAD, "2": HEAD, "3": HEAD}, "main", True, 70, fake.clock,
+                                       fake.sleep)
+        self.assertEqual({url: verdict["state"] for url, (_, verdict) in found.items()},
+                         {"1": "GREEN", "2": "GREEN", "3": "PENDING"})
+        self.assertEqual(fake.naps, [30, 30, 10])  # one deadline for all, not 70 s each
+        self.assertEqual(reads.count("1"), 1)  # a settled PR is not read again
+        self.assertEqual(reads.count("3"), 4)
+
+
 class CiGateTests(T.Repo):
     def prepare(self, views, ready_exit=0, saved=None, **overrides):
         self.fake = FakeGh(views, ready_exit)

@@ -2667,6 +2667,25 @@ def read_pr(cwd: Path, ref: str, fields: str = PR_FIELDS) -> tuple[dict[str, Any
     return (pr, "") if isinstance(pr, dict) else (None, viewed["stderr"].strip()[:200] or "no readable answer")
 
 
+def wait_for_ready(cwd: Path, heads: dict[str, str], target_branch: str, require_checks: bool, wait: float,
+                   clock: Callable[[], float], sleep: Callable[[float], None]
+                   ) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any]]]:
+    """Wait for the checks of PRs that were just pushed (issues #203, #423). heads maps each PR url to the commit its
+    head must be. It reads every PR that has not settled every CI_POLL_SECONDS, all under one deadline of `wait`
+    seconds; 0 reads once. A PR settles when pr_ready calls it green, red (a check failed, a conflict or
+    CONFLICT_LABEL) or not the pack's to mark. Returns {url: (the last read, its verdict)}. Never raises."""
+    deadline, results = clock() + wait, {}
+    while True:
+        for url, head in heads.items():
+            if url not in results or results[url][1]["state"] not in ("GREEN", "RED", "SKIPPED"):
+                current, _ = read_pr(cwd, url)
+                results[url] = (current, pr_ready(current, target_branch, head, require_checks))
+        left = deadline - clock()
+        if left <= 0 or all(verdict["state"] in ("GREEN", "RED", "SKIPPED") for _, verdict in results.values()):
+            return results
+        sleep(min(CI_POLL_SECONDS, left))
+
+
 def ready_green_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True,
                     require_checks: bool = True) -> dict[str, Any]:
     """Mark ready every open factory draft that goes to the target branch and passes pr_ready (issues #169, #203):
@@ -6224,12 +6243,10 @@ class Gates:
             result.update(draft=False, draft_error=str(exc)[:300])
 
     def ci(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Wait for the project's checks of the published commit, then mark the PR ready only when pr_ready says so
-        (issue #203). It reads the PR every CI_POLL_SECONDS until the PR is green, a check failed, the PR conflicts
-        or carries CONFLICT_LABEL, or is not the pack's to mark, or ci_wait_seconds have passed; 0 reads once.
-        Anything else leaves the PR a draft, and puts a ready PR back to draft. The node passes in every case: a red CI
-        is the project's news, not a failed run. publication.json and the run state get the outcome; one notice names
-        the checks."""
+        """Wait for the project's checks of the published commit (wait_for_ready, up to ci_wait_seconds), then mark
+        the PR ready only when pr_ready says so (issue #203). Anything else leaves the PR a draft, and puts a ready PR
+        back to draft. The node passes in every case: a red CI is the project's news, not a failed run.
+        publication.json and the run state get the outcome; one notice names the checks."""
         policy = self.policy()
         target, require = policy.get("target_branch", "main"), policy.get("ci_checks", True)
         wait = policy.get("ci_wait_seconds", CI_WAIT_DEFAULT)
@@ -6242,16 +6259,8 @@ class Gates:
                                    "unfinished": []}
         current: dict[str, Any] | None = None
         if saved.get("ci_due") is True and isinstance(url, str) and url and isinstance(commit, str):
-            deadline = self.clock() + wait
-            while True:
-                current, _ = read_pr(self.cwd, url)
-                verdict = pr_ready(current, target, commit, require)
-                if verdict["state"] in ("GREEN", "RED", "SKIPPED"):
-                    break
-                left = deadline - self.clock()
-                if left <= 0:
-                    break
-                self.sleep(min(CI_POLL_SECONDS, left))
+            current, verdict = wait_for_ready(self.cwd, {url: commit}, target, require, wait, self.clock,
+                                              self.sleep)[url]
         draft = saved.get("draft")
         if current is not None and isinstance(url, str) and verdict["state"] != "SKIPPED":
             is_draft = current.get("isDraft")

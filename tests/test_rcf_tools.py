@@ -409,7 +409,8 @@ class RefreshTests(unittest.TestCase):
         check = [sys.executable, "-c", "import pathlib, sys; sys.exit(pathlib.Path('FAIL').exists())"]
         (self.project / ".archon" / "radio-cps-factory.json").write_text(json.dumps({
             "schema_version": 1, "checks": [{"id": "unit", "argv": check, "timeout_seconds": 60}],
-            "qa_allowed_executables": [sys.executable], "allow_device_access": sys.platform != "darwin"}))
+            "qa_allowed_executables": [sys.executable], "allow_device_access": sys.platform != "darwin",
+            "ci_wait_seconds": 0}))  # the refresh reads a PR it put back to draft once, and never waits
         key = self.root / "automation"
         run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
         (self.project / "notes.md").write_text("a\n")
@@ -463,7 +464,8 @@ class RefreshTests(unittest.TestCase):
         prs[0]["isDraft"] = False
         (self.root / "prs.json").write_text(json.dumps(prs))
         self.assertEqual(self.refresh("--apply").stdout, "merged main into: https://example.invalid/pull/9\n"
-                         "put back to draft before the push: https://example.invalid/pull/9\n")
+                         "put back to draft before the push: https://example.invalid/pull/9\n"
+                         "stays a draft (UNREADABLE: unreadable): https://example.invalid/pull/9\n")
         self.assertIn("forge pr.draft 9\n", (self.root / "gh.log").read_text())
 
     def test_a_failed_check_is_reported_and_an_error_exits_with_1(self):
