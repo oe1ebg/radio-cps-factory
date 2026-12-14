@@ -88,7 +88,7 @@ class RefreshRepo(T.Repo):
 
     def pr(self, **changes):
         base = {"number": 7, "url": URL, "headRefName": self.BRANCH, "headRefOid": self.remote_head(),
-                "isCrossRepository": False, "isDraft": True, "labels": []}
+                "isCrossRepository": False, "isDraft": True, "labels": [], "mergeable": "MERGEABLE"}
         base.update(changes)
         return base
 
@@ -108,7 +108,11 @@ class RefreshRepo(T.Repo):
             code = codes[name].pop(0) if codes.get(name) else 0
             if argv[1] == "api":
                 return answer(argv, "" if rules is None else json.dumps(list(rules)), 1 if rules is None else 0)
-            return answer(argv, json.dumps(prs) if name == "pr list" else "", code, "gh: refused" if code else "")
+            if name == "pr list":  # only the fields named after --json, as gh gives them
+                fields = argv[argv.index("--json") + 1].split(",")
+                listed = [{k: v for k, v in pr.items() if k in fields} if isinstance(pr, dict) else pr for pr in prs]
+                return answer(argv, json.dumps(listed), code, "gh: refused" if code else "")
+            return answer(argv, "", code, "gh: refused" if code else "")
         self.forge = F.Forge(run, fail=fail, login=login)
         return patch.object(rcf, "execute", self.forge)
 
@@ -391,6 +395,34 @@ class RefreshTests(RefreshRepo):
         self.assert_untouched(before)
         self.advance_main({"docs/notes.md": "other\n", ".gitattributes": ""})
         self.assertEqual(self.refresh(rules=QUEUE)["labelled"], [URL])
+        self.assertEqual(self.refresh([self.pr(mergeable="CONFLICTING")], rules=QUEUE)["labelled"], [URL])
+
+    def test_a_pr_that_github_calls_conflicting_but_git_merges_is_pushed_past_the_queue(self):
+        """Issue #402: GitHub ignores the target's merge drivers, so the queue cannot take the PR."""
+        self.advance_main()
+        target = self.origin("rev-parse", "refs/heads/main")
+        for changes in ({"mergeable": "CONFLICTING"}, {"mergeStateStatus": "DIRTY"}):
+            with self.subTest(changes=changes):
+                before = self.remote_head()
+                self.assertEqual(self.refresh([self.pr(**changes)], rules=QUEUE, apply=False)["candidates"], [URL])
+                self.assertEqual(self.remote_head(), before)
+                found = self.refresh([self.pr(**changes)], rules=QUEUE)
+                self.assertEqual((found["refreshed"], found["queued"], found["errors"]), ([URL], [], []))
+                self.assertEqual(self.origin("rev-parse", self.BRANCH + "^2"), target)
+                self.origin("update-ref", "refs/heads/" + self.BRANCH, before)
+
+    def test_a_queue_skips_a_pr_whose_mergeability_github_has_not_given(self):
+        before = self.remote_head()
+        self.advance_main()
+        for changes, reason in (({"mergeable": "UNKNOWN"}, "mergeable-unknown"),
+                                ({"mergeStateStatus": "UNKNOWN"}, "mergeable-unknown"),
+                                ({"mergeable": None}, "unreadable-mergeable")):
+            with self.subTest(changes=changes):
+                found = self.refresh([self.pr(**changes)], rules=QUEUE)
+                self.assertEqual((found["skipped"], found["queued"], found["refreshed"]),
+                                 ([{"pr": URL, "reason": reason}], [], []))
+                self.assert_untouched(before)
+        self.assertEqual(self.refresh([self.pr(mergeable="UNKNOWN")])["refreshed"], [URL])  # no queue: not read
 
     def test_gh_is_told_the_repository_that_the_typed_calls_use(self):
         self.advance_main()

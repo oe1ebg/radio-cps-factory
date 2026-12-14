@@ -2519,6 +2519,19 @@ def check_outcome(entry: Any) -> tuple[str, str]:
     return name, "failed" if value in CHECK_FAILED else "unreadable"
 
 
+def github_mergeable(pr: dict[str, Any]) -> str:
+    """GitHub's answer on whether a PR merges into its base, from `mergeable` and `mergeStateStatus`: "conflict",
+    "mergeable", "mergeable-unknown" (GitHub computes it later: not yet, never yes) or "unreadable-mergeable". Merge
+    drivers from `.gitattributes` do not count in GitHub's answer, so a merge that is clean in git can be a conflict
+    here (issue #402)."""
+    mergeable, merge_state = str(pr.get("mergeable") or "").upper(), str(pr.get("mergeStateStatus") or "").upper()
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        return "conflict"
+    if mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
+        return "mergeable-unknown"
+    return "mergeable" if mergeable == "MERGEABLE" else "unreadable-mergeable"
+
+
 def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, require_checks: bool = True) -> dict[str, Any]:
     """The one rule that marks a PR ready for review (issue #203). A PR is ready only when its base is the target
     branch, it is on a factory run branch and not from a fork, it does not carry CONFLICT_LABEL, its head is the commit
@@ -2549,13 +2562,9 @@ def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, requ
         skipped.append("fork")
     elif pr.get("isCrossRepository") is not False:
         unreadable.append("unreadable-fork")
-    mergeable, merge_state = str(pr.get("mergeable") or "").upper(), str(pr.get("mergeStateStatus") or "").upper()
-    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
-        red.append("conflict")
-    elif mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
-        pending.append("mergeable-unknown")  # GitHub computes it later: not yet, never yes
-    elif mergeable != "MERGEABLE":
-        unreadable.append("unreadable-mergeable")
+    merge = github_mergeable(pr)
+    if merge != "mergeable":
+        {"conflict": red, "mergeable-unknown": pending}.get(merge, unreadable).append(merge)
     labels = pr.get("labels")
     if not isinstance(labels, list) or not all(isinstance(label, dict) for label in labels):
         unreadable.append("unreadable-labels")
