@@ -384,7 +384,8 @@ class DenialTests(BenchCase):
         ssh = os.path.realpath(os.path.expanduser("~/.ssh"))
         self.assertIn("Read(/" + ssh + "/**)", rules)
         self.assertIn("Read(/" + str(Path(os.environ["ARCHON_HOME"]) / ".env") + "/**)", rules)
-        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertTrue((self.repo / rcf.AGENT_SKILL_DIR / "SKILL.md").is_file())
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
         self.gates.bench_finish({})
         self.assertFalse((self.repo / ".claude").exists())
 

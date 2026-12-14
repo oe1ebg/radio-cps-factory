@@ -188,22 +188,9 @@ def denial_settings(cwd: Path) -> dict[str, Any]:
 
 
 def write_denials(cwd: Path) -> list[str]:
-    """Write the agents' settings and the .gitignore that hides them, as rcf.write_agent_settings does."""
-    problems = rcf.agent_settings_problems(cwd)
-    if problems:
-        raise ValueError("; ".join(problems))
-    settings = denial_settings(cwd)
-    (cwd / ".claude").mkdir(exist_ok=True)
-    for name, text in ((rcf.AGENT_IGNORE, rcf.AGENT_IGNORE_TEXT),
-                       (rcf.AGENT_SETTINGS, json.dumps(settings, indent=2) + "\n")):
-        temporary = cwd / (name + ".rcf-tmp")
-        temporary.write_text(text, encoding="utf-8")
-        os.replace(temporary, cwd / name)
-    seen = [n for n in rcf.changed(cwd) if n in (rcf.AGENT_SETTINGS, rcf.AGENT_IGNORE)]
-    if seen:
-        rcf.remove_agent_settings(cwd)
-        raise ValueError("git does not ignore the agents' settings in this checkout: " + ", ".join(seen))
-    return settings["permissions"]["deny"]
+    """Write the bench agents' settings (denial_settings) through rcf.write_agent_settings, which also places the
+    pack's skill and proves that git sees none of it."""
+    return rcf.write_agent_settings({}, cwd, denial_settings(cwd))
 
 
 def remove_denials(cwd: Path) -> list[str]:

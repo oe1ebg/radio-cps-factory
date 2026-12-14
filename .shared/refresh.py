@@ -187,7 +187,8 @@ class Refresh:
 
     def open_prs(self) -> list[dict[str, Any]]:
         listed = rcf.forge_execute(["gh", "pr", "list", "--state", "open", "--base", self.branch, "--limit", "100",
-                                    "--json", "number,url,headRefName,headRefOid,isCrossRepository,isDraft,labels",
+                                    "--json", "number,url,headRefName,headRefOid,isCrossRepository,isDraft,labels,"
+                                    "mergeable,mergeStateStatus",
                                     *rcf.gh_repo(self.cwd, self.remote)],
                                    self.cwd, timeout=120)
         try:
@@ -245,7 +246,8 @@ class Refresh:
                 self.error("PR #" + str(pr["number"]) + ": " + str(exc)[:200])
 
     def merge_queued(self) -> bool:
-        """Issue #191: with a merge queue on the target, a PR that merges cleanly is the queue's."""
+        """Issue #191: with a merge queue on the target, a PR that merges cleanly is the queue's when GitHub also
+        reports it mergeable (issue #402)."""
         if not self.queue_read:
             self.queue_read, self.queue = True, rcf.merge_queue(self.cwd, self.remote, self.branch)
             if self.queue is None:
@@ -277,8 +279,13 @@ class Refresh:
         if merged["exit_code"] != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
             raise ValueError("git merge-tree failed")
         if self.merge_queued():
-            self.found["queued"].append(url)
-            return
+            merge = rcf.github_mergeable(pr)
+            if merge == "mergeable":
+                self.found["queued"].append(url)
+                return
+            if merge != "conflict":
+                return self.skip(url, merge)
+            # Clean in git only through the target's merge drivers: the queue cannot take it, so it is merged here.
         if not self.apply:
             self.found["candidates"].append(url)
             return

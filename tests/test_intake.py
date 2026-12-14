@@ -893,7 +893,26 @@ class TitleRuleTests(unittest.TestCase):
 
     def test_punctuation_and_other_letters_split_words(self):
         self.assertEqual(intake.title_words("Read `channel_table`, then: café 2.5"), ["read", "channel", "table"])
-        self.assertEqual(intake.title_words("Ünïcode — ok"), ["n", "code", "ok"])
+        self.assertEqual(intake.title_words("Ünïcode — ok"), ["uenicode", "ok"])
+
+    def test_german_letters_are_spelled_out(self):
+        self.assertEqual(intake.title_words("Über Größe Straße"), ["ueber", "groesse", "strasse"])
+        self.assertEqual(intake.title_words("ÄÖÜ ẞ"), ["aeoeue", "ss"])
+        self.assertEqual(intake.title_words("u\u0308ber"), ["ueber"])  # decomposed input
+
+    def test_accents_are_removed(self):
+        self.assertEqual(intake.title_words("Café señor naïve"), ["cafe", "senor", "naive"])
+
+    def test_a_word_without_an_ascii_form_goes_whole(self):
+        self.assertEqual(intake.title_words("Łódź frame dump"), ["frame", "dump"])
+        self.assertEqual(intake.title_words("frame 東京 dump"), ["frame", "dump"])
+
+    def test_the_title_keeps_three_words(self):
+        self.assertEqual(intake.title_words("Über alpha beta gamma delta"), ["ueber", "alpha", "beta"])
+        self.assertEqual(intake.title_words("the Über of alpha beta gamma"), ["ueber", "alpha", "beta"])
+        title = intake.item_title("acme", 7, "build", "Größe der Kanäle prüfen")
+        self.assertEqual(title, "acme-7-build-groesse-der-kanaele")
+        self.assertTrue(intake.TITLE_TEXT.fullmatch(title))
 
     def test_the_title_and_its_fallback(self):
         self.assertEqual(intake.item_title("acme", 46, "analyze", "feat: Frame dump check, part two"),

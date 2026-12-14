@@ -511,6 +511,9 @@ nodes:
           model: opus
           context: fresh
           settingSources: [project]
+          skills:
+            - name: plain-technical-english
+              optional: true
           allowed_tools: [Read, Grep, Glob]
           idle_timeout: 600000
           maxBudgetUsd: 6
@@ -675,7 +678,7 @@ nodes:
           depends_on: [spec-check, issue-spec-ask]
           when: "$spec-check.output.owner == true"
           wait:
-            attention: "The specification needs you before code is written (reasons at the top). Approve, with your decisions or answers as text, to continue. Reject with text to get a reworked specification; reject without text to stop. Approval does not authorize merging.\n\n$spec-check.output.review"
+            attention: "$spec-check.output.review"  # the plain ask of the spec gate (.shared/ask.py), at most 1500 characters
             form: select
             options:
               - id: approve
@@ -800,6 +803,9 @@ nodes:
             reverted: "none"
           context: fresh
           settingSources: [project]
+          skills:
+            - name: plain-technical-english
+              optional: true
           allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
           agents:
             explorer:
@@ -914,6 +920,9 @@ nodes:
             reverted: $safety-handoff.output.reverted
           context: fresh
           settingSources: [project]
+          skills:
+            - name: plain-technical-english
+              optional: true
           allowed_tools: [Read, Grep, Glob, Edit, Write, Bash, Agent, TodoWrite]
           agents:
             explorer:

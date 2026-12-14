@@ -327,7 +327,7 @@ For each selected open question (`open-questions.json`) that the docs do not mar
 
 The agent has no shell. Its node tool `run_check` (`mcp__archon__run_check`) runs one check of `analyze.checks` by id on the checkout as it is, as `verify` and `result-check` run it: under the gate's isolation, with the data folder variable set, and what the check leaves in the checkout is undone while the agent's own changes stay.
 
-It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 7). `result-check` applies further rules, so a passing `run_check` does not show that the change passes the gate.
+It runs only while the result is written, and refuses a change with a file outside `docs_paths` and `test_paths` or with a leak finding (rule 7). It also returns `test_rules`: the codes of `result-check`'s static test rules that the change breaks as it is now, `test` (a test reads the docs, or the change has no test) and `data_name` (a test names the data folder or a data file; such a change is also refused). They come from the same function `result-check` judges with, as codes only. `result-check` applies further rules, so a passing `run_check` with an empty `test_rules` does not show that the change passes the gate.
 
 It runs no coverage check. Logs go to `result/agent-checks/`. The result only informs the agent; `result-check` runs every check again and decides.
 

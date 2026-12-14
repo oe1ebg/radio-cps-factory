@@ -320,7 +320,7 @@ failed:   rcf-<w> run <id> ended: failed, node <node>[, failing checks <id>, <id
 - `<how to approve>` and the two reject lines follow the machine's mode ([Continue a run](setup.md#continue-a-run)). In token mode they are the commands `` `archon workflow approve <id>` ``, `` `archon workflow reject <id> "what to change"` `` and `` `archon workflow reject <id>` ``. In App mode they name the Console of `archon serve`, or `` `POST /api/workflows/runs/<id>/approve` `` (or `/reject`) on that server, the reject with text with the JSON body `` `{"reason": "what to change"}` ``, because a run that the CLI continues has no credential source. `what to change` is a fixed placeholder for the owner's own words.
 - The note on the two rejects is the same for every wait. What a reject does at the other waits (the path review, a radio session, a bench batch, an analysis batch or review) is in the wait's own attention text.
 - `<status>` is `completed` when the gate's own verdict is yes (`result` says `ok` for bench and analyze, `ready` for deliver) and `stopped` in every other case.
-- The comment never holds agent text, a plan, an artifact, a file path, a reason sentence or the text of the issue. The only path in it is the server's API path in App mode.
+- The comment never holds agent text, a plan, an artifact, a file path, a reason sentence or the text of the issue ([Full specification](#full-specification) is the one comment that does). The only path in it is the server's API path in App mode.
 - The fields are the workflow name, the run ID, the event, the status word and, for `ended`, the gate's status word, its reason codes and the number of open questions.
 - The wait comment carries no attention text: the owner finds in Archon what waits: the batch, the specification or the [review findings](analyze.md#review).
 
@@ -348,6 +348,14 @@ For deliver, `completed` means the candidate is ready. `publish` runs beside the
 - A failed comment never fails or blocks the run.
 - The node's output then reads `posted: false` with the reason `issue_comment_failed`, and the run goes on.
 - A run without an issue reads `not_from_issue`.
+
+### Full specification
+
+The one comment that is not a fixed template. At an `rcf-deliver` specification review of a product project, the specification gate posts the full specification (`00-specification.md`, with the requirement table) as one comment, under a fixed line with the run ID, the round and the spec digest, and links it from the ask ([Ask format](architecture.md#ask-format)).
+
+- The outbound leak filter scans the whole comment with the run's deny terms, allow list and literals. A finding withholds it whole (`comment_withheld`); nothing is redacted. The run state records the reason codes, never the text, and the ask names them and the run artifact instead.
+- An oracle project and a project with an old policy file get no such comment.
+- It goes through the same `gh issue comment` call as the fixed comments.
 
 ### Ends that cannot post
 

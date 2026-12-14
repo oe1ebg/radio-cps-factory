@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
@@ -248,6 +249,7 @@ TRIAGE_EVENTS = ("triaged",)  # rcf-triage's only event: the route and the fixed
 END_WORDS = ("completed", "stopped")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 COMMENT_FAILED = "issue_comment_failed"
+COMMENT_WITHHELD = "comment_withheld"  # the outbound leak filter found something: nothing is posted
 NOT_FROM_ISSUE = "not_from_issue"
 REQUEST_SKIPPED = "skipped"  # the `source` an ended comment gets when `request` never ran
 TEMPLATES = {
@@ -351,18 +353,31 @@ def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: 
                                    reject_text=rcf.continue_command("reject", run_id, REJECT_PLACEHOLDER))
 
 
-def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Post text as one comment on the issue, from the checkout. A failure is the reason code issue_comment_failed."""
+# The link gh prints for a posted comment. Only a link of this shape reaches an ask (.shared/ask.py).
+COMMENT_URL = re.compile(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+#issuecomment-\d+")
+
+
+def post_linked(number: int, text: str, cwd: Path,
+                execute: Callable[..., dict[str, Any]] | None = None) -> tuple[dict[str, Any], str]:
+    """Post text as one comment on the issue, from the checkout: {posted, reason} and the comment's URL, "" when gh
+    printed none of the expected shape. A failure is the reason code issue_comment_failed. The pack's only call that
+    posts an issue comment."""
     if execute is None:
         import rcf
         execute = rcf.forge_execute
     try:
         got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
     except (ValueError, OSError, subprocess.SubprocessError):
-        return {"posted": False, "reason": COMMENT_FAILED}
+        return {"posted": False, "reason": COMMENT_FAILED}, ""
     if got.get("exit_code") != 0:
-        return {"posted": False, "reason": COMMENT_FAILED}
-    return {"posted": True, "reason": ""}
+        return {"posted": False, "reason": COMMENT_FAILED}, ""
+    first = (str(got.get("stdout") or "").strip().splitlines() or [""])[0].strip()
+    return {"posted": True, "reason": ""}, first if COMMENT_URL.fullmatch(first) else ""
+
+
+def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post text as one comment on the issue (post_linked, without the link)."""
+    return post_linked(number, text, cwd, execute)[0]
 
 
 def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,
@@ -410,6 +425,8 @@ STOP_WORDS = frozenset(("a", "an", "the", "and", "or", "of", "to", "in", "on", "
                         "is", "are", "be", "it", "its", "this", "that", "into", "when", "not", "no", "every", "each",
                         "all", "one"))
 COMMIT_PREFIX = re.compile(r"(?i)^\s*[a-z]+(?:\([^)]*\))?!?:\s*")  # feat:, fix(x):, feat!:
+# German letters with a fixed ASCII spelling. Capitals reach it through lower(); "ẞ".lower() is "ß".
+TITLE_FOLD = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 TITLE_TEXT = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TITLE_SECONDS = 60
 TITLE_CODES = ("titled", "title_fallback", "title_withheld", "title_no_run", "title_failed", "title_not_member")
@@ -427,9 +444,15 @@ def project_name(short_name: Any, repo: str) -> str:
 
 
 def title_words(text: str) -> list[str]:
-    """At most TITLE_WORDS words of an issue title: lower case, without a conventional-commit prefix or stop words."""
-    words = re.split(r"[^a-z0-9]+", COMMIT_PREFIX.sub("", text, count=1).lower())
-    return [w for w in words if w and w not in STOP_WORDS][:TITLE_WORDS]
+    """At most TITLE_WORDS words of an issue title: lower case, without a conventional-commit prefix or stop words.
+
+    Words are folded to ASCII: ä, ö, ü and ß are spelled out (TITLE_FOLD), other accents are removed. A word with a
+    letter that has no ASCII form is left out whole. Marks go before the split, since \\W would split a word at a mark.
+    """
+    folded = unicodedata.normalize("NFC", COMMIT_PREFIX.sub("", text, count=1)).lower().translate(TITLE_FOLD)
+    bare = "".join(c for c in unicodedata.normalize("NFKD", folded) if not unicodedata.combining(c))
+    return [w for w in re.split(r"[\W_]+", bare)
+            if w and re.fullmatch(r"[a-z0-9]+", w) and w not in STOP_WORDS][:TITLE_WORDS]
 
 
 def item_title(project: str, number: int, kind: str, text: str = "") -> str:
