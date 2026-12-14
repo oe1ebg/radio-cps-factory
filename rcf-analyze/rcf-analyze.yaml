@@ -157,7 +157,7 @@ display:
     - label: "End"
       cards:
         - title: "Finish"
-          text: "Ends sessions, frees the bench lock, removes volume, MCP file and denials, opens a draft PR if the policy says so, frees the analysis lock, marks the PR ready if the policy says so and the ready rule allows it, and decides."
+          text: "Ends sessions, frees the bench and analysis locks, removes volume, MCP file and denials; per policy opens a draft PR, marks it ready by the ready rule; decides."
           icon: stop
           kind: gate
           covers:
@@ -1134,11 +1134,11 @@ nodes:
                 enum: [PASS, NONE, STOPPED]
               continue:
                 type: boolean
-              batch:
+              ask:
                 type: string
               reason:
                 type: string
-            required: [status, continue, batch, reason]
+            required: [status, continue, ask, reason]
             additionalProperties: false
 
         - id: issue-ask
@@ -1172,7 +1172,7 @@ nodes:
           depends_on: [plan-result, issue-ask]
           when: "$plan-result.output.status == 'PASS'"
           wait:
-            attention: "An analysis run needs a bench session for what stays open. Approve to run this batch on the bench host and in the VM exactly as written below; the VM agent will not ask again, and the run analyses the outputs in its next loop. Reject to end the loops; the run goes to its result with what is confirmed. Your text is recorded, not executed.\n\n$plan-result.output.batch"
+            attention: "$plan-result.output.ask"  # the plain ask of the plan gate (.shared/ask.py); the full batch is batch.txt
             form: approval
 
   # ---------------------------------------------------------------- result

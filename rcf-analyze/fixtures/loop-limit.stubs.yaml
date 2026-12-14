@@ -4,7 +4,7 @@ fixture:
   expect: completed
   reached: [loop-start, dispatch, vm-check, collect, session-end, static, compare, verify, plan-start, experiment, plan-check, plan-result, approve, settle, finish, publish, result]
   resolved-text-contains:
-    approve: BATCH-TEXT
+    approve: "Export the zone list when the radio has zones. Full detail: run artifact loops/1/bench/batch.txt"
     experiment: QUESTIONS-FILE
 preflight: {ready: true, problems: [], bench: true, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
@@ -35,7 +35,7 @@ experiment:
   steps:
     - {kind: vm, text: Read the radio and save the image. Export the zone list when the radio has zones., program: Example CPS, version: "1.0", model: Example-1, outputs: [read-1.img, zones-1.csv], optional: [zones-1.csv]}
 plan-check: {status: PASS, done: true, round: 1, problems: []}
-plan-result: {status: PASS, continue: true, batch: BATCH-TEXT, reason: "A batch waits for the owner's approval"}
+plan-result: {status: PASS, continue: true, ask: "A bench batch of 1 steps needs your approval (digest 0123456789abcdef). Approve to run it on the bench host and in the VM exactly as written in the full detail; the VM agent will not ask again. The run analyses the outputs in its next loop. Reject to end the loops; the run goes to its result with what is confirmed. Your text is recorded, not executed. Read the radio twice and change one field in between. Steps: Step 1, VM agent: Read the radio and save the image. Export the zone list when the radio has zones. Full detail: run artifact loops/1/bench/batch.txt", reason: "A batch waits for the owner's approval"}
 approve: {decision: approve, text: ""}
 settle: {write: false, candidates: 0, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The loop limit (max_loops 2) is reached, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: "", review: false, kind: protocol}
 finish: {}

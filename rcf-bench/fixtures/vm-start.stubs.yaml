@@ -4,7 +4,7 @@ fixture:
   expect: completed
   reached: [preflight, denials, plan-start, plan, plan-check, plan-result, approve, vm-start, queue-check, dispatch, vm-check, collect, analyse, finish, result]
   resolved-text-contains:
-    approve: BATCH-TEXT
+    approve: "Full detail: run artifact batch.txt"
     analyse: OUT-FOLDER
 preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
@@ -17,7 +17,7 @@ plan:
     - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
     - {kind: command, id: capture-stop, params: {}, phase: after}
 plan-check: {status: PASS, done: true, round: 1, problems: []}
-plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
+plan-result: {status: PASS, reason: The plan passed the plan gate, ask: "A bench batch of 3 steps needs your approval (digest 0123456789abcdef). Approve to run it on the bench host and in the VM exactly as written in the full detail; the VM agent will not ask again. Reject to stop the run. Your text is recorded, not executed. Capture one read of the radio. Steps: Step 1, bench host before the VM job: capture-start. Step 2, VM agent: Read the radio and save the image. Step 3, bench host after the VM job: capture-stop. Full detail: run artifact batch.txt", plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
 approve: {decision: approve, text: ""}
 vm-start: {agent: default, vm_started: true, agent_started: true, run_level: Highest, logon_type: Interactive, seconds: 90}
 queue-check: {state: ready, waiting: false, position: 0, next_at: "", reason: This run is the oldest in the queue and took the bench lock}

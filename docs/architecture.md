@@ -433,7 +433,8 @@ Every merge of the target (the round's merge, this recomputation and the PR refr
 **The question**
 
 - When the implementer returns `BLOCKED` and changes nothing, or needs paths outside `affected_paths`, the gate skips the checks and QA and the owner is asked in the same round (`path-review`).
-- The review shows the implementer's reason and notes, and the files it needs outside `affected_paths` (`needed_paths`), if any; both are one question.
+- The [ask](#ask-format) shows the implementer's reason and notes, and the files it needs outside `affected_paths` (`needed_paths`), if any; both are one question. Its full detail, with the same parts unshortened, is `rounds/<n>/path-review.md`.
+- A refused text asks again with the same full detail and the refusal as its first reason; nothing is posted twice.
 - Work the implementer did before it stopped is committed; the checks do not run when the implementer needs paths, because they cannot pass without them.
 
 **The owner's answer**
@@ -709,7 +710,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 - **Fixed commands only.** The radio checks are argv commands in the project policy (for example a read into a local file), and the policy protects them: the descriptor `.archon/factory.json` is protected by default, the old policy file only when the project lists it in `protected_paths`. List it there. A running order always uses the policy frozen at its start, so a change to the file takes effect only after the owner merges it.
 - **Planned at the specification.** A requirement verifies with `radio:<check id>` only when the real radio is needed. Every such specification needs the owner's approval; the review shows the setup, each check in order, whether it writes, and the operator's steps.
 - **Validated first.** The rounds must have passed every project check, every oracle check (a radio policy requires oracle checks), unchanged oracle fixtures and independent QA at the exact commit. The gate checks this again before any radio command runs.
-- **Operator session.** After the rounds the run pauses with an attention item: the candidate, the setup and the steps. The operator approves when the radio is connected and they are present; the run can wait as long as needed. Rejecting ends the radio stage without touching the radio.
+- **Operator session.** After the rounds the run pauses with an [ask](#ask-format): the candidate and each check, read only or writing. The setup and the operator's steps are its full detail, `radio-session.md`, posted on the issue for a product project. The operator reads them before connecting the radio. The operator approves when the radio is connected and they are present; the run can wait as long as needed. Rejecting ends the radio stage without touching the radio.
 - **One port.** Each radio command runs under a sandbox that opens only the radio's port (from the machine variable named by `port_env`: `/dev/cu.*` or `/dev/tty.*` on macOS, both names opened; `/dev/ttyUSB*`, `/dev/ttyACM*` or `/dev/serial/by-id/*` on Linux, the link and its device opened); every other device stays denied.
   - One run at a time per radio, machine-wide; the lock follows the physical port, whatever name points to it.
 - **Checked before the operator is asked.** The specification gate checks that the port variable of each radio the order verifies with (`radio:<check>`) holds a serial device path.
@@ -718,7 +719,7 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
   - Before the session, `radio-plan` checks it again and checks that the target has not advanced since the last round; otherwise the operator is not asked and the run escalates (continue with a new run from its branch).
 - **A transfer is never cut off.** Each radio command runs in its own session and holds the radio's lock with the gate. When the run is cancelled during a transfer, the running check finishes first, with the lock held; then the run stops as cancelled and runs no further check. The locks are taken before the session is recorded, so a session that could not get its lock can be tried again.
 - **One session per run.** The checks run in order and stop at the first failure. A failure escalates to the owner with its log; a fix is a new run from the run's branch, with its own session.
-- **Several radios.** A project with more than one radio lists them under `radios`, each with its own port variable, setup and checks. One session covers every radio the order needs: the operator sees each radio's setup and steps, and each radio's checks run with only that radio's port open, under that radio's own lock. A missing radio blocks the session before any check runs.
+- **Several radios.** A project with more than one radio lists them under `radios`, each with its own port variable, setup and checks. One session covers every radio the order needs: the full detail holds each radio's setup and steps, and each radio's checks run with only that radio's port open, under that radio's own lock. A missing radio blocks the session before any check runs.
 - **Radio data stays local.** Outputs go to the run's local artifacts (`{out}`); the PR shows only pass or fail.
 - **A radio on the bench host.** A radio with `host_env` and `checkouts_env` is on another machine. The gate takes the bench lock, brings exactly the validated commit to the project's clone there over SSH, runs each check there under `bwrap` with only the port bound, and copies the logs and outputs back. A bench host without `bwrap` fails closed. See [Remote radio checks](bench.md#remote-radio-checks-in-rcf-deliver).
 
@@ -738,7 +739,18 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 
 ## Ask format
 
-Archon's Console shows an ask's text as one plain paragraph: it keeps no line breaks and renders no markdown. `.shared/ask.py` owns the format of an ask. The specification review uses it; the other asks still build their own text.
+Archon's Console shows an ask's text as one plain paragraph: it keeps no line breaks and renders no markdown. `.shared/ask.py` owns the format of an ask. Every ask a person answers in the Console uses it, and each wait shows the ask its gate built, nothing else:
+
+| Workflow | Ask | Full detail |
+|---|---|---|
+| rcf-deliver | Specification review | `00-specification.md`, posted |
+| rcf-deliver | Path review (paths outside the scope, a blocked implementer, kept review findings) | `rounds/<n>/path-review.md`, posted |
+| rcf-deliver | Radio session | `radio-session.md`, posted |
+| rcf-bench | Batch approval | `batch.txt`, never posted |
+| rcf-analyze | Batch approval of a loop | `loops/<n>/bench/batch.txt`, never posted |
+| rcf-analyze | Review end (kept findings, or a ui-workflow result) | `review/report.md` or `ui/report.md`, never posted |
+
+"Posted" follows the rule under **Full detail** below. The bench batch and the analysis reports stay in the run's artifacts: the ask names their path, and nothing makes a second copy. rcf-triage, rcf-refresh, rcf-land-queue and rcf-oracle create no Console ask; their issue and PR comments are plain sentences or ask nobody to decide.
 
 - **Plain text.** Plain sentences, no markdown and no tables. Line markers, backticks, emphasis and table bars are removed, and a markdown link becomes `text (url)`. Globs such as `src/**` stay as they are.
 - **Order.** What is decided (fixed sentences: the decision and how to answer); the summary; why a person is needed (the reasons); the decisions as numbered sentences, `1) ... 2) ...`; the counted list (the requirements); the extras (affected and always-affected paths, trailers, companions); and last `Full detail: <link or path>`.
@@ -749,7 +761,7 @@ Archon's Console shows an ask's text as one plain paragraph: it keeps no line br
   3. The counted list becomes its count, for example `31 requirements.`
   4. Whole sentences are dropped from the end: first the summary, then the reasons, then the decisions (the text then says how many more are in the full detail), then the decided part down to its first sentence. What is decided and the numbered decisions go last.
 - **Last resort.** If the first decided sentence alone is still too long, it is cut at a word boundary and ends in `...`. This is the only cut inside a sentence. Nothing is cut inside a word, and the `Full detail:` ending is always kept.
-- **Full detail.** The full text is posted as one comment on the issue that started the run when the project's profile is `product` or `pack`, the run has an issue and the outbound leak filter finds nothing in the whole comment. The ask then ends with the comment's link. Otherwise nothing is posted and the ask names the run artifact by its path relative to the run's artifacts, for example `run artifact 00-specification.md`: for an oracle project, for an old policy file (it names no profile), for a run without an issue, for a failed post, and when the leak filter withholds the comment. A withheld comment adds a sentence to the ask with the filter's reason codes, never the matched text. The specification gate posts once per specification round and digest (run state `spec_detail`); a rework that asks again posts a new comment.
+- **Full detail.** The full text is posted as one comment on the issue that started the run when the project's profile is `product` or `pack`, the run has an issue and the outbound leak filter finds nothing in the whole comment. The ask then ends with the comment's link. Otherwise nothing is posted and the ask names the run artifact by its path relative to the run's artifacts, for example `run artifact 00-specification.md`: for an oracle project, for an old policy file (it names no profile), for a run without an issue, for a failed post, and when the leak filter withholds the comment. A withheld comment adds a sentence to the ask with the filter's reason codes, never the matched text. A gate posts each full detail once per artifact and text, with its header (run state `ask_detail`): a gate that runs again, and a path review that asks again after a refused text, reuse the comment, while a specification rework or a new round posts a new one.
 
 ## Issue intake and triage
 

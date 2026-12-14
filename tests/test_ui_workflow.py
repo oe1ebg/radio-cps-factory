@@ -447,20 +447,22 @@ class UiGateTests(UiCase):
     def test_the_batch_approval_names_the_ids_it_is_meant_to_close_and_no_gap(self):
         self.looped()
         line = self.gates.ui_closing_line(1)
-        self.assertEqual(line, "\n\nThis batch is meant to close: UI-0003.")
+        self.assertEqual(line, "This batch is meant to close: UI-0003.")
         revision, state = self.state.get()
         state["loops"]["1"].update(verified={**state["loops"]["1"]["verified"], "plan": True})
         state["loops"]["1"].pop("plan_result")
         state["loop_open"] = 1
         self.state.put(revision, state)
+        given = []
 
         class Bench:
             def bench_plan_result(self, data):
-                return {"status": "PASS", "batch": "BATCH-TEXT", "reason": ""}
+                given.append(data)
+                return {"status": "PASS", "ask": "ASK-TEXT", "reason": ""}
         with patch.object(analyze_gates.AnalyzeGates, "bench", lambda self, number, create=True: Bench()):
             planned = self.gates.analyze_plan_result({})
-        self.assertEqual(planned["batch"], "BATCH-TEXT" + line)
-        self.assertNotIn("failed read", planned["batch"])
+        self.assertEqual(planned["ask"], "ASK-TEXT")
+        self.assertEqual(given[0]["closing"], line)  # the bench gate puts it into the ask as a reason
 
 
 class UiRootTests(UiCase):
@@ -556,6 +558,10 @@ class UiOutboundTests(publish.PublishCase):
         for text in texts:
             for word in planted:
                 self.assertNotIn(word, text)
+        self.assertTrue(outputs[8]["attention"].endswith(" have a conflict. Their IDs, grades and conflicts are in the "
+                                                         "full detail. Full detail: run artifact ui/report.md"),
+                        outputs[8]["attention"])
+        self.assertIn("observations are new", outputs[8]["attention"])
         self.assertIn("| New observations | 5 |", created["body"])
         self.assertIn("| UI-0001 | C | - | - |\n| UI-0002 | E | - | - |\n| UI-0003 | ? | capture | - |\n"
                       "| UI-0004 | C | - | - |\n| UI-0005 | E | - | UI-0004 |\n", created["body"])

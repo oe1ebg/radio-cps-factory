@@ -80,6 +80,8 @@ RADIO_PORT, SECOND_PORT = (("/dev/cu.debug-console", "/dev/cu.Bluetooth-Incoming
 APP_MODE = {"GITHUB_APP_ID": "123", "GITHUB_APP_PRIVATE_KEY": "invented-key"}
 
 
+COMMENT_URL = "https://github.com/example/product/issues/7#issuecomment-2"  # a comment link gh may print
+
 class MemoryState:
     def __init__(self):
         self.revision, self.value, self.reads = 0, {}, 0
@@ -196,6 +198,25 @@ class Repo(unittest.TestCase):
         pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
                "identity_public": self.gates.identity()}
         return self.gates.init({"preflight": pre})
+
+    def from_product_issue(self):
+        """The run's project is a product project and the run came from issue 7: an ask's full detail is posted."""
+        context = self.gates.state.get()[1]["context"]
+        self.gates.update(context={**context, "policy_source": {"profile": "product"}}, intake={"issue": 7})
+
+    def posting(self, posted):
+        """A stand-in for the pack's only post of an issue comment (intake.post_linked): it records each comment body
+        in posted and answers with COMMENT_URL."""
+        def post_linked(number, text, cwd, execute=None):
+            posted.append(text)
+            return {"posted": True, "reason": ""}, COMMENT_URL
+        return patch.object(rcf.intake, "post_linked", post_linked)
+
+    def path_review(self, verdict):
+        """The full text of a verdict's path review: rounds/<n>/path-review.md, the full detail of its ask."""
+        self.assertTrue(verdict["paths_review"].endswith("Full detail: run artifact rounds/" + str(verdict["round"])
+                                                         + "/path-review.md"), verdict["paths_review"])
+        return (self.gates.artifacts / "rounds" / str(verdict["round"]) / "path-review.md").read_text(encoding="utf-8")
 
     def spec(self, **overrides):
         report = {"status": "READY", "title": "Wider channels", "commit_message": "feat(channels): widen the field",
@@ -3335,7 +3356,8 @@ class RoundTests(Repo):
         verdict = self.validated_round(extra=["src/extra.py", "docs/new.md"])
         self.assertEqual((verdict["ready"], verdict["stop"], verdict["ask"]), (False, False, True))
         self.assertIn("approval for files outside the approved affected_paths: docs/new.md, src/extra.py", verdict["reason"])
-        self.assertIn("- docs/new.md\n- src/extra.py", verdict["paths_review"])
+        self.assertIn("- docs/new.md\n- src/extra.py", self.path_review(verdict))
+        self.assertIn("Paths: docs/new.md. src/extra.py. Full detail:", verdict["paths_review"])
         self.assertTrue((self.repo / "src/extra.py").exists())  # the work stays on the branch
         with self.assertRaisesRegex(ValueError, "No ready verdict"):
             self.gates.publish({})
@@ -3403,7 +3425,7 @@ class RoundTests(Repo):
         verdict = self.gates.verdict({"start": start})
         self.assertEqual((verdict["stop"], verdict["ask"]), (False, True))
         self.assertIn("its work so far is committed at " + self.git("rev-parse", "HEAD")[:12], verdict["paths_review"])
-        self.assertIn("- src/cli.py", verdict["paths_review"])
+        self.assertIn("- src/cli.py", self.path_review(verdict))
 
     def drifted_round(self):
         """Round 1 changes docs/new.md outside the scope, and QA fails, so the round is not ready."""
@@ -3615,7 +3637,7 @@ class RoundTests(Repo):
                                           "needed_paths": ["src/cli.py"]}})
         verdict = self.gates.verdict({"start": start})
         self.assertEqual((verdict["stop"], verdict["ask"]), (False, True))
-        self.assertIn("- docs/new.md\n- src/cli.py", verdict["paths_review"])
+        self.assertIn("- docs/new.md\n- src/cli.py", self.path_review(verdict))
 
     def test_a_blocked_request_leaves_out_protected_files_of_earlier_rounds(self):
         verdict = self.drifted_round()
@@ -3624,8 +3646,8 @@ class RoundTests(Repo):
             self.gates.checkpoint({"report": {"status": "BLOCKED", "summary": "s", "needed_paths": ["src/cli.py"]}})
             verdict = self.gates.verdict({"start": start})
         self.assertTrue(verdict["ask"], verdict)
-        self.assertIn("- docs/new.md\n- src/cli.py", verdict["paths_review"])
-        self.assertNotIn("src/gate.py", verdict["paths_review"])
+        self.assertIn("- docs/new.md\n- src/cli.py", self.path_review(verdict))
+        self.assertNotIn("src/gate.py", self.path_review(verdict) + verdict["paths_review"])
 
     def test_blocked_with_already_approved_paths_after_some_work_runs_the_checks(self):
         self.approved()
@@ -3644,7 +3666,7 @@ class RoundTests(Repo):
         verdict = self.gates.verdict({"start": start})
         self.assertEqual((verdict["stop"], verdict["ask"]), (False, True))  # src/channels.py is already approved
         self.assertIn("The test module must change too.", verdict["paths_review"])
-        self.assertIn("- tests/test_channels.py", verdict["paths_review"])
+        self.assertIn("- tests/test_channels.py", self.path_review(verdict))
         again = self.gates.round_start({"decision": {"decision": "approve"}})
         self.assertEqual((again["allowed"], again["implement"]), (True, True))  # now the implementer works
         self.assertIn("tests/test_channels.py", self.gates.approved()["affected_paths"])
@@ -3678,8 +3700,39 @@ class RoundTests(Repo):
                      "Approve with text to give the implementer an answer or a decision; the next round works with it "
                      "(an approval without text does not answer a question and is refused). "
                      "Reject to stop the run. Approval does not authorize merging."):
-            self.assertIn(text, verdict["paths_review"])
-        self.assertNotIn("affected_paths:\n", verdict["paths_review"])  # no paths in this question
+            self.assertIn(text, self.path_review(verdict))
+        self.assertNotIn("affected_paths:\n", self.path_review(verdict))  # no paths in this question
+        self.assertIn("Looked in src and docs.", verdict["paths_review"])  # the notes are the ask's reasons
+
+    def test_a_product_issue_gets_the_path_review_once_also_when_the_owner_is_asked_again(self):
+        self.approved()
+        self.from_product_issue()
+        posted = []
+        with self.posting(posted):
+            verdict = self.blocked_round()
+            start = self.gates.round_start({"decision": {"decision": "approve", "text": "  "}})
+            again = self.gates.verdict({"start": start})
+        self.assertEqual(len(posted), 1)  # the ask again reuses the comment
+        self.assertTrue(posted[0].startswith("rcf-deliver run "))
+        self.assertIn("the path review of round 1 waits for the owner's decision. Approve or reject in the run, not "
+                      "here.\n\nThe implementer stopped and changed nothing. Its reason: The spec names paths", posted[0])
+        for text in (verdict["paths_review"], again["paths_review"]):
+            self.assertTrue(text.endswith(" Full detail: " + COMMENT_URL), text)
+            self.assertLessEqual(len(text), 1500)
+        self.assertIn("Your last text was not used:", again["paths_review"])
+        self.assertNotIn("not used", verdict["paths_review"])
+
+    def test_a_withheld_path_review_names_its_codes_and_the_artifact(self):
+        self.approved()
+        self.from_product_issue()
+        posted = []
+        with self.posting(posted):
+            verdict = self.blocked_round(notes=["Looked in /Users/someone/notes."])
+        self.assertEqual(posted, [])
+        self.assertIn("The path review was not posted on the issue: the leak filter withheld it (path).",
+                      verdict["paths_review"])
+        self.assertTrue(verdict["paths_review"].endswith("Full detail: run artifact rounds/1/path-review.md"))
+        self.assertNotIn("someone", json.dumps(self.gates.state.get()[1]["ask_detail"]))
 
     def test_a_blocked_question_approved_without_text_is_asked_again(self):
         # Issue #162: a plain retry only repeated the same question. A question needs an answer.
@@ -3808,7 +3861,7 @@ class RoundTests(Repo):
         self.gates.round_start({})
         verdict = self.blocked_report(None, "Needs the test module and a decision.", needed_paths=["tests/test_channels.py"])
         self.assertEqual(verdict["ask"], True)
-        self.assertIn("- tests/test_channels.py", verdict["paths_review"])
+        self.assertIn("- tests/test_channels.py", self.path_review(verdict))
         self.assertIn("Approve with text", verdict["paths_review"])
         again = self.gates.round_start({"decision": {"decision": "approve", "text": "Put it in tests."}})
         brief = json.loads(again["brief"])
@@ -5352,6 +5405,20 @@ class RadioTests(Repo):
         bad = [{"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "radio:nope"}]
         self.assertEqual(self.spec(requirements=bad)["status"], "STOP")
 
+    def test_a_product_issue_gets_the_radio_session_as_a_comment(self):
+        self.approve_radio()
+        self.assertTrue(self.validated_round()["ready"])
+        self.from_product_issue()
+        posted = []
+        with self.posting(posted):
+            plan = self.gates.radio_plan({})
+            again = self.gates.radio_plan({})  # the node runs again: same text, no second comment
+        self.assertEqual(len(posted), 1)
+        self.assertIn("the radio session for ", posted[0])
+        self.assertIn("Setup: Connect the radio", posted[0])
+        self.assertTrue(plan["session"].endswith("Radio checks: radio-read (read only). Full detail: " + COMMENT_URL))
+        self.assertEqual(again["session"], plan["session"])
+
     def test_rounds_validate_first_then_the_operator_session_runs_the_radio(self):
         self.approve_radio()
         verdict = self.validated_round()
@@ -5359,7 +5426,10 @@ class RadioTests(Repo):
         self.assertFalse(self.gates.result({})["ready"])  # validated, but the radio session is still pending
         plan, radio, result = self.session()
         self.assertTrue(plan["ready"])
-        self.assertIn("Setup: Connect the radio", plan["session"])
+        detail = (self.gates.artifacts / rcf.RADIO_SESSION).read_text(encoding="utf-8")
+        self.assertIn("Setup: Connect the radio", detail)  # the full detail of the operator's ask
+        self.assertIn("Radio checks: radio-read (read only). Full detail: run artifact radio-session.md", plan["session"])
+        self.assertLessEqual(len(plan["session"]), 1500)
         self.assertEqual(radio["status"], "PASS", radio)
         self.assertTrue(result["ready"], result)
         self.assertTrue((self.gates.artifacts / "rounds/1/radio/radio-read/image.bin").exists())
@@ -5427,9 +5497,9 @@ class RadioTests(Repo):
             probe.__exit__()
             os.kill(os.getpid(), signal.SIGTERM)
 
-        threading.Thread(target=cancel).start()
         with patch.dict(os.environ, {"RCF_FAKE_RADIO_SLEEP": "1.5"}):
             plan = self.gates.radio_plan({})
+            threading.Thread(target=cancel).start()  # after the plan: the cancel comes during the transfer
             with self.assertRaises(ValueError) as caught:
                 self.gates.radio({"decision": self.APPROVE if plan["ready"] else None})
         self.assertIn("cancelled during the radio session", str(caught.exception))
@@ -5581,7 +5651,8 @@ class SeveralRadiosTests(Repo):
             {"id": "t", "argv": [PY, ".factory-qa/t.py"], "requirement_ids": ["REQ-1"]}]}})
         self.assertTrue(self.gates.verdict({"start": start})["ready"])
         plan = self.gates.radio_plan({})
-        self.assertIn("Put beta into clone mode", plan["session"])
+        self.assertIn("Put beta into clone mode", (self.gates.artifacts / rcf.RADIO_SESSION).read_text(encoding="utf-8"))
+        self.assertIn("beta-read (read only).", plan["session"])
         with patch.dict(os.environ, env or {}):
             radio = self.gates.radio({"decision": {"decision": "approve"}})
         return radio, self.gates.result({})

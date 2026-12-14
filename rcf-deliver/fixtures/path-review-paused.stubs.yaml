@@ -5,7 +5,7 @@ fixture:
   expect: paused
   reached: [start, implement, checkpoint, qa, qa-run, verdict]
   resolved-text-contains:
-    path-review: PATHS-REVIEW-TEXT
+    path-review: "Paths: docs/new.md. Full detail: https://github.com/example/product/issues/7#issuecomment-2"
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 denials: {written: true}
@@ -36,7 +36,7 @@ qa:
   defects: []
 qa-run: {status: PASS}
 review-start: {review: false, reason: Reviewed at this commit in round 1}
-verdict: {ready: false, stop: false, ask: true, reason: needs the owner's approval, paths_review: PATHS-REVIEW-TEXT}
+verdict: {ready: false, stop: false, ask: true, reason: needs the owner's approval, paths_review: "Round 1 changed files outside the approved affected_paths. Every check and independent QA passed at 0123456789ab. Approve to add these paths to the order's affected_paths; the run continues and keeps its work. Reject to stop the run. Approval does not authorize merging. Paths: docs/new.md. Full detail: https://github.com/example/product/issues/7#issuecomment-2"}
 request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 issue-start: {posted: false, reason: not_from_issue}
 issue-path-ask: {posted: false, reason: not_from_issue}
