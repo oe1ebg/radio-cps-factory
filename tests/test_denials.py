@@ -139,12 +139,13 @@ class NodeTests(Denials):
             with self.assertRaisesRegex(ValueError, "git does not ignore"):
                 self.gates.denials({})
         self.assertFalse((self.repo / rcf.AGENT_SETTINGS).exists())
+        self.assertFalse((self.repo / rcf.AGENT_SKILL_DIR).exists())
 
     def test_finish_removes_the_files_and_keeps_other_claude_files(self):
         self.start_oracle()
         self.gates.denials({})
         result = self.gates.finish({})
-        self.assertEqual(sorted(result["removed"]), sorted([rcf.AGENT_SETTINGS, rcf.AGENT_IGNORE]))
+        self.assertEqual(sorted(result["removed"]), sorted([rcf.AGENT_SETTINGS, rcf.AGENT_IGNORE, rcf.AGENT_SKILL_DIR]))
         self.assertFalse((self.repo / ".claude").exists())
         self.gates.denials({})
         self.write(".claude/commands/own.md", "a project file\n")
@@ -183,6 +184,80 @@ class NodeTests(Denials):
         self.gates.clear_sandbox_leftovers()  # the checkpoint and the QA gate start with it
         self.assertEqual(rcf.changed(self.repo), [])
         self.assertTrue((self.repo / rcf.AGENT_SETTINGS).is_file())
+
+
+class SkillTests(Denials):
+    """The denials gate places the pack's skill in the checkout's .claude/skills for the agent nodes that name it. The
+    nodes name it as optional, so a skill the gate cannot place never stops the run."""
+    def files(self, folder):
+        return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    def test_the_gate_places_the_pack_copy_hidden_from_git_and_finish_removes_it(self):
+        self.start_oracle()
+        self.assertEqual(self.gates.denials({}), {"written": True})
+        placed = self.files(self.repo / rcf.AGENT_SKILL_DIR)
+        self.assertEqual(placed, {**self.files(rcf.pack_skill()),
+                                  Path(rcf.AGENT_SKILL_MARK): rcf.AGENT_SKILL_MARK_TEXT.encode()})
+        self.assertIn(Path("references/rules.md"), placed)
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+        self.assertIn("Edit(/" + str(self.repo / rcf.AGENT_SKILL_DIR) + "/**)", self.rules())
+        self.assertEqual(self.gates.denials({}), {"written": True})  # a resume replaces the gate's own copy
+        self.gates.finish({})
+        self.assertFalse((self.repo / ".claude").exists())
+
+    def test_a_missing_pack_copy_writes_the_denials_without_the_skill(self):
+        self.start_oracle()
+        with patch.object(rcf, "pack_skill", return_value=self.root / "no-skill"):
+            self.assertEqual(self.gates.denials({}), {"written": True})
+        self.assertTrue((self.repo / rcf.AGENT_SETTINGS).is_file())
+        self.assertFalse((self.repo / ".claude/skills").exists())
+
+    def test_a_pack_copy_with_a_link_is_not_placed(self):
+        source = self.root / "pack-skill"
+        shutil.copytree(rcf.pack_skill(), source)
+        (source / "link").symlink_to(self.oracle)
+        self.start_oracle()
+        with patch.object(rcf, "pack_skill", return_value=source):
+            self.assertEqual(self.gates.denials({}), {"written": True})
+        self.assertFalse((self.repo / ".claude/skills").exists())
+
+    def test_a_linked_skills_folder_gets_no_skill(self):
+        self.start_oracle()
+        (self.root / "elsewhere").mkdir()
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude/skills").symlink_to(self.root / "elsewhere")
+        self.assertEqual(self.gates.denials({}), {"written": True})
+        self.assertEqual(list((self.root / "elsewhere").iterdir()), [])
+
+    def test_the_projects_own_skill_of_that_name_wins_and_stays(self):
+        self.write(rcf.AGENT_SKILL_DIR + "/SKILL.md", "the project's own\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "project skill")
+        self.start_oracle()
+        self.gates.denials({})
+        self.assertEqual(self.files(self.repo / rcf.AGENT_SKILL_DIR), {Path("SKILL.md"): b"the project's own\n"})
+        self.gates.finish({})
+        self.assertEqual(self.files(self.repo / rcf.AGENT_SKILL_DIR), {Path("SKILL.md"): b"the project's own\n"})
+
+    def test_an_untracked_folder_without_the_mark_stays(self):
+        self.start_oracle()
+        self.write(rcf.AGENT_SKILL_DIR + "/SKILL.md", "someone else's\n")
+        self.gates.denials({})
+        self.gates.finish({})
+        self.assertEqual(self.files(self.repo / rcf.AGENT_SKILL_DIR), {Path("SKILL.md"): b"someone else's\n"})
+
+    def test_a_staged_skill_file_never_reaches_a_commit(self):
+        self.start_oracle()
+        self.gates.denials({})
+        self.write("src/channels.py", "def width():\n    return 8\n")
+        self.git("add", "-f", rcf.AGENT_SKILL_DIR)  # what an agent's shell can do
+        self.git("add", "-A")
+        self.gates.signed_commit("feat(channels): widen the field")
+        self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD"), "src/channels.py")
+        self.assertEqual(rcf.changed(self.repo), [])
+        self.gates.finish({})
+        self.assertFalse((self.repo / ".claude").exists())
 
 
 class SecretsTests(Denials):

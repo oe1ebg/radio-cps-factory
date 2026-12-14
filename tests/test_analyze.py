@@ -1179,10 +1179,12 @@ class DenialAndIntakeTests(AnalyzeCase):
         self.assertEqual(rcf.changed(self.repo), [])  # git sees neither the settings nor the MCP configuration
         settings = json.loads((self.repo / rcf.AGENT_SETTINGS).read_text(encoding="utf-8"))
         self.assertTrue(any("/.ssh" in rule for rule in settings["permissions"]["deny"]))
+        self.assertTrue((self.repo / rcf.AGENT_SKILL_DIR / "SKILL.md").is_file())
         (self.root / "tools" / ("volume-rcf-rea-" + RUN_ID)).write_text("", encoding="utf-8")
         self.gates.analyze_finish({})
         self.assertFalse((self.repo / analyze_gates.MCP_DIR).exists())
         self.assertFalse((self.repo / rcf.AGENT_SETTINGS).exists())
+        self.assertFalse((self.repo / rcf.AGENT_SKILL_DIR).exists())
         self.assertFalse((self.root / "tools" / ("volume-rcf-rea-" + RUN_ID)).exists())
         self.gates.analyze_finish({})  # a second finish finds nothing to do
 
