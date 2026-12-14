@@ -30,6 +30,17 @@ class PublicationPolicyTests(unittest.TestCase):
     def check(self, policy):
         analyze.validate_analyze(policy, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
 
+    def test_publication_ready_is_off_by_default_and_needs_a_pull_request(self):
+        self.assertFalse(analyze.publication_ready(base.analyze_policy()))
+        self.check(base.whole_policy(publication="pull-request", publication_ready=True))
+        self.check(base.whole_policy(publication_ready=False))
+        for name, policy in {"string": base.whole_policy(publication="pull-request", publication_ready="true"),
+                             "number": base.whole_policy(publication="pull-request", publication_ready=1),
+                             "local": base.whole_policy(publication="local", publication_ready=True),
+                             "default local": base.whole_policy(publication_ready=True)}.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.check(policy)
+
     def test_local_and_pull_request_pass_and_local_is_the_default(self):
         for value in ("local", "pull-request"):
             self.check(base.whole_policy(publication=value))
@@ -104,6 +115,7 @@ class PublishCase(base.AnalyzeCase):
         self.alive = {OTHER_RUN: True}
         self.listed, self.listed_exit = "[]", 0
         self.gh_calls: list[list[str]] = []
+        self.views: list[dict] = []  # answers of `gh pr view`; the last one repeats
         self.typed = F.Forge()
         rcf.FORGE_MEMO.clear()
         self.gates = self.make()
@@ -126,6 +138,9 @@ class PublishCase(base.AnalyzeCase):
                 if argv[1:3] == ["pr", "list"]:
                     return {"argv": argv, "exit_code": self.listed_exit, "stdout": self.listed, "stderr": "",
                             "timed_out": False}
+                if argv[1:3] == ["pr", "view"] and self.views:
+                    answer = self.views.pop(0) if len(self.views) > 1 else self.views[0]
+                    return {"argv": argv, "exit_code": 0, "stdout": json.dumps(answer), "stderr": "", "timed_out": False}
                 raise AssertionError("unexpected gh call " + " ".join(argv[:3]))
             return real(argv, *args, **kwargs)
         self.typed.other = fake
@@ -334,6 +349,10 @@ class PublishTests(PublishCase):
         commit = self.head()
         published = self.publish()
         self.assertEqual((published["status"], published["pr_url"]), ("PR_OPEN", PR_URL), published["reason"])
+        self.assertFalse(published["ready_due"])  # publication_ready is off: the ready node does not run
+        with self.forge():
+            self.assertEqual(self.gates.analyze_ready({})["status"], "SKIPPED")
+        self.assertIn("This PR stays a draft", (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8"))
         self.assertTrue(self.remote_has_branch())
         pushed = subprocess.run(["git", "rev-parse", BRANCH], cwd=self.origin, check=True, capture_output=True,
                                 text=True).stdout.strip()
@@ -907,6 +926,113 @@ class TopicBesideRepositoryTests(PublishCase):
         self.assertIn(analyze_gates.LOCK_HELD, published["reason"])
         self.assertFalse(self.remote_has_branch())
         self.assertEqual(self.lock.value, {})
+
+
+def pr_view(head, **changes):
+    """The JSON of `gh pr view` for the run's result PR: a draft to main whose one check passed."""
+    found = {"number": 1, "url": PR_URL, "headRefName": BRANCH, "headRefOid": head, "baseRefName": "main",
+             "isDraft": True, "isCrossRepository": False, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT",
+             "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}], "labels": []}
+    found.update(changes)
+    return found
+
+
+class ReadyCase(PublishCase):
+    """publication_ready (docs/analyze.md, Publication): the ready node applies rcf-deliver's ready rule to the result
+    PR. TOP holds the top-level policy keys of the case."""
+    TOP: dict = {}
+
+    def write_policy(self, **overrides):
+        policy = base.whole_policy(**{"publication_ready": True, **overrides})
+        self.write(".archon/radio-cps-factory.json", json.dumps({**policy, **self.TOP}))
+
+    def ready(self, *views):
+        self.committed()
+        head = self.head()
+        published = self.publish()
+        self.assertEqual((published["status"], published["ready_due"]), ("PR_OPEN", True), published["reason"])
+        self.views = [pr_view(head, **v) for v in views]
+        self.notices.clear()
+        with self.forge():
+            found = self.gates.analyze_ready({})
+        self.assertEqual(base.conforms("ready", found), [])
+        return found
+
+    def ready_ops(self):
+        return [op for op, _ in self.typed.writes() if op in ("pr.ready", "pr.draft")]
+
+
+class ReadyTests(ReadyCase):
+
+    def test_a_green_pr_is_marked_ready_and_the_run_records_it(self):
+        found = self.ready({})
+        self.assertEqual(found, {"status": "GREEN", "draft": False, "reasons": []})
+        self.assertEqual(self.ready_ops(), ["pr.ready"])
+        self.assertEqual([op for op, _ in self.typed.writes()], ["pr.create", "pr.ready"])  # never a merge
+        saved = self.artifact("publication.json")["ready"]
+        self.assertEqual((saved["status"], saved["draft"], saved["reasons"]), ("GREEN", False, []))
+        self.assertEqual(self.state.value["publication"]["ready"], {"status": "GREEN", "reasons": [], "draft": False})
+        self.assertEqual(self.notices, ["Analysis result: the PR is marked ready"])
+        self.assertIn("marks this PR ready when the ready rule allows it",
+                      (self.root / "artifacts" / "pr-body.md").read_text(encoding="utf-8"))
+        final = self.gates.analyze_result({})
+        self.assertEqual((final["ok"], final["status"]), (True, "COMMITTED"))
+        self.assertIn("- Ready: GREEN, draft: false", (self.root / "artifacts" / "report.md").read_text(encoding="utf-8"))
+
+    def test_each_refusal_keeps_the_draft_records_its_reason_and_passes(self):
+        failed = [{"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        running = [{"name": "unit", "status": "IN_PROGRESS", "conclusion": ""}]
+        cases = {"conflict": ({"mergeable": "CONFLICTING"}, "RED"),
+                 "checks-failed": ({"statusCheckRollup": failed}, "RED"),
+                 "checks-pending": ({"statusCheckRollup": running}, "PENDING"),
+                 "head-changed": ({"headRefOid": "b" * 40}, "SKIPPED"),
+                 "conflict-label": ({"labels": [{"name": rcf.CONFLICT_LABEL}]}, "RED"),
+                 "mergeable-unknown": ({"mergeable": "UNKNOWN"}, "PENDING")}
+        for reason, (changes, status) in cases.items():
+            with self.subTest(reason):
+                self.setUp()
+                found = self.ready(changes)
+                self.assertEqual(found, {"status": status, "draft": True, "reasons": [reason]})
+                self.assertEqual(self.ready_ops(), [])
+                saved = self.artifact("publication.json")["ready"]
+                self.assertEqual((saved["status"], saved["draft"], saved["reasons"]), (status, True, [reason]))
+                self.assertEqual(self.notices, ["Analysis result: the PR stays a draft (" + reason + ")"])
+                self.assertEqual(self.gates.analyze_result({})["status"], "COMMITTED")
+
+    def test_unfinished_checks_are_waited_for_up_to_ci_wait_seconds(self):
+        running = {"statusCheckRollup": [{"name": "unit", "status": "IN_PROGRESS", "conclusion": ""}]}
+        self.assertEqual(self.ready(running, running, {})["status"], "GREEN")
+        self.assertEqual(self.slept, [rcf.CI_POLL_SECONDS] * 2)
+        self.assertEqual(self.ready_ops(), ["pr.ready"])
+
+    def test_a_refused_ready_stays_a_draft_and_is_recorded(self):
+        self.typed.fail.add("pr.ready")
+        found = self.ready({})
+        self.assertEqual(found, {"status": "GREEN", "draft": True, "reasons": []})
+        self.assertIn("draft_error", self.artifact("publication.json")["ready"])
+        self.assertEqual(self.notices, ["Analysis result: the PR stays a draft (not-marked)"])
+
+
+class ReadyWaitTests(ReadyCase):
+    TOP = {"ci_wait_seconds": 60}
+
+    def test_the_wait_ends_at_ci_wait_seconds(self):
+        running = {"statusCheckRollup": [{"name": "unit", "status": "IN_PROGRESS", "conclusion": ""}]}
+        self.assertEqual(self.ready(running)["status"], "PENDING")
+        self.assertEqual(sum(self.slept), 60)
+        self.assertEqual(self.ready_ops(), [])
+
+
+class ReadyWithoutChecksTests(ReadyCase):
+    TOP = {"ci_checks": False}
+
+    def test_ci_checks_false_skips_only_the_checks(self):
+        failed = [{"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        self.assertEqual(self.ready({"statusCheckRollup": failed})["status"], "GREEN")
+        self.assertEqual(self.ready_ops(), ["pr.ready"])
+        self.setUp()
+        self.assertEqual(self.ready({"statusCheckRollup": [], "mergeable": "CONFLICTING"})["reasons"], ["conflict"])
+        self.assertEqual(self.ready_ops(), [])
 
 
 class LocalPublishTests(PublishCase):

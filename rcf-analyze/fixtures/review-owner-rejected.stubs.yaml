@@ -48,7 +48,7 @@ review-ask: {posted: false, reason: not_from_issue}
 review-owner: {decision: reject, text: ""}
 result-check: {status: REFUSED, commit: "", confirmed: 0, files: 2, failing: [], covered: -1, total: -1, reason: The owner did not approve the result with its kept review findings}
 finish: {}
-publish: {status: SKIPPED, pr_url: "", reason: No committed result}
+publish: {status: SKIPPED, pr_url: "", reason: No committed result, ready_due: false}
 result: {ok: false, status: REFUSED, reason: The owner did not approve the result with its kept review findings, report: REPORT-FILE, codes: review, open: 0}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}

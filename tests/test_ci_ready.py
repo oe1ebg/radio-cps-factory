@@ -111,6 +111,25 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual((found["ready"], found["state"], found["reasons"]), (False, "SKIPPED", [reason]))
         self.assertEqual(self.rule(view(isCrossRepository=None))["state"], "UNREADABLE")
 
+    def test_a_caller_can_admit_its_own_run_branches(self):
+        """rcf-analyze passes its prefix (publication_ready); the default admits delivery branches only."""
+        analysis = view(headRefName="archon/task-rcf-analyze-5")
+        self.assertEqual(self.rule(analysis)["reasons"], ["not-run-branch"])
+        self.assertTrue(self.rule(analysis, branch_prefix="archon/task-rcf-analyze-")["ready"])
+        self.assertEqual(self.rule(branch_prefix="archon/task-rcf-analyze-")["reasons"], ["not-run-branch"])
+
+    def test_ready_reasons_lists_every_code_the_rule_gives(self):
+        """The outbound notices of rcf-analyze admit READY_REASONS only."""
+        given = set()
+        for value in (None, view(headRefOid=""), view(baseRefName="dev", headRefName="x", isCrossRepository=True),
+                      view(headRefName=None), view(isCrossRepository=None), view(mergeable="CONFLICTING"),
+                      view(mergeable="UNKNOWN"), view(mergeable=""), view(labels=None),
+                      view(labels=[{"name": "factory:conflict"}]), view(statusCheckRollup=None),
+                      view(statusCheckRollup=[check(conclusion="FAILURE"), check("b", "QUEUED", "")]),
+                      view(statusCheckRollup=[])):
+            given.update(rcf.pr_ready(value, "main", "b" * 40)["reasons"])
+        self.assertEqual(given, set(rcf.READY_REASONS))
+
     def test_the_conflict_label_of_the_refresh_keeps_the_draft(self):
         """Issue #290: the head can be green while its merge with the target failed the checks."""
         found = self.rule(view(labels=[{"name": "bug"}, {"name": "factory:conflict"}]))

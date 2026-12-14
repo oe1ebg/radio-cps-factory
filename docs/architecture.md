@@ -555,7 +555,7 @@ Runs after success and failure. Removes QA scratch and the agents' read denials.
 
 **All of these must hold**
 
-- Its base is `target_branch`, its head is a factory run branch and it is not from a fork.
+- Its base is `target_branch`, its head is a run branch of the caller's workflow and it is not from a fork: `archon/task-rcf-deliver-…` by default, `archon/task-rcf-analyze-…` in `rcf-analyze`'s `ready` node ([Publication](analyze.md#publication)).
 - It does not carry the label `factory:conflict`, which the [refresh](#refresh-of-open-prs) sets and a person removes. A green head can still fail its checks once merged with the target.
 - Its head commit is the commit the caller expects: the commit `publish` pushed, or, for the later paths, the head that the same `gh pr view` call shows.
 - GitHub shows no conflict with the base: `mergeable` is `MERGEABLE` and `mergeStateStatus` is not `DIRTY`; `UNKNOWN` means "not yet", never "yes".
@@ -578,6 +578,7 @@ The rule returns ready yes or no, reason codes, and the names of the checks that
 - It writes `draft` and `ci` (`status` GREEN, RED, PENDING, UNREADABLE or SKIPPED, `failed`, `unfinished`, `reasons`) to `publication.json` and the run state, and sends one notice with the check names, each cut to 40 characters, at most ten.
 - When the forge cannot change the draft state, the PR keeps its state and `publication.json` records the error.
 - The node's timeout covers the longest `ci_wait_seconds` plus the gate margin.
+- The wait and the draft change are `settle_pr_ready` in `rcf.py`. `rcf-analyze`'s `ready` node (`analyze.publication_ready`) calls the same function for the result PR.
 
 #### Later ready paths
 
@@ -971,7 +972,7 @@ Before the first PR, the gate checks the automation identity as preflight does, 
 - Oracle checks, `generate`, QA and radio commands do not run, and neither do commit hooks.
 - The checks run on the merge commit in a temporary shared clone outside every project, with the device isolation and without the factory's secrets ([Devices](#devices)); the clone is removed.
 - Only a clean merge whose checks all pass is pushed, never with force. Before the push, the gate checks again that the branch has not moved or been deleted and that no run took it.
-- A ready delivery PR goes back to draft first, because the push starts its checks again; the [ready rule](#ready-rule) marks it ready when they pass. A failure to change the draft state is recorded (`draft_errors`) and never blocks the push. A ready analysis PR stays ready: no rule of the pack could mark it ready again.
+- A ready delivery PR goes back to draft first, because the push starts its checks again; the [ready rule](#ready-rule) marks it ready when they pass. A failure to change the draft state is recorded (`draft_errors`) and never blocks the push. A ready analysis PR stays ready: only its own run's `ready` node marks one, and that node does not run again.
 - With a GitHub merge queue on `target_branch`, a PR whose merge is clean is left to the queue when GitHub reports it mergeable. When GitHub reports a conflict that the target's merge drivers resolve, the refresh merges, checks and pushes it as without a queue. While GitHub has not computed mergeability (`mergeable-unknown`) or gives no value the refresh can read (`unreadable-mergeable`), the PR is skipped and read again next run. The factory never enqueues or merges a PR.
 
 ### When a person must step in

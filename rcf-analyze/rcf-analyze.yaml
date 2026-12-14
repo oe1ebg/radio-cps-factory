@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), reviewers that did not write the result check it against the hypotheses, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR, one analysis at a time per repository, or per topic with the policy's lock topic."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), reviewers that did not write the result check it against the hypotheses, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR (with publication_ready, marked ready when the ready rule allows it), one analysis at a time per repository, or per topic with the policy's lock topic."
 provider: claude
 worktree:
   enabled: true
@@ -157,12 +157,13 @@ display:
     - label: "End"
       cards:
         - title: "Finish"
-          text: "Ends sessions, frees the bench lock, removes volume, MCP file and denials, opens a draft PR if the policy says so, frees the analysis lock, and decides."
+          text: "Ends sessions, frees the bench lock, removes volume, MCP file and denials, opens a draft PR if the policy says so, frees the analysis lock, marks the PR ready if the policy says so and the ready rule allows it, and decides."
           icon: stop
           kind: gate
           covers:
             - finish
             - publish
+            - ready
             - result
             - issue-end
             - issue-failed
@@ -1944,7 +1945,36 @@ nodes:
           type: string
         reason:
           type: string
-      required: [status, pr_url, reason]
+        ready_due:
+          type: boolean
+      required: [status, pr_url, reason, ready_due]
+      additionalProperties: false
+
+  # Only with publication_ready, for a PR that publish opened: the ready rule of rcf-deliver's ci node. It never fails
+  # the run and never merges.
+  - id: ready
+    display:
+      label: "Ready"
+      text: "With publication_ready: waits for the checks and marks the result PR ready only when the ready rule allows it; otherwise it stays a draft."
+    mutates_checkout: false
+    depends_on: [publish]
+    when: "$publish.output.ready_due == true"
+    script: ready
+    runtime: bun
+    timeout: 7200000  # NODE_TIMEOUT_SECONDS["ready"] in .shared/analyze_gates.py
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [GREEN, RED, PENDING, UNREADABLE, SKIPPED]
+        draft:
+          type: boolean
+        reasons:
+          type: array
+          items:
+            type: string
+      required: [status, draft, reasons]
       additionalProperties: false
 
   - id: result
@@ -1952,7 +1982,7 @@ nodes:
       label: "Result"
       text: "Writes the report into the run's artifacts and decides the result."
     mutates_checkout: false
-    depends_on: [finish, publish]
+    depends_on: [finish, publish, ready]
     trigger_rule: all_done
     script: result
     runtime: bun
