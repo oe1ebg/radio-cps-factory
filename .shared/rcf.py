@@ -3623,10 +3623,10 @@ class Gates:
         published = self.publish_spec()
         why = list(parts["why"])
         if published["reason"] == intake.COMMENT_WITHHELD:
-            why.insert(1, "The full specification was not posted on the issue: the leak filter withheld it ("
+            why.insert(0, "The full specification was not posted on the issue: the leak filter withheld it ("
                        + ", ".join(published["codes"]) + ").")
-        check["review"] = ask.ask_text(parts["decided"], why, parts["decisions"], counted=parts["counted"],
-                                       extras=parts["extras"], detail=published["detail"])
+        check["review"] = ask.ask_text(parts["decided"], why, parts["decisions"], summary=parts["summary"],
+                                       counted=parts["counted"], extras=parts["extras"], detail=published["detail"])
         return check
 
     def publish_spec(self) -> dict[str, Any]:
@@ -3813,9 +3813,10 @@ class Gates:
         check["ask"] = {
             "decided": ("The specification \"" + str(report.get("title")) + "\" stopped before code was written. " if stopped
                         else "Approve the specification \"" + str(report.get("title")) + "\" before code is written. ")
-                       + str(report.get("summary", "")),
-            "why": [SPEC_ASK_HOW, *([refused] if refused else []),
-                    *[r for r in reasons if r != decided_reason], *(problems if stopped else [])],
+                       + SPEC_ASK_HOW,
+            "summary": str(report.get("summary", "")),
+            "why": [*([refused] if refused else []), *[r for r in reasons if r != decided_reason],
+                    *(problems if stopped else [])],
             "decisions": [*map(str, report.get("decisions") or []), *["Question: " + q for q in questions]],
             "counted": ("requirements", [str(r.get("id")) + " (" + str(r.get("verification")) + "): "
                                          + str(r.get("statement", "")) for r in reqs]),

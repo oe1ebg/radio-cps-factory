@@ -65,15 +65,16 @@ def head(reason: str) -> str:
     return sentence(reason[:end])
 
 
-def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, detail: str,
+def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, detail: str, summary: str = "",
              counted: tuple[str, Iterable[str]] | None = None, extras: Iterable[str] = ()) -> str:
-    """The ask: what is decided, why a person is needed, the decisions as "1) ... 2) ...", the counted list (for
-    example the requirements), the extras (paths, companions, trailers), then "Full detail: <detail>". At most LIMIT
-    characters. Shortened in this order until it fits: (1) drop the extras; (2) shorten each reason to its head;
-    (3) reduce the counted list to its count; (4) drop whole sentences from the end: the decisions, then the reasons,
-    then the decided part down to its first sentence. Last resort: the decided part is cut at a word boundary and ends
-    in "...". The ending is always kept."""
+    """The ask: what is decided (fixed sentences: the decision and how to answer), the summary, why a person is
+    needed, the decisions as "1) ... 2) ...", the counted list (for example the requirements), the extras (paths,
+    companions, trailers), then "Full detail: <detail>". At most LIMIT characters. Shortened in this order until it
+    fits: (1) drop the extras; (2) shorten each reason to its head; (3) reduce the counted list to its count; (4) drop
+    whole sentences from the end: the summary, then the reasons, then the decisions, then the decided part down to its
+    first sentence. Last resort: that sentence is cut at a word boundary and ends in "...". The ending is always kept."""
     decided_parts = [s for s in SENTENCE_END.split(plain(decided)) if s]
+    summary_parts = [s for s in SENTENCE_END.split(plain(summary)) if s]
     reasons = [s for s in map(sentence, why) if s]
     items = [s for s in map(sentence, decisions) if s]
     label, members = counted if counted else ("", ())
@@ -86,7 +87,8 @@ def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, deta
     def compose() -> str:
         numbered = " ".join(str(n) + ") " + d for n, d in enumerate(items, 1))
         more = (str(dropped) + " more decision" + ("s are" if dropped > 1 else " is") + " in the full detail.") if dropped else ""
-        return " ".join(p for p in (*decided_parts, *reasons, numbered, more, counted_text, *extra, ending) if p)
+        return " ".join(p for p in (*decided_parts, *summary_parts, *reasons, numbered, more, counted_text, *extra, ending)
+                        if p)
 
     text = compose()
     if len(text) > LIMIT:  # (1)
@@ -98,13 +100,12 @@ def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, deta
     if len(text) > LIMIT and listed:  # (3)
         counted_text = str(len(listed)) + " " + plain(label) + "."
         text = compose()
-    while len(text) > LIMIT and items:  # (4)
-        items.pop()
-        dropped += 1
-        text = compose()
-    while len(text) > LIMIT and reasons:
-        reasons.pop()
-        text = compose()
+    for parts in (summary_parts, reasons, items):  # (4)
+        while len(text) > LIMIT and parts:
+            parts.pop()
+            if parts is items:
+                dropped += 1
+            text = compose()
     while len(text) > LIMIT and len(decided_parts) > 1:
         decided_parts.pop()
         text = compose()

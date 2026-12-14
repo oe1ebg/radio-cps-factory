@@ -736,14 +736,14 @@ Radios and vendor software on another machine: see [Bench: remote radio host and
 Archon's Console shows an ask's text as one plain paragraph: it keeps no line breaks and renders no markdown. `.shared/ask.py` owns the format of an ask. The specification review uses it; the other asks still build their own text.
 
 - **Plain text.** Plain sentences, no markdown and no tables. Line markers, backticks, emphasis and table bars are removed, and a markdown link becomes `text (url)`. Globs such as `src/**` stay as they are.
-- **Order.** What is decided; why a person is needed (the fixed sentence on how to answer first, then the reasons); the decisions as numbered sentences, `1) ... 2) ...`; the counted list (the requirements); the extras (affected and always-affected paths, trailers, companions); and last `Full detail: <link or path>`.
+- **Order.** What is decided (fixed sentences: the decision and how to answer); the summary; why a person is needed (the reasons); the decisions as numbered sentences, `1) ... 2) ...`; the counted list (the requirements); the extras (affected and always-affected paths, trailers, companions); and last `Full detail: <link or path>`.
 - **Limit.** At most 1500 characters, the ending included.
 - **Shortening.** When the text is longer, it is shortened one step at a time until it fits:
   1. The extras are dropped.
   2. Each reason is shortened to its head, the text before its first `: ` or ` (`.
   3. The counted list becomes its count, for example `31 requirements.`
-  4. Whole sentences are dropped from the end: first the decisions (the text then says how many more are in the full detail), then the reasons, then the decided part down to its first sentence.
-- **Last resort.** If one sentence alone is still too long, it is cut at a word boundary and ends in `...`. This is the only cut inside a sentence. Nothing is cut inside a word, and the `Full detail:` ending is always kept.
+  4. Whole sentences are dropped from the end: first the summary, then the reasons, then the decisions (the text then says how many more are in the full detail), then the decided part down to its first sentence. What is decided and the numbered decisions go last.
+- **Last resort.** If the first decided sentence alone is still too long, it is cut at a word boundary and ends in `...`. This is the only cut inside a sentence. Nothing is cut inside a word, and the `Full detail:` ending is always kept.
 - **Full detail.** The full text is posted as one comment on the issue that started the run when the project's profile is `product` or `pack`, the run has an issue and the outbound leak filter finds nothing in the whole comment. The ask then ends with the comment's link. Otherwise nothing is posted and the ask names the run artifact by its path relative to the run's artifacts, for example `run artifact 00-specification.md`: for an oracle project, for an old policy file (it names no profile), for a run without an issue, for a failed post, and when the leak filter withholds the comment. A withheld comment adds a sentence to the ask with the filter's reason codes, never the matched text. The specification gate posts once per specification round and digest (run state `spec_detail`); a rework that asks again posts a new comment.
 
 ## Issue intake and triage

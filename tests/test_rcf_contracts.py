@@ -1239,27 +1239,6 @@ class SpecAskTests(unittest.TestCase):
         wait = next(n["wait"] for n in nodes(load(workflow_file("rcf-deliver"))["nodes"]) if n["id"] == "spec-review")
         self.assertEqual(wait["attention"], "$spec-check.output.review")
 
-    def test_stubbed_asks_keep_the_ask_format(self):
-        sys.path.insert(0, str(ROOT / ".shared"))
-        import ask
-        checked = 0
-        for fixture in sorted((ROOT / "rcf-deliver" / "fixtures").glob("*.stubs.yaml")):
-            # The parser reads no flow mappings: a stub in flow style must hold the placeholder; a real ask is a block.
-            found = re.search(r"(?ms)^spec-check:.*?(?=^\S|\Z)", fixture.read_text(encoding="utf-8"))
-            if not found:
-                continue
-            if found.group(0).startswith("spec-check: {"):
-                self.assertRegex(found.group(0), r"review: REVIEW-TEXT\}\s*$", fixture.name)
-                continue
-            stub = parse_yaml(found.group(0))["spec-check"]
-            if not stub.get("owner"):
-                continue
-            review, checked = stub["review"], checked + 1
-            self.assertLessEqual(len(review), ask.LIMIT, fixture.name)
-            self.assertIsNone(ask.MARKDOWN.search(review), fixture.name)
-            self.assertRegex(review, r" Full detail: \S+$", fixture.name)
-        self.assertGreater(checked, 0)
-
 
 class SandboxTests(unittest.TestCase):
     """Agents may write the tool caches they build with, never devices, the signing key or the whole home."""

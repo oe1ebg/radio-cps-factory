@@ -6,7 +6,7 @@ fixture:
   inputs: {issue: "7"}
   reached: [request, issue-start, spec-check, issue-spec-ask]
   resolved-text-contains:
-    spec-review: "Approval does not authorize merging. 1) Store the tone per channel or per zone? Requirements: REQ-1 (test): The editor stores the tone. Affected: src/channel.txt. Full detail: https://github.com/example/product/issues/7#issuecomment-1"
+    spec-review: "The channel editor gains a tone field. 1) Store the tone per channel or per zone? Requirements: REQ-1 (test): The editor stores the tone. Affected: src/channel.txt. Full detail: https://github.com/example/product/issues/7#issuecomment-1"
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 denials: {written: true}
@@ -28,7 +28,7 @@ spec-check:
   status: READY
   approval_required: true
   owner: true
-  review: "Approve the specification \"Add a tone field\" before code is written. The channel editor gains a tone field. Approve, with your decisions or answers as text, to continue; reject with text for a reworked specification, or without text to stop. Approval does not authorize merging. 1) Store the tone per channel or per zone? Requirements: REQ-1 (test): The editor stores the tone. Affected: src/channel.txt. Full detail: https://github.com/example/product/issues/7#issuecomment-1"
+  review: "Approve the specification \"Add a tone field\" before code is written. Approve, with your decisions or answers as text, to continue; reject with text for a reworked specification, or without text to stop. Approval does not authorize merging. The channel editor gains a tone field. 1) Store the tone per channel or per zone? Requirements: REQ-1 (test): The editor stores the tone. Affected: src/channel.txt. Full detail: https://github.com/example/product/issues/7#issuecomment-1"
 request: {request: "# Add a tone field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
 issue-start: {posted: true, reason: ""}
 issue-spec-ask: {posted: true, reason: ""}

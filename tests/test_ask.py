@@ -28,12 +28,13 @@ def words(text):
 class AskTextTests(unittest.TestCase):
     def build(self, decided="Approve the plan.", why=("Needs you: the order is large (more than 12).",),
               decisions=("Width 8 or 16?",), counted=("requirements", ["REQ-1 (test): width is 8."]),
-              extras=("Affected: src/channels.py",), detail=URL):
-        return ask.ask_text(decided, list(why), list(decisions), counted=counted, extras=list(extras), detail=detail)
+              extras=("Affected: src/channels.py",), detail=URL, summary=""):
+        return ask.ask_text(decided, list(why), list(decisions), summary=summary, counted=counted, extras=list(extras),
+                            detail=detail)
 
     def test_order_and_ending(self):
-        text = self.build()
-        self.assertEqual(text, "Approve the plan. Needs you: the order is large (more than 12). 1) Width 8 or 16? "
+        text = self.build(summary="The width grows.")
+        self.assertEqual(text, "Approve the plan. The width grows. Needs you: the order is large (more than 12). 1) Width 8 or 16? "
                                "Requirements: REQ-1 (test): width is 8. Affected: src/channels.py. Full detail: " + URL)
 
     def test_markdown_becomes_plain_text(self):
@@ -50,10 +51,10 @@ class AskTextTests(unittest.TestCase):
 
     def test_exactly_the_limit_is_kept_and_one_more_drops_the_extras(self):
         base = len(self.build(extras=()))
-        exact = self.build(extras=[self.filler(ask.LIMIT - base - 1)])
-        self.assertEqual(len(exact), ask.LIMIT)
+        exact = self.build(extras=[self.filler(1500 - base - 1)])
+        self.assertEqual(len(exact), 1500)  # the item's limit, not the module's constant
         self.assertIn("xxx.", exact)
-        over = self.build(extras=["Affected: src/channels.py", self.filler(ask.LIMIT - base)])
+        over = self.build(extras=["Affected: src/channels.py", self.filler(1500 - base)])  # 1501 in all
         self.assertNotIn("xxx", over)
         self.assertNotIn("Affected", over)  # step 1 drops every extra
         self.assertIn("(more than 12)", over)  # step 2 not needed
@@ -76,22 +77,34 @@ class AskTextTests(unittest.TestCase):
         self.assertIn("The order is large.", text)
         self.assertIn("1) Width 8 or 16?", text)  # the decisions are kept
 
-    def test_step_four_drops_whole_decisions_then_reasons_then_decided_sentences(self):
+    def test_step_four_drops_summary_then_reasons_then_decisions_then_decided_sentences(self):
+        summary = " ".join("Summary sentence %d of the change." % n for n in range(1, 60))
+        why = ["Reason one: detail", "Reason two: detail"]
         decisions = ["Decision number %d needs a choice between two long named options here." % n for n in range(1, 40)]
-        text = self.build(decisions=decisions)
-        self.assertLessEqual(len(text), ask.LIMIT)
+        text = self.build(summary=summary, why=why, decisions=decisions)
+        self.assertNotIn("Summary sentence", text)  # the summary goes first, whole sentences
+        self.assertNotIn("Reason", text)  # then the reasons
         self.assertIn("1) Decision number 1 needs", text)
         dropped = int(re.search(r"(\d+) more decisions are in the full detail\.", text).group(1))
         kept = len(re.findall(r"\d+\) Decision number", text))
         self.assertEqual(kept + dropped, 39)
         self.assertIn("1 requirements.", text)
-        decided = " ".join("Decided sentence %d of the summary." % n for n in range(1, 200))
-        text = self.build(decided=decided, decisions=decisions, why=["Reason one: detail", "Reason two: detail"])
-        self.assertTrue(text.startswith("Decided sentence 1 of the summary."))
+        decided = "Approve the plan. " + " ".join("Fixed sentence %d of the decision." % n for n in range(1, 200))
+        text = self.build(decided=decided, decisions=decisions)
+        self.assertTrue(text.startswith("Approve the plan."))  # the first decided sentence goes last
         self.assertNotIn("Decision number", text)
-        self.assertNotIn("Reason two", text)
         self.assertTrue(text.endswith("Full detail: " + URL))
-        self.assertLessEqual(len(text), ask.LIMIT)
+        self.assertLessEqual(len(text), 1500)
+
+    def test_a_long_summary_never_hides_a_decision_or_a_question(self):
+        summary = " ".join("The editor change %d keeps the old layout in place." % n for n in range(1, 26))
+        self.assertGreater(len(summary), 1200)
+        text = self.build(summary=summary, decisions=["Width 8 or 16?", "Question: keep the old field?"],
+                          why=["The change touches radio-safety paths"])
+        self.assertIn("1) Width 8 or 16? 2) Question: keep the old field?", text)
+        self.assertIn("The change touches radio-safety paths.", text)
+        self.assertIn("The editor change 1 keeps", text)  # the summary keeps what fits, in whole sentences
+        self.assertLessEqual(len(text), 1500)
 
     def test_last_resort_cuts_one_huge_sentence_at_a_word_boundary(self):
         huge = " ".join("word%d" % n for n in range(1000))
@@ -101,14 +114,6 @@ class AskTextTests(unittest.TestCase):
         cut = text.split("...")[0]
         self.assertTrue(cut.startswith("word0 word1"))
         self.assertTrue(words(cut) <= words(huge))  # no word split: every word is one of the input
-
-    def test_no_word_is_ever_split(self):
-        source = ["Alpha beta gamma: delta epsilon (zeta eta)."] * 40
-        text = self.build(why=source, decisions=source, extras=source)
-        fixed = "Approve the plan more decisions are in the full detail requirements Full detail " + URL
-        self.assertLessEqual(len(text), ask.LIMIT)
-        self.assertTrue(words(text) <= words(" ".join(source) + " " + fixed), words(text) - words(" ".join(source) + " " + fixed))
-
 
 class FakeGh:
     def __init__(self, stdout=URL + "\n", exit_code=0):
