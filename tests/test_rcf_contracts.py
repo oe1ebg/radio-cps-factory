@@ -1020,6 +1020,58 @@ class NodeTimeoutTests(unittest.TestCase):
         self.assertGreaterEqual(rcf.NODE_TIMEOUT_SECONDS["locate"], needed)
 
 
+def skill_problems(node, pack):
+    """Why a node's `skills:` entries are not what the pack allows: each entry names the pack's skill as optional
+    ({name, optional: true}), and the pack ships it. A required skill that cannot load refuses the whole run."""
+    sys.path.insert(0, str(ROOT / ".shared"))
+    import rcf
+    problems = []
+    for entry in node.get("skills") or []:
+        if not isinstance(entry, dict) or set(entry) != {"name", "optional"} or entry["optional"] is not True:
+            problems.append(node["id"] + ": the entry is not {name, optional: true}: " + repr(entry))
+        elif entry["name"] != rcf.AGENT_SKILL or not (pack / ".shared" / "skills" / entry["name"] / "SKILL.md").is_file():
+            problems.append(node["id"] + ": names a skill the pack does not ship: " + entry["name"])
+    return problems
+
+
+class SkillTests(unittest.TestCase):
+    """The pack ships one skill, plain-technical-english, in .shared/skills. Nodes that write prose for people name it
+    as optional; the denials gate places it in the checkout's .claude/skills, where these nodes find it."""
+    PROSE_NODES = {("rcf-deliver", "specification"), ("rcf-deliver", "implement"), ("rcf-deliver", "implement-opus"),
+                   ("rcf-analyze", "result-write"), ("rcf-bench", "analyse")}
+
+    def test_every_skill_entry_is_optional_and_shipped(self):
+        for workflow in workflows():
+            pack = REFRESH_PACK if REFRESH_PACK in workflow.parents else ROOT
+            for node in nodes(load(workflow)["nodes"]):
+                self.assertEqual(skill_problems(node, pack), [], workflow.name)
+
+    def test_a_required_or_unknown_skill_entry_is_found(self):
+        for entry in ("plain-technical-english", {"name": "plain-technical-english", "optional": False},
+                      {"name": "plain-technical-english"}, {"name": "invented-skill", "optional": True}):
+            self.assertEqual(len(skill_problems({"id": "n", "skills": [entry]}, ROOT)), 1, repr(entry))
+        self.assertEqual(len(skill_problems({"id": "n", "skills": [{"name": "plain-technical-english",
+                                                                     "optional": True}]}, REFRESH_PACK / "none")), 1)
+
+    def test_the_prose_nodes_name_the_skill(self):
+        named = set()
+        for workflow in workflows():
+            doc = load(workflow)
+            for node in nodes(doc["nodes"]):
+                if "skills" in node:
+                    named.add((workflow.stem, node["id"]))
+                    self.assertEqual(node.get("settingSources"), ["project"], node["id"])
+                    self.assertIn("denials", [n["id"] for n in nodes(doc["nodes"])], workflow.stem)
+        self.assertEqual(named, self.PROSE_NODES)
+
+    def test_the_pack_ships_one_skill(self):
+        sys.path.insert(0, str(ROOT / ".shared"))
+        import rcf
+        folder = ROOT / ".shared" / "skills"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [rcf.AGENT_SKILL])
+        self.assertIn("\nname: " + rcf.AGENT_SKILL + "\n", (folder / rcf.AGENT_SKILL / "SKILL.md").read_text(encoding="utf-8"))
+
+
 class LayoutTests(unittest.TestCase):
     """A folder with exactly one direct YAML file is a workflow, so fixtures live in fixtures/ and nowhere else."""
     def test_each_workflow_has_dry_run_fixtures_in_its_fixtures_folder(self):
@@ -1038,7 +1090,8 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual([str(p) for p in (ROOT / folder).rglob("*.y*ml")], [], folder)
 
     def test_the_refresh_pack_holds_its_own_copy_of_shared(self):
-        """A pack is installed and frozen alone, so it cannot reach ../.shared; plugin install refuses symlinks."""
+        """A pack is installed and frozen alone, so it cannot reach ../.shared; plugin install refuses symlinks. This
+        covers the skill in .shared/skills too."""
         def files(folder):
             return {p.relative_to(folder): p.read_bytes() for p in sorted(folder.rglob("*"))
                     if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"

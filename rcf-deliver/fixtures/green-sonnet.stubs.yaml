@@ -5,6 +5,8 @@
 # the radio session and the escalation. `publish` says its PR is due for the checks gate, so `ci` has a stub here.
 # The code review finds a note and no blocking finding: no verifier runs, and the lenses the route did not pick stay
 # unreached.
+# The dry run has no skill in the checkout's .claude/skills, so it also proves that the optional `skills:` entries of
+# specification and implement do not stop a run.
 # The oracle fan-out (node `oracle`, a `workflow:` node) is not covered by any fixture:
 # a reachable `workflow:` node fails a dry run by design. A live run covers it.
 fixture:

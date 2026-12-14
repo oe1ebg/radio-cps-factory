@@ -124,7 +124,7 @@ Node `denials`.
 
 **The rules**
 
-The gate writes `.claude/settings.json` into the checkout with permission deny rules: `Edit` for the settings file and its `.gitignore`, and `Read` for each of these:
+The gate writes `.claude/settings.json` into the checkout with permission deny rules: `Edit` for the settings file, its `.gitignore` and the skill folder (below), and `Read` for each of these:
 
 - the pinned oracle clones (`~/.archon/radio-cps-factory/oracles/`);
 - each oracle source that is a local directory;
@@ -135,9 +135,13 @@ The gate writes `.claude/settings.json` into the checkout with permission deny r
 
 Each path is written as given and resolved.
 
+**The skill**
+
+The gate also copies the pack's frozen plain-technical-english skill (`.shared/skills/plain-technical-english/`) to `.claude/skills/plain-technical-english/` in the checkout, with a mark file `.rcf-pack`. The agent nodes that write prose for people name it as optional (`skills:`). Archon 0.19 searches no pack folder, and a node with `settingSources: [project]` finds skills only in the checkout's `.claude/skills`. Do not install the skill into a user skill folder (`~/.claude/skills`): `archon validate` then rejects these nodes. The skill is optional, so the gate skips it without an error when it cannot place it: the pack has no copy, `.claude/skills` is a link or a file, or the project has its own skill of that name, which wins.
+
 **Kept out of git and artifacts**
 
-- That `.gitignore` hides both files from git: no commit carries them, and they are no change of a round or of a read-only node.
+- That `.gitignore` hides both files and the skill copy from git: no commit carries them, and they are no change of a round or of a read-only node.
 - A file the agent staged with `git add -f` leaves the index again before every gate commit and after every agent.
 - Every agent node of `rcf-deliver` loads project settings only (`settingSources: [project]`), so it reads these rules and no user settings.
 - The paths appear in no workflow file, artifact or run state.
@@ -145,7 +149,7 @@ Each path is written as given and resolved.
 **Preflight and cleanup**
 
 - Preflight refuses a checkout where the gate cannot write the file (the project tracks `.claude/settings.json` or `.claude/.gitignore`, an untracked `.claude/settings.json` of someone else, a linked `.claude` folder), a path that a rule cannot hold (a space or a pattern character), and a pack whose agent nodes do not all set `settingSources: [project]`.
-- `finish` removes both files, and so does the gate of a run stopped at the specification.
+- `finish` removes both files and the skill copy, and so does the gate of a run stopped at the specification.
 - The node runs again on every resume (`always_run`), before the failed node runs again, so no agent runs without its denials.
 - A run cancelled any other way keeps the files in its worktree; they hold paths only.
 

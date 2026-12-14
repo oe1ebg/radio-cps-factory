@@ -604,6 +604,9 @@ nodes:
     model: opus
     context: fresh
     settingSources: [project]
+    skills:
+      - name: plain-technical-english
+        optional: true
     allowed_tools: [Read, Grep, Glob]
     idle_timeout: 900000
     maxBudgetUsd: 6

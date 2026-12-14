@@ -2282,7 +2282,15 @@ def archon_env_files(cwd: Path | None = None) -> list[str]:
 # no change in a read-only node.
 AGENT_SETTINGS = ".claude/settings.json"
 AGENT_IGNORE = ".claude/.gitignore"
-AGENT_IGNORE_TEXT = "/.gitignore\n/settings.json\n"
+# The pack's plain-technical-english skill, for the agent nodes that name it (optional). Archon 0.19 searches no pack
+# folder, and a node with settingSources: [project] finds skills only in the checkout's .claude/skills. So the gate
+# copies the pack's frozen copy there, hides it with the same .gitignore and removes it with the settings. The mark file
+# tells the gate's copy from a project's own skill of that name, which wins.
+AGENT_SKILL = "plain-technical-english"
+AGENT_SKILL_DIR = ".claude/skills/" + AGENT_SKILL
+AGENT_SKILL_MARK = ".rcf-pack"
+AGENT_SKILL_MARK_TEXT = "Copied by the rcf pack for this run; removed at finish.\n"
+AGENT_IGNORE_TEXT = "/.gitignore\n/settings.json\n/skills/" + AGENT_SKILL + "/\n"
 # Characters a path may have in a rule. A rule is a gitignore pattern inside Read(...): *, ?, [, ], the backslash, !
 # and the parentheses are syntax there, and a space is not verified. Any other path fails closed.
 RULE_PATH = re.compile(r"/[A-Za-z0-9._/@+=,:~-]*")
@@ -2310,12 +2318,13 @@ def agent_denials(policy: dict[str, Any], cwd: Path) -> list[str]:
 
 def agent_settings(policy: dict[str, Any], cwd: Path) -> dict[str, Any]:
     """The checkout's .claude/settings.json for agent nodes: a Read deny rule for each denied path and everything below
-    it, under its given and its real name, and Edit deny rules for this file and its .gitignore, so an agent cannot
-    weaken them. A path that a rule cannot hold fails closed. In App mode it also blanks the installation token, the
-    server's port and the App settings in the agents' environment."""
+    it, under its given and its real name, and Edit deny rules for this file, its .gitignore and the skill folder the
+    gate places, so an agent cannot weaken or change them. A path that a rule cannot hold fails closed. In App mode it
+    also blanks the installation token, the server's port and the App settings in the agents' environment."""
     rules: list[str] = []
     targets = [("Read", p, ("", "/**")) for p in agent_denials(policy, cwd)]
     targets += [("Edit", str(cwd / name), ("",)) for name in (AGENT_SETTINGS, AGENT_IGNORE)]
+    targets.append(("Edit", str(cwd / AGENT_SKILL_DIR), ("", "/**")))
     for tool, path, suffixes in targets:
         for name in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
             if not RULE_PATH.fullmatch(name):
@@ -2353,24 +2362,65 @@ def agent_settings_ours(cwd: Path) -> bool:
         return False
 
 
-def write_agent_settings(policy: dict[str, Any], cwd: Path) -> list[str]:
-    """Write the agents' settings and the .gitignore that hides them, then prove that git does not see them. Returns
-    the rules. Fails closed: nothing is written when a problem is found, and a file that git sees is removed again
-    and is an error."""
+def write_agent_settings(policy: dict[str, Any], cwd: Path, settings: dict[str, Any] | None = None) -> list[str]:
+    """Write the agents' settings (agent_settings unless given) and the .gitignore that hides them, place the pack's
+    skill (place_agent_skill), then prove that git sees none of it. Returns the rules. Fails closed: nothing is
+    written when a problem is found, and a file that git sees is removed again and is an error."""
     problems = agent_settings_problems(cwd)
     if problems:
         raise ValueError("; ".join(problems))
-    settings = agent_settings(policy, cwd)
+    if settings is None:
+        settings = agent_settings(policy, cwd)
     (cwd / ".claude").mkdir(exist_ok=True)
     for name, text in ((AGENT_IGNORE, AGENT_IGNORE_TEXT), (AGENT_SETTINGS, json.dumps(settings, indent=2) + "\n")):
         temporary = cwd / (name + ".rcf-tmp")
         temporary.write_text(text, encoding="utf-8")
         os.replace(temporary, cwd / name)
-    seen = [n for n in changed(cwd) if n in (AGENT_SETTINGS, AGENT_IGNORE)]
+    placed = place_agent_skill(cwd)
+    seen = [n for n in changed(cwd)
+            if n in (AGENT_SETTINGS, AGENT_IGNORE) or (placed and n.startswith(AGENT_SKILL_DIR + "/"))]
     if seen:
         remove_agent_settings(cwd)
         raise ValueError("git does not ignore the agents' settings in this checkout: " + ", ".join(seen))
     return settings["permissions"]["deny"]
+
+
+def pack_skill() -> Path:
+    """The pack's frozen copy of the agents' skill."""
+    return pack_root() / ".shared" / "skills" / AGENT_SKILL
+
+
+def agent_skill_ours(cwd: Path) -> bool:
+    """The skill folder in the checkout is the gate's copy: not a link, nothing in it tracked, and its mark file holds
+    the gate's text."""
+    folder, mark = cwd / AGENT_SKILL_DIR, cwd / AGENT_SKILL_DIR / AGENT_SKILL_MARK
+    try:
+        return (not folder.is_symlink() and folder.is_dir() and not mark.is_symlink() and mark.is_file()
+                and mark.read_text(encoding="utf-8") == AGENT_SKILL_MARK_TEXT
+                and not git(cwd, "ls-files", "--", AGENT_SKILL_DIR))
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
+def place_agent_skill(cwd: Path) -> bool:
+    """Copy the pack's skill into the checkout's .claude/skills, for the agent nodes that name it. The nodes name it
+    as optional, so a skill the gate cannot place is no error: the gate writes nothing and returns False. That is the
+    case when the pack has no copy or the copy holds a link, when .claude/skills is a link or a file, or when a
+    skill folder of that name is there and is not the gate's (the project's own skill wins). The gate's own copy from
+    an earlier write, as on a resume, is replaced."""
+    source = pack_skill()
+    if not (source / "SKILL.md").is_file() or any(p.is_symlink() for p in source.rglob("*")):
+        return False
+    skills, folder = cwd / ".claude" / "skills", cwd / AGENT_SKILL_DIR
+    if skills.is_symlink() or (skills.exists() and not skills.is_dir()):
+        return False
+    if folder.exists() or folder.is_symlink():
+        if not agent_skill_ours(cwd):
+            return False
+        shutil.rmtree(folder)
+    shutil.copytree(source, folder, symlinks=True)
+    (folder / AGENT_SKILL_MARK).write_text(AGENT_SKILL_MARK_TEXT, encoding="utf-8")
+    return True
 
 
 def unprojected_agent_nodes(text: str) -> list[str]:
@@ -2408,10 +2458,16 @@ def user_settings_problems() -> list[str]:
 
 
 def remove_agent_settings(cwd: Path) -> list[str]:
-    """Remove the agents' settings that the gate wrote; anything else in .claude stays. Returns the removed paths."""
+    """Remove the agents' settings and the skill copy that the gate wrote; anything else in .claude stays. Returns the
+    removed paths."""
     if not agent_settings_ours(cwd):
         return []
     removed = []
+    if agent_skill_ours(cwd):
+        shutil.rmtree(cwd / AGENT_SKILL_DIR)
+        removed.append(AGENT_SKILL_DIR)
+        with contextlib.suppress(OSError):
+            (cwd / ".claude" / "skills").rmdir()  # only when nothing else is in it
     for name in (AGENT_SETTINGS, AGENT_IGNORE):
         if (cwd / name).exists() or (cwd / name).is_symlink():
             (cwd / name).unlink()
@@ -4375,9 +4431,11 @@ class Gates:
         return sorted(removed)
 
     def release_agent_settings(self) -> None:
-        """An agent can stage the ignored settings files (git add -f). Take them out of the index again, so no commit
-        carries them and no gate counts them as a change. Only when the gate wrote them and HEAD does not have them."""
-        staged = [n for n in (AGENT_SETTINGS, AGENT_IGNORE) if git(self.cwd, "ls-files", "--", n)
+        """An agent can stage the ignored settings files or the skill copy (git add -f). Take them out of the index
+        again, so no commit carries them and no gate counts them as a change. Only when the gate wrote them and HEAD
+        does not have them."""
+        names = [AGENT_SETTINGS, AGENT_IGNORE, *git(self.cwd, "ls-files", "-z", "--", AGENT_SKILL_DIR).split("\0")]
+        staged = [n for n in names if n and git(self.cwd, "ls-files", "--", n)
                   and execute(["git", "cat-file", "-e", "HEAD:" + n], self.cwd)["exit_code"] != 0]
         if staged and agent_settings_ours(self.cwd):
             git(self.cwd, "rm", "--cached", "-q", "--", *staged)
