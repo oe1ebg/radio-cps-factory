@@ -85,3 +85,53 @@ bindings:
   # The merge queue step (rcf-land-queue, docs/profiles.md "Merge queue step") has no binding here: it starts when the
   # Software Factory's land run ends, and a binding here cannot name another pack's workflow. tools/factory_bindings.py
   # writes that run-ended trigger.
+  # The item title on a Software Factory repository (docs/profiles.md, "Item titles"). tools/factory_bindings.py binds
+  # these three only for a Software Factory repository, and never registers them elsewhere. Two fire on the labels that
+  # start Software Factory work; their item prefixes are the Software Factory pack's own (its order and inspect label
+  # bindings), so the title lands on the item it works on. Keep them identical. The third fires on every new issue and
+  # has no item: the run titles the split member's item named by the issue's marker line, and does nothing otherwise.
+  item-title-from-issue-label:
+    workflow: rcf-item-title
+    resource: item-title
+    capacity: 1
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates:
+        - { field: subject.kind, equals: issue }
+        - { field: label.name, equals: factory }
+    item: { field: subject.number, prefix: issue- }
+    inputs:
+      repo: { event: repository.path }
+      number: { event: subject.number }
+      subject: { event: subject.kind }
+  item-title-from-pr-label:
+    workflow: rcf-item-title
+    resource: item-title
+    capacity: 1
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates:
+        - { field: subject.kind, equals: pr }
+        - { field: label.name, equals: factory-review }
+    item: { field: subject.number, prefix: pr- }
+    inputs:
+      repo: { event: repository.path }
+      number: { event: subject.number }
+      subject: { event: subject.kind }
+  item-title-from-member-issue:
+    workflow: rcf-item-title
+    resource: item-title
+    capacity: 1
+    overlap: queue
+    event:
+      kind: issue.lifecycle
+      actions: [opened]
+    inputs:
+      repo: { event: repository.path }
+      number: { event: subject.number }
+      subject: { event: subject.kind }
+      action: { event: event.action }

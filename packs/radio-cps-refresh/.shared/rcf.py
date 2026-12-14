@@ -131,7 +131,7 @@ POLICY_KEYS = frozenset((
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
     "ci_checks", "ci_wait_seconds", "always_affected",
-    "commit_trailers", "bench", "analyze", "check_niceness", "check_jobs"))
+    "commit_trailers", "bench", "analyze", "check_niceness", "check_jobs", "short_name"))
 
 
 # The metrics the workflows record. Archon reads a node's `metrics` output; the cards of .shared/metric-views.json read
@@ -1071,8 +1071,11 @@ RCF_PROFILES = ("oracle", "product")
 SF_PROFILES = ("site", "service", "pack")
 # The Software Factory settings that are values; its policy documents come only from the profile. merge_queue is no
 # setting of the Software Factory: it says whether tools/factory_bindings.py binds the merge queue step (rcf-land-queue).
+# Nor is short_name: it names the project in item titles (docs/profiles.md, "Item titles").
 SF_DESCRIPTOR_KEYS = frozenset(("validate_command", "in_work_label", "member_issues", "land_gate", "shadows",
-                                "drain", "drain_size", "merge_queue"))
+                                "drain", "drain_size", "merge_queue", "short_name"))
+SHORT_NAME = re.compile(r"[a-z0-9]{1,24}")
+SHORT_NAME_RULE = "short_name must be 1 to 24 lower-case letters and digits"
 LAND_GATES = ("shadow", "policy")
 URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|^git@|^[\w.-]+@[\w.-]+:")
 OUTSIDE_PATH = re.compile(r"^(?:[/~]|\\\\|[A-Za-z]:[\\/])")
@@ -1198,6 +1201,10 @@ def descriptor_leaks(descriptor: dict[str, Any], profile: dict[str, Any], extra_
                                 sorted(codes))
 
 
+def short_name_valid(value: Any) -> bool:
+    return isinstance(value, str) and bool(SHORT_NAME.fullmatch(value))
+
+
 def read_descriptor(text: str, family: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """The descriptor and its profile (family "rcf": the policy defaults; "sf": the Software Factory settings).
     The leak filter runs first, so no message names a string it has not passed. It does not validate the merged
@@ -1234,6 +1241,8 @@ def read_descriptor(text: str, family: str) -> tuple[dict[str, Any], dict[str, A
         problems.append("land_gate must be shadow or policy")
     if family == "sf" and not isinstance(descriptor.get("merge_queue", False), bool):
         problems.append("merge_queue must be true or false")
+    if family == "sf" and "short_name" in descriptor and not short_name_valid(descriptor["short_name"]):
+        problems.append(SHORT_NAME_RULE)
     if problems:
         raise PolicyRefused("descriptor_invalid", "; ".join(problems[:10]))
     return descriptor, profile
@@ -1284,6 +1293,8 @@ def validate_types(policy: dict[str, Any]) -> None:
     for key in ("target_remote", "target_branch", "spec_file", "requirement_pattern", "publication", "rulings_file"):
         if key in policy and (not isinstance(policy[key], str) or not policy[key]):
             raise ValueError("Policy " + key + " must be a non-empty string")
+    if "short_name" in policy and not short_name_valid(policy["short_name"]):
+        raise ValueError("Policy " + SHORT_NAME_RULE)
     tools = policy.get("required_tools", [])
     if not isinstance(tools, list) or any(not isinstance(x, str) or not x for x in tools):
         raise ValueError("Policy required_tools must be a list of strings")
@@ -7025,6 +7036,8 @@ def main() -> int:
             result = intake.run_comment(data)  # all three workflows; never fails the run (docs/intake.md)
         elif action == "issue_failed":
             result = issue_failed(data)  # all three workflows; never fails the run (docs/intake.md)
+        elif action == "item_title":
+            result = intake.run_item_title(data)  # rcf-item-title; never fails the run (docs/profiles.md)
         elif action.startswith("bench_"):
             import bench_gates  # the rcf-bench workflow (docs/bench.md); loaded only for its actions
             result = bench_gates.run_action(action, data)

@@ -1166,7 +1166,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn("exit", map_)
 
     def test_the_delivery_flow_leaves_the_child_run_out(self):
-        self.assertEqual(flow_stages(ROOT), {"rcf-triage", "rcf-bench", "rcf-analyze", "rcf-deliver"})
+        self.assertEqual(flow_stages(ROOT), {"rcf-triage", "rcf-bench", "rcf-analyze", "rcf-deliver", "rcf-item-title"})
         self.assertNotIn("rcf-oracle", flow_stages(ROOT))
 
     def test_the_check_finds_each_map_problem(self):

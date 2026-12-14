@@ -14,6 +14,9 @@ groups:
     blurb: "One change from request to a signed branch and a draft PR, checked by project, oracle and radio checks."
     kind: "build"
     stages: [rcf-deliver]
+  - name: "Item title"
+    blurb: "Only on a Software Factory repository: names the item a factory label starts, and each split member filed as an issue."
+    stages: [rcf-item-title]
 words:
   run: "run"
   round: "round"
@@ -38,6 +41,7 @@ The details are in [Architecture](docs/architecture.md). This page is the short 
 - **Analysis** (`rcf-analyze`). One question about the oracle material. Loops of hypotheses are graded, the gates keep the candidates, and a reviewed result is written. What stays unknown is listed as open questions. See [Analysis](docs/analyze.md).
 - **Delivery** (`rcf-deliver`). One change per run. This is the exit of the map: a delivered change is how an item leaves the factory. See [Deliver a change](docs/deliver.md).
 - **Merge queue** (`rcf-land-queue`). Not part of a delivery, and not a station of this map: no binding of this pack starts it. It is bound only for a Software Factory repository whose default branch requires the merge queue. When the Software Factory's land run on that repository stops, it adds an approved factory PR to the merge queue as the factory's GitHub App, or takes it out when a land rule fails. See [Merge queue step](docs/profiles.md#merge-queue-step).
+- **Item title** (`rcf-item-title`). Not part of a delivery either. It is bound only for a Software Factory repository. When the `factory` label starts a build on an issue, or `factory-review` a review on a pull request, it gives the item a title from the subject's title. When the split files a member as a new issue, it titles the member's item. The rcf workflows title their items in their own request gate. See [Item titles](docs/profiles.md#item-titles).
 
 ## Inside a delivery run
 
@@ -77,7 +81,7 @@ It has no card: a card cannot split by a dimension. `archon metrics rcf.runs --b
 ## How the map is checked
 
 A stage of the map is a workflow in the pack's flow: a workflow that a binding starts, or either end of a run-ended binding. A step inside a workflow is not a stage.
-`archon pack graph <pack> --json` lists them under `stages` with `inFlow`. That is how this map was settled: the flow of this pack is `rcf-triage`, `rcf-bench`, `rcf-analyze` and `rcf-deliver`.
+`archon pack graph <pack> --json` lists them under `stages` with `inFlow`. That is how this map was settled: the flow of this pack is `rcf-triage`, `rcf-bench`, `rcf-analyze`, `rcf-deliver` and `rcf-item-title`.
 `rcf-oracle` is a child run of `rcf-deliver`, so Archon refuses it as a stage.
 The contract tests and `tools/ci.sh` check that every stage is in exactly one group, that the exit is a stage, and that every card names a recorded metric.
 
