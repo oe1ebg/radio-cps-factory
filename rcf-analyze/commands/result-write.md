@@ -30,12 +30,16 @@ The checkout can already hold your change of an earlier round or of an interrupt
 
 ## Run the checks
 
-After you write the test, run each check of `analyze.checks` in the project policy (`$ARTIFACTS_DIR/policy.json`) with the `run_check` tool (input `{"id": "<check id>"}`), and fix your docs and test until they pass. It refuses a change outside the paths above or with a leak finding. The gate runs every check again and decides.
+After you write the test, run each check of `analyze.checks` in the project policy (`$ARTIFACTS_DIR/policy.json`) with the `run_check` tool (input `{"id": "<check id>"}`), and fix your docs and test until they pass. It refuses a change outside the paths above or with a leak finding. A refusal that names `data_name` means a test names the data folder or a data file.
+
+Read `test_rules` in every `run_check` result. Run `run_check` again after you write or edit any test, and once more before you return. When `test_rules` is not empty, fix the test until it is empty: `test` means a test reads a docs path or a Markdown file, or the change has no test yet. An empty `test_rules` does not mean the change passes: the gate runs every check again and decides.
 
 ## Rules for the test
 
 - The test checks code, not the docs: it must not read a file of the docs paths or any Markdown file, and must not compare the docs' wording. The gate refuses a test whose source names a docs folder, the notes file or its folder, or a `.md` file.
 - The test must not read the data folder, name its variable, or name a file of the manifest.
+- When no candidate has a byte layout, the test models the smallest layout fact the docs state.
+- Do not edit an existing test that counts or reads docs content. The gate checks the added lines of every test you touch. When the change needs such an edit, leave the test as it is and say so as an open point in `summary`.
 
 ## Rules
 

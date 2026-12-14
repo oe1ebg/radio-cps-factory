@@ -810,6 +810,11 @@ class AnalyzeWorkflowTests(unittest.TestCase):
         # The result agent's tool runs one check, so it allows what result-check allows for all of them.
         self.assertEqual(by_id["result-write"]["tools"]["run_check"]["timeout"],
                          gates.NODE_TIMEOUT_SECONDS["result-check"] * 1000)
+        # run_check reports result-check's test-rule codes, each one a code of a REFUSED result.
+        schema = by_id["result-write"]["tools"]["run_check"]["output_schema"]
+        self.assertEqual(tuple(schema["properties"]["test_rules"]["items"]["enum"]), gates.TEST_RULE_CODES)
+        self.assertIn("test_rules", schema["required"])
+        self.assertLessEqual(set(gates.TEST_RULE_CODES), set(gates.REFUSED_CODES))
         self.assertEqual(sorted("analyze_" + n.replace("-", "_") for n in
                                 [p.stem for p in (ROOT / "rcf-analyze" / "scripts").glob("*.ts") if p.stem not in ("issue-comment", "issue-failed")]), sorted(gates.ACTIONS))
 
