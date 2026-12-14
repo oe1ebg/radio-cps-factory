@@ -259,6 +259,23 @@ nodes:
           type: array
           items:
             type: string
+        openspec:
+          type: object
+          properties:
+            present:
+              type: boolean
+            config:
+              type: string
+            active:
+              type: array
+              items:
+                type: string
+            mine:
+              type: array
+              items:
+                type: string
+            issue:
+              type: [integer, "null"]
       required: [order_id, oracle, oracles]
       additionalProperties: true
 
@@ -619,6 +636,9 @@ nodes:
                       maxLength: 200
                   required: [key, value]
                   additionalProperties: false
+              change_dir:
+                type: string
+                maxLength: 120
             required: [status, title, commit_message, summary, requirements, affected_paths, dependencies, decisions, questions]
             additionalProperties: false
 

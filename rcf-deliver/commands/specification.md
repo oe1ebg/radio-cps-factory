@@ -16,6 +16,15 @@ When the brief is not `none`, this is a rework. Read your previous specification
 
 Read the project's `AGENTS.md`, the specification files listed in `spec_files` of the run context above, its notes and the code the request touches. Requirement IDs (`spec_refs`) come only from those files.
 
+When `openspec.present` in the run context is `true`, the project keeps its specification in OpenSpec. Then:
+
+- Read `openspec.config` when it is set, and the capability specs under `openspec/specs/` of the area the request touches. Requirement IDs still come only from `spec_files`.
+- Set `change_dir` to the change directory of this run: `openspec/changes/<issue>-<slug>/`, with the run's issue number `openspec.issue`. When `openspec.issue` is `null`, use `openspec/changes/<slug>/`. The slug is at most a few words of lowercase letters, digits and hyphens.
+- When `openspec.mine` names a change, the branch already has this issue's active change. Continue it: set `change_dir` to `openspec/changes/<that name>/`, read its files, and do not open a second change.
+- List `<change_dir>**` in `affected_paths`, for example `openspec/changes/7-add-tone/**`.
+
+When `openspec.present` is not `true`, leave `change_dir` out. The gate refuses it there.
+
 When the policy names a `rulings_file`, read it: it holds the owner's standing rulings, decisions the owner already made for this project. Do not list a decision in `decisions` when a ruling settles it; follow the ruling, and name it in `summary` ("Ruling applied: …"). A ruling never settles a question the request leaves open about this change, a new dependency, or a change to safety or protected paths: those still go to the owner. When the request contradicts a ruling, list it in `decisions`.
 
 The implementers must not read anything outside this repository: no other checkout, no remote repository, no other file on the machine. Every fact the change needs from outside this repository must be in the request or the oracle facts. When one is missing, ask for it in `questions`. Never write a requirement or an acceptance criterion that needs anything read outside this repository.
@@ -27,7 +36,7 @@ When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of 
 - `status`: `READY`, or `QUESTIONS` with `questions` when the request leaves a material decision open. A stopped run costs less than a wrong one.
 - `questions` is only for an open decision or missing outside input that blocks the specification. Any question stops the run before code is written, also with `READY`. Put a note for the owner that does not block this change, such as a follow-up in a protected path or later work, in `summary`.
 - `title`: short, at most 100 characters. `commit_message`: one Conventional Commit subject, `type(scope): summary`, at most 90 characters. The type is one of `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `perf`, `build`, `ci`. The scope is optional, in lowercase without spaces. It becomes the commit subject and the PR title.
-- `title`, `commit_message`, `summary` and the requirements' `id`, `spec_refs` and `verification` leave the machine in the commits and the PR. The gate scans them with the outbound leak filter and returns a finding as a problem with the field and reason codes. Write them without data file names (`name.bin`, `name.csv`, …), file system paths, email addresses, callsigns or strings that read as one (one or two letters, a digit, then letters, all uppercase), long hex or base64 runs, and deny-listed terms.
+- `title`, `commit_message`, `summary`, `change_dir` and the requirements' `id`, `spec_refs` and `verification` leave the machine in the commits and the PR. The gate scans them with the outbound leak filter and returns a finding as a problem with the field and reason codes. Write them without data file names (`name.bin`, `name.csv`, …), file system paths, email addresses, callsigns or strings that read as one (one or two letters, a digit, then letters, all uppercase), long hex or base64 runs, and deny-listed terms.
 - `requirements`: at most 20, ids `REQ-1`, `REQ-2`, … Each one:
   - `spec_refs`: the project specification IDs it implements (they must exist in the specification files), or `["new"]` for behavior the spec does not cover yet.
   - `statement` and testable `acceptance` criteria. They describe the result, not which files change or the git history: scope is `affected_paths`, and the gate checks it at every round against the run's real base.
@@ -39,5 +48,6 @@ When `$ARTIFACTS_DIR/seed.json` exists, the run has a seed: read-only copies of 
 - `trailers`: commit trailers that every round's commit must carry, as `{key, value}`, only when a project commit hook requires one for this change (read the project's hooks and `AGENTS.md`). Use only keys the policy lists in `commit_trailers`, and a value that matches the key's `pattern`. The owner sees them in the review, and they leave the machine in the commits and the PR: write them like `commit_message`. Leave `trailers` out otherwise.
 - `dependencies`: new third-party packages, if any, with what they pull in. Find the project's own dependency audit (license, advisory or source rules, for example in the checks or a policy file in the checkout) and check every new package against it. A package that needs an exception to pass: put the policy file in `affected_paths` and the exception in `decisions`, so the owner decides before code is written. `decisions`: choices the owner should make; leave empty when the request settles them.
 - Use `radio:<id>` only when the behavior cannot be proven without the real radio. Radio checks run only after every project check, oracle check and independent QA passed; a radio check that writes needs the owner's approval.
+- `change_dir`: only for a project with OpenSpec, as above. The gate refuses a directory outside `openspec/changes/`, one missing from `affected_paths`, and a second change of the issue while one is active.
 - `summary`: at most 1500 characters. Return only the fields named in these rules; a requirement has only `id`, `spec_refs`, `statement`, `acceptance` and `verification`.
 - Use oracle facts as facts. Never copy an oracle answer's wording into the specification, and never mention the oracle, captures or tools.

@@ -881,11 +881,12 @@ class SpecificationTests(Repo):
         out = self.openspec()
         self.assertEqual(out["spec_files"], ["openspec/specs/alpha/spec.md", "openspec/specs/beta/spec.md"])
         self.assertEqual(self.gates.context()["spec_ids"], ["R5.1", "R7.2"])  # SPEC.md is not read
+        change = {"change_dir": "openspec/changes/tone/", "affected_paths": ["src/channels.py", "openspec/changes/tone/**"]}
         for ref in ("R5.1", "R7.2"):
             req = {"id": "REQ-1", "spec_refs": [ref], "statement": "s", "acceptance": ["a"], "verification": "test"}
-            self.assertEqual(self.spec(requirements=[req])["status"], "READY", ref)
+            self.assertEqual(self.spec(requirements=[req], **change)["status"], "READY", ref)
         req = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
-        check = self.spec(requirements=[req])
+        check = self.spec(requirements=[req], **change)
         self.assertEqual(check["status"], "STOP")
         self.assertIn("names unknown specification IDs: R99", " ".join(check["problems"]))
 
@@ -1212,6 +1213,126 @@ class CoChangeTests(Repo):
         self.assertNotIn("Often changed", detail.read_text())
 
 
+class OpenSpecChangeTests(Repo):
+    """Issue #437: a project with openspec/ names its OpenSpec change directory in the specification. Init records the
+    base tree's facts once (openspec_changes); the specification gate checks change_dir against them."""
+    NEW = "openspec/changes/7-add-tone/"
+
+    def project(self, changes=(), issue=7, config=True, links=()):
+        self.write("openspec/specs/alpha/spec.md", "# Alpha\n\n### Requirement: R5.1 Read the channel list\n")
+        if config:
+            self.write("openspec/config.yaml", "schema: spec-driven\n")
+        for name in changes:
+            self.write("openspec/changes/" + name + "/proposal.md", "# Proposal\n")
+        self.write("openspec/changes/archive/2026-01-01-1-old/proposal.md", "# Done\n")
+        for name in links:
+            (self.repo / "openspec/changes" / name).symlink_to(self.root)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "openspec")
+        pol = policy(spec_files=["openspec/specs/*/spec.md"], requirement_pattern=r"R\d+(?:\.\d+)?")
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "--allow-empty", "-am", "policy")
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        return self.gates.init({"preflight": pre, "issue": "" if issue is None else str(issue)})
+
+    def change(self, change_dir=NEW, affected=None, **overrides):
+        reqs = [{"id": "REQ-1", "spec_refs": ["R5.1"], "statement": "s", "acceptance": ["a"], "verification": "test"},
+                {"id": "REQ-2", "spec_refs": ["new"], "statement": "t", "acceptance": ["b"], "verification": "test"}]
+        paths = affected if affected is not None else ["src/channels.py", *([change_dir + "**"] if change_dir else [])]
+        return self.spec(requirements=reqs, affected_paths=paths, **({"change_dir": change_dir} if change_dir else {}),
+                         **overrides)
+
+    def refused(self, problem, **kwargs):
+        check = self.change(**kwargs)
+        self.assertEqual((check["status"], check["problems"]), ("STOP", [problem]))
+
+    def test_the_facts_of_the_base_tree(self):
+        self.assertEqual(rcf.openspec_changes(self.repo, 7),
+                         {"present": False, "config": "", "active": [], "mine": [], "issue": 7})
+        out = self.project(["7-old", "8-other"], links=["7-link"])
+        facts = {"present": True, "config": "openspec/config.yaml", "active": ["7-old", "8-other"], "mine": ["7-old"],
+                 "issue": 7}
+        self.assertEqual((out["openspec"], self.gates.context()["openspec"]), (facts, facts))
+        self.assertEqual(rcf.openspec_changes(self.repo, None)["mine"], [])
+        self.assertEqual(rcf.openspec_changes(self.repo, 70)["mine"], [])
+
+    def test_a_tracked_tree_without_config_has_no_config(self):
+        self.assertEqual(self.project(config=False)["openspec"]["config"], "")
+
+    def test_a_new_change_is_named_listed_and_recorded(self):
+        self.project()
+        check = self.change()
+        self.assertEqual(check["status"], "READY", check)
+        spec = self.gates.read("spec.json")
+        self.assertEqual(spec["change_dir"], self.NEW)
+        self.assertIn(self.NEW + "**", spec["affected_paths"])
+        self.assertEqual([r["spec_refs"] for r in spec["requirements"]], [["R5.1"], ["new"]])
+        self.assertIn("OpenSpec change: " + self.NEW + " (new)", (self.gates.artifacts / "00-specification.md").read_text())
+        report = {**self.gates.read("spec.json"), "status": "READY", "questions": []}
+        self.assertIn("OpenSpec change: " + self.NEW + " (new)", self.gates.spec_check({"report": report})["ask"]["extras"])
+
+    def test_a_missing_change_dir_is_refused(self):
+        self.project()
+        self.refused("change_dir must name the OpenSpec change directory, openspec/changes/<issue>-<slug>/",
+                     change_dir=None, affected=["src/channels.py"])
+
+    def test_a_change_dir_outside_openspec_changes_is_refused(self):
+        self.project()
+        rule = ("change_dir must be openspec/changes/<name>/ with the name 7-<slug>, at most 64 characters of lowercase "
+                "letters, digits and hyphens")
+        for bad in ("openspec/specs/x/", "../x/", "openspec/changes/../x/", "/abs/", "openspec/changes/archive/",
+                    "openspec/changes/add-tone/", "openspec/changes/8-add-tone/", "openspec/changes/7-add-tone",
+                    "openspec/changes/7-Add-Tone/", "openspec/changes/7-" + "add-" * 16 + "x/"):
+            with self.subTest(bad):
+                self.refused(rule, change_dir=bad)
+
+    def test_a_change_dir_missing_from_affected_paths_is_refused(self):
+        self.project()
+        for affected in (["src/channels.py"], ["src/channels.py", self.NEW + "proposal.md"], ["openspec/**"]):
+            with self.subTest(affected):
+                self.refused("affected_paths must list " + self.NEW + "**", affected=affected)
+
+    def test_a_second_change_of_the_issue_is_refused_and_the_active_one_continued(self):
+        self.project(["7-old", "8-other"])
+        self.refused("The branch already has the active change openspec/changes/7-old/ of this issue: continue it, "
+                     "do not open a second one")
+        check = self.change(change_dir="openspec/changes/7-old/")
+        self.assertEqual(check["status"], "READY", check)
+        self.assertIn("OpenSpec change: openspec/changes/7-old/ (continued)",
+                      (self.gates.artifacts / "00-specification.md").read_text())
+
+    def test_two_active_changes_of_the_issue_are_refused(self):
+        self.project(["7-old", "7-older"])
+        self.refused("The branch has 2 active changes of issue #7 (7-old, 7-older); at most one may belong to the issue",
+                     change_dir="openspec/changes/7-old/")
+
+    def test_a_symlinked_change_dir_is_refused(self):
+        self.project(links=["7-add-tone"])
+        self.refused("change_dir " + self.NEW + " is a symlink or leads outside openspec/changes/")
+
+    def test_a_run_without_an_issue_uses_a_slug(self):
+        self.assertIsNone(self.project(["7-old"], issue=None)["openspec"]["issue"])
+        check = self.change(change_dir="openspec/changes/add-tone/")
+        self.assertEqual(check["status"], "READY", check)
+
+    def test_a_leaking_change_dir_is_refused_with_its_field(self):
+        self.project()
+        bad = "openspec/changes/7-secretvendortool/"
+        self.refused("change_dir fails the outbound leak filter (deny_term). Publish would refuse it: write it without "
+                     "that content", change_dir=bad)
+
+    def test_a_project_without_openspec_refuses_change_dir_and_is_unchanged_without_it(self):
+        self.start()
+        self.assertEqual(self.gates.context()["openspec"]["present"], False)
+        check = self.spec(change_dir=self.NEW, affected_paths=["src/channels.py", self.NEW + "**"])
+        self.assertEqual((check["status"], check["problems"]), ("STOP", ["change_dir is only for a project with openspec/"]))
+        check = self.spec()
+        self.assertEqual(check["status"], "READY", check)
+        self.assertNotIn("change_dir", self.gates.read("spec.json"))
+        self.assertNotIn("OpenSpec", (self.gates.artifacts / "00-specification.md").read_text())
+
+
 class ReuseSpecTests(Repo):
     """Issue #82 item 3: a continuation run reuses the approved specification of an earlier run of the project. The
     earlier run's state and artifacts come through Archon; here a stand-in command serves them from a directory."""
@@ -1338,6 +1459,21 @@ class ReuseSpecTests(Repo):
         self.second(commit_trailers=rule)
         self.assertEqual(self.second_gates.approved()["trailers"], [{"key": "Kit-Port", "value": "not-needed: tooling"}])
         self.assertEqual(self.second_gates.approved(), earlier)
+
+    def test_reuse_keeps_the_openspec_change_dir(self):
+        """Issue #437: the change directory is part of the approved specification; a continuation reuses it."""
+        self.write("openspec/specs/alpha/spec.md", "# Alpha\n\nR1 Read channels.\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "openspec")
+        self.start()
+        change = "openspec/changes/add-tone/"
+        check = self.spec(change_dir=change, affected_paths=["src/channels.py", change + "**"])
+        self.assertEqual(check["status"], "READY", check)
+        self.assertEqual(self.gates.approve({})["status"], "PASS")
+        earlier = self.publish_earlier("run1")
+        self.second()
+        self.assertEqual(self.second_gates.approved(), earlier)
+        self.assertEqual(self.second_gates.approved()["change_dir"], change)
 
     def test_reuse_skips_the_specification_agent_and_keeps_the_owner_approval(self):
         earlier = self.earlier_run(owner_text="Use 8.", decisions=["Width 8 or 16?"])

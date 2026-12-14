@@ -206,7 +206,7 @@ Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, wit
 **Gate checks**
 
 - The gate stops the run on open questions, unknown spec IDs, a protected path or missing safety requirements.
-- It runs the outbound leak filter of publish on the text that publish sends: the title, the commit message, the summary, and each requirement's ID, spec IDs and verification method.
+- It runs the outbound leak filter of publish on the text that publish sends: the title, the commit message, the summary, the OpenSpec change directory, and each requirement's ID, spec IDs and verification method.
 - A finding is a gate problem with the field and its reason codes, so the specification is reworked before any round runs.
 
 **When the owner is asked**
@@ -217,6 +217,15 @@ Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, wit
 - The owner's text at approval becomes `owner_decision` in the approved specification, inside its digest, and the implementer and QA follow it.
 - The owner sees a short plain ask ([Ask format](#ask-format)); the full specification with its requirement table is `00-specification.md` in the run's artifacts, and for a product project from an issue also a comment on that issue. The approval binds to the spec digest, never to the ask.
 - The owner texts that caused a rework (answers and feedback), in order, become `owner_answers` (a list) in the same specification. The leak filter checks all of them first; a withheld text is not used and the owner is asked again; when the specification needs no owner approval nobody can be asked, and the run stops with the reason codes. Later text wins over earlier text.
+
+#### OpenSpec change directory
+
+- Init reads the base tree once and records the OpenSpec facts in the run context (`openspec`): whether `openspec/` has tracked files, its `openspec/config.yaml`, the active changes (the directories under `openspec/changes/` except `archive`), and the ones of the run's issue (named `<issue>-<slug>`).
+- For a project with `openspec/`, the specification and oracle-questions agents read the config and the capability specs of the affected area.
+- The specification names its change directory in `change_dir`: `openspec/changes/<issue>-<slug>/`, or `openspec/changes/<slug>/` for a run without an issue. It lists `<change_dir>**` in `affected_paths`.
+- The gate refuses a missing `change_dir`, one of another form or outside `openspec/changes/`, a symlink, one missing from `affected_paths`, a second change while the issue has an active one, and more than one active change of the issue. When the issue already has an active change, the specification must continue it.
+- The review shows `OpenSpec change: <dir> (new)` or `(continued)`. The approved specification carries `change_dir`, and `reuse_spec` keeps it.
+- A project without `openspec/` runs as before: the gate refuses `change_dir`, and its specification has no such field.
 
 #### Companions
 

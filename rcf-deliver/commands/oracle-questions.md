@@ -6,7 +6,9 @@ The request:
 
 $request.output.request
 
-Read the project's own specification, protocol dictionary and code that the request touches. Then list the questions whose answers the implementation needs and the repository cannot give: offsets, lengths, encodings, enum values, ranges, conditions, checksums.
+Run context: $init.output
+
+Read the project's own specification, protocol dictionary and code that the request touches. When `openspec.present` in the run context is `true`, also read `openspec.config` when it is set, the capability specs under `openspec/specs/` of the affected area, and the active changes under `openspec/changes/`. Read nothing outside this repository. Then list the questions whose answers the implementation needs and the repository cannot give: offsets, lengths, encodings, enum values, ranges, conditions, checksums.
 
 Rules:
 
