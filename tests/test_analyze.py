@@ -1956,6 +1956,9 @@ class ReviewTests(AnalyzeCase):
         end = self.gates.analyze_review_end({})
         self.assertEqual((end["ask"], end["kept"]), (True, 1))
         self.assertNotIn("not confirmed", end["attention"])
+        self.assertIn("keeps 1 blocking findings after the rewrite.", end["attention"])
+        self.assertTrue(end["attention"].endswith(" Full detail: run artifact review/report.md"), end["attention"])
+        self.assertNotIn(str(self.gates.artifacts), end["attention"])
         self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
 
     def test_a_rejection_after_the_second_review_withholds_the_change(self):
@@ -2206,7 +2209,12 @@ class SessionTests(AnalyzeCase):
         result = self.gates.analyze_plan_result({})
         self.assertEqual((result["status"], result["continue"]), (status, status == "PASS"))
         if status == "PASS":
-            self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
+            batch = (self.gates.artifacts / "loops" / "1" / "bench" / "batch.txt").read_text(encoding="utf-8")
+            self.assertIn("argv: " + TOUCH + " before-1", batch)
+            # The ask names the batch by its path in the run's artifacts, and says what a rejection does here.
+            self.assertTrue(result["ask"].endswith(" Full detail: run artifact loops/1/bench/batch.txt"), result["ask"])
+            self.assertIn("Reject to end the loops; the run goes to its result with what is confirmed.", result["ask"])
+            self.assertNotIn("Reject to stop the run", result["ask"])
         return result
 
     def test_a_session_takes_a_data_file_of_the_manifest_as_an_input(self):

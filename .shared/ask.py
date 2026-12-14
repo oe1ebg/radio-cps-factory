@@ -3,7 +3,8 @@
 Archon's Console shows an ask's text as one plain paragraph: it keeps no line breaks and renders no markdown. So an
 ask is plain sentences, in a fixed order, at most LIMIT characters, and it ends with "Full detail: <link or path>".
 ask_text builds that text and shortens it in a fixed order; it never cuts silently and never inside a word.
-publish_detail decides where the full detail is: a comment on the issue, or the run artifact.
+publish_detail decides where the full detail is: a comment on the issue, or the run artifact (artifact_detail).
+ask_for builds the ask from a publish_detail record and says when the leak filter withheld the comment.
 """
 from __future__ import annotations
 
@@ -117,6 +118,23 @@ def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, deta
     return text
 
 
+def artifact_detail(path: str, reason: str = "detail_artifact") -> dict[str, Any]:
+    """The full detail as the run artifact, named by its path relative to the run's artifacts: the record
+    publish_detail gives when nothing is posted, and the detail of an ask whose full text is an artifact already."""
+    return {"detail": ARTIFACT_LEAD + path, "posted": False, "reason": reason, "codes": [], "url": ""}
+
+
+def ask_for(published: dict[str, Any], decided: str, why: Iterable[str], decisions: Iterable[str], *,
+            what: str = "full detail", **rest: Any) -> str:
+    """ask_text with the detail of a publish_detail record. When the leak filter withheld the comment, the first
+    reason says so, with the reason codes only. rest: the other ask_text arguments (summary, counted, extras)."""
+    why = list(why)
+    if published["reason"] == intake.COMMENT_WITHHELD:
+        why.insert(0, "The " + what + " was not posted on the issue: the leak filter withheld it ("
+                   + ", ".join(published["codes"]) + ").")
+    return ask_text(decided, why, decisions, detail=published["detail"], **rest)
+
+
 def publish_detail(text: str, *, kind: Any, issue: Any, cwd: Path, scan: tuple[list[str], list[str], list[str]],
                    artifact: str, header: str, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Where the full detail of an ask is. It is posted as a comment on the issue only for a product or pack project
@@ -124,7 +142,7 @@ def publish_detail(text: str, *, kind: Any, issue: Any, cwd: Path, scan: tuple[l
     withholds the comment whole, and the result keeps its reason codes, never the matched text. Otherwise the detail is
     the run artifact, named by its path relative to the run's artifacts. scan: the run's deny terms, allow list and
     literals. It never raises. Result: detail (the comment URL or "run artifact <path>"), posted, reason, codes, url."""
-    fallback = {"detail": ARTIFACT_LEAD + artifact, "posted": False, "codes": [], "url": ""}
+    fallback = artifact_detail(artifact)
     if kind not in POSTING_KINDS:
         return {**fallback, "reason": "detail_not_posted_kind"}
     if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:

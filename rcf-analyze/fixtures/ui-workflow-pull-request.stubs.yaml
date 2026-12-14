@@ -188,7 +188,7 @@ ui:
         wording: [Untitled 2]
         locations: [window title after the read]
 verify: {loop: 1, valid: 6, refused: 0, downgraded: 0, candidates: 6, open: 1, checks_pass: true, failing: [], covered: -1, total: -1, plan: false, questions: QUESTIONS-FILE}
-plan-result: {status: NONE, continue: false, batch: "", reason: "The policy does not use the bench; open-questions.json holds what stays open"}
+plan-result: {status: NONE, continue: false, ask: "", reason: "The policy does not use the bench; open-questions.json holds what stays open"}
 settle: {write: true, review: false, kind: ui-workflow, candidates: 6, open: 1, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: The loops ended, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: records/ui-workflow.json, notes_new: false, generated_paths: '[]', new_id: ""}
 review-end: {ask: true, attention: "UI-REVIEW-TEXT", kept: 0, reason: The owner reviews the observations}
 review-ask: {posted: false, reason: not_from_issue}

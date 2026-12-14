@@ -2,6 +2,8 @@
 fixture:
   expect: cancelled
   reached: [approve, dispatch, finish, result, stopped]
+  resolved-text-contains:
+    approve: "Step 3, bench host after the VM job: capture-stop. Full detail: run artifact batch.txt"
 preflight: {ready: true, problems: [], commands: "[]", agents: "[]", max_steps: 20}
 denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: ""}
@@ -13,7 +15,7 @@ plan:
     - {kind: vm, text: Read the radio and save the image., outputs: [read-1.img]}
     - {kind: command, id: capture-stop, params: {}, phase: after}
 plan-check: {status: PASS, done: true, round: 1, problems: []}
-plan-result: {status: PASS, reason: The plan passed the plan gate, batch: BATCH-TEXT, plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
+plan-result: {status: PASS, reason: The plan passed the plan gate, ask: "A bench batch of 3 steps needs your approval (digest 0123456789abcdef). Approve to run it on the bench host and in the VM exactly as written in the full detail; the VM agent will not ask again. Reject to stop the run. Your text is recorded, not executed. Capture one read of the radio. Steps: Step 1, bench host before the VM job: capture-start. Step 2, VM agent: Read the radio and save the image. Step 3, bench host after the VM job: capture-stop. Full detail: run artifact batch.txt", plan_file: PLAN-FILE, digest: DIGEST, vm_start: true}
 approve: {decision: reject, text: Not now.}
 dispatch: {approved: false, vm: false, job_id: "", steps_run: 0, reason: The owner rejected the batch}
 finish: {}

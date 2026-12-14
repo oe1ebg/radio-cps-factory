@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / ".shared"))
 from sshstub import SshStub  # noqa: E402
 import analyze  # noqa: E402
+import ask  # noqa: E402
 import bench  # noqa: E402
 import bench_gates  # noqa: E402
 import rcf  # noqa: E402
@@ -412,12 +413,20 @@ class PlanTests(BenchCase):
                          {"status": "PASS", "done": True, "round": 2, "problems": []})
         result = self.gates.bench_plan_result({})
         self.assertEqual(result["status"], "PASS")
-        self.assertIn("argv: " + TOUCH + " before-1", result["batch"])
-        self.assertIn("VM agent: Read the radio and save the image.", result["batch"])
-        self.assertIn("Outputs: read-1.img", result["batch"])
-        self.assertIn("Program: Example CPS, version 1.0, radio model Example-1", result["batch"])
-        self.assertIn(result["digest"][:16], result["batch"])
+        batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")  # the full detail of the ask
+        self.assertIn("argv: " + TOUCH + " before-1", batch)
+        self.assertIn("VM agent: Read the radio and save the image.", batch)
+        self.assertIn("Outputs: read-1.img", batch)
+        self.assertIn("Program: Example CPS, version 1.0, radio model Example-1", batch)
+        self.assertIn(result["digest"][:16], batch)
         self.assertEqual(self.state.value["stage"], "APPROVAL")
+        # The owner's ask: plain text, with the digest, each step in one sentence, and batch.txt as its full detail.
+        self.assertLessEqual(len(result["ask"]), ask.LIMIT)
+        self.assertIsNone(ask.MARKDOWN.search(result["ask"]))
+        self.assertIn("(digest " + result["digest"][:16] + ")", result["ask"])
+        self.assertIn("Step 2, VM agent: Read the radio and save the image.", result["ask"])
+        self.assertTrue(result["ask"].endswith(" Full detail: run artifact batch.txt"))
+        self.assertNotIn("argv", result["ask"])
 
     def test_the_gate_stops_after_four_plans(self):
         for number in range(1, bench_gates.PLAN_ROUNDS + 1):
@@ -426,7 +435,7 @@ class PlanTests(BenchCase):
             self.assertEqual(checked["done"], number == bench_gates.PLAN_ROUNDS)
         self.assertEqual(checked["status"], "STOPPED")
         result = self.gates.bench_plan_result({})
-        self.assertEqual((result["status"], result["batch"]), ("STOPPED", ""))
+        self.assertEqual((result["status"], result["ask"]), ("STOPPED", ""))
         self.assertIn("after 4 plans", result["reason"])
 
     def test_a_plan_without_steps_stops_at_once(self):
@@ -436,7 +445,7 @@ class PlanTests(BenchCase):
         self.assertEqual((checked["status"], checked["done"], checked["round"]), ("STOPPED", True, 1))
         self.assertFalse(self.gates.bench_plan_start({})["plan"])
         result = self.gates.bench_plan_result({})
-        self.assertEqual((result["status"], result["batch"]), ("STOPPED", ""))
+        self.assertEqual((result["status"], result["ask"]), ("STOPPED", ""))
         self.assertIn("after 1 plans", result["reason"])
         saved = self.gates.artifacts / "plans" / "1.json"
         self.assertIn(str(saved), result["reason"])
@@ -449,6 +458,18 @@ class PlanTests(BenchCase):
         self.assertIn("Outputs: read-1.img, zones-1.csv (optional)", text)
         none = bench_gates.batch_text(RUN_ID, agent_plan(), bench_policy(), "0" * 64)
         self.assertIn("Program: none", none)
+
+    def test_a_long_batch_becomes_a_count_in_the_ask_and_stays_whole_in_batch_txt(self):
+        steps = [{"kind": "vm", "program": "Example CPS", "version": "1.0", "model": "Example-1",
+                  "text": "Read the channel list number %d of the radio and save it as an image for the analysis. "
+                          "Then open the zone editor, export every zone of the radio and save the export." % n,
+                  "outputs": ["read-%d.img" % n]} for n in range(1, 11)]  # the policy allows 10 steps
+        result = self.planned(vm_plan(steps=steps))
+        self.assertEqual(result["status"], "PASS")
+        self.assertLessEqual(len(result["ask"]), ask.LIMIT)
+        self.assertIn(" 10 steps. Full detail: run artifact batch.txt", result["ask"])
+        batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
+        self.assertIn("10. VM agent: Read the channel list number 10 of the radio", batch)
 
     def test_a_plan_changed_after_its_check_is_refused(self):
         self.gates.bench_plan_start({})
@@ -887,7 +908,7 @@ class JobSignatureTests(BenchCase):
     def test_a_vm_plan_without_the_key_stops_before_the_approval(self):
         del self.env[bench.JOB_KEY_ENV]
         result = self.planned()
-        self.assertEqual((result["status"], result["vm_start"], result["batch"]), ("STOPPED", False, ""))
+        self.assertEqual((result["status"], result["vm_start"], result["ask"]), ("STOPPED", False, ""))
         self.assertIn(bench.JOB_KEY_ENV, result["reason"])
         self.assertEqual(self.state.value["stage"], "STOPPED")
 
@@ -986,7 +1007,8 @@ class InputPlanTests(InputCase):
         expected = [{"path": "defaults/factory.dat", "root": "repository", "name": "factory.dat", "sha256": digest,
                      "bytes": len(FACTORY)}]
         self.assertEqual(self.state.value["planning"]["inputs"], expected)
-        batch = self.gates.bench_plan_result({})["batch"]
+        self.gates.bench_plan_result({})
+        batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
         self.assertIn(digest, batch)
         self.assertIn("defaults/factory.dat", batch)
         self.assertNotIn(SECRET, batch)
@@ -2150,9 +2172,11 @@ class TwoAgentsTests(VmCase):
         plan = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "x"}, "phase": "before"}]}
         self.assertIs(self.planned(plan)["vm_start"], False)
 
-    def test_the_owner_reads_the_agent_in_the_batch_text(self):
-        batch = self.planned(agent_plan("gui"))["batch"]
+    def test_the_owner_reads_the_agent_in_the_batch_text_and_the_ask(self):
+        owner = self.planned(agent_plan("gui"))["ask"]
+        batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
         self.assertIn("1. VM agent gui: Read the radio and save the image.", batch)
+        self.assertIn("Step 1, VM agent gui: Read the radio and save the image.", owner)
 
     def test_the_job_and_the_sheet_name_the_agent(self):
         self.started(agent_plan("gui"))

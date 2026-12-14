@@ -5,7 +5,7 @@ fixture:
   expect: paused
   reached: [settle, review-start, result-write, review-diff, review-route, review-lenses, review-evidence, review-completeness, review-findings, review-gate, review-end, review-ask]
   resolved-text-contains:
-    review-owner: REVIEW-TEXT
+    review-owner: "The findings are in the full detail. Full detail: run artifact review/report.md"
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: "", kind: protocol}
@@ -33,7 +33,7 @@ compare:
   notes: []
   hypotheses: []
 verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
-plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
+plan-result: {status: NONE, continue: false, ask: "", reason: Nothing is open}
 settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: "", review: true, kind: protocol}
 result-write:
   summary: Documented the header length; the test builds a header in memory.
@@ -46,6 +46,6 @@ review-evidence: {findings: [], resolved: []}
 review-completeness: {findings: [], resolved: []}
 review-findings: {verify: false, blocking: 0, notes: 0, refused: 0, findings: FINDINGS-FILE}
 review-gate: {rewrite: false, ask: true, kept: 1, demoted: 0, notes: 0, resolved: 0, carried: 0, reason: Reviewed}
-review-end: {ask: true, attention: "REVIEW-TEXT", kept: 1, reason: Reviewed}
+review-end: {ask: true, attention: "The review of an analysis result keeps 1 blocking findings after the rewrite. Nothing is committed or published yet. Approve to run the result gate on the change as written: all its rules still apply, and a draft PR, if the policy opens one, holds their count only. Reject to withhold the change. Your text is recorded, not executed. The findings are in the full detail. Full detail: run artifact review/report.md", kept: 1, reason: Reviewed}
 review-ask: {posted: false, reason: not_from_issue}
 issue-start: {posted: false, reason: not_from_issue}

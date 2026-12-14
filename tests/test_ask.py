@@ -168,6 +168,21 @@ class PublishDetailTests(unittest.TestCase):
             self.assertEqual((odd["detail"], odd["posted"], odd["reason"]), (ARTIFACT, True, "comment_url_missing"))
             self.assertNotIn("/Users", odd["detail"])
 
+    def test_artifact_detail_is_the_record_of_an_artifact_nothing_posted(self):
+        self.assertEqual(ask.artifact_detail("loops/1/bench/batch.txt"),
+                         {"detail": "run artifact loops/1/bench/batch.txt", "posted": False, "reason": "detail_artifact",
+                          "codes": [], "url": ""})
+
+    def test_ask_for_names_a_withheld_comment_by_its_codes_only(self):
+        withheld = self.publish(FakeGh(), text="Spec. Notes in /Users/someone/x.")
+        text = ask.ask_for(withheld, "Approve the plan.", ["Needs you."], ["Width?"], what="path review")
+        self.assertTrue(text.startswith("Approve the plan. The path review was not posted on the issue: the leak "
+                                        "filter withheld it (path). Needs you. 1) Width?"))
+        self.assertTrue(text.endswith("Full detail: " + ARTIFACT))
+        self.assertNotIn("someone", text)
+        posted = ask.ask_for(self.publish(FakeGh()), "Approve the plan.", ["Needs you."], [])
+        self.assertEqual(posted, "Approve the plan. Needs you. Full detail: " + URL)
+
 
 class PostLinkedTests(unittest.TestCase):
     def test_post_keeps_its_output_and_post_linked_adds_the_link(self):
@@ -226,7 +241,7 @@ class SpecAskGateTests(test_rcf.Repo):
         self.assertIn("Approve or reject in the run, not here.", gh.calls[0]["stdin"])
         self.assertTrue(first["review"].endswith("Full detail: " + URL))
         self.assertEqual(again["review"], first["review"])
-        self.assertEqual(self.gates.state.get()[1]["spec_detail"]["url"], URL)
+        self.assertEqual(self.gates.state.get()[1]["ask_detail"]["00-specification.md"]["url"], URL)
 
     def test_a_withheld_comment_names_its_codes_and_the_artifact(self):
         self.product_from_issue()
@@ -238,7 +253,7 @@ class SpecAskGateTests(test_rcf.Repo):
         self.assertEqual(gh.calls, [])
         self.assertIn("the leak filter withheld it (path)", check["review"])
         self.assertTrue(check["review"].endswith("Full detail: " + ARTIFACT))
-        self.assertNotIn("someone", json.dumps(self.gates.state.get()[1]["spec_detail"]))
+        self.assertNotIn("someone", json.dumps(self.gates.state.get()[1]["ask_detail"]))
 
     def test_no_owner_no_ask_and_no_post(self):
         self.product_from_issue()

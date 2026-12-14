@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import analyze  # noqa: E402
+import ask  # noqa: E402
 import bench  # noqa: E402
 import bench_gates  # noqa: E402
 import intake  # noqa: E402
@@ -446,7 +447,8 @@ class AnalyzeGates:
                                        run_id=self.run_id, state=state, archon=self.archon, clock=self.clock,
                                        environ=self.environ, live=self.live, approve_node=APPROVE_NODE,
                                        job_number=number, embedded=True,
-                                       data=lambda: (self.data_dir(), self.read("manifest.json")))
+                                       data=lambda: (self.data_dir(), self.read("manifest.json")),
+                                       run_artifacts=self.artifacts)
         if create:
             revision, value = state.get()
             if not value.get("context"):
@@ -1215,11 +1217,11 @@ class AnalyzeGates:
         return result
 
     def ui_closing_line(self, number: int) -> str:
-        """The line the owner's batch approval adds for a ui-workflow loop: the IDs of the observations the batch is
-        meant to close. IDs only, never the gap's text."""
+        """The sentence the owner's batch approval adds for a ui-workflow loop: the IDs of the observations the batch
+        is meant to close. IDs only, never the gap's text."""
         questions = self.read("loops/" + str(number) + "/open-questions.json")["questions"]
         ids = [q["subject"] for q in questions if q["kind"] in analyze.BENCH_KINDS]
-        return "\n\nThis batch is meant to close: " + ", ".join(ids) + "." if ids else ""
+        return "This batch is meant to close: " + ", ".join(ids) + "." if ids else ""
 
     # -- the experiment plan: rcf-bench's plan gate, per loop
     def analyze_plan_start(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1260,7 +1262,7 @@ class AnalyzeGates:
         ended = state.get("ended")
         planned = False
         if not verified:
-            result = {"status": "NONE", "continue": False, "batch": "", "reason": str(ended or "The loop analysed nothing")}
+            result = {"status": "NONE", "continue": False, "ask": "", "reason": str(ended or "The loop analysed nothing")}
         elif not verified.get("plan"):
             reason = ("Nothing is open" if not verified.get("open") else
                       "The policy does not use the bench; open-questions.json holds what stays open"
@@ -1270,17 +1272,19 @@ class AnalyzeGates:
                                  for q in self.read("loops/" + str(number) + "/open-questions.json")["questions"]) else
                       "The loop limit (max_loops " + str(analyze.setting(policy, "max_loops")) + ") is reached")
             ended = ended or reason
-            result = {"status": "NONE", "continue": False, "batch": "", "reason": reason}
+            result = {"status": "NONE", "continue": False, "ask": "", "reason": reason}
         else:
-            planned_result = self.bench(number).bench_plan_result({})
+            planned_result = self.bench(number).bench_plan_result({
+                "closing": self.ui_closing_line(number) if self.ui() else "",
+                "on_reject": "The run analyses the outputs in its next loop. Reject to end the loops; the run goes to "
+                             "its result with what is confirmed."})
             if planned_result["status"] == "PASS":
                 planned = True
-                closing = self.ui_closing_line(number) if self.ui() else ""
-                result = {"status": "PASS", "continue": True, "batch": planned_result["batch"] + closing,
+                result = {"status": "PASS", "continue": True, "ask": planned_result["ask"],
                           "reason": "A batch waits for the owner's approval"}
             else:
                 ended = ended or "The experiment plan stopped: " + planned_result["reason"]
-                result = {"status": "STOPPED", "continue": False, "batch": "", "reason": planned_result["reason"]}
+                result = {"status": "STOPPED", "continue": False, "ask": "", "reason": planned_result["reason"]}
         revision, state = self.get()
         state["loops"][str(number)].update(plan_result=result, planned=planned)
         state["loop_open"] = None
@@ -1304,7 +1308,7 @@ class AnalyzeGates:
         self.notice("interrupted-" + str(number) + "-" + str(attempts),
                     "interrupted-first" if attempts == 1 else "interrupted-twice", "loop", "interrupted", loop=number,
                     **({"lanes": failed} if attempts == 1 else {}))
-        return {"status": "NONE", "continue": False, "batch": "", "reason": reason}
+        return {"status": "NONE", "continue": False, "ask": "", "reason": reason}
 
     # -- after the loops
     def analyze_settle(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1601,8 +1605,8 @@ class AnalyzeGates:
         return sum(r["refused"] for r in review["rounds"].values())
 
     def analyze_review_end(self, data: dict[str, Any]) -> dict[str, Any]:
-        """After the review loop: whether the owner decides. The text for the owner has counts and a path, no
-        finding text."""
+        """After the review loop: whether the owner decides. The owner's ask (.shared/ask.py) has counts, never
+        finding text; its full detail is the existing report (review/report.md or ui/report.md), which nothing posts."""
         review = self.get()[1].get("review") or {}
         outcome = review.get("outcome")
         if review.get("open") or outcome not in ("PASSED", "ASK"):
@@ -1610,22 +1614,23 @@ class AnalyzeGates:
         kept = len(review["kept"])
         if review.get("ui"):
             numbers = ui_workflow.counts(self.ui_inventory())
-            attention = ("An analysis run of a UI-workflow question wrote " + str(numbers["new"]) + " new and "
-                         + str(numbers["updated"]) + " updated observations (" + str(numbers["open"]) + " graded ?, "
-                         + str(numbers["conflicts"]) + " with a conflict) into its result file in the run's checkout, "
-                         + self.policy()["ui_workflow"]["result_path"] + ". Their IDs, grades and conflicts are in "
-                         + str(self.artifacts / "ui" / "report.md") + ". Nothing is committed or published yet. Approve "
-                         "to run the result gate on the file as written: all its rules still apply, and a draft PR, if "
-                         "the policy opens one, holds counts and the observations' IDs, grades, gap kinds and conflicts "
-                         "only. Reject to withhold the file. An edit of the file is "
-                         "refused. Your text is recorded, not executed.")
+            attention = ask.ask_text(
+                "An analysis run of a UI-workflow question wrote observations into its result file in the run's "
+                "checkout, " + self.policy()["ui_workflow"]["result_path"] + ". Nothing is committed or published yet. "
+                "Approve to run the result gate on the file as written: all its rules still apply, and a draft PR, if "
+                "the policy opens one, holds counts and the observations' IDs, grades, gap kinds and conflicts only. "
+                "Reject to withhold the file. An edit of the file is refused. Your text is recorded, not executed.",
+                [str(numbers["new"]) + " observations are new and " + str(numbers["updated"]) + " updated; "
+                 + str(numbers["open"]) + " are graded ? and " + str(numbers["conflicts"]) + " have a conflict. Their "
+                 "IDs, grades and conflicts are in the full detail."], [],
+                detail=ask.artifact_detail("ui/report.md")["detail"])
             return {"ask": True, "attention": attention, "kept": 0, "reason": "The owner reviews the observations"}
-        attention = ("" if outcome == "PASSED" else
-                     "The review of an analysis result keeps " + str(kept) + " blocking findings after the rewrite. "
-                     "Read them in " + str(self.artifacts / "review" / "report.md") + ". Nothing is committed or "
-                     "published yet. Approve to run the result gate on the change as written: all its rules still "
-                     "apply, and a draft PR, if the policy opens one, holds their count only. Reject to "
-                     "withhold the change. Your text is recorded, not executed.")
+        attention = ("" if outcome == "PASSED" else ask.ask_text(
+            "The review of an analysis result keeps " + str(kept) + " blocking findings after the rewrite. Nothing is "
+            "committed or published yet. Approve to run the result gate on the change as written: all its rules still "
+            "apply, and a draft PR, if the policy opens one, holds their count only. Reject to withhold the change. "
+            "Your text is recorded, not executed.", ["The findings are in the full detail."], [],
+            detail=ask.artifact_detail("review/report.md")["detail"]))
         return {"ask": outcome == "ASK", "attention": attention, "kept": kept,
                 "reason": "The owner decides" if outcome == "ASK" else "No blocking finding is kept"}
 

@@ -28,6 +28,7 @@ import time
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ask  # noqa: E402
 import bench  # noqa: E402
 import intake  # noqa: E402
 import rcf  # noqa: E402
@@ -258,19 +259,22 @@ class BenchGates:
                  state: Any = None, archon: list[str] | None = None, clock: Callable[[], datetime] | None = None,
                  environ: dict[str, str] | None = None, live: Callable[[str], bool] | None = None,
                  approve_node: str = APPROVE_NODE, job_number: int = 1, embedded: bool = False,
-                 data: Callable[[], tuple[Path, dict[str, Any]]] | None = None):
+                 data: Callable[[], tuple[Path, dict[str, Any]]] | None = None, run_artifacts: Path | None = None):
         """data gives the run's data folder and its manifest, the second root of VM step inputs (None: the run has no
         data folder, an input is a repository file).
 
         approve_node, job_number and embedded let another workflow run the bench steps (rcf-analyze, docs/analyze.md):
         the step name Archon records the owner's answer under (a loop body node is <group>.<node>), the number of the
         run's job, and embedded=True when the host workflow owns the agents' read denials and the run's end, so a
-        rejection and finish leave the denials in place and finish does not fail for the host's failed nodes."""
+        rejection and finish leave the denials in place and finish does not fail for the host's failed nodes.
+        run_artifacts is the run's artifacts folder when this bench's folder is inside it (None: the same folder); an
+        ask names its full detail relative to it (detail_path)."""
         self.cwd = Path(rcf.git(cwd or Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         self.artifacts = (artifacts or Path(os.environ["ARTIFACTS_DIR"])).resolve()
         if self.artifacts == self.cwd or self.cwd in self.artifacts.parents:
             raise ValueError("Run artifacts must live outside the checkout")
         self.artifacts.mkdir(parents=True, exist_ok=True)
+        self.run_artifacts = (run_artifacts or self.artifacts).resolve()
         self.run_id = run_id or os.environ["WORKFLOW_ID"]
         if not re.fullmatch(r"[a-z0-9-]{8}[A-Za-z0-9._-]{0,92}", self.run_id):
             raise ValueError("Invalid workflow ID")
@@ -291,6 +295,10 @@ class BenchGates:
         self.data = data
 
     # -- storage
+    def detail_path(self, name: str) -> str:
+        """The path of this bench's artifact name relative to the run's artifacts: how an ask names its full detail."""
+        return (self.artifacts / name).relative_to(self.run_artifacts).as_posix()
+
     def save(self, name: str, value: Any) -> Path:
         path = self.artifacts / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -632,14 +640,17 @@ class BenchGates:
         return {"status": status, "done": status != "REWORK", "round": number, "problems": problems}
 
     def bench_plan_result(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The route after the planning loop, from the run state: PASS with the batch text for the owner, or STOPPED."""
+        """The route after the planning loop, from the run state: PASS with the owner's ask, or STOPPED. The ask is
+        plain text (.shared/ask.py); its full detail is batch.txt, the whole batch, which nothing posts. The approval
+        binds to the plan's digest, never to the ask. data: closing, one sentence the ask adds as its reason; on_reject,
+        the sentences that replace "Reject to stop the run." (rcf-analyze, docs/analyze.md)."""
         policy = self.policy()
         planning = self.get()[1].get("planning") or {}
         if planning.get("status") != "PASS":
             reason = ("The plan still had problems after " + str(planning.get("checked", PLAN_ROUNDS)) + " plans: " + "; ".join(planning.get("problems", []))[:600]
                       if planning.get("status") in ("STOPPED", "REWORK") else "The planning loop ended without a plan")
             self.update(stage="STOPPED", stopped=reason)
-            return {"status": "STOPPED", "reason": reason, "batch": "", "plan_file": "", "digest": "", "vm_start": False}
+            return {"status": "STOPPED", "reason": reason, "ask": "", "plan_file": "", "digest": "", "vm_start": False}
         plan = self.read("plan.json")
         digest = rcf.sha(plan)
         if digest != planning.get("digest") or bench.plan_problems(plan, policy):
@@ -649,15 +660,27 @@ class BenchGates:
             problems = self.job_key_problems(True)
             if problems:
                 self.update(stage="STOPPED", stopped=problems[0])
-                return {"status": "STOPPED", "reason": problems[0], "batch": "", "plan_file": "", "digest": "",
+                return {"status": "STOPPED", "reason": problems[0], "ask": "", "plan_file": "", "digest": "",
                         "vm_start": False}
         text = batch_text(self.run_id, plan, policy, digest, planning["inputs"], self.context()["commit"])
         self.save("batch.txt", text + "\n")
+        steps = plan["steps"]
+        agent = bench.plan_agent(plan, policy) if numbered(plan, "vm") else ""
+        owner = ask.ask_text(
+            "A bench batch of " + str(len(steps)) + " steps needs your approval (digest " + digest[:16] + "). Approve to "
+            "run it on the bench host and in the VM exactly as written in the full detail; the VM agent will not ask "
+            "again. " + str(data.get("on_reject") or "Reject to stop the run.") + " Your text is recorded, not executed.",
+            [str(data.get("closing") or "")], [], summary=plan.get("summary", ""),
+            counted=("steps", ["Step " + str(n) + ", " + (
+                ("bench host before the VM job: " if s["phase"] == "before" else "bench host after the VM job: ") + s["id"]
+                if s["kind"] == "command" else "VM agent" + (" " + agent if agent else "") + ": " + s["text"])
+                for n, s in enumerate(steps, 1)]),
+            detail=ask.artifact_detail(self.detail_path("batch.txt"))["detail"])
         self.update(stage="APPROVAL")
         self.notice("plan", "Bench batch planned: " + str(len(plan["steps"])) + " steps; the owner's approval is next",
                     stage="plan", status="pass")
         # The route of vm-start comes from the checked plan and the policy, never from an agent's output.
-        return {"status": "PASS", "reason": "The plan passed the plan gate", "batch": text,
+        return {"status": "PASS", "reason": "The plan passed the plan gate", "ask": owner,
                 "plan_file": str(self.artifacts / "plan.json"), "digest": digest,
                 "vm_start": bool(numbered(plan, "vm")) and bool(bench.agents(policy))}
 
