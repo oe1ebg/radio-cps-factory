@@ -1,0 +1,34 @@
+# The run starts from issue 7 and pauses at the specification review. The wait shows the spec gate's ask exactly: plain
+# text under 1500 characters (.shared/ask.py) that ends with the link to the full specification on the issue.
+# Nothing after the specification review has a stub.
+fixture:
+  expect: paused
+  inputs: {issue: "7"}
+  reached: [request, issue-start, spec-check, issue-spec-ask]
+  resolved-text-contains:
+    spec-review: "The channel editor gains a tone field. 1) Store the tone per channel or per zone? Requirements: REQ-1 (test): The editor stores the tone. Affected: src/channel.txt. Full detail: https://github.com/example/product/issues/7#issuecomment-1"
+preflight: {ready: true}
+init: {order_id: order-1, oracle: false, oracles: []}
+denials: {written: true}
+baseline: {status: PASS, failing: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R1], statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt]
+  dependencies: []
+  decisions: [Store the tone per channel or per zone?]
+  questions: []
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-check:
+  status: READY
+  approval_required: true
+  owner: true
+  review: "Approve the specification \"Add a tone field\" before code is written. Approve, with your decisions or answers as text, to continue; reject with text for a reworked specification, or without text to stop. Approval does not authorize merging. The channel editor gains a tone field. 1) Store the tone per channel or per zone? Requirements: REQ-1 (test): The editor stores the tone. Affected: src/channel.txt. Full detail: https://github.com/example/product/issues/7#issuecomment-1"
+request: {request: "# Add a tone field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+issue-start: {posted: true, reason: ""}
+issue-spec-ask: {posted: true, reason: ""}

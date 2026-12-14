@@ -34,6 +34,7 @@ import urllib.request
 from typing import Any, Callable, Iterator, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ask  # noqa: E402
 import bench  # noqa: E402
 import intake  # noqa: E402
 import leakguard  # noqa: E402
@@ -78,6 +79,10 @@ ANSWER_REFUSALS = 3  # owner texts per run that the gate refuses (too long, leak
 # The code review of a validated round (issue #308). max_review_rounds (policy) bounds the repair rounds it starts.
 REVIEW_LENSES = ("seams", "code", "tests", "errors", "docs", "ux")
 REVIEW_VERIFIERS = 3
+# The specification review (docs/deliver.md): the full specification, and the fixed sentence of its ask on how to answer.
+SPEC_DETAIL = "00-specification.md"
+SPEC_ASK_HOW = ("Approve, with your decisions or answers as text, to continue; reject with text for a reworked "
+                "specification, or without text to stop. Approval does not authorize merging.")
 REVIEW_ASKS = 2  # questions per run to the owner about findings kept at the review limit; then it stops
 REVIEW_LENS_FINDINGS = 30
 REVIEW_FINDING_KEYS = ("file", "line", "severity", "requirement", "text", "prior")
@@ -3684,6 +3689,45 @@ class Gates:
         return {"companions": self.companions(paths), "commits_read": CO_CHANGE_COMMITS}
 
     def spec(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The specification gate (spec_check). When the owner is asked, the full specification is published
+        (publish_spec) and review is the short plain ask (.shared/ask.py). The approval binds to the spec digest,
+        never to the ask."""
+        check = self.spec_check(data)
+        parts = check.pop("ask")
+        if not check["owner"]:
+            return {**check, "review": ""}  # no wait shows it
+        published = self.publish_spec()
+        why = list(parts["why"])
+        if published["reason"] == intake.COMMENT_WITHHELD:
+            why.insert(0, "The full specification was not posted on the issue: the leak filter withheld it ("
+                       + ", ".join(published["codes"]) + ").")
+        check["review"] = ask.ask_text(parts["decided"], why, parts["decisions"], summary=parts["summary"],
+                                       counted=parts["counted"], extras=parts["extras"], detail=published["detail"])
+        return check
+
+    def publish_spec(self) -> dict[str, Any]:
+        """Publish the full specification of this round (00-specification.md) once (ask.publish_detail): a gate that
+        runs again for the same round and digest reuses the record in state spec_detail. The record holds reason
+        codes, never text."""
+        state = self.state.get()[1]
+        number, digest = state.get("spec_round", 1), state["spec_digest"]
+        earlier = state.get("spec_detail") or {}
+        if earlier.get("round") == number and earlier.get("digest") == digest:
+            return earlier
+        header = ("rcf-deliver run " + self.order_id + ": the specification of round " + str(number) + " (digest "
+                  + digest[:12] + ") waits for the owner's decision. Approve or reject in the run, not here.")
+        published = ask.publish_detail(
+            (self.artifacts / SPEC_DETAIL).read_text(encoding="utf-8"),
+            kind=(self.context().get("policy_source") or {}).get("profile"),
+            issue=(state.get("intake") or {}).get("issue"), cwd=self.cwd,
+            scan=(self.terms(), self.allow(), self.literals()), artifact=SPEC_DETAIL, header=header)
+        record = {"round": number, "digest": digest, **published}
+        self.update(spec_detail=record)
+        return record
+
+    def spec_check(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Check the specification agent's report, write spec.json, its digest and the full specification
+        (00-specification.md). The check carries the parts of the owner's ask (ask); spec builds the ask from them."""
         report, policy, context = data.get("report") or {}, self.policy(), self.context()
         problems, reasons = [], []
         if report.get("status") not in ("READY", "QUESTIONS"):
@@ -3777,8 +3821,9 @@ class Gates:
             if count > limit]
         if sizes:
             reasons.append("The order is large: " + ", ".join(sizes))
+        decided_reason = "Decisions for the owner: " + "; ".join(str(d) for d in report.get("decisions") or [])
         if report.get("decisions"):
-            reasons.append("Decisions for the owner: " + "; ".join(str(d) for d in report["decisions"]))
+            reasons.append(decided_reason)
         if report.get("dependencies"):
             reasons.append("New dependencies: " + ", ".join(str(d) for d in report["dependencies"]))
         radio_used = radio_checks_for(reqs, policy)
@@ -3828,7 +3873,7 @@ class Gates:
                 for c in companions)] if companions else [])
             + ["Model for implementation: " + ("opus" if safety else "sonnet"),
                "Oracle answers used: " + str(oracle.get("answered", 0)) + ", withheld by the leak filter: " + str(oracle.get("withheld", 0))])
-        (self.artifacts / "00-specification.md").write_text(review + "\n", encoding="utf-8")
+        (self.artifacts / SPEC_DETAIL).write_text(review + "\n", encoding="utf-8")
         self.save("spec.json", spec)
         self.update(stage="SPECIFIED", spec_digest=sha(spec), model="sonnet")
         questions = [str(q) for q in report.get("questions", [])]
@@ -3838,8 +3883,26 @@ class Gates:
         last = self.state.get()[1].get("spec_round", 1) > SPEC_REWORKS
         owner = approval or (status == "STOP" and (bool(questions) or last or bool(ports)))
         check = {"status": status, "approval_required": approval, "owner": owner, "questions": questions,
-                 "reasons": reasons, "problems": problems, "review": review[:6000], "safety": safety,
-                 "carried_reason": carried_reason}
+                 "reasons": reasons, "problems": problems, "safety": safety, "carried_reason": carried_reason}
+        # The parts of the owner's ask (spec). The numbered decisions say what the decisions reason says.
+        stopped = status == "STOP"
+        check["ask"] = {
+            "decided": ("The specification \"" + str(report.get("title")) + "\" stopped before code was written. " if stopped
+                        else "Approve the specification \"" + str(report.get("title")) + "\" before code is written. ")
+                       + SPEC_ASK_HOW,
+            "summary": str(report.get("summary", "")),
+            "why": [*([refused] if refused else []), *[r for r in reasons if r != decided_reason],
+                    *(problems if stopped else [])],
+            "decisions": [*map(str, report.get("decisions") or []), *["Question: " + q for q in questions]],
+            "counted": ("requirements", [str(r.get("id")) + " (" + str(r.get("verification")) + "): "
+                                         + str(r.get("statement", "")) for r in reqs]),
+            "extras": ["Affected: " + ", ".join(p for p in affected if p not in always)]
+                      + (["Always affected (policy always_affected): " + ", ".join(always)] if always else [])
+                      + (["Commit trailers on every round's commit: " + "; ".join(t["key"] + ": " + t["value"] for t in trailers)]
+                         if trailers else [])
+                      + (["Often changed together with the affected paths, but not listed: " + "; ".join(
+                          c["path"] + " (" + str(c["together"]) + " of " + str(c["of"]) + " commits with " + c["with"] + ")"
+                          for c in companions)] if companions else [])}
         # The reasons about the specification itself stay in the state: a later run may reuse this approval (reuse_spec).
         self.update(spec_check={**{k: check[k] for k in ("status", "approval_required", "owner", "questions", "problems")},
                                 "reasons": [r for r in reasons if r != carried_reason][:20],
@@ -3890,7 +3953,7 @@ class Gates:
                                    self.allow(), self.literals())
         if leaks:
             raise fail("the owner's approval text fails the leak filter now (" + ", ".join(leaks) + ")")
-        check = self.spec({"report": {**report, "status": "READY", "questions": []}})
+        check = self.spec_check({"report": {**report, "status": "READY", "questions": []}})
         if check["status"] != "READY":
             raise fail("the current policy or spec file does not accept it: " + "; ".join(check["problems"])[:600])
         extras = ("owner_decision", "owner_answers", "path_approvals", "baseline_failing_allowed")
@@ -3905,7 +3968,7 @@ class Gates:
         note = ("Reused the approved specification of run " + run_id + " (approved by " + provenance["by"] + "). The "
                 "specification agent did not run. The current policy accepted it again, and the earlier approval "
                 "covers every reason for owner approval.")
-        with (self.artifacts / "00-specification.md").open("a", encoding="utf-8") as handle:
+        with (self.artifacts / SPEC_DETAIL).open("a", encoding="utf-8") as handle:
             handle.write("\n" + note + "\n")
         self.update(stage="APPROVED", approved_spec_digest=digest, approval={**provenance, "reused_from": run_id})
         mine = self.state.get()[1]["spec_check"]
@@ -6959,7 +7022,6 @@ def oracle_filter(data: dict[str, Any]) -> dict[str, Any]:
 
 NOT_FAILED = "not_failed"
 PROVIDER_LIMIT = "provider_limit"
-COMMENT_WITHHELD = "comment_withheld"
 
 
 def unexcused(failing: list[dict[str, Any]], allowed: set[str]) -> list[dict[str, Any]]:
@@ -7059,7 +7121,7 @@ def issue_failed(data: dict[str, Any], execute: Callable[..., dict[str, Any]] | 
         if postable and checks and not clean(body):
             body = text("withheld")
         if scan is not None and not clean(body):
-            return {"posted": False, "reason": COMMENT_WITHHELD}
+            return {"posted": False, "reason": intake.COMMENT_WITHHELD}
         return intake.post(int(number), body, cwd, execute)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return {"posted": False, "reason": intake.COMMENT_FAILED}

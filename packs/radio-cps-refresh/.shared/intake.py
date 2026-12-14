@@ -249,6 +249,7 @@ TRIAGE_EVENTS = ("triaged",)  # rcf-triage's only event: the route and the fixed
 END_WORDS = ("completed", "stopped")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 COMMENT_FAILED = "issue_comment_failed"
+COMMENT_WITHHELD = "comment_withheld"  # the outbound leak filter found something: nothing is posted
 NOT_FROM_ISSUE = "not_from_issue"
 REQUEST_SKIPPED = "skipped"  # the `source` an ended comment gets when `request` never ran
 TEMPLATES = {
@@ -352,18 +353,31 @@ def comment_text(workflow: str, run_id: str, event: str, ok: Any = None, route: 
                                    reject_text=rcf.continue_command("reject", run_id, REJECT_PLACEHOLDER))
 
 
-def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Post text as one comment on the issue, from the checkout. A failure is the reason code issue_comment_failed."""
+# The link gh prints for a posted comment. Only a link of this shape reaches an ask (.shared/ask.py).
+COMMENT_URL = re.compile(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+#issuecomment-\d+")
+
+
+def post_linked(number: int, text: str, cwd: Path,
+                execute: Callable[..., dict[str, Any]] | None = None) -> tuple[dict[str, Any], str]:
+    """Post text as one comment on the issue, from the checkout: {posted, reason} and the comment's URL, "" when gh
+    printed none of the expected shape. A failure is the reason code issue_comment_failed. The pack's only call that
+    posts an issue comment."""
     if execute is None:
         import rcf
         execute = rcf.forge_execute
     try:
         got = execute(["gh", "issue", "comment", str(number), "--body-file", "-"], cwd, timeout=GH_SECONDS, stdin=text)
     except (ValueError, OSError, subprocess.SubprocessError):
-        return {"posted": False, "reason": COMMENT_FAILED}
+        return {"posted": False, "reason": COMMENT_FAILED}, ""
     if got.get("exit_code") != 0:
-        return {"posted": False, "reason": COMMENT_FAILED}
-    return {"posted": True, "reason": ""}
+        return {"posted": False, "reason": COMMENT_FAILED}, ""
+    first = (str(got.get("stdout") or "").strip().splitlines() or [""])[0].strip()
+    return {"posted": True, "reason": ""}, first if COMMENT_URL.fullmatch(first) else ""
+
+
+def post(number: int, text: str, cwd: Path, execute: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Post text as one comment on the issue (post_linked, without the link)."""
+    return post_linked(number, text, cwd, execute)[0]
 
 
 def comment(data: dict[str, Any], workflow: str, run_id: str, cwd: Path,

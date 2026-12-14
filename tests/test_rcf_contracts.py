@@ -1291,6 +1291,14 @@ class WaitFormTests(unittest.TestCase):
             self.assertTrue(all(o["label"] and o["does"] for o in wait["options"]), name)
 
 
+class SpecAskTests(unittest.TestCase):
+    """Issue #407: the specification review shows the spec gate's ask and nothing else, in the pack's ask format."""
+
+    def test_the_wait_shows_the_gates_ask_alone(self):
+        wait = next(n["wait"] for n in nodes(load(workflow_file("rcf-deliver"))["nodes"]) if n["id"] == "spec-review")
+        self.assertEqual(wait["attention"], "$spec-check.output.review")
+
+
 class SandboxTests(unittest.TestCase):
     """Agents may write the tool caches they build with, never devices, the signing key or the whole home."""
     def test_agent_sandbox(self):

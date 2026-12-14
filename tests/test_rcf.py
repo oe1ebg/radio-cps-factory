@@ -1149,11 +1149,13 @@ class CoChangeTests(Repo):
     def test_the_owner_review_names_the_companions_that_are_still_missing(self):
         self.history()
         self.start()
+        detail = self.gates.artifacts / "00-specification.md"
         check = self.spec()
         self.assertIn("Often changed together with the affected paths, but not listed: docs/version.txt "
-                      "(5 of 6 commits with src/channels.py)", check["review"])
+                      "(5 of 6 commits with src/channels.py)", detail.read_text())
         self.assertEqual(check["status"], "READY")  # information only
-        self.assertNotIn("Often changed", self.spec(affected_paths=["src/channels.py", "docs/version.txt"])["review"])
+        self.spec(affected_paths=["src/channels.py", "docs/version.txt"])
+        self.assertNotIn("Often changed", detail.read_text())
 
 
 class ReuseSpecTests(Repo):
@@ -1848,7 +1850,8 @@ class RoundTests(Repo):
         check, (start, point) = self.spec_trailer_round(
             [{"key": "Kit-Port", "value": "not-needed: test tooling only"}],
             implementer=[{"key": "Kit-Port", "value": "pending"}])
-        self.assertIn("Commit trailers on every round's commit: Kit-Port: not-needed: test tooling only", check["review"])
+        self.assertIn("Commit trailers on every round's commit: Kit-Port: not-needed: test tooling only",
+                      (self.gates.artifacts / "00-specification.md").read_text())
         self.assertEqual(self.gates.approved()["trailers"], [{"key": "Kit-Port", "value": "not-needed: test tooling only"}])
         self.assertEqual((point["commit_rejected"], point["qa"]), (False, True))
         self.assertTrue(self.git("log", "-1", "--format=%B").strip().endswith("\n\nKit-Port: not-needed: test tooling only"))
@@ -4878,8 +4881,9 @@ class AlwaysAffectedTests(Repo):
         check = self.spec()
         self.assertEqual((check["status"], check["approval_required"]), ("READY", False))  # 1 own path, not 2
         self.assertEqual(self.gates.read("spec.json")["affected_paths"], ["src/channels.py", "docs/version.txt"])
-        self.assertIn("Always affected (policy `always_affected`): docs/version.txt", check["review"])
-        self.assertIn("Affected: src/channels.py\n", check["review"])
+        detail = (self.gates.artifacts / "00-specification.md").read_text()  # the owner is not asked: no ask
+        self.assertIn("Always affected (policy `always_affected`): docs/version.txt", detail)
+        self.assertIn("Affected: src/channels.py\n", detail)
 
     def test_a_round_that_changes_an_always_affected_file_needs_no_path_review(self):
         self.start(always_affected=["docs/version.txt"])
@@ -6039,9 +6043,10 @@ class PreflightTests(Repo):
         self.assertEqual(result["policy_source"]["checkout_differs"], ["protected_paths"])
         self.assertEqual(result["policy_source"]["ref"], "refs/remotes/origin/main")
         self.gates.init({"preflight": result})
-        check = self.spec()
+        self.spec()
         self.assertIn("This run uses the project policy of main at " + result["policy_source"]["commit"][:12]
-                      + "; the run checkout's copy differs in: protected_paths", check["review"])
+                      + "; the run checkout's copy differs in: protected_paths",
+                      (self.gates.artifacts / "00-specification.md").read_text())  # the full specification
 
     def test_the_target_policy_must_be_readable(self):
         self.git("remote", "set-url", "origin", str(self.root / "gone.git"))
