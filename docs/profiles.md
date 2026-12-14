@@ -94,7 +94,7 @@ Text to file with the forge plugin:
 
 ## Bug items
 
-A fix must show that the bug exists. The policy documents of the `pack` profile cite this section and do not restate it. A later CI check enforces it in code.
+A fix must show that the bug exists. The policy documents of the `pack` profile cite this section and do not restate it. Agents apply it today; a later change adds a CI check that enforces it in code.
 
 - **What a bug is.** An issue with the `bug` label, or an item or pull request whose title type is `fix` (`fix:`, `fix(scope):` or `fix!:`). Nothing else is a bug: `feat` is not. A bug pull request is one whose title type is `fix`, or one that resolves a bug issue (`Fixes #<n>`).
 - **What a bug item states.**
