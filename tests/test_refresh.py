@@ -108,7 +108,11 @@ class RefreshRepo(T.Repo):
             code = codes[name].pop(0) if codes.get(name) else 0
             if argv[1] == "api":
                 return answer(argv, "" if rules is None else json.dumps(list(rules)), 1 if rules is None else 0)
-            return answer(argv, json.dumps(prs) if name == "pr list" else "", code, "gh: refused" if code else "")
+            if name == "pr list":  # only the fields named after --json, as gh gives them
+                fields = argv[argv.index("--json") + 1].split(",")
+                listed = [{k: v for k, v in pr.items() if k in fields} if isinstance(pr, dict) else pr for pr in prs]
+                return answer(argv, json.dumps(listed), code, "gh: refused" if code else "")
+            return answer(argv, "", code, "gh: refused" if code else "")
         self.forge = F.Forge(run, fail=fail, login=login)
         return patch.object(rcf, "execute", self.forge)
 
