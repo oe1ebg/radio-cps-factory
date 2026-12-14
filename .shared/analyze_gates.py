@@ -45,7 +45,12 @@ PLAN_ROUNDS = bench_gates.PLAN_ROUNDS  # max_iterations of the planning loop
 VM_WAIT_ITERATIONS = bench_gates.VM_WAIT_ITERATIONS  # max_iterations of the vm-wait loop
 REVIEW_GROUP = "review"  # the loop group of result-write and its review
 REVIEW_GATE = REVIEW_GROUP + ".review-gate"  # the step of analyze_review_gate itself
-REVIEW_ROUNDS = 2  # max_iterations of that group: one write, and one rewrite for what the review keeps
+# The steps of the group after the review gate: their failure is not one of the review round.
+REVIEW_TAIL = tuple(REVIEW_GROUP + "." + n for n in ("review-end", "review-ask", "review-owner", "result-check"))
+REVIEW_ROUNDS = 2  # review rounds of one result: one write, and one rewrite for what the review keeps
+# max_iterations of the review group: write (REWRITE), rewrite (ASK, the owner's wait), check (REWORK), the rework
+# write (ASK, wait), check (final), and one iteration that only sees the decision (done).
+RESULT_ITERATIONS = 6
 VERIFIERS = 3
 # Timeouts of the gate nodes (rcf-analyze.yaml, in seconds). The checks and the coverage check run in preflight
 # (coverage), verify and result-check; the bench nodes keep the timeouts of rcf-bench, which plan-check relies on.
@@ -77,6 +82,11 @@ REFUSED_CODES = (PROBLEM_CODES + ("review",) + leakguard.DIFF_CODES + (leakguard
 # The codes of result-check's static test rules (a test reads the docs, the change has no test, a test names the data
 # folder or a data file), which run_check reports while the result is written.
 TEST_RULE_CODES = ("test", "data_name")
+# The refusal codes the result agent can fix: a first refusal whose every code is one of these gets one rework round
+# with a new review (docs/analyze.md, Result gate). Any other code, alone or mixed in, ends the run.
+FIXABLE_CODES = ("test", "data_name", "scope", "new_id", "facts")
+NO_REWORK = "none: this is no rework round"
+REWORK_COPIES = "result/rework/withheld"  # in the run's artifacts: the refused files the rework round starts from
 PROBLEMS_MAX = 50
 # What leaves the machine from an analysis run goes through the outbound allowlist (leakguard.compose,
 # docs/analyze.md, Outbound allowlist): the notices, their labels, and the result PR's title and body.
@@ -107,6 +117,8 @@ NOTICES = {
     "result-check": leakguard.Template(
         "Analysis result {outcome}: {confirmed} confirmed, {files} files",
         {"outcome": leakguard.code(s.lower() for s in END_STATUSES), "confirmed": _n(), "files": _n()}),
+    "result-rework": leakguard.Template("Analysis result sent back once: {codes}",
+                                        {"codes": leakguard.code(FIXABLE_CODES, many=True)}),
     "publish-open": leakguard.Template("Analysis result: draft PR #{pr} opened", {"pr": _n()}),
     "publish-open-unnumbered": leakguard.Template("Analysis result: draft PR opened"),
     "publish-refused": leakguard.Template("Analysis result not published"),
@@ -120,8 +132,8 @@ NOTICE_STAGE = leakguard.code(("preflight", "intake", "lock", "session", "verify
                                "result-check", "publish", "ready", "result"))
 NOTICE_STATUS = leakguard.code([s.lower() for s in END_STATUSES + bench_gates.END_STATUSES]
                                + ["not_published", "pr_open", "hashed", "pass", "fail", "interrupted", "write",
-                                  "passed", "rewrite", "ask", "green", "red", "pending", "unreadable",
-                                  "skipped"])
+                                  "passed", "rewrite", "ask", "rework", "green", "red", "pending",
+                                  "unreadable", "skipped"])
 TITLE = leakguard.Template("docs: record {candidates} graded findings of an analysis run", {"candidates": _n()})
 UI_TITLE = leakguard.Template(ui_workflow.COMMIT_SUBJECT)
 _status = leakguard.code(END_STATUSES)
@@ -1443,28 +1455,56 @@ class AnalyzeGates:
         self.update(review=review)
 
     def analyze_review_start(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Opens a round before result-write: after the first, with the kept findings of the one before as its brief
-        and their lenses forced on. The first round gives the hypotheses their IDs. A resumed round gets its stored
-        start, and records its steps again."""
+        """Decides what this iteration of the review group does, from the run state only. done: the result gate
+        decided. write: a round opens: the first, a resumed one (its stored start; its steps record again), one after
+        kept findings (their brief, their lenses forced on), or the one rework round after a fixable refusal of the
+        result gate (its brief in rework; the refused files are back in the checkout). Otherwise nothing is written: a
+        finished review waits for the owner or the result gate (also a ui-workflow result). The first round gives the
+        hypotheses their IDs."""
         state = self.get()[1]
-        if not (state.get("settled") or {}).get("write") or state.get("result_check"):
+        if not (state.get("settled") or {}).get("write"):
             raise ValueError("The review works only while the result is written")
         review = state.get("review") or {}
+        hypotheses = str(self.artifacts / "review" / "hypotheses.json")
+        idle = {"round": review.get("round", 0), "brief": "none: nothing is written in this iteration",
+                "hypotheses": hypotheses, "consistency": False, "code": False, "rework": NO_REWORK, "write": False}
+        if state.get("result_check"):
+            return {**idle, "done": True}
+        rework = state.get("result_rework")
         start = review.get("open")
         if not start:
+            outcome = review.get("outcome")
+            fixing = bool(rework) and rework["round"] == review.get("round")
+            if outcome in ("PASSED", "ASK") and not fixing:
+                return {**idle, "done": False}
             number = review.get("round", 0) + 1
             if number == 1:
                 questions = self.read("open-questions.json")["questions"]
                 self.save("review/hypotheses.json", {"schema_version": 1, "hypotheses": analyze.hypothesis_ids(
                     self.read("hypotheses.json", []), questions)})
             lenses = {f["lens"] for f in review.get("kept") or []}
-            brief = str(self.artifacts / "review" / str(number - 1) / "brief.json") if number > 1 else ""
-            start = {"round": number, "brief": brief or "none: this is the first round",
-                     "hypotheses": str(self.artifacts / "review" / "hypotheses.json"),
-                     "consistency": "consistency" in lenses, "code": "code" in lenses}
+            if fixing:
+                self.restore_rework(rework["brief"])
+                brief = "none: this round fixes the result gate's refusal"
+            elif number > 1:
+                brief = str(self.artifacts / "review" / str(number - 1) / "brief.json")
+            else:
+                brief = "none: this is the first round"
+            start = {"round": number, "brief": brief, "hypotheses": hypotheses, "consistency": "consistency" in lenses,
+                     "code": "code" in lenses, "rework": rework["brief"] if fixing else NO_REWORK}
         review.update(open=start, current={})
         self.update(review=review, stage="REVIEW")
-        return start
+        return {**start, "write": True, "done": False}
+
+    def restore_rework(self, brief: str) -> None:
+        """The rework round starts from the refused change: each file of the brief's restored list goes back into the
+        checkout from the copy result-check kept. Again on a re-run, the same files."""
+        gates = self.gates()
+        for name in json.loads(Path(brief).read_text(encoding="utf-8"))["restored"]:
+            gates.restore(name)
+            path = self.cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((self.artifacts / REWORK_COPIES / name).read_bytes())
 
     def analyze_review_diff(self, data: dict[str, Any]) -> dict[str, Any]:
         """The change the reviewers read: its diff, the lines each finding may name, and the snapshot that result-check
@@ -1548,10 +1588,12 @@ class AnalyzeGates:
         """Counts the verifiers' votes and ends the round: PASSED without a kept blocking finding, else REWRITE with
         the kept findings as the brief, and after the last round ASK. A round with a failed node stays open: Archon
         fails the group, and a resume repeats the round. Its own outcome is left out: on a resume Archon still lists
-        this gate's earlier failure while it runs again."""
+        this gate's earlier failure while it runs again. So are the steps after it (REVIEW_TAIL): a failed result gate
+        of an earlier iteration is not a failure of this round."""
         review, start = self.review_state("diff", "next")
         failed = sorted(str(n.get("node_id")) for n in rcf.node_outcomes() if n.get("state") == "failed"
-                        and str(n.get("node_id")).startswith(REVIEW_GROUP + ".") and n.get("node_id") != REVIEW_GATE)
+                        and str(n.get("node_id")).startswith(REVIEW_GROUP + ".")
+                        and n.get("node_id") not in (REVIEW_GATE, *REVIEW_TAIL))
         if failed:
             raise ValueError("The review round failed (" + ", ".join(failed) + "); resume the run to repeat it")
         number, current = start["round"], review["current"]
@@ -1611,13 +1653,23 @@ class AnalyzeGates:
         return sum(r["refused"] for r in review["rounds"].values())
 
     def analyze_review_end(self, data: dict[str, Any]) -> dict[str, Any]:
-        """After the review loop: whether the owner decides. The text for the owner has counts and a path, no
-        finding text."""
+        """After the review, in each iteration that is not done: ask, when a review that ended in ASK has not asked the
+        owner yet (the wait ends the iteration); check, when the review passed or the owner was asked, so the result
+        gate decides (with the owner's answer from the iteration before). Neither after a REWRITE. The text for the
+        owner has counts and a path, no finding text."""
         review = self.get()[1].get("review") or {}
         outcome = review.get("outcome")
-        if review.get("open") or outcome not in ("PASSED", "ASK"):
+        if review.get("open") or outcome not in ("PASSED", "ASK", "REWRITE"):
             raise ValueError("The review has no result")
         kept = len(review["kept"])
+        number = review.get("round", 0)
+        if outcome == "REWRITE":
+            return {"ask": False, "check": False, "attention": "", "kept": kept, "reason": "The result is written again"}
+        if outcome == "PASSED" or review.get("asked") == number:
+            return {"ask": False, "check": True, "attention": "", "kept": kept,
+                    "reason": "No blocking finding is kept" if outcome == "PASSED" else "The owner answered"}
+        review["asked"] = number
+        self.update(review=review)
         if review.get("ui"):
             numbers = ui_workflow.counts(self.ui_inventory())
             attention = ("An analysis run of a UI-workflow question wrote " + str(numbers["new"]) + " new and "
@@ -1629,20 +1681,19 @@ class AnalyzeGates:
                          "the policy opens one, holds counts and the observations' IDs, grades, gap kinds and conflicts "
                          "only. Reject to withhold the file. An edit of the file is "
                          "refused. Your text is recorded, not executed.")
-            return {"ask": True, "attention": attention, "kept": 0, "reason": "The owner reviews the observations"}
-        attention = ("" if outcome == "PASSED" else
-                     "The review of an analysis result keeps " + str(kept) + " blocking findings after the rewrite. "
+            return {"ask": True, "check": False, "attention": attention, "kept": 0,
+                    "reason": "The owner reviews the observations"}
+        attention = ("The review of an analysis result keeps " + str(kept) + " blocking findings after its last round. "
                      "Read them in " + str(self.artifacts / "review" / "report.md") + ". Nothing is committed or "
                      "published yet. Approve to run the result gate on the change as written: all its rules still "
                      "apply, and a draft PR, if the policy opens one, holds their count only. Reject to "
                      "withhold the change. Your text is recorded, not executed.")
-        return {"ask": outcome == "ASK", "attention": attention, "kept": kept,
-                "reason": "The owner decides" if outcome == "ASK" else "No blocking finding is kept"}
+        return {"ask": True, "check": False, "attention": attention, "kept": kept, "reason": "The owner decides"}
 
     def review_refusal(self, decision: Any) -> str:
         """Why the review does not let result-check commit: "" for a passed review, or one the owner approved, of the
         change as it is in the checkout now. Records the owner's answer. Without an answer of the owner the gate fails,
-        so a resume asks again."""
+        and review-end asks again when the run resumes."""
         review = self.get()[1].get("review") or {}
         outcome = review.get("outcome")
         if review.get("open") or outcome not in ("PASSED", "ASK"):
@@ -1651,6 +1702,8 @@ class AnalyzeGates:
             answer = as_object(decision)
             decision = answer.get("decision") if isinstance(answer, dict) else None
             if decision not in ("approve", "reject"):
+                review.pop("asked", None)
+                self.update(review=review)
                 raise ValueError("The review has no answer from the owner; resume the run to ask again")
             review.update(decision=decision, owner_text=str(answer.get("text") or ""))
             self.update(review=review)
@@ -1836,10 +1889,15 @@ class AnalyzeGates:
         only change in that folder), nothing the leak filter finds, and every check and the coverage check pass with
         the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
-        the run's artifacts) and nothing is confirmed."""
+        the run's artifacts) and nothing is confirmed. A first refusal whose every code is in FIXABLE_CODES is not
+        final: REWORK records it (result_rework) and the review group opens one rework round. Any decision after it
+        is final."""
         state = self.get()[1]
         if state.get("result_check"):
             return state["result_check"]
+        rework = state.get("result_rework")
+        if rework and rework["round"] == (state.get("review") or {}).get("round"):
+            return rework["result"]
         context = self.context()
         settled = state.get("settled") or {}
         gates = self.gates(context)
@@ -1854,8 +1912,11 @@ class AnalyzeGates:
             names, problems, problem_codes, leaks = self.result_changes(gates, settled["notes_path"])
         status, commit, failing, coverage, codes = "REFUSED", "", [], None, []
         if problems or leaks:
-            codes = sorted(c for c in problem_codes | {r for f in leaks for r in f["reasons"]} if c in REFUSED_CODES)
+            found = problem_codes | {r for f in leaks for r in f["reasons"]}
+            codes = sorted(c for c in found if c in REFUSED_CODES)
             reason = "; ".join(problems + ([str(len(leaks)) + " files withheld by the leak filter"] if leaks else []))
+            if not ui and not rework and found <= set(FIXABLE_CODES):
+                return self.send_back(gates, names, problems, sorted(found), leaks, reason)
         else:
             checks = self.run_checks("result/checks")
             coverage = None if ui else self.coverage("result/checks")
@@ -1886,6 +1947,33 @@ class AnalyzeGates:
         self.update(result_check=result, result_codes=codes, stage=status)
         self.notice("result-check", "result-check", "result-check", status.lower(), outcome=status.lower(),
                     confirmed=confirmed, files=len(names))
+        return result
+
+    def send_back(self, gates: rcf.Gates, names: list[str], problems: list[str], codes: list[str],
+                  leaks: list[dict[str, Any]], reason: str) -> dict[str, Any]:
+        """The one rework round of the run: keeps the refused files, writes the brief for the result agent (codes,
+        problem lines, file names and leak reason codes; never matched text) and records result_rework before the
+        change leaves the checkout, so a re-run returns the same REWORK."""
+        policy = self.policy()
+        self.keep_copies(names, REWORK_COPIES)
+        allowed, generated = policy["docs_paths"] + policy["test_paths"], policy.get("generated_paths") or []
+        restored = [n for n in names if rcf.matches(n, allowed) and not rcf.matches(n, generated)
+                    and (self.artifacts / REWORK_COPIES / n).is_file()]
+        number = self.get()[1]["review"]["round"]
+        record = {"schema_version": 1, "round": number, "codes": codes, "problems": problems,
+                  "leaks": [{"file": f["file"], "reasons": f["reasons"]} for f in leaks]}
+        self.save("result/rework/refusal.json", {**record, "names": names})
+        brief = self.save("result/rework/brief.json", {**record, "restored": restored,
+                                                       "left_out": [n for n in names if n not in restored]})
+        result = {"status": "REWORK", "commit": "", "confirmed": 0, "files": len(names), "failing": [], "covered": -1,
+                  "total": -1, "reason": reason[:600]}
+        self.update(result_rework={"round": number, "codes": codes, "brief": str(brief), "result": result})
+        rcf.git(self.cwd, "reset", "-q")
+        for name in names:
+            gates.restore(name)
+        if rcf.changed(self.cwd):
+            raise ValueError("The checkout is not clean after the result gate")
+        self.notice("result-rework", "result-rework", "result-check", "rework", codes=codes)
         return result
 
     def ui_result_changes(self, gates: rcf.Gates) -> tuple[list[str], list[str], set[str], list[dict[str, Any]]]:
@@ -2245,6 +2333,10 @@ class AnalyzeGates:
                  "- Commit: " + (checked.get("commit") or "none")
                  + (" (PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
                     else " (local branch; nothing was pushed)"), ""]
+        rework = state.get("result_rework")
+        if rework:
+            lines[-1:-1] = ["- Rework: round " + str(rework["round"] + 1) + " after the result gate refused "
+                            + ", ".join(rework["codes"]) + " (result/rework/)"]
         if publication.get("ready"):
             lines[-1:-1] = ["- Ready: " + str(publication["ready"]["status"]) + ", draft: "
                             + str(publication["ready"]["draft"]).lower()]

@@ -140,20 +140,20 @@ display:
             - review.review-verify-2
             - review.review-verify-3
             - review.review-gate
-            - review-end
+            - review.review-end
         - title: "Owner decision"
-          text: "When findings are still kept after the rewrite, and for every ui-workflow result: the owner approves or withholds the result."
+          text: "When findings are still kept after the last review round, and for every ui-workflow result: the owner approves or withholds the result."
           icon: person
           kind: owner
           covers:
-            - review-ask
-            - review-owner
+            - review.review-ask
+            - review.review-owner
         - title: "Result gate"
-          text: "Checks the scope and the leak filter, runs the checks and the coverage with the change, and commits locally."
+          text: "Checks the scope and the leak filter, runs the checks and the coverage, commits locally. A first refusal with fixable codes only gets one rework round."
           icon: check
           kind: gate
           covers:
-            - result-check
+            - review.result-check
     - label: "End"
       cards:
         - title: "Finish"
@@ -1221,24 +1221,27 @@ nodes:
       required: [write, review, kind, candidates, open, hypotheses, questions, reason, docs_paths, test_paths, notes_path, notes_new, generated_paths, new_id]
       additionalProperties: false
 
-  # One round: the result agent writes, reviewers that did not write it read the diff, and verifiers judge each
-  # blocking finding. The review gate ends the rounds; max_iterations only bounds them.
+  # One loop carries the result until the result gate decides. Archon: a wait must end the body, so each iteration
+  # first decides about the previous one (review-start, from the run state): a write round (the result agent writes,
+  # reviewers that did not write it read the diff, verifiers judge each blocking finding), or nothing to write when a
+  # finished review waits for the owner's answer or the result gate, or done. The gates end the loop; max_iterations
+  # only bounds it. A ui-workflow result runs through the same loop without a write.
   - id: review
     display:
       label: "Result and review"
-      text: "The result is written and reviewed; kept blocking findings send it back once."
+      text: "The result is written, reviewed and checked; kept blocking findings send it back once, and a result-gate refusal with fixable codes only sends it back once."
     depends_on: [settle]
-    when: "$settle.output.review == true"
+    when: "$settle.output.write == true"
     loop_group:
-      max_iterations: 2  # REVIEW_ROUNDS in .shared/analyze_gates.py
+      max_iterations: 6  # RESULT_ITERATIONS in .shared/analyze_gates.py
       on_exhausted: complete
       fresh_context: true
-      until_bash: "go=$review-gate.output.rewrite; test \"$go\" != \"true\""
+      until_bash: "done=$review-start.output.done; test \"$done\" = \"true\""
       nodes:
         - id: review-start
           display:
             label: "Review round"
-            text: "Opens a round: after the first, with the kept findings as the brief. Gives the hypotheses their IDs."
+            text: "From the run state: a write round (later ones with a brief: kept findings or the result gate's refusal), nothing to write, or done."
           mutates_checkout: false
           script: review-start
           runtime: bun
@@ -1256,14 +1259,21 @@ nodes:
                 type: boolean
               code:
                 type: boolean
-            required: [round, brief, hypotheses, consistency, code]
+              write:
+                type: boolean
+              done:
+                type: boolean
+              rework:
+                type: string
+            required: [round, brief, hypotheses, consistency, code, write, done, rework]
             additionalProperties: false
 
         - id: result-write
           display:
             label: "Result"
-            text: "An agent writes the docs with grade markers, the notes and one data-free test on synthetic bytes, and can run the policy's checks."
+            text: "An agent writes the docs with grade markers, the notes and one data-free test on synthetic bytes; in the rework round it fixes the refusal."
           depends_on: [review-start]
+          when: "$review-start.output.write == true"
           command: result-write
           model: opus
           context: fresh
@@ -1376,6 +1386,7 @@ nodes:
             text: "Selects the lenses: evidence and completeness always, code when the result changes code."
           mutates_checkout: false
           depends_on: [review-diff, review-route]
+          when: "$review-start.output.write == true"
           trigger_rule: all_done
           with:
             route:
@@ -1636,6 +1647,7 @@ nodes:
             text: "Refuses a finding without a line of the diff or with an unknown hypothesis ID, and numbers the rest."
           mutates_checkout: false
           depends_on: [review-lenses, review-evidence, review-completeness, review-consistency, review-code]
+          when: "$review-start.output.write == true"
           trigger_rule: all_done
           with:
             evidence:
@@ -1780,6 +1792,7 @@ nodes:
             text: "A finding that two verifiers reject becomes a note. Kept findings send the result back once, then to the owner."
           mutates_checkout: false
           depends_on: [review-findings, review-verify-1, review-verify-2, review-verify-3]
+          when: "$review-start.output.write == true"
           trigger_rule: all_done
           with:
             votes1:
@@ -1816,109 +1829,112 @@ nodes:
             required: [rewrite, ask, kept, demoted, notes, resolved, carried, reason]
             additionalProperties: false
 
-  - id: review-end
-    display:
-      label: "Review result"
-      text: "Says whether the owner decides (always for a ui-workflow result); its text has counts, no findings."
-    mutates_checkout: false
-    depends_on: [settle, review]
-    when: "$settle.output.write == true"
-    trigger_rule: none_failed_min_one_success
-    script: review-end
-    runtime: bun
-    timeout: 120000
-    output_format:
-      type: object
-      properties:
-        ask:
-          type: boolean
-        attention:
-          type: string
-        kept:
-          type: integer
-        reason:
-          type: string
-      required: [ask, attention, kept, reason]
-      additionalProperties: false
+        - id: review-end
+          display:
+            label: "Review result"
+            text: "After a finished review: asks the owner once when findings are kept (always for a ui-workflow result), then the result gate runs."
+          mutates_checkout: false
+          depends_on: [review-start, review-gate]
+          when: "$review-start.output.done != true"
+          trigger_rule: none_failed_min_one_success
+          script: review-end
+          runtime: bun
+          timeout: 120000
+          output_format:
+            type: object
+            properties:
+              ask:
+                type: boolean
+              check:
+                type: boolean
+              attention:
+                type: string
+              kept:
+                type: integer
+              reason:
+                type: string
+            required: [ask, check, attention, kept, reason]
+            additionalProperties: false
 
-  - id: review-ask
-    display:
-      label: "Comment: waiting"
-      text: "Posts a fixed comment on the issue that the run waits for an owner decision. A failed comment never stops the run."
-    mutates_checkout: false
-    depends_on: [review-end]
-    when: "$review-end.output.ask == true"
-    script: issue-comment
-    runtime: bun
-    timeout: 120000
-    with:
-      event: waiting
-      issue: $request.output.issue
-      source: $request.output.source
-    output_format:
-      type: object
-      properties:
-        posted:
-          type: boolean
-        reason:
-          type: string
-      required: [posted, reason]
-      additionalProperties: false
+        - id: review-ask
+          display:
+            label: "Comment: waiting"
+            text: "Posts a fixed comment on the issue that the run waits for an owner decision. A failed comment never stops the run."
+          mutates_checkout: false
+          depends_on: [review-end]
+          when: "$review-end.output.ask == true"
+          script: issue-comment
+          runtime: bun
+          timeout: 120000
+          with:
+            event: waiting
+            issue: $request.output.issue
+            source: $request.output.source
+          output_format:
+            type: object
+            properties:
+              posted:
+                type: boolean
+              reason:
+                type: string
+            required: [posted, reason]
+            additionalProperties: false
 
-  - id: review-owner
-    display:
-      label: "Owner decides"
-      text: "Blocking findings are still kept after the rewrite, or a ui-workflow result waits: approve to run the result gate, reject to withhold the change."
-    depends_on: [review-end, review-ask]
-    when: "$review-end.output.ask == true"
-    wait:
-      attention: "$review-end.output.attention"
-      form: approval
+        - id: result-check
+          display:
+            label: "Result gate"
+            text: "Checks review, paths, IDs, markers, notes, test and leaks, runs the checks, commits locally. A first refusal with fixable codes only gets one rework."
+          depends_on: [review-end]
+          when: "$review-end.output.check == true"
+          script: result-check
+          runtime: bun
+          timeout: 7200000  # NODE_TIMEOUT_SECONDS["result-check"] in .shared/analyze_gates.py
+          with:
+            decision: "$LOOP_PREV.review-owner.output"
+          output_format:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [COMMITTED, UNCONFIRMED, REFUSED, REWORK]
+              commit:
+                type: string
+              confirmed:
+                type: integer
+              files:
+                type: integer
+              failing:
+                type: array
+                items:
+                  type: string
+              covered:
+                type: integer
+              total:
+                type: integer
+              reason:
+                type: string
+            required: [status, commit, confirmed, files, failing, covered, total, reason]
+            additionalProperties: false
 
-  - id: result-check
-    display:
-      label: "Result gate"
-      text: "Checks the review, paths, item IDs, grade markers, notes, the test and the leak filter, runs checks and coverage with the change, and commits locally."
-    depends_on: [review-end, review-owner]
-    trigger_rule: none_failed_min_one_success
-    script: result-check
-    runtime: bun
-    timeout: 7200000  # NODE_TIMEOUT_SECONDS["result-check"] in .shared/analyze_gates.py
-    with:
-      decision:
-        from: "$review-owner.output"
-        if_skipped: ""
-    output_format:
-      type: object
-      properties:
-        status:
-          type: string
-          enum: [COMMITTED, UNCONFIRMED, REFUSED]
-        commit:
-          type: string
-        confirmed:
-          type: integer
-        files:
-          type: integer
-        failing:
-          type: array
-          items:
-            type: string
-        covered:
-          type: integer
-        total:
-          type: integer
-        reason:
-          type: string
-      required: [status, commit, confirmed, files, failing, covered, total, reason]
-      additionalProperties: false
+        # The wait must be the body's only leaf, so it follows result-check (which runs only without a wait); the next
+        # iteration's result-check reads the answer.
+        - id: review-owner
+          display:
+            label: "Owner decides"
+            text: "Blocking findings are still kept after the last review round, or a ui-workflow result waits: approve to run the result gate, reject to withhold the change."
+          depends_on: [review-end, review-ask, result-check]
+          when: "$review-end.output.ask == true"
+          trigger_rule: none_failed_min_one_success
+          wait:
+            attention: "$review-end.output.attention"
+            form: approval
 
   # ---------------------------------------------------------------- end
   - id: finish
     display:
       label: "Finish"
       text: "Runs after success and failure: ends open sessions, releases the bench lock, removes the run's volume, the MCP configuration and the denials."
-    depends_on: [preflight, denials, request, issue-start, intake, survey, lock, loops, settle, review, review-end, review-ask, review-owner, result-check]
+    depends_on: [preflight, denials, request, issue-start, intake, survey, lock, loops, settle, review]
     trigger_rule: all_done
     script: finish
     runtime: bun
