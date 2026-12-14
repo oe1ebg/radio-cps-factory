@@ -8,7 +8,7 @@ You pick the lenses of one code review. Decide quickly: read only what is named 
 The code lens always runs. Decide about the others:
 
 - `seams`: on unless the change clearly touches no type, contract, payload, state, file or wire format, persistence, concurrency, security or other boundary.
-- `tests`: the change adds or alters behavior that a test should protect.
+- `tests`: the change adds or alters behavior that a test should protect. In a checkout that has `openspec/` at its root, a change that adds or modifies a scenario in `openspec/specs/` is such behavior: **Scenario without test.** Every scenario that a change adds or modifies has a test that checks it, or the change names it as a manual check.
 - `errors`: the change adds or changes error handling, fallbacks, retries, default values or recovery.
 - `docs`: the change touches documentation, or a command, configuration or behavior that a user sees.
 - `ux`: the change adds or alters something a person sees or does in a user interface.

@@ -11,6 +11,7 @@ One profile per kind of project. A project names its kind in `.archon/factory.js
   - [Merge queue step](#merge-queue-step)
   - [Upstream request: merge-queue mode](#upstream-request-merge-queue-mode)
 - [Bug items](#bug-items)
+- [OpenSpec rules](#openspec-rules)
 - [Item titles](#item-titles)
 - [Binding script](#binding-script)
 - [Status and handoff workflows](#status-and-handoff-workflows)
@@ -54,6 +55,7 @@ A run reads the profile from the pack copy it froze, the descriptor from the tar
 - **Protected paths** are generic per kind and listed in `land.md`: `.archon/**`, `.github/**`, `AGENTS.md` and `.archon/factory.json` for every kind; `pack` adds `.shared/**`, `.pack/**`, `archon-plugin.json`, `tools/ci.sh` and `rcf-land-queue/**` (the merge queue step's workflow; its rules are in `.shared/land_queue.py`); `site` adds container and deployment files; `service` adds lock files.
 - **Required checks** are what the branch rules of the project require. The documents name no check.
 - A descriptor of one of these kinds takes only `validate_command`, `in_work_label`, `member_issues`, `land_gate`, `shadows`, `drain`, `drain_size`, `merge_queue` and `short_name`. The first seven override the profile's settings. `merge_queue` (`true` or `false`, default `false`) is no Software Factory setting: it says whether the [binding script](#binding-script) binds the [merge queue step](#merge-queue-step). Nor is `short_name`: it names the project in [item titles](#item-titles).
+- The policy documents of `service` and `pack` cite [OpenSpec rules](#openspec-rules) for a repository that has `openspec/` at its root.
 - The agents read the documents from outside the checkout, as absolute paths of the installed pack, passed as binding inputs (`triage_policy`, `build_policy`, `test_policy`, `review_policy`, `land_policy`). A binding input overrides the project's settings file, so the project needs none. The Software Factory reads `rulings.md` from beside the policy documents.
 
 ## Who may order, answer and merge
@@ -107,6 +109,20 @@ A fix must show that the bug exists. The policy documents of the `pack` profile 
 - **Build.** The first commit of a bug fix adds only the reproducing test. The fix follows in later commits.
 - **Review.** In its scratch worktree, the review runs the new test at the pull request's base commit (the merge base of the head and the base branch) and confirms that it fails, then runs it at the head and confirms that it passes. It states both results. A bug pull request whose test passes at the base is returned. The review runs only that test, not the whole suite.
 - **Waiver.** Only the reproduction can be waived, for a bug that no test can show on the target branch, for example a failure seen on one CI platform only. The waiver is a comment on the issue from an account with write access to the repository (the people who may [order](#who-may-order-answer-and-merge)). It names why no test can fail on the target branch and the check that stands in for the test. A waiver in a pull request, in the item text, or from an account without write access does not count. The observed and expected statement and the frequency are still required. For a waived bug, the build makes no test-first commit and its pull request body links the waiver comment; the review makes no base run, states that the waiver applies, and runs the stand-in check where it can.
+
+## OpenSpec rules
+
+Only for a repository that has `openspec/` at its root. A repository without it is judged as before. A capability spec is a file `openspec/specs/<capability>/spec.md`. A scenario is a `#### Scenario:` block in one. The policy documents of the `service` and `pack` profiles cite this section and do not restate it. The rcf prompts quote, word for word, the rules they apply (`tests/test_rcf_contracts.py` checks this). A finding names its rule by the rule's bold name.
+
+1. **Broken scenario.** A change after which a scenario in `openspec/specs/` no longer holds is a defect.
+2. **Behaviour without spec.** A change that adds or alters behaviour and changes neither the capability spec in `openspec/specs/` that describes it nor a spec delta under `openspec/changes/` is a finding.
+3. **Scenario without test.** Every scenario that a change adds or modifies has a test that checks it, or the change names it as a manual check.
+4. **Area specs.** Triage reads the capability specs in `openspec/specs/` of the area the item touches and cites them.
+
+- **Triage.** Rule 4. When the item alters behaviour that a capability spec describes, the result cites that spec.
+- **Build.** Rules 1 to 3 hold before the change is handed over: it updates the spec with the behaviour, keeps every scenario true, and tests each scenario it adds or modifies, or names it as a manual check in the pull request.
+- **Tests.** Rules 1 and 3.
+- **Review.** Rules 1 to 3. Each finding starts with the rule's name. Findings stay proposals, and the review's existing rules decide what blocks.
 
 ## Item titles
 

@@ -7,3 +7,4 @@ This profile covers a repository that holds a running service. The build reads t
 - **Rules.** `AGENTS.md` at the repository root holds the project's rules. A change never breaks them.
 - **Public repository.** No credentials, personal addresses, machine paths, usernames or private data in code, tests, docs, commits or the pull request.
 - **Commits.** Conventional Commits, signed by the automation identity. The pull request body has one `Fixes #<n>` line per issue it resolves. Never force-push, never rewrite history.
+- **OpenSpec.** In a repository with `openspec/` at its root, the rules are *OpenSpec rules* in `docs/profiles.md`, four folders above this file. The build applies what that section says for build.

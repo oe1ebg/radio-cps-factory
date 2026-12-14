@@ -1088,6 +1088,59 @@ class SkillTests(unittest.TestCase):
         self.assertIn("\nname: " + rcf.AGENT_SKILL + "\n", (folder / rcf.AGENT_SKILL / "SKILL.md").read_text(encoding="utf-8"))
 
 
+OPENSPEC_GUARD = "has `openspec/` at its root"
+OPENSPEC_QUOTES = {"rcf-deliver/commands/qa.md": [1, 2, 3], "rcf-deliver/commands/review-lens.md": [1, 2, 3],
+                   "rcf-deliver/commands/review-verify.md": [1, 2, 3], "rcf-deliver/commands/review-route.md": [3],
+                   "rcf-triage/commands/classify.md": [4]}
+
+
+def openspec_rules():
+    """The four numbered rules of the OpenSpec rules section of docs/profiles.md, the one owner of their wording."""
+    text = (ROOT / "docs" / "profiles.md").read_text(encoding="utf-8")
+    section = text.split("\n## OpenSpec rules\n", 1)[1].split("\n## ", 1)[0]
+    return {int(m.group(1)): m.group(2) for m in re.finditer(r"^(\d+)\. (\*\*.+)$", section, re.M)}
+
+
+def missing_openspec_quotes(text, numbers, rules):
+    """The rule numbers whose text, word for word, or the openspec/ guard phrase (as 0) the prompt lacks."""
+    missing = [n for n in numbers if rules[n] not in text]
+    return ([0] if OPENSPEC_GUARD not in text else []) + missing
+
+
+class OpenSpecRuleTests(unittest.TestCase):
+    """docs/profiles.md owns the OpenSpec rules. The service and pack policies cite it; each rcf prompt quotes, word
+    for word and behind the openspec/ guard, only the rules its role applies."""
+    def test_the_section_holds_four_rules(self):
+        self.assertEqual(sorted(openspec_rules()), [1, 2, 3, 4])
+
+    def test_each_prompt_quotes_its_rules_word_for_word(self):
+        rules = openspec_rules()
+        for path, numbers in OPENSPEC_QUOTES.items():
+            self.assertEqual(missing_openspec_quotes((ROOT / path).read_text(encoding="utf-8"), numbers, rules), [],
+                             path)
+
+    def test_a_changed_or_unguarded_quote_is_found(self):
+        rules = openspec_rules()
+        text = "When the checkout " + OPENSPEC_GUARD + ": " + " ".join(rules[n] for n in (1, 2, 3))
+        self.assertEqual(missing_openspec_quotes(text, [1, 2, 3], rules), [])
+        self.assertEqual(missing_openspec_quotes(text.replace("no longer holds", "fails"), [1, 2, 3], rules), [1])
+        self.assertEqual(missing_openspec_quotes(text.replace(OPENSPEC_GUARD, "has openspec"), [1, 2, 3], rules), [0])
+
+    def test_no_other_prompt_quotes_a_rule(self):
+        rules = openspec_rules()
+        for path in sorted(ROOT.glob("*/commands/*.md")) + sorted(REFRESH_PACK.glob("*/commands/*.md")):
+            quoted = [n for n, rule in rules.items() if rule in path.read_text(encoding="utf-8")]
+            self.assertEqual(quoted, OPENSPEC_QUOTES.get(path.relative_to(ROOT).as_posix(), []), path)
+
+    def test_service_and_pack_policies_cite_the_section_and_do_not_restate_it(self):
+        rules = openspec_rules()
+        for kind in ("service", "pack"):
+            for stage in ("triage", "build", "tests", "review"):
+                text = (ROOT / "profiles" / kind / "factory" / "policy" / (stage + ".md")).read_text(encoding="utf-8")
+                self.assertIn("*OpenSpec rules* in `docs/profiles.md`", text, (kind, stage))
+                self.assertFalse([n for n, rule in rules.items() if rule.split(".** ", 1)[1] in text], (kind, stage))
+
+
 class LayoutTests(unittest.TestCase):
     """A folder with exactly one direct YAML file is a workflow, so fixtures live in fixtures/ and nowhere else."""
     def test_each_workflow_has_dry_run_fixtures_in_its_fixtures_folder(self):
