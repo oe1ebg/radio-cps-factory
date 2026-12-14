@@ -27,8 +27,9 @@ record lists them; bindings it did not record are reported as `kept` with `bindi
 wanted id that the tool did not write and that differs is hand-written: the repository is refused with
 `binding_hand_written`, unless `--adopt` is given and Archon's binding file with the pack's provenance carries the same id.
 FACTORY_ORDER_LOGINS (the environment, else <ARCHON_HOME>/.env) lists the accounts allowed to add an order label, comma
-separated. When it is set, every label.changed source entry the tool writes ends with the predicate
-`label.actor.login in <list>`, so an existing entry with that same predicate is not hand-written; a malformed value stops the tool.
+separated. When it is set, the tool passes it to `archon pack bindings --labellers`, so every label binding, its binding
+file and its source entry, carries Archon's `label.actor.login` limit, and an existing entry with that same limit is not
+hand-written; a malformed value stops the tool.
 The deny-list variables a descriptor names are read from <ARCHON_HOME>/.env when the environment does not set them;
 a descriptor that names a credential variable there is refused with `deny_list_credential`. A
 Software Factory pack that is not installed refuses with `sf_pack_missing`. A repository the listing no longer shows is reported as `kept` with `repo_not_listed`, and
@@ -133,15 +134,6 @@ def not_sf_only(value: dict[str, Any]) -> bool:
     return not land_queue(value) and not item_title(value)
 
 
-def limit_actor(binding: dict[str, Any], logins: list[str] | None) -> dict[str, Any]:
-    """The source entry of `binding`: a label.changed entry ends with the actor limit when `logins` is set."""
-    selector = binding.get("selector", {})
-    if logins is None or selector.get("kind") != "label.changed":
-        return binding
-    limit = {"field": "label.actor.login", "in": list(logins)}
-    return {**binding, "selector": {**selector, "predicates": [*selector.get("predicates", []), limit]}}
-
-
 def read_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -223,7 +215,8 @@ class Binder:
 
     def pack_args(self, pack: str, repo: str, cwd: Path) -> list[str]:
         args = ["pack", "bindings", pack, "--repo", HOST + "/" + repo, "--cwd", str(cwd)]
-        for flag, value in (("--host", self.host), ("--run-as", self.run_as)):
+        labellers = ",".join(self.logins) if self.logins else None
+        for flag, value in (("--host", self.host), ("--run-as", self.run_as), ("--labellers", labellers)):
             if value:
                 args += [flag, value]
         return args
@@ -353,7 +346,7 @@ class Binder:
             old = {p.name: v for p, v in self.files(out, pack, repo) if subset or keep(v)}
             stale = self.triggers(pack, repo) if subset else []  # of a whole set bound before
             recorded = self.recorded(repo, pack)
-            events = [limit_actor(dict(v["binding"]), self.logins) for v in new.values() if "selector" in v["binding"]]
+            events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
             codes = [SOURCES_NOT_SET] if events and self.sources is None else []
             sources = self.plan_sources(pack, repo, events)
             files_differ = new != old or bool(stale)

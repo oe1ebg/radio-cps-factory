@@ -55,7 +55,7 @@ class Host:
         text = self.repos[name]["files"].get(path)
         return {"code": 0, "out": text, "err": ""} if text is not None else {"code": 1, "out": "", "err": "gh: Not Found (HTTP 404)"}
 
-    def written(self, pack, repo, inputs, out):
+    def written(self, pack, repo, inputs, out, labellers=None):
         base = pack + "-" + repo.replace("/", "-") + "-"
         resource = pack + ":github.com/" + repo + ":x"
         files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "resource": resource, "launch": {"inputs": {}}},
@@ -75,6 +75,10 @@ class Host:
                         "pack": {"key": pack, "repository": "github.com/" + repo, "binding": name}}
         if pack in self.no_events:
             files = {k: v for k, v in files.items() if "selector" not in v["binding"]}
+        for value in files.values():  # as Archon's --labellers does: the limit goes last, beside the binding's own predicates
+            selector = value["binding"].get("selector", {})
+            if labellers and selector.get("kind") == "label.changed":
+                selector["predicates"].append({"field": "label.actor.login", "in": labellers})
         for name, value in files.items():
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_text(json.dumps(value))
@@ -108,6 +112,7 @@ class Host:
             return {"code": 0, "out": "", "err": ""}
         if args[:2] == ["pack", "bindings"]:
             pack, repo = args[2], args[args.index("--repo") + 1].split("/", 1)[1]
+            labellers = args[args.index("--labellers") + 1].split(",") if "--labellers" in args else None
             if pack in self.missing:
                 return {"code": 1, "out": "", "err": "Error: No workflow pack '" + pack + "' was found from /x."}
             if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
@@ -115,13 +120,13 @@ class Host:
             if "--dry-run" in args:
                 return {"code": 0, "out": "", "err": ""}  # Archon prints the plan and writes nothing
             if "--apply" in args:
-                files = self.written(pack, repo, {}, self.home / "bindings" / repo)
+                files = self.written(pack, repo, {}, self.home / "bindings" / repo, labellers)
                 for name, value in files.items():
                     if "selector" not in value["binding"]:
                         (self.home / "triggers").mkdir(parents=True, exist_ok=True)
                         (self.home / "triggers" / name).write_text(json.dumps(value))
             else:
-                self.written(pack, repo, {}, Path(args[args.index("--out") + 1]))
+                self.written(pack, repo, {}, Path(args[args.index("--out") + 1]), labellers)
             return {"code": 0, "out": "", "err": ""}
         raise AssertionError(args)
 
@@ -618,6 +623,8 @@ class BindingTests(unittest.TestCase):
         self.host.add("site", descriptor=SITE)
         self.run_all()
         self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+        unset = len(self.host.calls)
+        self.assertFalse([c for c in self.host.calls if "--labellers" in c])
         with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example, bob-example,alice-example"}):
             code, lines = self.run_all()
         self.assertEqual((code, lines["org/prod"]["action"], lines["org/site"]["action"]), (0, "bound", "bound"))
@@ -625,7 +632,13 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(labels)
         self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
         self.assertFalse([e for e in self.entries() if e not in labels and self.LIMIT["field"] in json.dumps(e)])
-        self.assertTrue(all(self.LIMIT["field"] not in p.read_text() for p in (self.home / "bindings").rglob("*.json")))
+        bindings = [c for c in self.host.calls[unset:] if c[1:3] == ["pack", "bindings"]]
+        self.assertTrue(bindings)
+        self.assertTrue(all(c[c.index("--labellers") + 1] == "alice-example,bob-example" for c in bindings))
+        files = [b for b in (json.loads(p.read_text())["binding"] for p in (self.home / "bindings").rglob("*.json"))
+                 if b.get("selector", {}).get("kind") == "label.changed"]
+        self.assertTrue(files)
+        self.assertTrue(all(b["selector"]["predicates"][-1] == self.LIMIT for b in files))
         self.run_all()  # unset again: the entries the tool owns lose the limit
         self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
 
