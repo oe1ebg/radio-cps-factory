@@ -84,7 +84,7 @@ Preflight checks:
 
 - Archon 0.19.x
 - git 2.40 or newer
-- the project policy as it is now on `target_branch` (fetched from `target_remote`, not the run checkout's copy: an adopted old branch must not bring older rules; a difference is recorded and shown in the specification review)
+- the project policy as it is now on `target_branch` (fetched from `target_remote`, not the run checkout's copy: an adopted old branch must not bring older rules; a difference is recorded and shown in the full specification, `00-specification.md`)
 - the automation signing identity (a test signature made with its key must verify against its allowed signers)
 - the deny lists
 - device isolation
@@ -211,6 +211,7 @@ Requirements `REQ-n`, each traced to the project's spec IDs or marked `new`, wit
 - The owner is always asked when checks named in the issue fail on the base commit: the gate puts them into the specification as `baseline_failing_allowed`, inside its digest, and the owner approves or rejects them.
 - To change them, reject the specification without text (a rejection with text reworks it with the same checks), edit the issue line, then remove the label and add it again. With the pack's binding, adding the label starts the new run; start it by hand only without a binding.
 - The owner's text at approval becomes `owner_decision` in the approved specification, inside its digest, and the implementer and QA follow it.
+- The owner sees a short plain ask ([Ask format](#ask-format)); the full specification with its requirement table is `00-specification.md` in the run's artifacts, and for a product project from an issue also a comment on that issue. The approval binds to the spec digest, never to the ask.
 - The owner texts that caused a rework (answers and feedback), in order, become `owner_answers` (a list) in the same specification. The leak filter checks all of them first; a withheld text is not used and the owner is asked again; when the specification needs no owner approval nobody can be asked, and the run stops with the reason codes. Later text wins over earlier text.
 
 #### Companions
@@ -730,13 +731,28 @@ The hard reverse-engineering work happens in the oracle repositories. The factor
 
 Radios and vendor software on another machine: see [Bench: remote radio host and VM agent](bench.md).
 
+## Ask format
+
+Archon's Console shows an ask's text as one plain paragraph: it keeps no line breaks and renders no markdown. `.shared/ask.py` owns the format of an ask. The specification review uses it; the other asks still build their own text.
+
+- **Plain text.** Plain sentences, no markdown and no tables. Line markers, backticks, emphasis and table bars are removed, and a markdown link becomes `text (url)`. Globs such as `src/**` stay as they are.
+- **Order.** What is decided; why a person is needed (the fixed sentence on how to answer first, then the reasons); the decisions as numbered sentences, `1) ... 2) ...`; the counted list (the requirements); the extras (affected and always-affected paths, trailers, companions); and last `Full detail: <link or path>`.
+- **Limit.** At most 1500 characters, the ending included.
+- **Shortening.** When the text is longer, it is shortened one step at a time until it fits:
+  1. The extras are dropped.
+  2. Each reason is shortened to its head, the text before its first `: ` or ` (`.
+  3. The counted list becomes its count, for example `31 requirements.`
+  4. Whole sentences are dropped from the end: first the decisions (the text then says how many more are in the full detail), then the reasons, then the decided part down to its first sentence.
+- **Last resort.** If one sentence alone is still too long, it is cut at a word boundary and ends in `...`. This is the only cut inside a sentence. Nothing is cut inside a word, and the `Full detail:` ending is always kept.
+- **Full detail.** The full text is posted as one comment on the issue that started the run when the project's profile is `product` or `pack`, the run has an issue and the outbound leak filter finds nothing in the whole comment. The ask then ends with the comment's link. Otherwise nothing is posted and the ask names the run artifact by its path relative to the run's artifacts, for example `run artifact 00-specification.md`: for an oracle project, for an old policy file (it names no profile), for a run without an issue, for a failed post, and when the leak filter withholds the comment. A withheld comment adds a sentence to the ask with the filter's reason codes, never the matched text. The specification gate posts once per specification round and digest (run state `spec_detail`); a rework that asks again posts a new comment.
+
 ## Issue intake and triage
 
 ### Issue intake
 
 - `rcf-deliver`, `rcf-bench` and `rcf-analyze` take an optional input `issue`.
 - A gate before the first agent reads that issue with `gh`, checks it and passes its title and body to the agents as the request; the agents never read the tracker.
-- A run from an issue comments on it at its start, before each approval and at its end, from fixed templates through `issue_comment`; a failed comment never stops the run.
+- A run from an issue comments on it at its start, before each approval and at its end, from fixed templates through `issue_comment`; a failed comment never stops the run. A product project's specification review also posts the full specification there ([Ask format](#ask-format)).
 - A delivery PR body gets `Fixes #<n>` from the number the gate recorded.
 - `.pack/pack.yaml` declares the recommended label bindings.
 

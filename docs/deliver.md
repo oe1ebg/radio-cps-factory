@@ -95,6 +95,8 @@ In App mode, approve or reject in the Console of `archon serve`, or through its 
 
 The specification review and the path review declare the two decisions `approve` and `reject`, each with what it does.
 
+The specification review shows a short plain ask of at most 1500 characters ([Ask format](architecture.md#ask-format)). It ends with `Full detail:` and a link to the full specification, posted on the issue for a product project from an issue, or `run artifact 00-specification.md` in the run's artifacts. Your approval binds to the full specification's digest.
+
 At most 3 reworks. The full rules are in [the specification step](architecture.md#6-specification). Later in the run the owner may also be asked for [more paths](architecture.md#blocked-implementer), about [kept code review findings](architecture.md#code-review) or for the [radio session](architecture.md#physical-radio).
 
 ## Follow a run
