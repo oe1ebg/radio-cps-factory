@@ -1,8 +1,9 @@
-# The owner rejects the kept findings: result-check withholds the change, nothing is published and the run is
-# cancelled.
+# The owner rejects the kept findings. The wait ends the review group's iteration, so result-check does not run in
+# it (no stub): the next iteration reads the answer (review-owner-answered.stubs.yaml). A dry run runs a loop group
+# once; the result stub stands for the end after that iteration: nothing is published and the run is cancelled.
 fixture:
   expect: cancelled
-  reached: [review-end, review-ask, review-owner, result-check, finish, publish, result, stopped]
+  reached: [review-start, result-write, review-gate, review-end, review-ask, review-owner, finish, publish, result, stopped]
 preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
 denials: {written: true}
 request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: "", kind: protocol}
@@ -35,7 +36,7 @@ settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, quest
 result-write:
   summary: Documented the header length; the test builds a header in memory.
   files: [docs/header.md, tests/test_header.py]
-review-start: {round: 1, brief: "none: this is the first round", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false}
+review-start: {round: 1, brief: "none: this is the first round", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false, write: true, done: false, rework: "none: this is no rework round"}
 review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: false}
 review-route: {consistency: false, reason: The change adds a docs file only}
 review-lenses: {evidence: true, completeness: true, consistency: false, code: false}
@@ -43,10 +44,9 @@ review-evidence: {findings: [], resolved: []}
 review-completeness: {findings: [], resolved: []}
 review-findings: {verify: false, blocking: 0, notes: 0, refused: 0, findings: FINDINGS-FILE}
 review-gate: {rewrite: false, ask: true, kept: 1, demoted: 0, notes: 0, resolved: 0, carried: 0, reason: Reviewed}
-review-end: {ask: true, attention: "REVIEW-TEXT", kept: 1, reason: Reviewed}
+review-end: {ask: true, check: false, attention: "REVIEW-TEXT", kept: 1, reason: Reviewed}
 review-ask: {posted: false, reason: not_from_issue}
 review-owner: {decision: reject, text: ""}
-result-check: {status: REFUSED, commit: "", confirmed: 0, files: 2, failing: [], covered: -1, total: -1, reason: The owner did not approve the result with its kept review findings}
 finish: {}
 publish: {status: SKIPPED, pr_url: "", reason: No committed result}
 result: {ok: false, status: REFUSED, reason: The owner did not approve the result with its kept review findings, report: REPORT-FILE, codes: review, open: 0}
