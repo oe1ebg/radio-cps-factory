@@ -873,6 +873,14 @@ class SpecificationTests(Repo):
         self.assertEqual(out["spec_files"], ["SPEC.md"])
         self.assertEqual(self.gates.context()["spec_ids"], ["R1", "R10"])
 
+    def test_without_spec_files_a_custom_spec_file_is_read(self):
+        self.write("docs/REQS.md", "# Requirements\n\nR42 Keep the channel names.\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "requirements")
+        out = self.start(spec_file="docs/REQS.md")
+        self.assertEqual(out["spec_files"], ["docs/REQS.md"])
+        self.assertEqual(self.gates.context()["spec_ids"], ["R42"])
+
     def test_stop_names_the_overlapping_pair(self):
         self.start()
         check = self.spec(affected_paths=["src/*/backup.py", "src/*tests.py"])
