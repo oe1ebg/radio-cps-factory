@@ -125,6 +125,7 @@ LEAK_ALLOW_MAX = 50
 LEAK_LITERALS_MAX = 20
 # Commit trailers an implementer may fill (issue #188): the keys come from the policy, the values from the implementer.
 ALWAYS_AFFECTED_MAX = 20
+SPEC_FILES_MAX = 20
 TRAILER_KEY = re.compile(r"[A-Z][A-Za-z0-9-]{0,39}")
 TRAILERS_MAX = 10
 TRAILER_VALUE_MAX = 200
@@ -132,8 +133,8 @@ TRAILER_VALUE_MAX = 200
 POLICY_KEYS = frozenset((
     "schema_version", "checks", "oracle_checks", "oracle_fixtures", "protected_paths", "safety_paths",
     "safety_requirements", "approve_safety_changes", "qa_allowed_executables", "generate", "qa_setup", "deny_list_env",
-    "oracles", "oracle", "spec_file", "requirement_pattern", "max_rounds", "max_qa_retries", "max_review_rounds",
-    "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
+    "oracles", "oracle", "spec_file", "spec_files", "requirement_pattern", "max_rounds", "max_qa_retries",
+    "max_review_rounds", "approve_over_requirements", "approve_over_affected_paths", "publication", "seed_sources", "stack",
     "target_remote", "target_branch", "allow_device_access", "radio", "radios", "min_free_gb", "max_worktrees",
     "required_tools", "leak_allow", "leak_allow_literals", "refresh_prs", "rulings_file",
     "ci_checks", "ci_wait_seconds", "always_affected",
@@ -734,6 +735,24 @@ def changed(cwd: Path) -> list[str]:
     return sorted({entry[3:] for entry in out.split("\0") if len(entry) > 3})
 
 
+def spec_paths(cwd: Path, policy: dict[str, Any]) -> list[str]:
+    """The repository files that hold the project's requirement IDs, sorted. The one owner of this list: preflight, init
+    and the specification agent take it from here. Without spec_files: spec_file (default SPEC.md) if it is a file.
+    With it: the tracked files its globs match. Preflight refuses untracked files, so these are the files on disk."""
+    if "spec_files" not in policy:
+        name = policy.get("spec_file", "SPEC.md")
+        return [name] if (cwd / name).is_file() else []
+    found = sorted(p for p in git(cwd, "ls-files", "-z").split("\0") if p and matches(p, policy["spec_files"]))
+    root = cwd.resolve()
+    for name in found:
+        path = (cwd / name).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("spec_files matches " + name + ", which is not a file inside the repository")
+    if not found:
+        raise ValueError("spec_files matches no tracked file")
+    return found
+
+
 # Path globs, as in gitignore: `*` and `?` stay within one path segment, `[...]` is one character of a segment,
 # `**` as a whole segment matches any number of segments (`dir/**` is the whole tree below dir, `**/x` is x at
 # any depth, `a/**/b` is b anywhere below a, a/b included).
@@ -1314,6 +1333,11 @@ def validate_types(policy: dict[str, Any]) -> None:
         name = policy.get(key, "SPEC.md" if key == "spec_file" else "")
         if name and (name.startswith("/") or "\\" in name or ".." in name.split("/")):
             raise ValueError("Policy " + key + " must be a path inside the repository")
+    # The specification as globs, for a project with one file per capability (OpenSpec). When set, spec_file is not read.
+    files = policy.get("spec_files")
+    if "spec_files" in policy and (not isinstance(files, list) or not 1 <= len(files) <= SPEC_FILES_MAX
+            or any(not plain_relative(x) for x in files)):
+        raise ValueError("Policy spec_files must be a list of 1 to " + str(SPEC_FILES_MAX) + " globs inside the repository")
     # Paths that change with almost every order (issue #194). Never a protected or safety path: those keep their review.
     always = policy.get("always_affected", [])
     if (not isinstance(always, list) or len(always) > ALWAYS_AFFECTED_MAX
@@ -2669,22 +2693,13 @@ READY_REASONS = ("unreadable", "unreadable-head", "head-changed", "unreadable-br
 def settle_pr_ready(cwd: Path, url: str, target_branch: str, expected_head: str, require_checks: bool, wait: int,
                     clock: Callable[[], float], sleep: Callable[[float], None],
                     branch_prefix: str = RUN_BRANCH_PREFIX) -> dict[str, Any]:
-    """Wait for pr_ready's answer on the PR at url, then make its draft state follow it (issue #203). It reads the PR
-    every CI_POLL_SECONDS until the PR is green, a check failed, the PR conflicts or carries CONFLICT_LABEL, or is
-    not the pack's to mark, or `wait` seconds of clock (seconds) have passed; 0 reads once. A green PR is marked ready;
-    any other answer but SKIPPED puts a ready PR back to draft. Returns {verdict, current, draft, draft_error}:
+    """Wait for pr_ready's answer on the PR at url (wait_for_ready, up to `wait` seconds of clock), then make its
+    draft state follow it (issue #203). A green PR is marked ready; any other answer but SKIPPED puts a ready PR back
+    to draft. Returns {verdict, current, draft, draft_error}:
     current is the last read (None when it failed), draft is the PR's draft state after this call (None when it was
     not read or the verdict is SKIPPED), draft_error the forge's refusal of the change ("" when none)."""
-    deadline = clock() + wait
-    while True:
-        current, _ = read_pr(cwd, url)
-        verdict = pr_ready(current, target_branch, expected_head, require_checks, branch_prefix)
-        if verdict["state"] in ("GREEN", "RED", "SKIPPED"):
-            break
-        left = deadline - clock()
-        if left <= 0:
-            break
-        sleep(min(CI_POLL_SECONDS, left))
+    current, verdict = wait_for_ready(cwd, {url: expected_head}, target_branch, require_checks, wait, clock, sleep,
+                                      branch_prefix)[url]
     out: dict[str, Any] = {"verdict": verdict, "current": current, "draft": None, "draft_error": ""}
     if current is not None and verdict["state"] != "SKIPPED":
         is_draft = current.get("isDraft")
@@ -2711,6 +2726,25 @@ def read_pr(cwd: Path, ref: str, fields: str = PR_FIELDS) -> tuple[dict[str, Any
     except ValueError:
         pr = None
     return (pr, "") if isinstance(pr, dict) else (None, viewed["stderr"].strip()[:200] or "no readable answer")
+
+
+def wait_for_ready(cwd: Path, heads: dict[str, str], target_branch: str, require_checks: bool, wait: float,
+                   clock: Callable[[], float], sleep: Callable[[float], None], branch_prefix: str = RUN_BRANCH_PREFIX
+                   ) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any]]]:
+    """Wait for the checks of PRs that were just pushed (issues #203, #423). heads maps each PR url to the commit its
+    head must be. It reads every PR that has not settled every CI_POLL_SECONDS, all under one deadline of `wait`
+    seconds; 0 reads once. A PR settles when pr_ready calls it green, red (a check failed, a conflict or
+    CONFLICT_LABEL) or not the pack's to mark. Returns {url: (the last read, its verdict)}. Never raises."""
+    deadline, results = clock() + wait, {}
+    while True:
+        for url, head in heads.items():
+            if url not in results or results[url][1]["state"] not in ("GREEN", "RED", "SKIPPED"):
+                current, _ = read_pr(cwd, url)
+                results[url] = (current, pr_ready(current, target_branch, head, require_checks, branch_prefix))
+        left = deadline - clock()
+        if left <= 0 or all(verdict["state"] in ("GREEN", "RED", "SKIPPED") for _, verdict in results.values()):
+            return results
+        sleep(min(CI_POLL_SECONDS, left))
 
 
 def ready_green_prs(cwd: Path, remote: str, target_branch: str, apply: bool = True,
@@ -3092,6 +3126,10 @@ class Gates:
                 leakguard.deny_terms(deny_envs(policy))
             except ValueError as exc:
                 problems.append(str(exc))
+            try:
+                spec_paths(self.cwd, policy)
+            except ValueError as exc:
+                problems.append("Specification: " + str(exc))
             sources_ok = True
             for entry in oracles(policy):
                 if entry["source_env"] is not None:
@@ -3275,21 +3313,22 @@ class Gates:
             self.refuse_dropping_own_pr(policy, resolved)
             # Like a stack parent: the oracle desk, the specification and the implementer see the target's tree.
             git(self.cwd, "reset", "-q", "--keep", resolved)
-        spec_file = self.cwd / policy.get("spec_file", "SPEC.md")
-        ids = sorted(set(re.findall(r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b",
-                                    spec_file.read_text(encoding="utf-8")))) if spec_file.is_file() else []
+        files = spec_paths(self.cwd, policy)
+        pattern = r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b"
+        ids = sorted({i for f in files for i in re.findall(pattern, (self.cwd / f).read_text(encoding="utf-8"))})
         context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
             "identity_public": preflight["identity_public"], "policy_source": preflight.get("policy_source"),
             "target_ref": target_ref, "stack_parent": parent,
-            "spec_ids": ids, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
+            "spec_ids": ids, "spec_files": files, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
         self.put_state(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
                                   **({"reuse": {"run": reuse}} if reuse else {})})
         if reuse:
             self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
         return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
-            "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids)}
+            "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids),
+            "spec_files": files}
 
     def denials(self, data: dict[str, Any]) -> dict[str, Any]:
         """Before any agent starts: write the agents' read denials into the checkout (issue #200). The node runs again on

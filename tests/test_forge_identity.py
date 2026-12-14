@@ -400,7 +400,9 @@ class ReadyAndRefreshTests(T.Repo):
                 patch.object(refresh.rcf, "forge_remote_problem", return_value=("github.com", None)), \
                 patch.object(refresh.rcf, "live_run_paths", return_value=set()), \
                 patch.object(refresh.rcf, "execute", forge):
-            found = refresh.refresh_prs(self.repo)
+            now = [0.0]  # the wait for the checks of the pushed PR passes on a fake clock
+            found = refresh.refresh_prs(self.repo, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+                                        clock=lambda: now[0])
         self.assertEqual((found["refreshed"], found["errors"]), ([URL], []))
         self.assertEqual(len(recorder.of("git", "push")), 1)
         self.assertEqual(len(recorder.of("git", "fetch")), 2)  # the target, then the PR branches

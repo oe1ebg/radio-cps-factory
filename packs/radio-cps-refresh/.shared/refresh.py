@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -124,8 +124,11 @@ def conflict_comment(target_branch: str, problem: str, items: list[str], policy:
 class Refresh:
     """One pass over the open factory PRs of one repository. run() never raises: problems go into errors."""
 
-    def __init__(self, cwd: Path, apply: bool, deadline: float | None, logs: Path | None):
+    def __init__(self, cwd: Path, apply: bool, deadline: float | None, logs: Path | None,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
         self.cwd, self.apply, self.deadline, self.logs = cwd, apply, deadline, logs
+        self.sleep, self.clock = sleep, clock
+        self.pushed_drafts: dict[str, str] = {}  # PR url: the commit pushed after this refresh put the PR back to draft
         self.space = "refs/rcf-refresh/" + uuid.uuid4().hex  # the fetched refs; removed again by cleanup()
         self.clones: list[Path] = []
         self.queue_read = False
@@ -133,7 +136,7 @@ class Refresh:
         self.found: dict[str, Any] = {
             "target": None, "opted_in": True, "locked": False, "candidates": [], "refreshed": [], "conflicts": [],
             "check_failures": [], "labelled": [], "skipped": [], "queued": [], "deferred": [], "drafted": [],
-            "draft_errors": [], "errors": []}
+            "readied": [], "waiting": [], "draft_errors": [], "errors": []}
 
     def error(self, text: str) -> None:
         self.found["errors"].append(text)
@@ -244,6 +247,30 @@ class Refresh:
                 self.one(pr, live)
             except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
                 self.error("PR #" + str(pr["number"]) + ": " + str(exc)[:200])
+        self.ready_drafted()
+
+    def ready_drafted(self) -> None:
+        """Issue #423: wait for the checks of the PRs this refresh put back to draft and pushed, all under one deadline
+        of ci_wait_seconds that never passes the refresh's own, and mark ready each one that pr_ready calls green on
+        the pushed commit. Any other PR stays a draft, and waiting says why. Nothing here fails the run."""
+        if not self.pushed_drafts:
+            return
+        wait = self.policy.get("ci_wait_seconds", rcf.CI_WAIT_DEFAULT)
+        if self.deadline is not None:
+            wait = max(0, min(wait, self.deadline - time.monotonic()))
+        results = rcf.wait_for_ready(self.cwd, self.pushed_drafts, self.branch, self.policy.get("ci_checks", True),
+                                     wait, self.clock, self.sleep)
+        for url, (current, verdict) in results.items():
+            if not verdict["ready"]:
+                self.found["waiting"].append({"pr": url, "state": verdict["state"], "reasons": verdict["reasons"],
+                                              "failed": verdict["failed"][:rcf.CI_NAMES_SHOWN],
+                                              "unfinished": verdict["unfinished"][:rcf.CI_NAMES_SHOWN]})
+            elif (current or {}).get("isDraft") is not False:  # a person may have marked it ready meanwhile
+                try:
+                    rcf.set_pr_draft(self.cwd, rcf.pr_ref_from_url(self.cwd, url), False)
+                    self.found["readied"].append(url)
+                except ValueError as exc:
+                    self.found["draft_errors"].append("PR " + url + " could not be marked ready: " + str(exc)[:200])
 
     def merge_queued(self) -> bool:
         """Issue #191: with a merge queue on the target, a PR that merges cleanly is the queue's when GitHub also
@@ -351,12 +378,12 @@ class Refresh:
             return self.skip(url, "changed")
         if pr["headRefName"] in live_branches(self.cwd):
             return self.skip(url, "live-run")
-        drafted = ""
+        drafted = ""  # the PR was put back to draft by this call
         if pr.get("isDraft") is False and pr["headRefName"].startswith(rcf.RUN_BRANCH_PREFIX):
-            # A push starts the checks again, so a ready delivery PR goes back to draft first; pr_ready marks it ready
-            # again once they pass (issue #203). Only delivery PRs: the ready rule admits an analysis branch only in
-            # its own run's ready node (publication_ready), so an analysis PR that went back to draft would stay
-            # one. A failure here is recorded and never blocks the merge.
+            # A push starts the checks again, so a ready delivery PR goes back to draft first; ready_drafted marks it
+            # ready again once they pass (issues #203, #423). Only delivery PRs: the ready rule admits an analysis
+            # branch only in its own run's ready node (publication_ready), so an analysis PR that went back to draft
+            # would stay one. A failure here is recorded and never blocks the merge.
             try:
                 rcf.set_pr_draft(self.cwd, rcf.pr_ref_from_url(self.cwd, url), True)
                 self.found["drafted"].append(url)
@@ -369,6 +396,8 @@ class Refresh:
         if pushed["exit_code"] != 0:
             raise ValueError("push failed" + drafted + ": " + pushed["stderr"].strip()[:200])
         self.found["refreshed"].append(url)
+        if drafted:
+            self.pushed_drafts[url] = commit
 
     def mark(self, url: str, problem: str, items: list[str]) -> None:
         """Label the PR and comment once. The label comes first: it is what stops the next refresh from commenting
@@ -396,12 +425,13 @@ class Refresh:
 
 
 def refresh_prs(cwd: Path, apply: bool = True, require_opt_in: bool = False, deadline: float | None = None,
-                logs: Path | None = None) -> dict[str, Any]:
+                logs: Path | None = None, sleep: Callable[[float], None] = time.sleep,
+                clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """Refresh the open factory PRs of the repository at cwd. apply=False changes nothing and lists what would happen,
     without running a check. require_opt_in: only when the target's policy sets refresh_prs. deadline: time.monotonic()
     by which the caller must be done; a PR whose checks may not fit is left for the next refresh. logs: where the output
-    of each check goes. Never raises."""
-    return Refresh(cwd, apply, deadline, logs).run(require_opt_in)
+    of each check goes. sleep and clock: how the wait for the checks of a pushed PR passes time. Never raises."""
+    return Refresh(cwd, apply, deadline, logs, sleep, clock).run(require_opt_in)
 
 
 def refresh_metrics(found: dict[str, Any]) -> list[dict[str, Any]]:
@@ -425,5 +455,6 @@ def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:
     if found["errors"]:
         raise ValueError("The refresh had " + str(len(found["errors"])) + " errors: " + "; ".join(found["errors"][:5]))
     return {"opted_in": found["opted_in"], "locked": found["locked"],
-            **{key: len(found[key]) for key in ("refreshed", "labelled", "skipped", "queued", "deferred", "errors")},
+            **{key: len(found[key]) for key in ("refreshed", "readied", "waiting", "labelled", "skipped", "queued",
+                                                "deferred", "errors")},
             "metrics": refresh_metrics(found)}

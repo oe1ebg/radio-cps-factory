@@ -61,6 +61,10 @@ def main() -> int:
         print(("merged " if args.apply else "would merge ") + target + " into: " + url)
     for url in found["drafted"]:
         print("put back to draft before the push: " + url)
+    for url in found["readied"]:
+        print("checks passed, marked ready again: " + url)
+    for item in found["waiting"]:
+        print("stays a draft (" + item["state"] + ": " + ", ".join(item["reasons"]) + "): " + item["pr"])
     for error in found["draft_errors"]:
         print("warning: " + error, file=sys.stderr)
     for item in found["conflicts"]:

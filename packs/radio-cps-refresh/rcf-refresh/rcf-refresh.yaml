@@ -11,7 +11,7 @@ display:
     - label: "Refresh"
       cards:
         - title: "Refresh open PRs"
-          text: "Merges the target into each factory PR that is behind it, runs the checks and pushes; a conflict or a failed check labels the PR for a person."
+          text: "Merges the target into each factory PR that is behind it, runs the checks and pushes; a conflict or a failed check labels the PR for a person. A PR it put back to draft for the push is marked ready again when its checks pass."
           icon: check
           kind: gate
           covers:
@@ -20,7 +20,7 @@ nodes:
   - id: refresh
     display:
       label: "Refresh"
-      text: "Merges the target into the open factory PRs that are behind it, signs, checks and pushes without force. An error fails the run."
+      text: "Merges the target into factory PRs behind it, checks and pushes without force; marks a PR it drafted ready again when its checks pass. An error fails the run."
     script: refresh
     runtime: bun
     timeout: 10800000
@@ -32,6 +32,10 @@ nodes:
         locked:
           type: boolean
         refreshed:
+          type: integer
+        readied:
+          type: integer
+        waiting:
           type: integer
         labelled:
           type: integer
@@ -45,5 +49,5 @@ nodes:
           type: integer
         metrics:
           type: array
-      required: [opted_in, locked, refreshed, labelled, skipped, queued, deferred, errors]
+      required: [opted_in, locked, refreshed, readied, waiting, labelled, skipped, queued, deferred, errors]
       additionalProperties: false

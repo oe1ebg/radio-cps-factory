@@ -129,6 +129,13 @@ class ValueTests(unittest.TestCase):
                 self.assertIn("spec_file is ", message)
                 self.assertNotIn(value, message)
 
+    def test_a_spec_files_glob_outside_the_project_is_refused(self):
+        for value in ("/abs/*.md", "../up/*.md"):
+            with self.subTest(value=value):
+                message = self.problems(spec_files=["openspec/specs/*/spec.md", value])
+                self.assertIn("spec_files.1 is a path outside the project", message)
+                self.assertNotIn(value, message)
+
     def test_a_nested_value_and_a_key_are_checked(self):
         self.assertIn("analyze.notes_path is a path", self.problems(analyze={"notes_path": "/etc/x"}))
         self.assertIn("(key)", self.problems(analyze={"../x": 1}))
@@ -145,6 +152,14 @@ class LeakTests(unittest.TestCase):
     def test_a_deny_term_stops_the_run_with_reason_codes_only(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"RCF_TEST_DENY": "Quiet-Vendor"}):
             text = descriptor(deny_list_env=["RCF_TEST_DENY"], spec_file="Quiet-Vendor.md")
+            with self.assertRaises(rcf.PolicyRefused) as caught:
+                rcf.read_descriptor(text, "rcf")
+            self.assertEqual((caught.exception.code, caught.exception.reasons), ("descriptor_leak", ["deny_term"]))
+            self.assertNotIn("Quiet-Vendor", str(caught.exception))
+
+    def test_a_deny_term_in_a_spec_files_glob_stops_the_run(self):
+        with patch.dict(os.environ, {"RCF_TEST_DENY": "Quiet-Vendor"}):
+            text = descriptor(deny_list_env=["RCF_TEST_DENY"], spec_files=["Quiet-Vendor/*.md"])
             with self.assertRaises(rcf.PolicyRefused) as caught:
                 rcf.read_descriptor(text, "rcf")
             self.assertEqual((caught.exception.code, caught.exception.reasons), ("descriptor_leak", ["deny_term"]))
