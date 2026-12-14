@@ -1,0 +1,6 @@
+# The one gate node runs and its reason code is the node's output.
+fixture:
+  expect: completed
+  inputs: {repo: "example/demo", number: "1", subject: issue}
+  reached: [title]
+title: {reason: titled}

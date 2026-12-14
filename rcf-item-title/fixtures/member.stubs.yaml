@@ -1,0 +1,6 @@
+# A new issue: the gate node runs with the action input and its reason code is the node's output.
+fixture:
+  expect: completed
+  inputs: {repo: "example/demo", number: "2", subject: issue, action: opened}
+  reached: [title]
+title: {reason: title_not_member}

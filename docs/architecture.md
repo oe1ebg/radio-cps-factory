@@ -984,7 +984,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 The repository root is the plugin root.
 
 ```text
-archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze, rcf-triage and rcf-land-queue (the workflow names)
+archon-plugin.json      manifest: entrypoints rcf-deliver, rcf-oracle, rcf-bench, rcf-analyze, rcf-triage, rcf-land-queue and rcf-item-title (the workflow names)
 how-it-works.md         the Console's map and How it works page: the stations (one per workflow in the pack's flow), words and exit
 assets/how-it-works.svg the picture at the top of README.md
 .shared/metric-views.json the Console's metric cards, over the metrics the gates record (rcf.py METRICS; rcf.runs counts the runs of rcf-triage, rcf-deliver, rcf-bench and rcf-analyze by workflow and outcome); the refresh pack keeps its own
@@ -997,7 +997,7 @@ assets/how-it-works.svg the picture at the top of README.md
 .shared/triage.py       every gate of rcf-triage: the routes the policy allows, the route gate, the classifier-failure check and the table of reason texts
 .shared/refresh.py      the gate of rcf-refresh: keeps open factory PRs current with a signed merge of the target
 .shared/land_queue.py   the gate of rcf-land-queue: the merge queue step's land rules, enqueue and dequeue
-.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; reviews, PR changes and settled checks start rcf-land-queue (bound only where merge_queue is on); (the refresh bindings are in packs/radio-cps-refresh/.pack/pack.yaml)
+.pack/pack.yaml         recommended trigger bindings: a label starts a workflow; rcf-triage's outcome starts the next one; reviews, PR changes and settled checks start rcf-land-queue (bound only where merge_queue is on); the Software Factory's labels and new issues start rcf-item-title (bound only on Software Factory repositories); (the refresh bindings are in packs/radio-cps-refresh/.pack/pack.yaml)
 .shared/analyze.py      analysis rules: analyze policy, hypothesis format, grading, data folder manifest, open questions, result rules
 .shared/analyze_gates.py every gate of rcf-analyze; runs rcf-bench's gates for its bench sessions
 rcf-deliver/            entrypoint "rcf-deliver": one change, end to end
@@ -1006,6 +1006,7 @@ rcf-bench/              entrypoint "rcf-bench": one approved batch of bench work
 rcf-analyze/            entrypoint "rcf-analyze": one analysis question in an oracle repository
 rcf-triage/             entrypoint "rcf-triage": routes an issue with the label factory:triage to one of the three workflows above, or to the owner
 rcf-land-queue/         entrypoint "rcf-land-queue": the merge queue step, puts an allowed factory PR into the merge queue as the App
+rcf-item-title/         entrypoint "rcf-item-title": sets the title of a Software Factory item (docs/profiles.md, "Item titles")
 packs/radio-cps-refresh/ the refresh pack, with its own .shared copy and bindings (a binding names only its own pack's entrypoints)
   rcf-refresh/          entrypoint "rcf-refresh": merges the target into the open factory PRs that are behind it
   how-it-works.md       the refresh pack's map and How it works page

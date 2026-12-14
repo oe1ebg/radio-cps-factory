@@ -293,15 +293,17 @@ class RoutingTests(unittest.TestCase):
             self.assertIn("workflow: " + name + "\n", text)
             self.assertIn(name, manifest)  # pack bindings refuse a workflow that no entrypoint names
             self.assertIn('{ field: label.name, equals: "' + label + '" }', text)
-        # One label binding per workflow, and the three run-ended bindings of rcf-triage (tests/test_triage.py).
-        self.assertEqual(text.count("kind: label.changed"), 4)
-        self.assertEqual(text.count("actions: [added]"), 4)
-        self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 4)
-        self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 4)
+        # One label binding per workflow, and the three run-ended bindings of rcf-triage (tests/test_triage.py), and
+        # the item title's two label bindings (test_the_item_title_bindings_...).
+        self.assertEqual(text.count("kind: label.changed"), 6)
+        self.assertEqual(text.count("actions: [added]"), 6)
+        self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 5)
+        self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 5)
         self.assertEqual(text.count("issue: { event: subject.number }"), 4)
         # and the merge queue step's three event bindings (tests/test_factory_bindings.py)
-        self.assertEqual(text.count("overlap: queue"), 10)
+        self.assertEqual(text.count("overlap: queue"), 13)
         self.assertEqual(text.count("workflow: rcf-land-queue\n"), 3)
+        self.assertEqual(text.count("workflow: rcf-item-title\n"), 3)
         self.assertNotIn("rcf-refresh", text + " ".join(manifest))  # a binding names only its own pack's workflows
         refresh = (ROOT / "packs" / "radio-cps-refresh" / ".pack" / "pack.yaml").read_text(encoding="utf-8")
         self.assertEqual(refresh.count("workflow: rcf-refresh\n"), 2)
@@ -310,14 +312,37 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("schedule:", refresh)
         self.assertNotIn("label.actor", text)  # who may order is checked by the intake gate (write access)
 
-    def test_the_land_queue_bindings_cover_the_events_on_one_resource_of_capacity_one(self):
+    def bindings(self):
         # Parsed as YAML (Bun's parser; tools/ci.sh needs bun), not counted by line: the bindings use flow mappings.
         self.assertTrue(shutil.which("bun"), "bun is needed to parse .pack/pack.yaml")
         script = "console.log(JSON.stringify(Bun.YAML.parse(require('fs').readFileSync(process.argv[1], 'utf8'))))"
         done = subprocess.run(["bun", "-e", script, str(ROOT / ".pack" / "pack.yaml")], capture_output=True, text=True,
                               encoding="utf-8")
         self.assertEqual(done.returncode, 0, done.stderr)
-        queue = [b for b in json.loads(done.stdout)["bindings"].values() if b.get("workflow") == "rcf-land-queue"]
+        return json.loads(done.stdout)["bindings"].values()
+
+    def test_the_item_title_bindings_take_the_software_factorys_labels_and_items(self):
+        titles = [b for b in self.bindings() if b.get("workflow") == "rcf-item-title"]
+        member = [b for b in titles if b["event"]["kind"] == "issue.lifecycle"]
+        self.assertEqual(len(member), 1)
+        self.assertEqual(member[0]["event"]["actions"], ["opened"])
+        self.assertNotIn("item", member[0])  # the run names the member's item itself
+        self.assertEqual(member[0]["inputs"]["action"], {"event": "event.action"})
+        self.assertEqual({(b["resource"], b["capacity"], b["overlap"]) for b in member}, {("item-title", 1, "queue")})
+        titles = [b for b in titles if b not in member]
+        self.assertEqual(sorted((b["event"]["kind"], b["event"]["actions"],
+                                 sorted((p["field"], p["equals"]) for p in b["event"]["predicates"]), b["item"]) for b in titles),
+                         [("label.changed", ["added"], [("label.name", "factory"), ("subject.kind", "issue")],
+                           {"field": "subject.number", "prefix": "issue-"}),
+                          ("label.changed", ["added"], [("label.name", "factory-review"), ("subject.kind", "pr")],
+                           {"field": "subject.number", "prefix": "pr-"})])
+        self.assertEqual({(b["resource"], b["capacity"], b["overlap"]) for b in titles}, {("item-title", 1, "queue")})
+        for binding in titles:
+            self.assertEqual(binding["inputs"], {"repo": {"event": "repository.path"}, "number": {"event": "subject.number"},
+                                                 "subject": {"event": "subject.kind"}})
+
+    def test_the_land_queue_bindings_cover_the_events_on_one_resource_of_capacity_one(self):
+        queue = [b for b in self.bindings() if b.get("workflow") == "rcf-land-queue"]
         self.assertEqual(sorted((b["event"]["kind"], sorted(b["event"]["actions"])) for b in queue),
                          [("checks.settled", ["settled"]), ("pr.lifecycle", ["drafted", "head_updated", "ready"]),
                           ("review.changed", ["dismissed", "submitted"])])
@@ -852,3 +877,211 @@ class CommentWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TITLE_POLICY = {"schema_version": 1, "profile": "product", "checks": [{"id": "unit", "argv": ["tools/ci.sh"], "timeout_seconds": 60}],
+                "qa_allowed_executables": ["python3"], "deny_list_env": ["RCF_TEST_TITLE_DENY"]}
+
+
+class TitleRuleTests(unittest.TestCase):
+    """The item title (docs/profiles.md, "Item titles"): `<project>-<n>-<kind>-<words>`. Names are invented."""
+    def test_a_conventional_commit_prefix_is_left_out(self):
+        for text in ("feat: Frame dump check", "fix(parser): frame dump check", "feat!: frame dump check",
+                     "  Docs(x)!:   Frame Dump Check"):
+            self.assertEqual(intake.title_words(text), ["frame", "dump", "check"], text)
+        self.assertEqual(intake.title_words("Plan: the frame"), ["frame"])  # one prefix only, any word before a colon
+        self.assertEqual(intake.title_words("no prefix here"), ["prefix", "here"])
+
+    def test_stop_words_go_and_three_words_stay(self):
+        self.assertEqual(intake.title_words("Give every item of the list a descriptive title"), ["give", "item", "list"])
+        self.assertEqual(intake.title_words("The one and only"), ["only"])
+
+    def test_punctuation_and_other_letters_split_words(self):
+        self.assertEqual(intake.title_words("Read `channel_table`, then: café 2.5"), ["read", "channel", "table"])
+        self.assertEqual(intake.title_words("Ünïcode — ok"), ["n", "code", "ok"])
+
+    def test_the_title_and_its_fallback(self):
+        self.assertEqual(intake.item_title("acme", 46, "analyze", "feat: Frame dump check, part two"),
+                         "acme-46-analyze-frame-dump-check")
+        for empty in ("", "fix: the", "!!!", "of a to"):
+            self.assertEqual(intake.item_title("acme", 46, "build", empty), "acme-46-build", empty)
+        for kind, number, project in (("land", 1, "acme"), ("build", 0, "acme"), ("build", True, "acme"),
+                                      ("build", "4", "acme"), ("build", 4, "Acme"), ("build", 4, "")):
+            with self.assertRaises(ValueError):
+                intake.item_title(project, number, kind)
+
+    def test_the_project_name(self):
+        self.assertEqual(intake.project_name("short", "org/acme-radio"), "short")
+        for repo, name in (("org/acme-radio", "acme"), ("org/Acme_radio-x", "acme"), ("org/acme", "acme"),
+                           ("org/Ac.Me", "acme"), ("org/-lead", "lead"), ("org/_x_y", "x-y")):
+            self.assertEqual(intake.project_name(None, repo), name, repo)
+
+
+class SetTitleTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"WORKFLOW_ID": "run-1", "ARCHON_CLI_COMMAND": json.dumps(["archon"])})
+        env.start()
+        self.addCleanup(env.stop)
+        self.calls = []
+
+    def execute(self, code=0):
+        def run(argv, cwd, timeout=None):
+            self.calls.append(argv)
+            return {"exit_code": code, "stdout": "", "stderr": "an error"}
+        return run
+
+    def set(self, text, scan=None, code=0):
+        return intake.set_title("acme", 46, "deliver", text, scan, ROOT, self.execute(code))
+
+    def test_the_title_is_set_on_the_runs_item(self):
+        self.assertEqual(self.set("Frame dump check"), "titled")
+        self.assertEqual(self.calls, [["archon", "workflow", "title", "--item-of", "run-1", "--text",
+                                       "acme-46-deliver-frame-dump-check"]])
+
+    def test_a_refused_title_falls_back_to_the_one_without_words(self):
+        scan = (["inventedtool"], [], [])
+        self.assertEqual(self.set("Inventedtool frame dump", scan), "title_fallback")
+        self.assertEqual(self.calls[0][-1], "acme-46-deliver")
+        self.assertEqual(self.set("Frame dump", scan), "titled")
+
+    def test_a_refused_fallback_sets_nothing(self):
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.set("Frame dump", (["acme"], [], [])), "title_withheld")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(err.getvalue(), "item title: title_withheld\n")  # the code, never the title
+
+    def test_a_failed_call_never_raises(self):
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.set("Frame dump", code=1), "title_failed")
+            self.assertEqual(intake.set_title("acme", 46, "deliver", "x", None, ROOT,
+                                              lambda *a, **k: (_ for _ in ()).throw(OSError("no archon"))), "title_failed")
+        self.assertNotIn("an error", err.getvalue())
+        with patch.dict(os.environ, {"WORKFLOW_ID": ""}):
+            self.assertEqual(self.set("Frame dump"), "title_no_run")
+
+
+class TitleRequestTests(IntakeCase):
+    """The request gate of every rcf workflow sets the title with its own kind once it accepted the issue."""
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {"WORKFLOW_ID": "run-1", "ARCHON_CLI_COMMAND": json.dumps(["archon"]),
+                                      "RCF_TEST_TITLE_DENY": "inventedtool"})
+        env.start()
+        self.addCleanup(env.stop)
+        (self.root / ".archon").mkdir()
+        self.descriptor(TITLE_POLICY)
+        repo = patch.object(rcf, "forge_repository", return_value={"host": "github.com", "path": "org/acme-radio"})
+        repo.start()
+        self.addCleanup(repo.stop)
+        self.titles = []
+        real = rcf.execute
+        title = patch.object(rcf, "execute", side_effect=lambda argv, cwd, **kw: self.titles.append(argv[-1]) or
+                             {"exit_code": 0, "stdout": "", "stderr": ""} if argv[1:3] == ["workflow", "title"] else real(argv, cwd, **kw))
+        title.start()
+        self.addCleanup(title.stop)
+
+    def descriptor(self, value):
+        (self.root / ".archon" / "factory.json").write_text(json.dumps(value), encoding="utf-8")
+
+    def test_each_workflow_sets_its_own_kind(self):
+        for kind, label in (("triage", "factory:triage"), ("analyze", "factory:analyze"), ("deliver", "factory:deliver"),
+                            ("bench", "factory:bench")):
+            self.answer(issue(title="feat: Capture the channel table", labels=(label,)))
+            self.graphql(history(label=label))
+            self.assertEqual(self.get({"issue": 7}, kind)["issue"], 7)
+        self.assertEqual(self.titles, ["acme-7-" + k + "-capture-channel-table" for k in ("triage", "analyze", "deliver", "bench")])
+
+    def test_the_short_name_and_the_leak_filter_come_from_the_policy(self):
+        self.descriptor({**TITLE_POLICY, "short_name": "radio"})
+        self.answer(issue(title="Capture the inventedtool table"))
+        self.get({"issue": 7})
+        self.assertEqual(self.titles, ["radio-7-bench"])
+
+    def test_without_a_readable_policy_the_title_has_no_words(self):
+        self.descriptor({**TITLE_POLICY, "short_name": "Not-Valid"})
+        self.answer(issue())
+        self.get({"issue": 7})
+        self.assertEqual(self.titles, ["acme-7-bench"])
+
+    def test_a_failed_title_leaves_the_request_as_it_is(self):
+        self.answer(issue())
+        with patch.object(rcf, "forge_repository", side_effect=ValueError("There is no remote origin")):
+            got = self.get({"issue": 7})
+        self.assertEqual(got["request"], "# Capture the channel table\n\nRead the table and report the offsets.")
+        self.assertEqual(self.titles, [])
+        self.assertEqual(self.get({"message": "m"})["source"], "message")  # a message run has no title
+        self.assertEqual(self.titles, [])
+
+
+class ItemTitleActionTests(unittest.TestCase):
+    """rcf-item-title on a Software Factory repository: issue is kind build, pr kind review."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcf-item-title-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / ".archon").mkdir()
+        cwd = patch.object(Path, "cwd", return_value=self.root)
+        cwd.start()
+        self.addCleanup(cwd.stop)
+        env = patch.dict(os.environ, {"WORKFLOW_ID": "run-1", "ARCHON_CLI_COMMAND": json.dumps(["archon"])})
+        env.start()
+        self.addCleanup(env.stop)
+        self.calls, self.answer = [], {"exit_code": 0, "stdout": json.dumps({"title": "fix(ui): Show the frame list"})}
+
+    def execute(self, argv, cwd, timeout=None):
+        self.calls.append(argv)
+        return self.answer if argv[0] == "gh" else {"exit_code": 0, "stdout": "", "stderr": ""}
+
+    def run_action(self, **data):
+        return intake.run_item_title({"repo": "org/web_site", "number": 12, "subject": "issue", **data}, self.execute)
+
+    def test_an_issue_is_a_build_and_a_pr_a_review(self):
+        self.assertEqual(self.run_action(), {"reason": "titled"})
+        self.assertEqual(self.calls[0], ["gh", "issue", "view", "12", "--repo", "org/web_site", "--json", "title"])
+        self.assertEqual(self.calls[1][-1], "web-12-build-show-frame-list")
+        self.assertEqual(self.run_action(subject="pr", number="3"), {"reason": "titled"})
+        self.assertEqual(self.calls[2][:3], ["gh", "pr", "view"])
+        self.assertEqual(self.calls[3][-1], "web-3-review-show-frame-list")
+
+    def test_the_short_name_comes_from_the_descriptor(self):
+        (self.root / ".archon" / "factory.json").write_text(json.dumps({"schema_version": 1, "profile": "site",
+                                                                         "short_name": "shop"}))
+        self.run_action()
+        self.assertEqual(self.calls[-1][-1], "shop-12-build-show-frame-list")
+
+    def test_an_invalid_descriptor_or_an_unreadable_subject_falls_back(self):
+        (self.root / ".archon" / "factory.json").write_text(json.dumps({"schema_version": 1, "profile": "site",
+                                                                         "short_name": "Shop!"}))
+        self.answer = {"exit_code": 1, "stdout": "", "stderr": "gh: not found"}
+        self.assertEqual(self.run_action(), {"reason": "titled"})
+        self.assertEqual(self.calls[-1][-1], "web-12-build")
+
+    def test_a_new_member_issue_titles_the_members_item_with_its_own_number(self):
+        self.answer = {"exit_code": 0, "stdout": json.dumps({"title": "Add the frame list view",
+                                                             "body": "<!-- software-factory:member issue-4-frame-list -->\n\nBrief."})}
+        self.assertEqual(self.run_action(number=15, action="opened"), {"reason": "titled"})
+        self.assertEqual(self.calls[0], ["gh", "issue", "view", "15", "--repo", "org/web_site", "--json", "title,body"])
+        self.assertEqual(self.calls[1][1:], ["workflow", "title", "--item", "issue-4-frame-list", "--text",
+                                             "web-15-build-add-frame-list"])
+
+    def test_a_new_issue_without_the_marker_sets_nothing(self):
+        for body in ("Brief.\n<!-- software-factory:member issue-4-x -->", "<!-- software-factory:member  -->", ""):
+            self.answer = {"exit_code": 0, "stdout": json.dumps({"title": "T", "body": body})}
+            self.assertEqual(self.run_action(action="opened"), {"reason": "title_not_member"}, body)
+        self.assertEqual([c[0] for c in self.calls], ["gh"] * 3)
+        self.answer = {"exit_code": 1, "stdout": "", "stderr": "gh: not found"}
+        with patch("sys.stderr", new_callable=__import__("io").StringIO):
+            self.assertEqual(self.run_action(action="opened"), {"reason": "title_failed"})
+        self.assertEqual([c[0] for c in self.calls], ["gh"] * 4)
+
+    def test_an_unknown_subject_or_number_sets_nothing_and_never_fails(self):
+        with patch("sys.stderr", new_callable=__import__("io").StringIO):
+            for data in ({"subject": "discussion"}, {"number": 0}, {"number": "x"}, {"repo": "not a repo"}):
+                self.assertEqual(self.run_action(**data), {"reason": "title_failed"}, data)
+        self.assertEqual(self.calls, [])
+
+    def test_the_gate_action_is_wired(self):
+        source = (ROOT / ".shared" / "rcf.py").read_text(encoding="utf-8")
+        self.assertIn('elif action == "item_title":\n            result = intake.run_item_title(data)', source)
+        script = (ROOT / "rcf-item-title" / "scripts" / "title.ts").read_text(encoding="utf-8")
+        self.assertIn('run("item_title")', script)
