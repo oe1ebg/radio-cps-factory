@@ -55,6 +55,18 @@ class PolicyTypeTests(unittest.TestCase):
             self.refused("spec_file must be a path inside the repository", spec_file=value)
         rcf.validate_policy(policy(spec_file="docs/SPEC.md"))
 
+    def test_spec_files_are_globs_inside_the_repository(self):
+        for value in ("x", [], [5], [""], ["/a/*.md"], ["../x/*.md"], ["a/../b.md"], ["a\\b.md"], ["./a.md"],
+                      ["a/*.md"] * (rcf.SPEC_FILES_MAX + 1)):
+            self.refused("Policy spec_files must be a list of 1 to 20 globs inside the repository", spec_files=value)
+        rcf.validate_policy(policy(spec_files=["openspec/specs/*/spec.md"]))
+
+    def test_no_profile_sets_spec_files(self):
+        """A policy without spec_files keeps its digest: no profile gives it a default."""
+        for kind in rcf.RCF_PROFILES:
+            _, profile = rcf.read_descriptor(json.dumps({"schema_version": 1, "profile": kind}), "rcf")
+            self.assertNotIn("spec_files", profile, kind)
+
     def test_required_tools_is_a_list_of_strings(self):
         for value in ("cargo", [5], [""], {"cargo": True}, None):
             self.refused("Policy required_tools must be a list of strings", required_tools=value)

@@ -53,7 +53,7 @@ The label `factory:triage` on an issue starts `rcf-triage`, which routes the iss
 
 The [policy table](policy.md#project-policy-archonradio-cps-factoryjson) gives the rules and defaults of these keys.
 
-1. [ ] `spec_file` and `requirement_pattern`: where the requirement IDs are.
+1. [ ] `spec_file` (one file) or [`spec_files`](policy.md#project-policy-archonradio-cps-factoryjson) (globs, for OpenSpec), and `requirement_pattern`: where the requirement IDs are.
 2. [ ] `checks`: the repository's test commands.
 3. [ ] `protected_paths` and `safety_paths`.
 4. [ ] `stack`: whether a run stacks on the open delivery PRs.
