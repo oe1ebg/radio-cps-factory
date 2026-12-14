@@ -869,6 +869,39 @@ class SpecificationTests(Repo):
         req = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
         self.assertEqual(self.spec(requirements=[req])["status"], "STOP")
 
+    def openspec(self):
+        """Two OpenSpec capability specs; the requirement IDs sit in the requirement titles."""
+        self.write("openspec/specs/alpha/spec.md", "# Alpha\n\n### Requirement: R5.1 Read the channel list\n")
+        self.write("openspec/specs/beta/spec.md", "# Beta\n\n### Requirement: R7.2 Back up before a write\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "openspec")
+        return self.start(spec_files=["openspec/specs/*/spec.md"], requirement_pattern=r"R\d+(?:\.\d+)?")
+
+    def test_the_known_ids_are_those_of_every_capability_spec(self):
+        out = self.openspec()
+        self.assertEqual(out["spec_files"], ["openspec/specs/alpha/spec.md", "openspec/specs/beta/spec.md"])
+        self.assertEqual(self.gates.context()["spec_ids"], ["R5.1", "R7.2"])  # SPEC.md is not read
+        for ref in ("R5.1", "R7.2"):
+            req = {"id": "REQ-1", "spec_refs": [ref], "statement": "s", "acceptance": ["a"], "verification": "test"}
+            self.assertEqual(self.spec(requirements=[req])["status"], "READY", ref)
+        req = {"id": "REQ-1", "spec_refs": ["R99"], "statement": "s", "acceptance": ["a"], "verification": "test"}
+        check = self.spec(requirements=[req])
+        self.assertEqual(check["status"], "STOP")
+        self.assertIn("names unknown specification IDs: R99", " ".join(check["problems"]))
+
+    def test_without_spec_files_the_spec_file_is_read_as_before(self):
+        out = self.start()
+        self.assertEqual(out["spec_files"], ["SPEC.md"])
+        self.assertEqual(self.gates.context()["spec_ids"], ["R1", "R10"])
+
+    def test_without_spec_files_a_custom_spec_file_is_read(self):
+        self.write("docs/REQS.md", "# Requirements\n\nR42 Keep the channel names.\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "requirements")
+        out = self.start(spec_file="docs/REQS.md")
+        self.assertEqual(out["spec_files"], ["docs/REQS.md"])
+        self.assertEqual(self.gates.context()["spec_ids"], ["R42"])
+
     def test_stop_names_the_overlapping_pair(self):
         self.start()
         check = self.spec(affected_paths=["src/*/backup.py", "src/*tests.py"])
@@ -6019,6 +6052,16 @@ class PreflightTests(Repo):
         with patch.object(rcf, "execute", lambda argv, *a, **k: {**real(argv, *a, **k), "stdout": "git version 2.40.0\n"}
                           if argv[:2] == ["git", "--version"] else real(argv, *a, **k)):
             self.assertEqual(self.preflight()["problems"], [])
+
+    def test_spec_files_that_match_nothing_or_leave_the_repository_fail_preflight(self):
+        self.one_problem("Specification: spec_files matches no tracked file", spec_files=["openspec/specs/*/spec.md"])
+        (self.root / "outside.md").write_text("R1\n", encoding="utf-8")
+        (self.repo / "openspec/specs/alpha").mkdir(parents=True)
+        (self.repo / "openspec/specs/alpha/spec.md").symlink_to(self.root / "outside.md")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "linked spec")
+        self.one_problem("Specification: spec_files matches openspec/specs/alpha/spec.md, which is not a file inside the repository",
+                         spec_files=["openspec/specs/*/spec.md"])
 
     def test_clean_project_is_ready_and_init_needs_a_ready_preflight(self):
         result = self.preflight()

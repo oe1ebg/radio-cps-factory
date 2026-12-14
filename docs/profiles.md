@@ -42,6 +42,8 @@ The descriptor's format, the value rules and the merge are in [Descriptor and pr
 | `spec_file` | `SPEC.md` | |
 | `ci_checks` | | `false` |
 
+No profile sets `spec_files`. A project that sets it in its descriptor replaces the profile's `spec_file`.
+
 A run reads the profile from the pack copy it froze, the descriptor from the target branch, and records the digest of both and of the merged policy.
 
 ## Software Factory profiles
