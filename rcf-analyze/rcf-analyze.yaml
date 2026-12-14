@@ -1272,7 +1272,7 @@ nodes:
           maxBudgetUsd: 6
           tools:
             run_check:
-              description: "Run one of the analyze policy's checks by its id on the checkout as it is now, through the gate: without device access, with the data folder variable set. Use it to see whether your test passes. It refuses a change outside docs_paths and test_paths or with a leak finding. Files the check writes that the project does not ignore are removed afterwards. result-check runs every check again and decides."
+              description: "Run one of the analyze policy's checks by its id on the checkout as it is now, through the gate: without device access, with the data folder variable set. Use it to see whether your test passes. It refuses a change outside docs_paths and test_paths or with a leak finding. test_rules lists the codes of result-check's test rules that the change breaks now: test (a test reads a docs path or a Markdown file, or the change has no test) and data_name (a test names the data folder or a data file; run_check refuses that change). An empty list means none. Files the check writes that the project does not ignore are removed afterwards. result-check runs every check again and decides."
               script: run-check
               input_schema:
                 type: object
@@ -1295,7 +1295,12 @@ nodes:
                     type: string
                   log:
                     type: string
-                required: [id, exit_code, timed_out, tail, log]
+                  test_rules:
+                    type: array
+                    items:
+                      type: string
+                      enum: [test, data_name]
+                required: [id, exit_code, timed_out, tail, log, test_rules]
               timeout: 7200000
           output_format:
             type: object

@@ -73,6 +73,9 @@ END_STATUSES = ("PREFLIGHT", "COMMITTED", "OPEN", "UNCONFIRMED", "REFUSED", "INC
 PROBLEM_CODES = ("empty", "scope", "test", "facts", "notes", "generated", "new_id")
 REFUSED_CODES = (PROBLEM_CODES + ("review",) + leakguard.DIFF_CODES + (leakguard.UNSCANNABLE, "binary", "data_name")
                  + DATA_CODES + ui_workflow.CODES)
+# The codes of result-check's static test rules (a test reads the docs, the change has no test, a test names the data
+# folder or a data file), which run_check reports while the result is written.
+TEST_RULE_CODES = ("test", "data_name")
 PROBLEMS_MAX = 50
 # What leaves the machine from an analysis run goes through the outbound allowlist (leakguard.compose,
 # docs/analyze.md, Outbound allowlist): the notices, their labels, and the result PR's title and body.
@@ -1388,8 +1391,9 @@ class AnalyzeGates:
     def analyze_run_check(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run one of the policy's analyze checks for the result agent, on the checkout as it is now, as verify and
         result-check run it. Only while the result is written, and never a change with a file outside docs_paths and
-        test_paths or with a leak finding. The result only informs the agent: result-check applies further rules, runs
-        every check again and decides."""
+        test_paths or with a leak finding. It also returns the codes of result-check's static test rules that the change
+        breaks now (test_rules), from result_changes, the function result-check judges with: codes only. The result
+        only informs the agent: result-check applies further rules, runs every check again and decides."""
         state = self.get()[1]
         if not (state.get("settled") or {}).get("write") or state.get("result_check"):
             raise ValueError("run_check works only while the result is written")
@@ -1400,16 +1404,18 @@ class AnalyzeGates:
             raise ValueError("Unknown check " + json.dumps(check_id[:100]) + "; the policy's analyze checks are "
                              + ", ".join(checks))
         _, _, problem_codes, leaks = self.result_changes(self.gates(context), state["settled"]["notes_path"])
-        refused = sorted((problem_codes & {"scope"}) | {r for f in leaks for r in f["reasons"]})
+        leak_codes = {r for f in leaks for r in f["reasons"]}
+        test_rules = sorted((problem_codes | leak_codes) & set(TEST_RULE_CODES))
+        refused = (problem_codes & {"scope"}) | leak_codes
         if refused:
             raise ValueError("run_check runs no change outside docs_paths and test_paths or with a leak finding; fix it "
-                             "first: " + ", ".join(refused))
+                             "first: " + ", ".join(sorted(refused | set(test_rules))))
         folder = "result/agent-checks"
         number = len(list((self.artifacts / folder).glob(check_id + "-*.log"))) + 1
         result = self.run_command(checks[check_id], check_id + "-" + str(number), folder, context)
         return {"id": check_id, "exit_code": -1 if result["timed_out"] else result["exit_code"],
                 "timed_out": result["timed_out"], "tail": rcf.tail(result["stdout"] + "\n" + result["stderr"], 4000),
-                "log": result["log"]}
+                "log": result["log"], "test_rules": test_rules}
 
     # -- the review of the written result: one round per write, in the review loop group
     def review_state(self, *needed: str) -> tuple[dict[str, Any], dict[str, Any]]:

@@ -1515,7 +1515,8 @@ class ResultTests(AnalyzeCase):
         self.ready_to_write()
         self.write_result()
         result = self.gates.analyze_run_check({"id": "decode"})
-        self.assertEqual((result["id"], result["exit_code"], result["timed_out"]), ("decode", 0, False))
+        self.assertEqual((result["id"], result["exit_code"], result["timed_out"], result["test_rules"]),
+                         ("decode", 0, False, []))
         self.assertIn("checked", result["tail"])
         self.assertEqual(Path(result["log"]).parent, self.root / "artifacts" / "result" / "agent-checks")
         self.assertEqual(rcf.changed(self.repo), ["docs/header.md", "docs/notes.md", "tests/test_header.py"])
@@ -1545,6 +1546,44 @@ class ResultTests(AnalyzeCase):
                 self.git("reset", "-q")
                 self.git("checkout", "-q", "--", "check.py")
                 (self.repo / "tests" / "test_header.py").unlink(missing_ok=True)
+
+    def test_run_check_reports_the_test_rules_result_check_gives(self):
+        reader = TEST_SOURCE + "TEXT = open('docs/header.md').read()\n"
+        cases = {"none broken": ("", lambda: self.write_result(), []),
+                 "new test reads the docs": ("", lambda: self.write_result(test=reader), ["test"]),
+                 "edited test reads the docs": ("tests/test_layout.py", lambda: (
+                     self.write_result(),
+                     self.write("tests/test_layout.py", TEST_SOURCE + "COUNT = len(open('docs/index.md').read())\n")),
+                     ["test"]),
+                 "no test": ("", lambda: (self.write("docs/header.md", "# Header\n\nThe header block is 16 bytes long [C].\n"),
+                                          self.write("docs/notes.md", "# Notes\n\n" + notes_line())), ["test"]),
+                 "test names a data file": ("", lambda: self.write_result(test=TEST_SOURCE + "NAME = 'sample-a.bin'\n"),
+                                            ["data_name"])}
+        for name, (existing, change, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                if existing:
+                    self.write(existing, TEST_SOURCE)
+                    self.git("add", "-A")
+                    self.git("commit", "-qm", "an existing test")
+                self.ready_to_write()
+                change()
+                if "data_name" in expected:
+                    with self.assertRaisesRegex(ValueError, "data_name") as refused:
+                        self.gates.analyze_run_check({"id": "decode"})
+                    returned = str(refused.exception)
+                    self.assertEqual(returned.rsplit(": ", 1)[1].split(", "), expected)
+                else:
+                    result = self.gates.analyze_run_check({"id": "decode"})
+                    self.assertEqual(result["test_rules"], expected)
+                    returned = json.dumps(result["test_rules"])
+                for text in ("docs path", "Markdown", "docs/", "sample-a.bin", "open("):
+                    self.assertNotIn(text, returned)
+                self.reviewed()
+                self.gates.analyze_result_check({})
+                codes = self.state.value["result_codes"]
+                self.assertTrue(set(codes) <= set(analyze_gates.REFUSED_CODES))
+                self.assertEqual([c for c in codes if c in analyze_gates.TEST_RULE_CODES], expected)
 
     def test_the_settled_result_names_the_notes_file(self):
         self.ready_to_write()
