@@ -132,14 +132,17 @@ def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
 
 
 def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest: str,
-               inputs: list[dict[str, Any]] | None = None, commit: str = "") -> str:
+               inputs: list[dict[str, Any]] | None = None, commit: str = "", closing: str = "") -> str:
     """The whole batch in plain text, for the owner's approval: every bench command with the argv that runs, every
-    VM step with its program, inputs and outputs, and the content of every input file by its hash."""
+    VM step with its program, inputs and outputs, and the content of every input file by its hash. closing: a
+    sentence after the summary (rcf-analyze: the observations the batch is meant to close)."""
     commands = {c["id"]: c for c in policy["commands"]}
     lines = ["Bench batch of run " + run_id + ". Approve to run it exactly as written; reject to stop the run. The "
              "approval covers this batch only (digest " + digest[:16] + ").", ""]
     if plan.get("summary", "").strip():
         lines += [plan["summary"].strip(), ""]
+    if closing.strip():
+        lines += [closing.strip(), ""]
     lines += ["Steps:", ""]
     for n, step in enumerate(plan["steps"], 1):
         if step["kind"] == "command":
@@ -642,7 +645,8 @@ class BenchGates:
     def bench_plan_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The route after the planning loop, from the run state: PASS with the owner's ask, or STOPPED. The ask is
         plain text (.shared/ask.py); its full detail is batch.txt, the whole batch, which nothing posts. The approval
-        binds to the plan's digest, never to the ask. data: closing, one sentence the ask adds as its reason; on_reject,
+        binds to the plan's digest, never to the ask. data: closing, one sentence the ask adds as its reason and batch.txt
+        after the summary, so a shortened ask never loses it; on_reject,
         the sentences that replace "Reject to stop the run." (rcf-analyze, docs/analyze.md)."""
         policy = self.policy()
         planning = self.get()[1].get("planning") or {}
@@ -662,7 +666,8 @@ class BenchGates:
                 self.update(stage="STOPPED", stopped=problems[0])
                 return {"status": "STOPPED", "reason": problems[0], "ask": "", "plan_file": "", "digest": "",
                         "vm_start": False}
-        text = batch_text(self.run_id, plan, policy, digest, planning["inputs"], self.context()["commit"])
+        closing = str(data.get("closing") or "")
+        text = batch_text(self.run_id, plan, policy, digest, planning["inputs"], self.context()["commit"], closing)
         self.save("batch.txt", text + "\n")
         steps = plan["steps"]
         agent = bench.plan_agent(plan, policy) if numbered(plan, "vm") else ""
@@ -670,7 +675,7 @@ class BenchGates:
             "A bench batch of " + str(len(steps)) + " steps needs your approval (digest " + digest[:16] + "). Approve to "
             "run it on the bench host and in the VM exactly as written in the full detail; the VM agent will not ask "
             "again. " + str(data.get("on_reject") or "Reject to stop the run.") + " Your text is recorded, not executed.",
-            [str(data.get("closing") or "")], [], summary=plan.get("summary", ""),
+            [closing], [], summary=plan.get("summary", ""),
             counted=("steps", ["Step " + str(n) + ", " + (
                 ("bench host before the VM job: " if s["phase"] == "before" else "bench host after the VM job: ") + s["id"]
                 if s["kind"] == "command" else "VM agent" + (" " + agent if agent else "") + ": " + s["text"])

@@ -610,7 +610,7 @@ Every field above is neutral. The file keeps the vendor's own words apart: `vend
 
 ### Bench
 
-A gap of kind `capture` or `bench_change` goes to the existing bench session ([Sessions](#sessions)): the open question's subject is the observation's ID. The owner's ask for the batch says `This batch is meant to close: UI-0003, UI-0007.`: the IDs, never the gap's text. The next loop's lane can then update those observations from the session's outputs.
+A gap of kind `capture` or `bench_change` goes to the existing bench session ([Sessions](#sessions)): the open question's subject is the observation's ID. The owner's ask for the batch and its full detail, `batch.txt`, say `This batch is meant to close: UI-0003, UI-0007.`: the IDs, never the gap's text. A long ask may shorten the sentence; `batch.txt` always keeps it. The next loop's lane can then update those observations from the session's outputs.
 
 ### Review and commit
 

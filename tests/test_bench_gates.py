@@ -471,6 +471,16 @@ class PlanTests(BenchCase):
         batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
         self.assertIn("10. VM agent: Read the channel list number 10 of the radio", batch)
 
+    def test_a_closing_sentence_is_in_the_ask_and_in_batch_txt(self):
+        closing = "This batch is meant to close: UI-0003, UI-0007."
+        self.gates.bench_preflight({})
+        self.gates.bench_plan_start({})
+        self.assertEqual(self.gates.bench_plan_check({"report": vm_plan()})["status"], "PASS")
+        result = self.gates.bench_plan_result({"closing": closing})
+        self.assertIn(closing, result["ask"])
+        batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
+        self.assertIn("Mark, read, mark again.\n\n" + closing + "\n", batch)  # the full detail keeps the IDs
+
     def test_a_plan_changed_after_its_check_is_refused(self):
         self.gates.bench_plan_start({})
         self.gates.bench_plan_check({"report": vm_plan()})
