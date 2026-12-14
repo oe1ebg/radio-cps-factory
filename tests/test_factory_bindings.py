@@ -58,13 +58,14 @@ class Host:
         text = self.repos[name]["files"].get(path)
         return {"code": 0, "out": text, "err": ""} if text is not None else {"code": 1, "out": "", "err": "gh: Not Found (HTTP 404)"}
 
-    def written(self, pack, repo, inputs, out):
+    def written(self, pack, repo, inputs, out, labellers=None):
         base = pack + "-" + repo.replace("/", "-") + "-"
         resource = pack + ":github.com/" + repo + ":x"
         files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "resource": resource, "launch": {"inputs": {}}},
                                           "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "a"}},
                  base + "label.json": {"binding": {"bindingId": base + "label", "resource": resource, "launch": {"inputs": {}},
-                                                  "selector": {"repository": {"host": "github.com", "path": repo}},
+                                                  "selector": {"kind": "label.changed", "repository": {"host": "github.com", "path": repo},
+                                                               "predicates": [{"field": "label.name", "equals": "factory:triage"}]},
                                                   "variant": self.variant},
                                        "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}}
         if pack == fb.SF_PACK and self.land:  # a run-ended trigger that starts the land workflow
@@ -85,6 +86,10 @@ class Host:
                     "pack": {"key": pack, "repository": "github.com/" + repo, "binding": name}}
         if pack in self.no_events:
             files = {k: v for k, v in files.items() if "selector" not in v["binding"]}
+        for value in files.values():  # as Archon's --labellers does: the limit goes last, beside the binding's own predicates
+            selector = value["binding"].get("selector", {})
+            if labellers and selector.get("kind") == "label.changed":
+                selector["predicates"].append({"field": "label.actor.login", "in": labellers})
         for name, value in files.items():
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_text(json.dumps(value))
@@ -130,6 +135,7 @@ class Host:
             return {"code": 0, "out": "", "err": ""}
         if args[:2] == ["pack", "bindings"]:
             pack, repo = args[2], args[args.index("--repo") + 1].split("/", 1)[1]
+            labellers = args[args.index("--labellers") + 1].split(",") if "--labellers" in args else None
             if pack in self.missing:
                 return {"code": 1, "out": "", "err": "Error: No workflow pack '" + pack + "' was found from /x."}
             if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
@@ -137,13 +143,13 @@ class Host:
             if "--dry-run" in args:
                 return {"code": 0, "out": "", "err": ""}  # Archon prints the plan and writes nothing
             if "--apply" in args:
-                files = self.written(pack, repo, {}, self.home / "bindings" / repo)
+                files = self.written(pack, repo, {}, self.home / "bindings" / repo, labellers)
                 for name, value in files.items():
                     if "selector" not in value["binding"]:
                         (self.home / "triggers").mkdir(parents=True, exist_ok=True)
                         (self.home / "triggers" / name).write_text(json.dumps(value))
             else:
-                self.written(pack, repo, {}, Path(args[args.index("--out") + 1]))
+                self.written(pack, repo, {}, Path(args[args.index("--out") + 1]), labellers)
             return {"code": 0, "out": "", "err": ""}
         raise AssertionError(args)
 
@@ -162,6 +168,7 @@ class BindingTests(unittest.TestCase):
         env = patch.dict("os.environ", {"ARCHON_CLI_COMMAND": json.dumps(["archon"])})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop(fb.ORDER_LOGINS_ENV, None)
 
     def binder(self, apply=True, sources=True, **kwargs):
         return fb.Binder("org", self.host, sources=self.sources if sources else None, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
@@ -628,6 +635,99 @@ class BindingTests(unittest.TestCase):
             path.unlink()
         code, lines = self.run_all(adopt=True)
         self.assertEqual(lines["org/prod"]["codes"], ["binding_hand_written"])
+
+    def entries(self):
+        return json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+
+    LIMIT = {"field": "label.actor.login", "in": ["alice-example", "bob-example"]}
+
+    def test_the_order_logins_limit_every_label_entry_and_only_when_set(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.add("site", descriptor=SITE)
+        self.run_all()
+        self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+        unset = len(self.host.calls)
+        self.assertFalse([c for c in self.host.calls if "--labellers" in c])
+        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example, bob-example,alice-example"}):
+            code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/site"]["action"]), (0, "bound", "bound"))
+        labels = [e for e in self.entries() if e["selector"].get("kind") == "label.changed"]
+        self.assertTrue(labels)
+        self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
+        self.assertFalse([e for e in self.entries() if e not in labels and self.LIMIT["field"] in json.dumps(e)])
+        bindings = [c for c in self.host.calls[unset:] if c[1:3] == ["pack", "bindings"]]
+        self.assertTrue(bindings)
+        self.assertTrue(all(c[c.index("--labellers") + 1] == "alice-example,bob-example" for c in bindings))
+        files = [b for b in (json.loads(p.read_text())["binding"] for p in (self.home / "bindings").rglob("*.json"))
+                 if b.get("selector", {}).get("kind") == "label.changed"]
+        self.assertTrue(files)
+        self.assertTrue(all(b["selector"]["predicates"][-1] == self.LIMIT for b in files))
+        self.run_all()  # unset again: the entries the tool owns lose the limit
+        self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+
+    def test_the_order_logins_come_from_the_archon_env_file(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        (self.home / ".env").write_text(fb.ORDER_LOGINS_ENV + "=alice-example,bob-example\n")
+        with patch.dict("os.environ"):
+            self.run_all()
+        self.assertIn(self.LIMIT, [p for e in self.entries() for p in e["selector"].get("predicates", [])])
+
+    def limited_by_hand(self, change=None):
+        """The repository's label entry, limited by hand and not recorded by the tool."""
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        entries = self.entries()
+        for e in entries:
+            if e["bindingId"].endswith("-label"):
+                e["selector"]["predicates"].append(dict(self.LIMIT))
+                e.update(change or {})
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": entries}}]}))
+        self.host.state, self.host.revision = None, 0
+        return self.sources.read_text()
+
+    def test_an_entry_with_the_same_order_limit_is_bound_and_keeps_the_limit(self):
+        before = self.limited_by_hand()
+        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example,bob-example"}):
+            code, lines = self.run_all(apply=False)
+            self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "would_bind", []))
+            self.assertEqual(self.sources.read_text(), before)
+            code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "bound", []))
+        self.assertEqual(json.loads(self.sources.read_text()), json.loads(before))
+        self.assertIn("radio-cps-factory-org-prod-label", self.recorded_sources("org/prod"))
+
+    def test_an_entry_that_differs_from_the_limited_one_is_still_hand_written(self):
+        limit = {"field": "label.actor.login", "in": ["bob-example"]}
+        for setting, change in (("alice-example,bob-example", {"resource": "other"}),
+                                ("alice-example,bob-example", "limit"),
+                                ("", None)):
+            with self.subTest(setting=setting, change=change):
+                self.setUp()
+                if change == "limit":
+                    self.limited_by_hand()
+                    entries = self.entries()
+                    for e in entries:
+                        if e["bindingId"].endswith("-label"):
+                            e["selector"]["predicates"][-1] = limit
+                    self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": entries}}]}))
+                else:
+                    self.limited_by_hand(change)
+                before = self.sources.read_text()
+                with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: setting}):
+                    code, lines = self.run_all()
+                self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
+                self.assertEqual(self.sources.read_text(), before)
+
+    def test_a_malformed_order_logins_value_stops_before_anything_is_written(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        before = self.sources.read_text()
+        for value in (",", "zqx yzq", " , zqx-example", "zqx-example,,bob-example", "-zqx"):
+            with self.subTest(value=value), patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: value}):
+                with self.assertRaises(fb.Stop) as stop:
+                    self.run_all()
+                self.assertIn(fb.ORDER_LOGINS_ENV, str(stop.exception))
+                self.assertNotIn("zqx", str(stop.exception))
+        self.assertEqual((self.sources.read_text(), self.host.calls, self.host.state), (before, [], None))
 
     def test_a_write_error_after_apply_stops_with_the_file_and_what_was_applied(self):
         self.host.add("prod", descriptor=PRODUCT)

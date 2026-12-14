@@ -21,7 +21,7 @@ flowchart TD
   subgraph host["Archon host"]
     serve["archon serve"]
     wake["wake watcher (token mode only)"]
-    env["~/.archon/.env: FACTORY_SIGNING_CONFIG, FACTORY_GH_TOKEN or GitHub App settings, FACTORY_BENCH_*, deny lists, oracle and data folder variables"]
+    env["~/.archon/.env: FACTORY_SIGNING_CONFIG, FACTORY_GH_TOKEN or GitHub App settings, FACTORY_BENCH_*, FACTORY_ORDER_LOGINS, deny lists, oracle and data folder variables"]
     keys["automation signing key and FACTORY_BENCH_JOB_KEY file"]
     pack["pack: installed plugin or linked checkout"]
   end
@@ -59,7 +59,7 @@ flowchart TD
    `archon plugin add` reads public repositories only. For a private repository, link the checkout, or install a signed tag with `python3 tools/rcf_release.py v1.0.0`. Use one of the two, not both.
 
 4. [ ] **Make an automation signing identity,** separate from any human key: an unencrypted ed25519 key with mode 0600, described in an `identity.json` (`name`, `email`, `private_key`, `public_key`, `allowed_signers`). A signature proves which identity committed, not that anyone approved.
-5. [ ] **Write the machine settings.** In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable, each oracle source variable and each oracle runner variable your project policies name.
+5. [ ] **Write the machine settings.** In `~/.archon/.env`: `FACTORY_SIGNING_CONFIG=<path to identity.json>`, each deny-list variable, each oracle source variable and each oracle runner variable your project policies name. Optional: `FACTORY_ORDER_LOGINS=<login>[,<login>…]` limits who may add an order label. The binding script (`tools/factory_bindings.py`) then passes the list to `archon pack bindings --labellers`, which puts the predicate `label.actor.login` with that list into every label binding, so a label added by any other account starts no run. Leave it unset to let anyone who can label the repository start a run.
 6. [ ] **Choose the gates' GitHub credential:** a GitHub App (recommended), or the token of an automation account. Set one of the two, never both: with both set, preflight stops and says to keep one.
 
    **GitHub App (recommended).** Archon 0.19 gets a short-lived installation token for each run's repository; the gates take a fresh one from Archon's credential helper (a loopback source that checks a per-run secret) before every call, so a node that runs for hours never uses an expired token. PRs and comments show as `<slug>[bot]`.
