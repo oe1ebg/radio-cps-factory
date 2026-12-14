@@ -1306,12 +1306,18 @@ class WaitFormTests(unittest.TestCase):
             self.assertTrue(all(o["label"] and o["does"] for o in wait["options"]), name)
 
 
-class SpecAskTests(unittest.TestCase):
-    """Issue #407: the specification review shows the spec gate's ask and nothing else, in the pack's ask format."""
+class AskTests(unittest.TestCase):
+    """Issues #407 and #408: every ask a person answers shows one gate's ask and nothing else, so the gate builds it
+    in the pack's ask format (.shared/ask.py)."""
 
-    def test_the_wait_shows_the_gates_ask_alone(self):
-        wait = next(n["wait"] for n in nodes(load(workflow_file("rcf-deliver"))["nodes"]) if n["id"] == "spec-review")
-        self.assertEqual(wait["attention"], "$spec-check.output.review")
+    def test_every_wait_with_a_form_shows_one_gate_output_alone(self):
+        waits = [(path.parent.name, n["id"], n["wait"]) for path in workflows() for n in nodes(load(path)["nodes"])
+                 if (n.get("wait") or {}).get("form")]
+        self.assertEqual(len(waits), 6)  # spec review, path review, radio session; two batch approvals; review end
+        for workflow, node, wait in waits:
+            self.assertRegex(wait["attention"], r"^\$[a-z0-9-]+\.output\.[a-z_]+$", workflow + " " + node)
+        found = {(w, n): wait["attention"] for w, n, wait in waits}
+        self.assertEqual(found[("rcf-deliver", "spec-review")], "$spec-check.output.review")
 
 
 class SandboxTests(unittest.TestCase):

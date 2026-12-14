@@ -359,7 +359,7 @@ nodes:
           enum: [PASS, STOPPED]
         reason:
           type: string
-        batch:
+        ask:
           type: string
         plan_file:
           type: string
@@ -367,7 +367,7 @@ nodes:
           type: string
         vm_start:
           type: boolean
-      required: [status, reason, batch, plan_file, digest, vm_start]
+      required: [status, reason, ask, plan_file, digest, vm_start]
       additionalProperties: false
 
   # ---------------------------------------------------------------- approval, the owner's only decision
@@ -402,7 +402,7 @@ nodes:
     depends_on: [plan-result, issue-ask]
     when: "$plan-result.output.status == 'PASS'"
     wait:
-      attention: "A bench batch needs your approval. Approve to run it on the bench host and in the VM exactly as written below; the VM agent will not ask again. Reject to stop the run. Your text is recorded, not executed.\n\n$plan-result.output.batch"
+      attention: "$plan-result.output.ask"  # the plain ask of the plan gate (.shared/ask.py); the full batch is batch.txt
       form: approval
 
   # ---------------------------------------------------------------- bench

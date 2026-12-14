@@ -31,7 +31,7 @@ compare:
   notes: []
   hypotheses: []
 verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
-plan-result: {status: NONE, continue: false, batch: "", reason: Nothing is open}
+plan-result: {status: NONE, continue: false, ask: "", reason: Nothing is open}
 settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: "", review: true, kind: protocol}
 review-start: {round: 2, brief: "none: nothing is written in this iteration", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false, write: false, done: false, rework: "none: this is no rework round"}
 review-end: {ask: false, check: true, attention: "", kept: 1, reason: The owner answered}

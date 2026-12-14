@@ -155,7 +155,7 @@ class RemoteRadioTests(base.RadioTests):
     def test_the_check_runs_on_the_bench_host_at_the_validated_commit(self):
         self.ready()
         plan, radio, result = self.session()
-        self.assertIn("on the bench host", plan["session"])
+        self.assertIn("on the bench host", (self.gates.artifacts / base.rcf.RADIO_SESSION).read_text(encoding="utf-8"))
         self.assertEqual(radio["status"], "PASS", radio)
         self.assertTrue(result["ready"], result)
         commit = self.gates.state.value["verdict"]["commit"]

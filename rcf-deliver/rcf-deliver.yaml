@@ -1856,7 +1856,7 @@ nodes:
           depends_on: [verdict, issue-path-ask]
           when: "$verdict.output.ask == true"
           wait:
-            attention: "$verdict.output.paths_review"
+            attention: "$verdict.output.paths_review"  # the plain ask (.shared/ask.py); the full text is rounds/<n>/path-review.md
             form: select
             options:
               - id: approve
@@ -1919,7 +1919,7 @@ nodes:
     depends_on: [radio-plan, issue-radio-ask]
     when: "$radio-plan.output.ready == true"
     wait:
-      attention: "Radio session needed.\n\n$radio-plan.output.session"
+      attention: "$radio-plan.output.session"  # the plain ask (.shared/ask.py); the full session is radio-session.md
       form: approval
 
   - id: radio

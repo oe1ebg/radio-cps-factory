@@ -4,7 +4,7 @@ fixture:
   expect: paused
   reached: [qa, qa-run, review-start, review-route, review-seams, review-code, review-findings, review-verify-1, review-verify-2, review-verify-3, review-gate, verdict]
   resolved-text-contains:
-    path-review: REVIEW-LIMIT-TEXT
+    path-review: "Blocking findings: R1 src/channels.py:2 at 0123456789ab [code] The width is not checked. Full detail: run artifact rounds/3/path-review.md"
 preflight: {ready: true}
 init: {order_id: order-1, oracle: false, oracles: []}
 denials: {written: true}
@@ -46,7 +46,7 @@ review-verify-1: {votes: [{id: R1, real: true, belongs: true, reason: confirmed}
 review-verify-2: {votes: [{id: R1, real: true, belongs: true, reason: confirmed}]}
 review-verify-3: {votes: [{id: R1, real: false, belongs: true, reason: not reached}]}
 review-gate: {kept: 1, demoted: 0, notes: 0, refused: 0, resolved: 0, carried: 0, reason: one kept finding}
-verdict: {ready: false, stop: false, ask: true, reason: needs the owner's decision, paths_review: REVIEW-LIMIT-TEXT}
+verdict: {ready: false, stop: false, ask: true, reason: needs the owner's decision, paths_review: "The code review keeps 1 blocking findings at 0123456789ab after 2 review rounds. Approve, with or without text, for one more round that repairs them; your text goes to the implementer. Reject to stop the run. Nothing is published while blocking findings are kept. Approval does not authorize merging. Blocking findings: R1 src/channels.py:2 at 0123456789ab [code] The width is not checked. Full detail: run artifact rounds/3/path-review.md"}
 request: {request: "Add a tone field to the channel editor.", issue: 0, source: message, label_actor: "", labeled_at: ""}
 issue-start: {posted: false, reason: not_from_issue}
 issue-path-ask: {posted: false, reason: not_from_issue}
