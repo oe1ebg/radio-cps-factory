@@ -983,7 +983,9 @@ Before the first PR, the gate checks the automation identity as preflight does, 
 - Oracle checks, `generate`, QA and radio commands do not run, and neither do commit hooks.
 - The checks run on the merge commit in a temporary shared clone outside every project, with the device isolation and without the factory's secrets ([Devices](#devices)); the clone is removed.
 - Only a clean merge whose checks all pass is pushed, never with force. Before the push, the gate checks again that the branch has not moved or been deleted and that no run took it.
-- A ready delivery PR goes back to draft first, because the push starts its checks again; the [ready rule](#ready-rule) marks it ready when they pass. A failure to change the draft state is recorded (`draft_errors`) and never blocks the push. A ready analysis PR stays ready: no rule of the pack could mark it ready again.
+- A ready delivery PR goes back to draft first, because the push starts its checks again. A ready analysis PR stays ready: no rule of the pack could mark it ready again.
+- After the last PR, the refresh waits for the checks of the PRs it put back to draft and pushed: it reads them every 30 seconds, all under one deadline of at most `ci_wait_seconds` that never passes the node's time. It applies the [ready rule](#ready-rule) to the pushed commit and marks a green PR ready (`readied`). A red, conflicting, labelled or unfinished PR, or one whose head moved, stays a draft, and `waiting` records its state and reason codes.
+- A failure to change the draft state is recorded (`draft_errors`) and never blocks the push or fails the run.
 - With a GitHub merge queue on `target_branch`, a PR whose merge is clean is left to the queue when GitHub reports it mergeable. When GitHub reports a conflict that the target's merge drivers resolve, the refresh merges, checks and pushes it as without a queue. While GitHub has not computed mergeability (`mergeable-unknown`) or gives no value the refresh can read (`unreadable-mergeable`), the PR is skipped and read again next run. The factory never enqueues or merges a PR.
 
 ### When a person must step in
@@ -996,7 +998,7 @@ Before the first PR, the gate checks the automation identity as preflight does, 
 
 ### Result
 
-- The run records `refresh.json`.
+- The run records `refresh.json`. The node's output counts the PRs that were refreshed, marked ready again (`readied`) and left a draft after the wait (`waiting`), among others.
 - An error (for example a push that was refused, an identity that fails or a policy whose checks are invalid) fails the run; a label, a skipped PR, the merge queue or a held lock does not.
 - A PR whose checks may not fit into the node's time is left for the next refresh.
 - `FACTORY_GH_TOKEN` is used and the forge's account is checked as everywhere ([Forge credentials](#forge-credentials)).
@@ -1006,7 +1008,7 @@ Mark the project's decision log `merge=union` in its `.gitattributes` (for examp
 ### `tools/rcf_refresh.py`
 
 - In App mode, set the App settings in the shell or in `~/.archon/.env`, the shell winning per name ([setup](setup.md#machine-setup)); the tool mints a token for exactly the project's repository with `contents`, `workflows`, `pull_requests` and `issues` write, and `checks` and `statuses` read.
-- `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check.
+- `tools/rcf_refresh.py <project>` runs the same refresh on demand, also without `refresh_prs`. Without `--apply` it lists what would happen and runs no check. With `--apply` it waits for the checks of the PRs it put back to draft, as the workflow does.
 - It needs `gh`, `archon` and [Archon's forge config](setup.md#machine-setup) (setup step 7), without `--apply` too.
 - It reads `FACTORY_SIGNING_CONFIG` and `FACTORY_GH_TOKEN` from the shell, else from `~/.archon/.env` (the shell wins per name). It reads every deny-list variable the policy names (`deny_list_env`, also an oracle's own) and, for analysis PRs, the data folder variable from the shell's environment only. Without the deny-list variables, the comment on a PR names no file or check.
 - Give it the checkout that the project's runs start from. The live-run skip sees only that clone's worktrees, and its lock is per clone: a second refresh on the same clone does nothing, one on another clone runs beside it.

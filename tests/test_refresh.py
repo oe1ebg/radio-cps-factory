@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -92,11 +93,19 @@ class RefreshRepo(T.Repo):
         base.update(changes)
         return base
 
-    def fake(self, prs, rules=(), codes=None, fail=(), login=F.LOGIN):
+    def view(self, **changes):
+        """The JSON of `gh pr view` after the push: the PR is a draft, its head is the remote branch, its check passed."""
+        base = {**self.pr(), "baseRefName": "main", "mergeStateStatus": "DRAFT",
+                "statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+        base.update(changes)
+        return base
+
+    def fake(self, prs, rules=(), codes=None, fail=(), login=F.LOGIN, views=({},)):
         """rcf.execute with a gh that records its calls, and a forge. codes: exit codes per gh subcommand ("pr edit",
-        ...), each a list used up call by call. fail: forge operations that are refused. login: the forge's account."""
+        ...), each a list used up call by call. fail: forge operations that are refused. login: the forge's account.
+        views: the changes to self.view() that `gh pr view` answers with, one per call (the last repeats)."""
         real, codes = rcf.execute, {k: list(v) for k, v in (codes or {}).items()}
-        self.calls, self.options = [], []
+        self.calls, self.options, views = [], [], list(views)
         rcf.FORGE_MEMO.clear()
 
         def run(argv, *args, **kwargs):
@@ -112,13 +121,21 @@ class RefreshRepo(T.Repo):
                 fields = argv[argv.index("--json") + 1].split(",")
                 listed = [{k: v for k, v in pr.items() if k in fields} if isinstance(pr, dict) else pr for pr in prs]
                 return answer(argv, json.dumps(listed), code, "gh: refused" if code else "")
+            if name == "pr view":
+                return answer(argv, json.dumps(self.view(**(views.pop(0) if len(views) > 1 else views[0]))))
             return answer(argv, "", code, "gh: refused" if code else "")
         self.forge = F.Forge(run, fail=fail, login=login)
         return patch.object(rcf, "execute", self.forge)
 
-    def refresh(self, prs=None, rules=(), codes=None, fail=(), login=F.LOGIN, **options):
-        with self.fake([self.pr()] if prs is None else prs, rules, codes, fail, login):
-            return refresh.refresh_prs(self.repo, logs=self.logs, **options)
+    def refresh(self, prs=None, rules=(), codes=None, fail=(), login=F.LOGIN, views=({},), **options):
+        """One refresh with the fakes. The wait for the checks passes on a fake clock: self.naps holds its sleeps."""
+        self.now, self.naps = 0.0, []
+
+        def sleep(seconds):
+            self.naps.append(seconds)
+            self.now += seconds
+        with self.fake([self.pr()] if prs is None else prs, rules, codes, fail, login, views):
+            return refresh.refresh_prs(self.repo, logs=self.logs, sleep=sleep, clock=lambda: self.now, **options)
 
     def comments(self):
         return [request["body"] for request in self.forge.of("comment.upsert")]
@@ -359,6 +376,56 @@ class RefreshTests(RefreshRepo):
                 refresh.refresh_prs(self.repo, logs=self.logs)
         self.assertEqual(order, ["pr.draft", "push"])
 
+    def test_a_pr_put_back_to_draft_is_marked_ready_when_the_checks_of_the_push_pass(self):
+        self.advance_main()
+        found = self.refresh([self.pr(isDraft=False)],
+                             views=[{"statusCheckRollup": [{"name": "unit", "status": "IN_PROGRESS"}]}, {}])
+        self.assertEqual((found["readied"], found["waiting"], found["errors"], found["draft_errors"]), ([URL], [], [], []))
+        self.assertEqual(self.forge.of("pr.ready"), [{"ref": {"repo": F.REPO, "number": 7}}])
+        self.assertEqual(self.naps, [rcf.CI_POLL_SECONDS])
+        # Marked ready by a person in the meantime: nothing to do.
+        self.advance_main({"docs/other.md": "x\n"})
+        found = self.refresh([self.pr(isDraft=False)], views=[{"isDraft": False}])
+        self.assertEqual((found["readied"], found["waiting"], self.forge.of("pr.ready")), ([], [], []))
+
+    def test_a_red_conflicting_labelled_unfinished_or_moved_pr_stays_a_draft_and_the_run_passes(self):
+        cases = [({"statusCheckRollup": [{"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}]},
+                  "RED", ["checks-failed"]),
+                 ({"mergeable": "CONFLICTING"}, "RED", ["conflict"]),
+                 ({"labels": [{"name": rcf.CONFLICT_LABEL}]}, "RED", ["conflict-label"]),
+                 ({"statusCheckRollup": [{"name": "unit", "status": "IN_PROGRESS"}]}, "PENDING", ["checks-pending"]),
+                 ({"headRefOid": "b" * 40}, "SKIPPED", ["head-changed"])]
+        for number, (view, state, reasons) in enumerate(cases):
+            with self.subTest(state=state, reasons=reasons):
+                # The target's policy decides how long the refresh waits.
+                self.advance_main({"docs/case" + str(number) + ".md": "x\n", ".archon/radio-cps-factory.json":
+                                   json.dumps(checked_policy(ci_wait_seconds=100))})
+                found = self.refresh([self.pr(isDraft=False)], views=[view])
+                self.assertEqual((found["refreshed"], found["drafted"], found["readied"], found["errors"]),
+                                 ([URL], [URL], [], []))
+                self.assertEqual((found["waiting"][0]["state"], found["waiting"][0]["reasons"]), (state, reasons))
+                self.assertEqual(self.forge.of("pr.ready"), [])
+                self.assertEqual(sum(self.naps), 100 if state == "PENDING" else 0)
+
+    def test_a_refused_ready_is_recorded_and_never_fails_the_run(self):
+        self.advance_main()
+        found = self.refresh([self.pr(isDraft=False)], fail={"pr.ready"})
+        self.assertEqual((found["refreshed"], found["readied"], found["errors"]), ([URL], [], []))
+        self.assertIn("could not be marked ready", found["draft_errors"][0])
+
+    def test_only_a_pr_this_refresh_put_back_to_draft_is_waited_for(self):
+        self.advance_main()
+        found = self.refresh()  # a draft already: the ready rule is the ci gate's or rcf_ready's
+        self.assertEqual((found["refreshed"], found["readied"], self.gh("pr", "view")), ([URL], [], []))
+
+    def test_the_wait_ends_before_the_refresh_deadline(self):
+        self.advance_main()
+        # Room for the PR itself (its 60 s check and REFRESH_PR_SECONDS) and for 200 s more, far less than ci_wait_seconds.
+        room = 60 + refresh.REFRESH_PR_SECONDS + 200
+        found = self.refresh([self.pr(isDraft=False)], deadline=time.monotonic() + room, views=[{"statusCheckRollup": []}])
+        self.assertEqual((found["refreshed"], found["waiting"][0]["reasons"]), ([URL], ["checks-none"]))
+        self.assertTrue(room - 120 < sum(self.naps) <= room)
+
     def test_another_account_labels_pushes_and_comments_nothing(self):
         before = self.remote_head()
         self.advance_main(attributes=False)
@@ -386,6 +453,7 @@ class RefreshTests(RefreshRepo):
         self.assertEqual((found["refreshed"], found["drafted"], self.remote_head()), ([], [URL], before))
         self.assertEqual(len(found["errors"]), 1)
         self.assertIn("put back to draft", found["errors"][0])
+        self.assertEqual(self.gh("pr", "view"), [])  # nothing was pushed, so nothing is waited for
 
     def test_a_merge_queue_takes_a_clean_pr_and_a_conflicting_one_is_still_labelled(self):
         before = self.remote_head()
