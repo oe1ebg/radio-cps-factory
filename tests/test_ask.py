@@ -97,8 +97,8 @@ class AskTextTests(unittest.TestCase):
         self.assertLessEqual(len(text), 1500)
 
     def test_a_long_summary_never_hides_a_decision_or_a_question(self):
-        summary = " ".join("The editor change %d keeps the old layout in place." % n for n in range(1, 26))
-        self.assertGreater(len(summary), 1200)
+        summary = " ".join("The editor change %d keeps the old layout in place." % n for n in range(1, 40))
+        self.assertGreater(len(summary), 1500)  # alone over the limit: step 4 has to run
         text = self.build(summary=summary, decisions=["Width 8 or 16?", "Question: keep the old field?"],
                           why=["The change touches radio-safety paths"])
         self.assertIn("1) Width 8 or 16? 2) Question: keep the old field?", text)
@@ -191,6 +191,15 @@ class SpecAskGateTests(test_rcf.Repo):
         self.start()
         context = self.gates.state.get()[1]["context"]
         self.gates.update(context={**context, "policy_source": {"profile": "product"}}, intake={"issue": 7})
+
+    def test_the_gate_passes_the_summary_as_its_own_part(self):
+        """A long summary is shortened before any decision (Ask format, step 4)."""
+        self.start()
+        summary = " ".join("The editor change %d keeps the old layout in place." % n for n in range(1, 38))
+        self.assertGreater(len(summary), 1800)
+        check = self.spec(summary=summary, decisions=["Width 8 or 16?"])
+        self.assertIn("1) Width 8 or 16?", check["review"])
+        self.assertIn("The editor change 1 keeps", check["review"])
 
     def test_the_ask_is_short_plain_and_the_digest_is_unchanged(self):
         self.start()
