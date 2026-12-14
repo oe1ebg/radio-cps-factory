@@ -10,6 +10,7 @@ One profile per kind of project. A project names its kind in `.archon/factory.js
 - [Who may order, answer and merge](#who-may-order-answer-and-merge)
   - [Merge queue step](#merge-queue-step)
   - [Upstream request: merge-queue mode](#upstream-request-merge-queue-mode)
+- [Bug items](#bug-items)
 - [Item titles](#item-titles)
 - [Binding script](#binding-script)
 - [Status and handoff workflows](#status-and-handoff-workflows)
@@ -92,6 +93,20 @@ Text to file with the forge plugin:
 > **Ask.** A merge-queue mode in `forge pr.merge` or in the land merge step: when the base branch requires the merge queue, enqueue with the `enqueuePullRequest` GraphQL mutation, pinned with `expectedHeadOid` to the head the land gate checked, and report `queued` instead of `merged`. The item reaches `landed` when the queue merges the pull request, and the land stage asks when the queue removes it.
 >
 > **Why.** The land gate stays the only place that decides, and the item reaches `landed` without a second tool beside the factory that checks the land rules again.
+
+## Bug items
+
+A fix must show that the bug exists. The policy documents of the `pack` profile cite this section and do not restate it. Agents apply it today; a later change adds a CI check that enforces it in code.
+
+- **What a bug is.** An issue with the `bug` label, or an item or pull request whose title type is `fix` (`fix:`, `fix(scope):` or `fix!:`). Nothing else is a bug: `feat` is not. A bug pull request is one whose title type is `fix`, or one that resolves a bug issue (`Fixes #<n>`).
+- **What a bug item states.**
+  1. What was observed and what was expected.
+  2. How often it occurs: a count and a time span.
+  3. A reproduction: a test, or a command with its expected output, that fails on the current target branch. A reproduction that passes there counts as missing.
+- **Triage.** A bug item that misses any of the three goes to `shape`, and the result names each missing piece. Triage never routes it to build.
+- **Build.** The first commit of a bug fix adds only the reproducing test. The fix follows in later commits.
+- **Review.** In its scratch worktree, the review runs the new test at the pull request's base commit (the merge base of the head and the base branch) and confirms that it fails, then runs it at the head and confirms that it passes. It states both results. A bug pull request whose test passes at the base is returned. The review runs only that test, not the whole suite.
+- **Waiver.** Only the reproduction can be waived, for a bug that no test can show on the target branch, for example a failure seen on one CI platform only. The waiver is a comment on the issue from an account with write access to the repository (the people who may [order](#who-may-order-answer-and-merge)). It names why no test can fail on the target branch and the check that stands in for the test. A waiver in a pull request, in the item text, or from an account without write access does not count. The observed and expected statement and the frequency are still required. For a waived bug, the build makes no test-first commit and its pull request body links the waiver comment; the review makes no base run, states that the waiver applies, and runs the stand-in check where it can.
 
 ## Item titles
 
