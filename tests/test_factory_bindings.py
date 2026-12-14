@@ -61,7 +61,8 @@ class Host:
         files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "resource": resource, "launch": {"inputs": {}}},
                                           "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "a"}},
                  base + "label.json": {"binding": {"bindingId": base + "label", "resource": resource, "launch": {"inputs": {}},
-                                                  "selector": {"repository": {"host": "github.com", "path": repo}},
+                                                  "selector": {"kind": "label.changed", "repository": {"host": "github.com", "path": repo},
+                                                               "predicates": [{"field": "label.name", "equals": "factory:triage"}]},
                                                   "variant": self.variant},
                                        "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}}
         if pack == "radio-cps-factory":  # the event bindings of the merge queue step and the item title (.pack/pack.yaml)
@@ -139,6 +140,7 @@ class BindingTests(unittest.TestCase):
         env = patch.dict("os.environ", {"ARCHON_CLI_COMMAND": json.dumps(["archon"])})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop(fb.ORDER_LOGINS_ENV, None)
 
     def binder(self, apply=True, sources=True, **kwargs):
         return fb.Binder("org", self.host, sources=self.sources if sources else None, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
@@ -605,6 +607,91 @@ class BindingTests(unittest.TestCase):
             path.unlink()
         code, lines = self.run_all(adopt=True)
         self.assertEqual(lines["org/prod"]["codes"], ["binding_hand_written"])
+
+    def entries(self):
+        return json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+
+    LIMIT = {"field": "label.actor.login", "in": ["alice-example", "bob-example"]}
+
+    def test_the_order_logins_limit_every_label_entry_and_only_when_set(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.add("site", descriptor=SITE)
+        self.run_all()
+        self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example, bob-example,alice-example"}):
+            code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/site"]["action"]), (0, "bound", "bound"))
+        labels = [e for e in self.entries() if e["selector"].get("kind") == "label.changed"]
+        self.assertTrue(labels)
+        self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
+        self.assertFalse([e for e in self.entries() if e not in labels and self.LIMIT["field"] in json.dumps(e)])
+        self.assertTrue(all(self.LIMIT["field"] not in p.read_text() for p in (self.home / "bindings").rglob("*.json")))
+        self.run_all()  # unset again: the entries the tool owns lose the limit
+        self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+
+    def test_the_order_logins_come_from_the_archon_env_file(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        (self.home / ".env").write_text(fb.ORDER_LOGINS_ENV + "=alice-example,bob-example\n")
+        with patch.dict("os.environ"):
+            self.run_all()
+        self.assertIn(self.LIMIT, [p for e in self.entries() for p in e["selector"].get("predicates", [])])
+
+    def limited_by_hand(self, change=None):
+        """The repository's label entry, limited by hand and not recorded by the tool."""
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        entries = self.entries()
+        for e in entries:
+            if e["bindingId"].endswith("-label"):
+                e["selector"]["predicates"].append(dict(self.LIMIT))
+                e.update(change or {})
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": entries}}]}))
+        self.host.state, self.host.revision = None, 0
+        return self.sources.read_text()
+
+    def test_an_entry_with_the_same_order_limit_is_bound_and_keeps_the_limit(self):
+        before = self.limited_by_hand()
+        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example,bob-example"}):
+            code, lines = self.run_all(apply=False)
+            self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "would_bind", []))
+            self.assertEqual(self.sources.read_text(), before)
+            code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "bound", []))
+        self.assertEqual(json.loads(self.sources.read_text()), json.loads(before))
+        self.assertIn("radio-cps-factory-org-prod-label", self.recorded_sources("org/prod"))
+
+    def test_an_entry_that_differs_from_the_limited_one_is_still_hand_written(self):
+        limit = {"field": "label.actor.login", "in": ["bob-example"]}
+        for setting, change in (("alice-example,bob-example", {"resource": "other"}),
+                                ("alice-example,bob-example", "limit"),
+                                ("", None)):
+            with self.subTest(setting=setting, change=change):
+                self.setUp()
+                if change == "limit":
+                    self.limited_by_hand()
+                    entries = self.entries()
+                    for e in entries:
+                        if e["bindingId"].endswith("-label"):
+                            e["selector"]["predicates"][-1] = limit
+                    self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": entries}}]}))
+                else:
+                    self.limited_by_hand(change)
+                before = self.sources.read_text()
+                with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: setting}):
+                    code, lines = self.run_all()
+                self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
+                self.assertEqual(self.sources.read_text(), before)
+
+    def test_a_malformed_order_logins_value_stops_before_anything_is_written(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        before = self.sources.read_text()
+        for value in (",", "zqx yzq", " , zqx-example", "zqx-example,,bob-example", "-zqx"):
+            with self.subTest(value=value), patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: value}):
+                with self.assertRaises(fb.Stop) as stop:
+                    self.run_all()
+                self.assertIn(fb.ORDER_LOGINS_ENV, str(stop.exception))
+                self.assertNotIn("zqx", str(stop.exception))
+        self.assertEqual((self.sources.read_text(), self.host.calls, self.host.state), (before, [], None))
 
     def test_a_write_error_after_apply_stops_with_the_file_and_what_was_applied(self):
         self.host.add("prod", descriptor=PRODUCT)

@@ -26,6 +26,9 @@ document `rcf/factory-bindings`. A repository whose descriptor is gone loses the
 record lists them; bindings it did not record are reported as `kept` with `bindings_not_ours`. A source entry with a
 wanted id that the tool did not write and that differs is hand-written: the repository is refused with
 `binding_hand_written`, unless `--adopt` is given and Archon's binding file with the pack's provenance carries the same id.
+FACTORY_ORDER_LOGINS (the environment, else <ARCHON_HOME>/.env) lists the accounts allowed to add an order label, comma
+separated. When it is set, every label.changed source entry the tool writes ends with the predicate
+`label.actor.login in <list>`, so an existing entry with that same predicate is not hand-written; a malformed value stops the tool.
 The deny-list variables a descriptor names are read from <ARCHON_HOME>/.env when the environment does not set them;
 a descriptor that names a credential variable there is refused with `deny_list_credential`. A
 Software Factory pack that is not installed refuses with `sf_pack_missing`. A repository the listing no longer shows is reported as `kept` with `repo_not_listed`, and
@@ -63,6 +66,8 @@ POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test
                  "review_policy": "review.md", "land_policy": "land.md"}
 RECORD = "rcf/factory-bindings"
 SOURCES_NOT_SET = "sources_not_set"
+ORDER_LOGINS_ENV = "FACTORY_ORDER_LOGINS"  # the accounts allowed to add an order label, install-wide
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?")
 FAILING_CODES = frozenset({SOURCES_NOT_SET, "app_login_unset"})  # codes that fail the run without refusing the repository
 Run = Callable[..., dict[str, Any]]
 
@@ -128,6 +133,15 @@ def not_sf_only(value: dict[str, Any]) -> bool:
     return not land_queue(value) and not item_title(value)
 
 
+def limit_actor(binding: dict[str, Any], logins: list[str] | None) -> dict[str, Any]:
+    """The source entry of `binding`: a label.changed entry ends with the actor limit when `logins` is set."""
+    selector = binding.get("selector", {})
+    if logins is None or selector.get("kind") != "label.changed":
+        return binding
+    limit = {"field": "label.actor.login", "in": list(logins)}
+    return {**binding, "selector": {**selector, "predicates": [*selector.get("predicates", []), limit]}}
+
+
 def read_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -147,6 +161,7 @@ class Binder:
         self.revision = 0
         self.home = home or rcf.archon_home()
         self.pack_dir = pack_dir or self.home / "workflows" / RCF_PACK
+        self.logins: list[str] | None = None  # FACTORY_ORDER_LOGINS, read by all() before anything else
 
     # -- Archon calls
     def archon(self, *args: str, cwd: Path | None = None, input: str | None = None) -> dict[str, Any]:
@@ -338,7 +353,7 @@ class Binder:
             old = {p.name: v for p, v in self.files(out, pack, repo) if subset or keep(v)}
             stale = self.triggers(pack, repo) if subset else []  # of a whole set bound before
             recorded = self.recorded(repo, pack)
-            events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
+            events = [limit_actor(dict(v["binding"]), self.logins) for v in new.values() if "selector" in v["binding"]]
             codes = [SOURCES_NOT_SET] if events and self.sources is None else []
             sources = self.plan_sources(pack, repo, events)
             files_differ = new != old or bool(stale)
@@ -522,6 +537,20 @@ class Binder:
             raise Stop(str(exc)) from None
         return rcf.app_login()
 
+    def order_logins(self) -> list[str] | None:
+        """The accounts allowed to add an order label, from the environment or <ARCHON_HOME>/.env; None when unset."""
+        try:
+            rcf.take_archon_env((ORDER_LOGINS_ENV,), "the accounts allowed to add an order label", self.home)
+        except ValueError as exc:
+            raise Stop(str(exc)) from None
+        value = os.environ.get(ORDER_LOGINS_ENV, "").strip()
+        if not value:
+            return None
+        logins = [part.strip() for part in value.split(",")]
+        if not all(LOGIN.fullmatch(login) for login in logins):
+            raise Stop(ORDER_LOGINS_ENV + " is malformed: give GitHub logins separated by commas")
+        return list(dict.fromkeys(logins))
+
     def worded(self, result: dict[str, Any]) -> dict[str, Any]:
         """A plan says `would_bind` and `would_retire`, so it never reads as a change that happened."""
         planned = {"bound": "would_bind", "retired": "would_retire"}
@@ -530,6 +559,7 @@ class Binder:
         return result
 
     def all(self, emit: Callable[[dict[str, Any]], None]) -> int:
+        self.logins = self.order_logins()
         self.check("")
         self.record_load()
         listed = self.listing()
