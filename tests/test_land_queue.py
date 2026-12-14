@@ -336,8 +336,15 @@ class Gate(unittest.TestCase):
         self.assertIn("HTTP 502", done.stderr)
         self.assertEqual(self.writes(), [])
 
+    def test_the_pull_request_url_from_the_land_result_is_read_as_its_number(self):
+        self.data["pr"] = "https://github.com/owner/repo/pull/7"
+        self.assertEqual(self.result(self.run_gate()), {"pr": 7, "head": HEAD, "action": "queued", "codes": []})
+
     def test_bad_inputs_fail_without_a_gh_call(self):
-        for data in ({"repo": "owner/repo", "pr": "x"}, {"repo": "owner", "pr": 7}, {"repo": "owner/repo", "pr": True}):
+        urls = ("https://github.com/other/repo/pull/7", "https://example.com/owner/repo/pull/7",
+                "https://github.com/owner/repo/issues/7", "https://github.com/owner/repo/pull/0")
+        for data in ({"repo": "owner/repo", "pr": "x"}, {"repo": "owner", "pr": 7}, {"repo": "owner/repo", "pr": True},
+                     *({"repo": "owner/repo", "pr": url} for url in urls)):
             with self.subTest(data):
                 self.data = data
                 self.assertNotEqual(self.run_gate().returncode, 0)

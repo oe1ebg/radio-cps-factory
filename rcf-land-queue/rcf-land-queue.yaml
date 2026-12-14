@@ -1,21 +1,23 @@
 name: rcf-land-queue
 description: "The merge queue step: keeps one factory PR in the merge queue exactly while the land policy of the pack this run froze allows it. It adds the PR to the queue as the factory's GitHub App, pinned to its head, after a maintainer's approval at that head and with green checks, and takes it out when a rule fails. It never touches a PR the App did not author or one that touches a protected path. No agent runs."
 mutates_checkout: false
+# `observes: true`: a run starts on the item of the land run that ended, so it never stops, ends or moves that item.
+observes: true
 worktree:
   enabled: false
 inputs:
   repo:
     required: true
-    description: "The repository of the pull request, <owner>/<name>; the binding takes it from the event."
+    description: "The repository of the pull request, <owner>/<name>; the trigger file tools/factory_bindings.py writes holds it."
   pr:
     required: true
-    description: "The number of the pull request; the binding takes it from the event."
+    description: "The pull request: its number, or its URL on github.com, which the run-ended trigger takes from the land result's change."
   app_login:
     default: ""
-    description: "The bot login of the factory's GitHub App, <slug>[bot]; tools/factory_bindings.py writes it into the binding. Empty refuses everything."
+    description: "The bot login of the factory's GitHub App, <slug>[bot]; tools/factory_bindings.py writes it into the trigger. Empty refuses everything."
   profile:
     default: ""
-    description: "The Software Factory profile of the repository, whose land policy applies; tools/factory_bindings.py writes it into the binding."
+    description: "The Software Factory profile of the repository, whose land policy applies; tools/factory_bindings.py writes it into the trigger."
 display:
   label: Land queue
   short: Queue

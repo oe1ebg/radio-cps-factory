@@ -300,9 +300,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(text.count("{ field: subject.kind, equals: issue }"), 5)
         self.assertEqual(text.count("item: { field: subject.number, prefix: issue- }"), 5)
         self.assertEqual(text.count("issue: { event: subject.number }"), 4)
-        # and the merge queue step's three event bindings (tests/test_factory_bindings.py)
-        self.assertEqual(text.count("overlap: queue"), 13)
-        self.assertEqual(text.count("workflow: rcf-land-queue\n"), 3)
+        self.assertEqual(text.count("overlap: queue"), 10)
         self.assertEqual(text.count("workflow: rcf-item-title\n"), 3)
         self.assertNotIn("rcf-refresh", text + " ".join(manifest))  # a binding names only its own pack's workflows
         refresh = (ROOT / "packs" / "radio-cps-refresh" / ".pack" / "pack.yaml").read_text(encoding="utf-8")
@@ -341,15 +339,12 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(binding["inputs"], {"repo": {"event": "repository.path"}, "number": {"event": "subject.number"},
                                                  "subject": {"event": "subject.kind"}})
 
-    def test_the_land_queue_bindings_cover_the_events_on_one_resource_of_capacity_one(self):
-        queue = [b for b in self.bindings() if b.get("workflow") == "rcf-land-queue"]
-        self.assertEqual(sorted((b["event"]["kind"], sorted(b["event"]["actions"])) for b in queue),
-                         [("checks.settled", ["settled"]), ("pr.lifecycle", ["drafted", "head_updated", "ready"]),
-                          ("review.changed", ["dismissed", "submitted"])])
-        self.assertEqual({(b["resource"], b["capacity"], b["overlap"]) for b in queue}, {("land-queue", 1, "queue")})
-        for binding in queue:
-            self.assertEqual(binding["inputs"], {"repo": {"event": "repository.path"}, "pr": {"event": "subject.number"}})
-            self.assertNotIn("item", binding)
+    def test_no_pack_binding_starts_the_land_queue(self):
+        # tools/factory_bindings.py writes its run-ended trigger: a pack binding cannot name the Software Factory's
+        # land workflow, and a polling source delivers no PR event.
+        bindings = self.bindings()
+        self.assertTrue(bindings)
+        self.assertFalse([b for b in bindings if b.get("workflow") == "rcf-land-queue"])
 
     def test_the_request_node_is_on_a_card(self):
         for name in ("rcf-deliver", "rcf-bench", "rcf-analyze"):

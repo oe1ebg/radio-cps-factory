@@ -81,6 +81,7 @@ REVIEW_LENSES = ("seams", "code", "tests", "errors", "docs", "ux")
 REVIEW_VERIFIERS = 3
 # The specification review (docs/deliver.md): the full specification, and the fixed sentence of its ask on how to answer.
 SPEC_DETAIL = "00-specification.md"
+RADIO_SESSION = "radio-session.md"  # the full text of the operator's radio session ask
 SPEC_ASK_HOW = ("Approve, with your decisions or answers as text, to continue; reject with text for a reworked "
                 "specification, or without text to stop. Approval does not authorize merging.")
 REVIEW_ASKS = 2  # questions per run to the owner about findings kept at the review limit; then it stops
@@ -3696,33 +3697,36 @@ class Gates:
         parts = check.pop("ask")
         if not check["owner"]:
             return {**check, "review": ""}  # no wait shows it
-        published = self.publish_spec()
-        why = list(parts["why"])
-        if published["reason"] == intake.COMMENT_WITHHELD:
-            why.insert(0, "The full specification was not posted on the issue: the leak filter withheld it ("
-                       + ", ".join(published["codes"]) + ").")
-        check["review"] = ask.ask_text(parts["decided"], why, parts["decisions"], summary=parts["summary"],
-                                       counted=parts["counted"], extras=parts["extras"], detail=published["detail"])
+        check["review"] = ask.ask_for(self.publish_spec(), parts["decided"], parts["why"], parts["decisions"],
+                                      what="full specification", summary=parts["summary"], counted=parts["counted"],
+                                      extras=parts["extras"])
         return check
 
     def publish_spec(self) -> dict[str, Any]:
-        """Publish the full specification of this round (00-specification.md) once (ask.publish_detail): a gate that
-        runs again for the same round and digest reuses the record in state spec_detail. The record holds reason
-        codes, never text."""
+        """Publish the full specification of this round (00-specification.md, publish_ask_detail)."""
         state = self.state.get()[1]
-        number, digest = state.get("spec_round", 1), state["spec_digest"]
-        earlier = state.get("spec_detail") or {}
-        if earlier.get("round") == number and earlier.get("digest") == digest:
+        return self.publish_ask_detail(SPEC_DETAIL, "rcf-deliver run " + self.order_id + ": the specification of round "
+                                       + str(state.get("spec_round", 1)) + " (digest " + state["spec_digest"][:12]
+                                       + ") waits for the owner's decision. Approve or reject in the run, not here.")
+
+    def publish_ask_detail(self, artifact: str, header: str) -> dict[str, Any]:
+        """Publish the full detail of an ask, the run artifact artifact (a path relative to the run's artifacts), with
+        header once (ask.publish_detail): a gate that runs again, or asks again, with the same header and text reuses
+        the record in state ask_detail[artifact]. The record holds reason codes, never text."""
+        text = (self.artifacts / artifact).read_text(encoding="utf-8")
+        digest = sha(header + "\n\n" + text)
+        state = self.state.get()[1]
+        earlier = (state.get("ask_detail") or {}).get(artifact) or {}
+        if earlier.get("sha") == digest:
             return earlier
-        header = ("rcf-deliver run " + self.order_id + ": the specification of round " + str(number) + " (digest "
-                  + digest[:12] + ") waits for the owner's decision. Approve or reject in the run, not here.")
         published = ask.publish_detail(
-            (self.artifacts / SPEC_DETAIL).read_text(encoding="utf-8"),
-            kind=(self.context().get("policy_source") or {}).get("profile"),
+            text, kind=(self.context().get("policy_source") or {}).get("profile"),
             issue=(state.get("intake") or {}).get("issue"), cwd=self.cwd,
-            scan=(self.terms(), self.allow(), self.literals()), artifact=SPEC_DETAIL, header=header)
-        record = {"round": number, "digest": digest, **published}
-        self.update(spec_detail=record)
+            scan=(self.terms(), self.allow(), self.literals()), artifact=artifact, header=header)
+        record = {"sha": digest, **published}
+        revision, state = self.state.get()
+        state["ask_detail"] = {**(state.get("ask_detail") or {}), artifact: record}
+        self.put_state(revision, state)
         return record
 
     def spec_check(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -5478,12 +5482,24 @@ class Gates:
         ready = bool(used) and not refused
         # Without this record, result would still say "the radio session comes next".
         self.update(radio_refused={"commit": self.head(), "reason": refused} if used and refused else None)
-        session = ("Round " + str(state.get("round")) + ": candidate `" + self.head()[:12] + "` passed every project check, "
-                   "every oracle check and independent QA. It is ready for the physical radio.\n\n"
-                   + radio_session_text(policy, used)
-                   + "\n\nApprove when the radio is connected and you are at it; the checks start at once. "
-                   "Reject to end the radio stage without touching the radio.") if ready else ""
-        return {"ready": ready, "reason": refused or ("" if used else "The specification uses no radio check"), "session": session}
+        return {"ready": ready, "reason": refused or ("" if used else "The specification uses no radio check"),
+                "session": self.radio_ask(state.get("round"), policy, used) if ready else ""}
+
+    def radio_ask(self, number: Any, policy: dict[str, Any], used: list[dict[str, Any]]) -> str:
+        """The operator's ask for the radio session. Its full text, with the setup and the steps of every check, is
+        the artifact radio-session.md, published once per text (publish_ask_detail)."""
+        head = ("Round " + str(number) + ": candidate " + self.head()[:12] + " passed every project check, every oracle "
+                "check and independent QA and is ready for the physical radio.")
+        answer = ("Approve when the radio is connected and you are at it; the checks start at once. Reject to end the "
+                  "radio stage without touching the radio.")
+        (self.artifacts / RADIO_SESSION).write_text(head + "\n\n" + radio_session_text(policy, used) + "\n\n" + answer
+                                                   + "\n", encoding="utf-8")
+        published = self.publish_ask_detail(RADIO_SESSION, "rcf-deliver run " + self.order_id + ": the radio session for "
+                                            + self.head()[:12] + " waits for the operator. Approve or reject in the "
+                                            "run, not here.")
+        return ask.ask_for(published, head + " " + answer, [], [], what="radio session",
+                           counted=("radio checks", [c["id"] + (" (writes to the radio)" if c.get("writes") else
+                                                                " (read only)") for c in used]))
 
     def radio(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the specification's radio checks on the physical radio. Only a candidate that already passed every
@@ -5810,19 +5826,34 @@ class Gates:
                 "reason": "The review keeps " + str(len(kept)) + " blocking findings"}
 
     def review_request(self, state: dict[str, Any], kept: list[dict[str, Any]], report: str) -> dict[str, Any]:
-        """The owner's question when blocking findings are kept at the review limit. The wait shows it; nothing posts
-        it."""
+        """The owner's question when blocking findings are kept at the review limit: its full text (review) and the
+        parts of its ask (parts, for paths_ask)."""
         more = len(kept) - REVIEW_BRIEF_FINDINGS
-        text = ("The code review keeps " + str(len(kept)) + " blocking findings at " + self.head()[:12] + " after "
-                + str(state.get("review_rounds", 0)) + " review rounds.\n\n"
+        head = ("The code review keeps " + str(len(kept)) + " blocking findings at " + self.head()[:12] + " after "
+                + str(state.get("review_rounds", 0)) + " review rounds.")
+        answer = ("Approve, with or without text, for one more round that repairs them; your text goes to the "
+                  "implementer. Reject to stop the run. Nothing is published while blocking findings are kept. Approval "
+                  "does not authorize merging.")
+        text = (head + "\n\n"
                 + "\n".join("- " + review_line(f) for f in kept[:REVIEW_BRIEF_FINDINGS])
                 + ("\n- and " + str(more) + " more" if more > 0 else "")
-                + "\n\nReport: " + report
-                + "\n\nApprove, with or without text, for one more round that repairs them; your text goes to the "
-                "implementer. Reject to stop the run. Nothing is published while blocking findings are kept. Approval "
-                "does not authorize merging.")
+                + "\n\nReport: run artifact " + Path(report).relative_to(self.artifacts).as_posix()
+                + "\n\n" + answer)
         return {"paths": [], "kind": "review", "review": text,
+                "parts": {"decided": head + " " + answer, "summary": "", "why": [],
+                          "counted": ["blocking findings", [review_line(f) for f in kept]]},
                 "reason": "Needs the owner's decision about " + str(len(kept)) + " kept code review findings"}
+
+    def paths_ask(self, pending: dict[str, Any]) -> str:
+        """The owner's ask for an open path review (state pending_paths). Its full text, the artifact
+        rounds/<n>/path-review.md, is published once (publish_ask_detail), also when a refused text asks again; the
+        refusal comes first among the reasons."""
+        parts = pending["ask"]
+        published = self.publish_ask_detail(pending["artifact"], "rcf-deliver run " + self.order_id + ": the path "
+                                            "review of round " + str(pending["round"]) + " waits for the owner's "
+                                            "decision. Approve or reject in the run, not here.")
+        return ask.ask_for(published, parts["decided"], [*filter(None, [pending.get("refused")]), *parts["why"]], [],
+                           what="path review", summary=parts["summary"], counted=parts["counted"])
 
     def verdict(self, data: dict[str, Any]) -> dict[str, Any]:
         revision, state = self.state.get()
@@ -5841,7 +5872,7 @@ class Gates:
             state.update(stage="PATHS")
             self.put_state(revision, state)
             return {"round": number, "ready": False, "stop": False, "reason": str(start.get("reason") or "")[:600],
-                    "ask": True, "paths_review": str(pending.get("refused") or "") + "\n\n" + str(pending.get("review") or "")}
+                    "ask": True, "paths_review": self.paths_ask(pending)}
         point = self.read("rounds/" + str(number) + "/checkpoint.json")
         qa = self.round_record(number, "qa.json")
         failing = [c for c in point["checks"] if c["exit_code"] != 0]
@@ -5990,10 +6021,14 @@ class Gates:
         compact["leaks"] = [{k: x[k] for k in ("file", "reasons", "lines", "copy") if k in x} for x in point["leaks"]]
         compact["qa_defects"] = [str(d)[:300] for d in result["qa_defects"]]
         compact["implementer_notes"] = (point.get("report") or {}).get("notes") or []
+        pending = None
+        if ask:
+            artifact = "rounds/" + str(number) + "/path-review.md"
+            (self.artifacts / artifact).write_text(ask["review"] + "\n", encoding="utf-8")
+            pending = {"round": number, "paths": ask["paths"], "kind": ask["kind"], "ask": ask["parts"],
+                       "artifact": artifact, "why": why}
         state.update(stage="READY" if ready else "ESCALATED" if stop else "PATHS" if ask else "REPAIR", verdict=compact,
-                     last_signature=signature, last_withheld=withheld,
-                     pending_paths={"round": number, "paths": ask["paths"], "kind": ask["kind"], "review": ask["review"],
-                                    "why": why} if ask else None)
+                     last_signature=signature, last_withheld=withheld, pending_paths=pending)
         self.put_state(revision, state)
         status = "ready" if ready else "stop" if stop else "paths" if ask else "sync" if moved else "repair"
         self.notice("verdict-" + str(number) + "-" + result["commit"][:12] + "-" + status, "Round " + str(number) + ": " + (
@@ -6006,7 +6041,7 @@ class Gates:
             "repair needed (" + str(len(failing)) + " failing checks, " + str(len(result["failing_tests"]))
             + " failing QA tests)"), stage="round", round=number, status=status)
         return {k: result[k] for k in ("round", "ready", "stop", "reason")} | {
-            "ask": bool(ask), "paths_review": ask["review"] if ask else ""}
+            "ask": bool(ask), "paths_review": self.paths_ask(pending) if pending else ""}
 
     def own_files(self, target: str) -> list[str]:
         """The files this run changed, over its own commits: the commits after base_sha that the target does not
@@ -6087,27 +6122,32 @@ class Gates:
             return None
         listed = "\n".join("- " + p for p in paths)
         if kind == "outside":
-            review = ("Round " + str(state.get("round")) + " changed files outside the approved affected_paths. Every "
-                      "check and independent QA passed at " + self.head()[:12] + ".\n\n" + listed)
+            head = ("Round " + str(state.get("round")) + " changed files outside the approved affected_paths. Every "
+                    "check and independent QA passed at " + self.head()[:12] + ".")
+            answer = ("Approve to add these paths to the order's affected_paths; the run continues and keeps its work. "
+                      "Reject to stop the run. Approval does not authorize merging.")
+            review = head + "\n\n" + listed + "\n\n" + answer
+            parts = {"decided": head + " " + answer, "summary": "", "why": [], "counted": ["paths", paths]}
             reason = "Needs the owner's approval for files outside the approved affected_paths: " + ", ".join(paths[:10])
-            review += ("\n\nApprove to add these paths to the order's affected_paths; the run continues and keeps its work. "
-                       "Reject to stop the run. Approval does not authorize merging.")
         else:
             notes = [str(n)[:300] for n in report.get("notes") or []][:10]
-            review = ("The implementer stopped" + ("; its work so far is committed at " + self.head()[:12]
-                                                   if point.get("committed") else " and changed nothing")
-                      + ". Its reason: " + str(report.get("summary") or "no reason given")[:1500]
+            head = ("The implementer stopped" + ("; its work so far is committed at " + self.head()[:12]
+                                                 if point.get("committed") else " and changed nothing") + ".")
+            summary = "Its reason: " + str(report.get("summary") or "no reason given")[:1500]
+            answer = (("Approving adds these paths to the order's affected_paths. " if paths else "")
+                      + "Approve with text to give the implementer an answer or a decision; the next round works with it"
+                      + (". " if paths else " (an approval without text does not answer a question and is refused). ")
+                      + "Reject to stop the run. Approval does not authorize merging.")
+            review = (head[:-1] + ". " + summary
                       + ("\n\nNotes:\n" + "\n".join("- " + n for n in notes) if notes else "")
-                      + ("\n\nThe change needs files outside the approved affected_paths:\n" + listed if paths else ""))
+                      + ("\n\nThe change needs files outside the approved affected_paths:\n" + listed if paths else "")
+                      + "\n\n" + answer)
+            parts = {"decided": head + " " + answer, "summary": summary, "why": notes,
+                     "counted": ["paths needed outside affected_paths", paths] if paths else None}
             reason = ("The implementer needs the owner's approval for paths outside affected_paths: " + ", ".join(paths[:10])
                       if paths else "The implementer is blocked and needs the owner's answer: "
                       + str(report.get("summary") or "no reason given")[:300])
-            review += ("\n\n" + ("Approving adds these paths to the order's affected_paths. " if paths else "")
-                       + "Approve with text to give the implementer an answer or a decision; the next round works with it"
-                       + (". " if paths else " (an approval without text does not answer a question and is refused). ")
-                       + ""
-                       "Reject to stop the run. Approval does not authorize merging.")
-        return {"paths": paths, "kind": kind, "review": review, "reason": reason}
+        return {"paths": paths, "kind": kind, "review": review, "parts": parts, "reason": reason}
 
     # -- publication
     def publish(self, data: dict[str, Any]) -> dict[str, Any]:

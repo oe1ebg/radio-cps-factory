@@ -20,7 +20,8 @@ PRODUCT = json.dumps({"schema_version": 1, "profile": "product", "checks": CHECK
 PRODUCT_REFRESH = json.dumps({"schema_version": 1, "profile": "product", "refresh_prs": True})
 SITE = json.dumps({"schema_version": 1, "profile": "site"})
 PACK_QUEUE = json.dumps({"schema_version": 1, "profile": "pack", "merge_queue": True})
-LAND_QUEUE = ["land-queue-from-review", "land-queue-from-pr", "land-queue-from-checks"]
+LAND = "example/factory:land"  # the Software Factory's land workflow, as Archon names it
+LAND_QUEUE_TRIGGER = "radio-cps-factory-org-factory-land-queue-after-land"
 ITEM_TITLE = ["item-title-from-issue-label", "item-title-from-pr-label", "item-title-from-member-issue"]
 
 
@@ -33,6 +34,8 @@ class Host:
         self.missing = set()
         self.no_events = set()  # packs whose bindings have no event binding
         self.variant = 0  # written into the label binding, so a change of it changes the wanted event binding
+        self.land = True  # the Software Factory's rendering has a land trigger
+        self.problem = None  # a problem trigger check reports for the merge queue step's trigger
 
     def add(self, name, descriptor=None, old=None, archived=False):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
@@ -65,14 +68,22 @@ class Host:
                                                                "predicates": [{"field": "label.name", "equals": "factory:triage"}]},
                                                   "variant": self.variant},
                                        "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}}
-        if pack == "radio-cps-factory":  # the event bindings of the merge queue step and the item title (.pack/pack.yaml)
-            for workflow, resource, names in (("rcf-land-queue", "land-queue", LAND_QUEUE), ("rcf-item-title", "item-title", ITEM_TITLE)):
-                for name in names:
-                    files[base + name + ".json"] = {
-                        "binding": {"bindingId": base + name, "resource": pack + ":github.com/" + repo + ":" + resource,
-                                    "capacity": 1, "launch": {"workflowName": workflow, "inputs": {}},
-                                    "selector": {"kind": name, "repository": {"host": "github.com", "path": repo}}},
-                        "pack": {"key": pack, "repository": "github.com/" + repo, "binding": name}}
+        if pack == fb.SF_PACK and self.land:  # a run-ended trigger that starts the land workflow
+            files[base + "land-after-landgate.json"] = {
+                "version": 1, "sourceInstanceId": base + "land-after-landgate",
+                "binding": {"bindingId": base + "land-after-landgate", "hostId": "example-host", "runAsUserId": "example-user",
+                            "resource": pack + ":github.com/" + repo + ":land", "capacity": 1, "overlap": "queue",
+                            "launch": {"cwd": "/checkouts/x", "workflowName": LAND, "inputs": {},
+                                       "isolation": {"kind": "default"}}, "bindingRevision": None},
+                "on": {"runEnded": {"workflowName": "example/factory:landgate", "outcome": "land"}},
+                "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "land-after-landgate"}}
+        if pack == "radio-cps-factory":  # the item title's event bindings (.pack/pack.yaml)
+            for name in ITEM_TITLE:
+                files[base + name + ".json"] = {
+                    "binding": {"bindingId": base + name, "resource": pack + ":github.com/" + repo + ":item-title",
+                                "capacity": 1, "launch": {"workflowName": "rcf-item-title", "inputs": {}},
+                                "selector": {"kind": name, "repository": {"host": "github.com", "path": repo}}},
+                    "pack": {"key": pack, "repository": "github.com/" + repo, "binding": name}}
         if pack in self.no_events:
             files = {k: v for k, v in files.items() if "selector" not in v["binding"]}
         for value in files.values():  # as Archon's --labellers does: the limit goes last, beside the binding's own predicates
@@ -100,7 +111,19 @@ class Host:
             self.state, self.revision = json.loads(self.input), self.revision + 1
             return {"code": 0, "err": "", "out": json.dumps({"revision": self.revision})}
         if args[:2] == ["trigger", "check"]:
-            return {"code": 0 if self.check_ok else 1, "out": "", "err": ""}
+            entries = []
+            for path in sorted((self.home / "triggers").glob("*.json")):
+                value = json.loads(path.read_text())
+                if "on" in value:
+                    bid = value["binding"]["bindingId"]
+                    entries.append({"bindingId": bid, "problems": [self.problem] if self.problem and "land-queue" in bid else []})
+            ok = self.check_ok and not any(e["problems"] for e in entries)
+            return {"code": 0 if ok else 1, "out": json.dumps({"runEnded": entries}), "err": ""}
+        if args[:2] == ["trigger", "add"]:
+            source = Path(args[2])
+            (self.home / "triggers").mkdir(parents=True, exist_ok=True)
+            (self.home / "triggers" / source.name).write_text(source.read_text())
+            return {"code": 0, "out": "", "err": ""}
         if args[:2] == ["project", "list"]:
             return {"code": 0, "err": "", "out": json.dumps({"projects": [{"key": k, "default_cwd": v} for k, v in self.projects.items()]})}
         if args[:2] == ["trigger", "remove"]:
@@ -763,38 +786,92 @@ class BindingTests(unittest.TestCase):
         return [b for b in json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
                 if b["selector"]["repository"]["path"] == repo]
 
-    def test_merge_queue_binds_the_land_queue_event_bindings_with_the_app_login(self):
+    def land_queue_trigger(self):
+        path = self.home / "triggers" / (LAND_QUEUE_TRIGGER + ".json")
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_merge_queue_installs_the_run_ended_trigger_after_the_land_run(self):
         self.host.add("factory", descriptor=PACK_QUEUE)
         with patch.dict("os.environ"):
             os.environ.pop("GITHUB_APP_SLUG", None)
             (self.home / ".env").write_text("GITHUB_APP_SLUG=example-factory\n")
+            code, lines = self.run_all(apply=False)
+            self.assertEqual((code, lines["org/factory"]["action"]), (0, "would_bind"))
+            self.assertIsNone(self.land_queue_trigger())
             code, lines = self.run_all()
             self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]), (0, "bound", []))
-            self.assertFalse(self.host.applied("radio-cps-factory"))  # Archon refuses --apply --only
-            queue = [b for b in self.sources_of("org/factory") if b["launch"].get("workflowName") == "rcf-land-queue"]
-            self.assertEqual(sorted(b["bindingId"] for b in queue),
-                             sorted("radio-cps-factory-org-factory-" + n for n in LAND_QUEUE))
-            for binding in queue:
-                self.assertEqual(binding["launch"]["inputs"], {"app_login": "example-factory[bot]", "profile": "pack"})
-                self.assertEqual((binding["resource"], binding["capacity"]),
-                                 ("radio-cps-factory:github.com/org/factory:land-queue", 1))
-            self.assertEqual(len(self.sources_of("org/factory")), 7)  # and the item title's and the Software Factory's label binding
+            self.assertFalse(self.host.applied("radio-cps-factory"))
+            trigger = self.land_queue_trigger()
+            self.assertEqual(trigger["on"], {"runEnded": {"workflowName": LAND, "outcome": "stop",
+                                                          "inputs": {"pr": {"result": "/change"}}}})
+            binding = trigger["binding"]
+            self.assertEqual((binding["bindingId"], trigger["sourceInstanceId"]), (LAND_QUEUE_TRIGGER, LAND_QUEUE_TRIGGER))
+            self.assertEqual(binding["launch"], {"cwd": "/checkouts/x", "workflowName": "rcf-land-queue",
+                                                 "inputs": {"repo": "org/factory", "app_login": "example-factory[bot]",
+                                                            "profile": "pack"},
+                                                 "isolation": {"kind": "default"}})
+            self.assertEqual((binding["hostId"], binding["runAsUserId"]), ("example-host", "example-user"))
+            self.assertEqual((binding["resource"], binding["capacity"], binding["overlap"]),
+                             ("radio-cps-factory:github.com/org/factory:land-queue", 1, "queue"))
+            self.assertEqual(trigger["pack"], {"key": "radio-cps-factory", "repository": "github.com/org/factory",
+                                               "binding": "land-queue-after-land"})
+            self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title"] * 3)  # no source entry of the step
             files = sorted(p.name for p in (self.home / "bindings" / "org/factory").glob("radio-cps-factory-*"))
-            self.assertEqual(files, sorted("radio-cps-factory-org-factory-" + n + ".json" for n in LAND_QUEUE + ITEM_TITLE))
-            self.assertFalse(list((self.home / "triggers").glob("radio-cps-factory-*")))
+            self.assertEqual(files, sorted("radio-cps-factory-org-factory-" + n + ".json" for n in ITEM_TITLE))
             sf_inputs = [json.loads(p.read_text())["binding"]["launch"]["inputs"]
-                         for p in (self.home / "triggers").glob("*.json")]
+                         for p in (self.home / "triggers").glob(fb.SF_PACK + "-*.json")]
             self.assertTrue(sf_inputs and all("merge_queue" not in i for i in sf_inputs))
             self.assertEqual(self.run_all()[1]["org/factory"]["action"], "unchanged")
             self.host.repos["factory"]["files"][".archon/factory.json"] = json.dumps({"schema_version": 1, "profile": "pack"})
             code, lines = self.run_all()
+            self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]), (0, "retired", []))
+            self.assertIsNone(self.land_queue_trigger())
+            self.assertIn(["archon", "trigger", "remove", LAND_QUEUE_TRIGGER], self.host.calls)
+            self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title"] * 3)  # the item title stays
+
+    def test_a_trigger_archon_refuses_is_removed_and_fails_the_run(self):
+        self.host.add("factory", descriptor=PACK_QUEUE)
+        self.host.problem = "outcome 'stop' is not one the land workflow completes with"
+        with patch.dict("os.environ", {"GITHUB_APP_SLUG": "example-factory"}):
+            code, lines = self.run_all()
             self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]),
-                             (0, "bound", ["land_queue_retired"]))
-            self.assertEqual(len(self.sources_of("org/factory")), 4)
-            files = sorted(p.name for p in (self.home / "bindings" / "org/factory").glob("radio-cps-factory-*"))
-            self.assertEqual(files, sorted("radio-cps-factory-org-factory-" + n + ".json" for n in ITEM_TITLE))
-            self.assertEqual(sorted(self.recorded_sources("org/factory", "radio-cps-factory")),
-                             sorted("radio-cps-factory-org-factory-" + n for n in ITEM_TITLE))
+                             (1, "bound", ["land_queue_refused"]))
+            self.assertIsNone(self.land_queue_trigger())
+            self.assertNotIn("outcome", json.dumps(lines))
+            self.host.problem = None  # a later run tries again
+            code, lines = self.run_all()
+            self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]), (0, "bound", []))
+            self.assertIsNotNone(self.land_queue_trigger())
+
+    def test_without_a_land_trigger_to_follow_nothing_is_written_and_the_run_fails(self):
+        self.host.add("factory", descriptor=PACK_QUEUE)
+        self.host.land = False
+        with patch.dict("os.environ", {"GITHUB_APP_SLUG": "example-factory"}):
+            code, lines = self.run_all()
+        self.assertEqual((code, lines["org/factory"]["codes"]), (1, ["land_queue_refused"]))
+        self.assertIsNone(self.land_queue_trigger())
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "add"]])
+
+    def test_the_old_land_queue_event_bindings_are_removed(self):
+        self.host.add("factory", descriptor=PACK_QUEUE)
+        old = "radio-cps-factory-org-factory-land-queue-from-review"
+        entry = {"bindingId": old, "selector": {"repository": {"host": "github.com", "path": "org/factory"}}}
+        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [entry]}}]}))
+        folder = self.home / "bindings" / "org" / "factory"
+        folder.mkdir(parents=True)
+        (folder / (old + ".json")).write_text(json.dumps({"binding": entry, "pack": {
+            "key": "radio-cps-factory", "repository": "github.com/org/factory", "binding": "land-queue-from-review"}}))
+        self.host.state = {"repos": {"org/factory": {"radio-cps-factory": {"sources": [old]}}}}
+        with patch.dict("os.environ", {"GITHUB_APP_SLUG": "example-factory"}):
+            code, lines = self.run_all(sources=False)  # without the sources file the recorded entry stays
+            self.assertEqual((code, lines["org/factory"]["codes"]), (1, ["sources_not_set"]))
+            self.assertFalse((folder / (old + ".json")).exists())
+            self.assertEqual(self.recorded_sources("org/factory"), [old])
+            code, lines = self.run_all()
+            self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]), (0, "bound", []))
+        self.assertNotIn(old, [b["bindingId"] for b in self.sources_of("org/factory")])
+        self.assertEqual(sorted(self.recorded_sources("org/factory")), sorted("radio-cps-factory-org-factory-" + n for n in ITEM_TITLE))
+        self.assertIsNotNone(self.land_queue_trigger())
 
     def test_a_retired_land_queue_has_its_code_when_the_factory_pack_changes_too(self):
         self.host.add("factory", descriptor=PACK_QUEUE)
@@ -804,6 +881,7 @@ class BindingTests(unittest.TestCase):
                 {"schema_version": 1, "profile": "pack", "merge_queue": False, "shadows": "on"})
             lines = self.run_all()[1]
         self.assertEqual((lines["org/factory"]["action"], lines["org/factory"]["codes"]), ("bound", ["land_queue_retired"]))
+        self.assertIsNone(self.land_queue_trigger())
 
     def test_merge_queue_needs_land_gate_policy(self):
         self.host.add("factory", descriptor=json.dumps({"schema_version": 1, "profile": "pack", "merge_queue": True,
@@ -812,6 +890,7 @@ class BindingTests(unittest.TestCase):
             code, lines = self.run_all()
         self.assertEqual((code, lines["org/factory"]["codes"]), (0, []))
         self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title"] * 3)
+        self.assertIsNone(self.land_queue_trigger())
 
     def test_merge_queue_without_the_app_slug_binds_the_factory_and_fails_the_run(self):
         self.host.add("factory", descriptor=PACK_QUEUE)
@@ -821,12 +900,14 @@ class BindingTests(unittest.TestCase):
         self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]),
                          (1, "bound", ["app_login_unset"]))
         self.assertEqual(self.workflows_of("org/factory"), ["rcf-item-title"] * 3)
+        self.assertIsNone(self.land_queue_trigger())
 
-    def test_an_rcf_repository_never_registers_the_land_queue_or_the_item_title(self):
+    def test_an_rcf_repository_never_gets_the_land_queue_or_the_item_title(self):
         self.host.add("prod", descriptor=PRODUCT)
-        self.run_all()
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
         self.assertEqual([b["bindingId"] for b in self.sources_of("org/prod")], ["radio-cps-factory-org-prod-label"])
-        self.assertEqual(self.recorded_sources("org/prod"), ["radio-cps-factory-org-prod-label"])
+        self.assertFalse(list((self.home / "triggers").glob("*land-queue*")))
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["trigger", "add"]])
 
     def workflows_of(self, repo):
         """The delivery pack's workflows in the repository's source entries."""

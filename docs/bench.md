@@ -216,7 +216,7 @@ sequenceDiagram
   participant H as Bench host
   participant V as VM agent
   G->>G: preflight, denials,<br/>planning, plan-result
-  G->>O: the whole batch in plain text
+  G->>O: the ask, with batch.txt as its full detail
   O->>G: approve
   G->>H: queue: ticket, then the bench lock
   G->>H: vm-start: VM and agent task
@@ -241,7 +241,7 @@ The `request` gate node, after the read denials, gives the agents the request as
 3. `planning` (loop, at most 4 plans): `plan-start` opens a round, with the gate's problems after the first; `plan` (agent, `Read`, `Grep`, `Glob`, no network, no device) writes the batch as typed steps; `plan-check` checks it with `bench.plan_problems`, then that the lock wait, the before steps and the copies of the inputs fit `dispatch`, and the after steps and the copy fit `collect` and `finish`, then each [input](#inputs) against its root.
    - Problems go back to `plan`; after the fourth plan the gate stops.
    - A plan with no steps stops at once: the planner returns one when a fact the batch needs (a program, its version, the radio model) is missing, and names the fact in its summary.
-4. `plan-result`: the whole batch in plain text, with every bench command's argv, every [input file](#inputs) with its hash, and the plan's digest. A plan that did not pass ends the run. So does a plan with a VM step when the [job signing key](#job-signing-key) is not set or cannot sign: the owner sees the reason before the approval.
+4. `plan-result`: writes the whole batch in plain text to `batch.txt`, with every bench command's argv, every [input file](#inputs) with its hash, and the plan's digest, and builds the owner's [ask](architecture.md#ask-format): the step count, the digest, one sentence per step, and `Full detail: run artifact batch.txt`. The owner reads `batch.txt` before approving; the approval binds to the plan's digest. A plan that did not pass ends the run. So does a plan with a VM step when the [job signing key](#job-signing-key) is not set or cannot sign: the owner sees the reason before the approval.
 5. `approve` (wait, approval form): the owner's only approval.
 6. `queue` (loop, only for an approved batch, directly after `approve`): `queue-check` checks the owner's answer against Archon's record on the first call, writes this run's ticket, drops tickets of ended runs, and takes the bench lock (purpose `batch`) when its ticket is the oldest and the lock is free (see [The bench queue](#the-bench-queue)).
    - While the batch waits, `queue-pause` is a durable wait to the next check, `poll_seconds` later.
@@ -404,7 +404,7 @@ The `plan` agent writes the batch as JSON. `plan-gate` checks it with `bench.pla
 - In a command's `argv`, only `{name}` with a lowercase name is a placeholder, and every placeholder must be a declared param, except the reserved `{job}`, which the gate fills (a plan cannot give it). Other braces are literal text. The executable (`argv[0]`) is fixed.
 - Problems name the step number, the command id and the param name, never the value.
 
-`JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The owner's batch text names the agent in front of each VM step, its program line, and marks optional outputs.
+`JOB.json` holds only the VM steps, numbered from 1, and the job's `agent`. The command steps stay with the gate. The batch text (`batch.txt`, the full detail of the owner's [ask](architecture.md#ask-format)) names the agent in front of each VM step, its program line, and marks optional outputs.
 
 The defaults and limits of `max_steps` and the other settings are in [Bench key](policy.md#bench-key-bench).
 
@@ -426,7 +426,7 @@ A path that names a file in both roots is refused, and so is one in neither.
 - The name in `in/` is the last part of the path: 1 to 100 characters of `[A-Za-z0-9._-]`, not ending in `.`, not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). Two different paths whose names differ only in case are refused, and so are names `x` and `.x.partial` together: the transfer's temporary file for `x` would remove the other. The same path in several steps is one file; twice in one step is refused. The gate never renames a file.
 - At most 5 different files per plan, 10 MiB each, 20 MiB together. `dispatch` may use 300 seconds for each of the two transfers of a file (write and read back); the plan's time budget counts them.
 
-**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` in the run's state. The owner's batch text lists path, root, size and SHA-256, so the approval covers that content.
+**What binds the content.** `plan-check` records each input as `{path, root, name, sha256, bytes}` in the run's state. The batch text (`batch.txt`) lists path, root, size and SHA-256, and the approval binds to the plan's digest, so it covers that content.
 
 `dispatch` reads each file again before it takes the lock or runs a before step; a changed file fails it. After the before steps it makes `{job}/in` (a before step that made `in` itself fails `dispatch`), writes each file with the same transfer as the job files, reads it back and compares the hash. A mismatch fails `dispatch` before `JOB.json` exists, so the job is never ready.
 

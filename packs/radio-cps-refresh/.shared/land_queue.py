@@ -2,16 +2,17 @@
 policy allows it (docs/profiles.md, "Merge queue step").
 
 rcf.py's main() hands every action that starts with "land_queue_" to run_action. archon serve runs the workflow as the
-factory's GitHub App on a review, a push, a change between draft and ready, and when a pull request's checks settle,
-one run per repository at a time, so a run reads what the runs before it left. It reads the pull request, its reviews,
-its files, each approver's permission and its queue entry from GitHub (never from the event) and checks the land rules.
+factory's GitHub App when the Software Factory's land run on the repository ends `stop`, with the pull request's URL
+from the land result, one run per repository at a time, so a run reads what the runs before it left. It reads the pull
+request, its reviews, its files, each approver's permission and its queue entry from GitHub (never from the land
+result) and checks the land rules.
 The protected paths come from the `Protected paths:` line of the profile's land policy in the pack this run froze; that
 file is their only copy, and nothing is read from the pull request or the checkout.
 
 When the rules hold, it reads everything again; when they still hold, the pull request is not in the queue yet and the
 checks at its head are green, it adds it to the merge queue pinned to that head (`enqueuePullRequest`), as the App, so
 the queue entry starts the `merge_group` checks. With checks pending or red it waits and changes nothing; the
-checks.settled event runs it again. When a rule fails on a pull request the step could have queued (the App's, with no
+next land run that stops runs it again. When a rule fails on a pull request the step could have queued (the App's, with no
 protected path), it takes it out of the queue (`dequeuePullRequest`). It never touches another pull request.
 
 Its output is {"pr", "head", "action", "codes"}, with reason codes only, never file names or review text. `action` is
@@ -199,14 +200,23 @@ def sync(repo: str, number: int, app_login: str, kind: str) -> dict:
     return {"pr": number, "head": head, "action": "queued", "codes": []}
 
 
+def pr_number(repo: str, pr: Any) -> int:
+    """The number of a pull request of the repository, from a positive number or its URL on github.com."""
+    if isinstance(pr, int) and not isinstance(pr, bool) and pr > 0:
+        return pr
+    found = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]*)", pr) if isinstance(pr, str) else None
+    if not found or found.group(1) != repo:
+        raise ValueError("land_queue_sync needs pr as a positive number or the URL of a pull request of repo")
+    return int(found.group(2))
+
+
 def run_action(action: str, data: dict[str, Any]) -> dict[str, Any]:
     if action != "land_queue_sync":
         raise ValueError("Unknown action: " + action)
-    repo, number = data.get("repo"), data.get("pr")
+    repo = data.get("repo")
     if not (isinstance(repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo)):
         raise ValueError("land_queue_sync needs repo as <owner>/<name>")
-    if not (isinstance(number, int) and not isinstance(number, bool) and number > 0):
-        raise ValueError("land_queue_sync needs pr as a positive number")
+    number = pr_number(repo, data.get("pr"))
     app_login = data.get("app_login") if isinstance(data.get("app_login"), str) else ""
     kind = data.get("profile") if isinstance(data.get("profile"), str) else ""
     return sync(repo, number, app_login, kind)
