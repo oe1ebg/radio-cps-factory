@@ -45,6 +45,8 @@ The descriptor's format, the value rules and the merge are in [Descriptor and pr
 
 No profile sets `spec_files`. A project that sets it in its descriptor replaces the profile's `spec_file`.
 
+`analyze.publication_ready` (default `false`) is a per-project key: no profile sets it, so a project's descriptor switches it on.
+
 A run reads the profile from the pack copy it froze, the descriptor from the target branch, and records the digest of both and of the merged policy.
 
 ## Software Factory profiles

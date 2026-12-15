@@ -195,7 +195,7 @@ review-start: {round: 0, brief: "none: nothing is written in this iteration", hy
 review-end: {ask: false, check: true, attention: "", kept: 0, reason: The owner answered}
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 6, files: 1, failing: [], covered: -1, total: -1, reason: The change passed every check and is committed}
 finish: {}
-publish: {status: PR_OPEN, pr_url: "https://example.invalid/owner/repo/pull/12", reason: A draft PR to main is open}
+publish: {status: PR_OPEN, pr_url: "https://example.invalid/owner/repo/pull/12", reason: A draft PR to main is open, ready_due: false}
 result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}

@@ -2618,9 +2618,11 @@ def github_mergeable(pr: dict[str, Any]) -> str:
     return "mergeable" if mergeable == "MERGEABLE" else "unreadable-mergeable"
 
 
-def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, require_checks: bool = True) -> dict[str, Any]:
+def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, require_checks: bool = True,
+             branch_prefix: str = RUN_BRANCH_PREFIX) -> dict[str, Any]:
     """The one rule that marks a PR ready for review (issue #203). A PR is ready only when its base is the target
-    branch, it is on a factory run branch and not from a fork, it does not carry CONFLICT_LABEL, its head is the commit
+    branch, its head branch starts with branch_prefix (a delivery run branch by default; rcf-analyze passes its own)
+    and it is not from a fork, it does not carry CONFLICT_LABEL, its head is the commit
     the caller expects (without one, the head that this same read shows), GitHub reports no conflict with the base, and
     every check of that head has finished without failure, with at least one check. require_checks=False (policy
     ci_checks: false) skips the last point only. `pr` is the JSON of `gh pr view --json` with PR_FIELDS. Anything that
@@ -2642,7 +2644,7 @@ def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, requ
     else:
         if pr["baseRefName"] != target_branch:
             skipped.append("wrong-base")
-        if not pr["headRefName"].startswith(RUN_BRANCH_PREFIX):
+        if not pr["headRefName"].startswith(branch_prefix):
             skipped.append("not-run-branch")
     if pr.get("isCrossRepository") is True:
         skipped.append("fork")
@@ -2682,6 +2684,40 @@ def pr_ready(pr: Any, target_branch: str, expected_head: str | None = None, requ
     return out
 
 
+# Every reason code pr_ready can give: the outbound notices of rcf-analyze admit only these.
+READY_REASONS = ("unreadable", "unreadable-head", "head-changed", "unreadable-branches", "wrong-base", "not-run-branch",
+                 "fork", "unreadable-fork", "conflict", "mergeable-unknown", "unreadable-mergeable", "unreadable-labels",
+                 "conflict-label", "unreadable-checks", "checks-failed", "checks-pending", "checks-none")
+
+
+def settle_pr_ready(cwd: Path, url: str, target_branch: str, expected_head: str, require_checks: bool, wait: int,
+                    clock: Callable[[], float], sleep: Callable[[float], None],
+                    branch_prefix: str = RUN_BRANCH_PREFIX) -> dict[str, Any]:
+    """Wait for pr_ready's answer on the PR at url (wait_for_ready, up to `wait` seconds of clock), then make its
+    draft state follow it (issue #203). A green PR is marked ready; any other answer but SKIPPED puts a ready PR back
+    to draft. Returns {verdict, current, draft, draft_error}:
+    current is the last read (None when it failed), draft is the PR's draft state after this call (None when it was
+    not read or the verdict is SKIPPED), draft_error the forge's refusal of the change ("" when none)."""
+    current, verdict = wait_for_ready(cwd, {url: expected_head}, target_branch, require_checks, wait, clock, sleep,
+                                      branch_prefix)[url]
+    out: dict[str, Any] = {"verdict": verdict, "current": current, "draft": None, "draft_error": ""}
+    if current is not None and verdict["state"] != "SKIPPED":
+        is_draft = current.get("isDraft")
+        out["draft"] = is_draft is not False
+        if (verdict["ready"] and out["draft"]) or (not verdict["ready"] and is_draft is False):
+            try:
+                set_pr_draft(cwd, pr_ref_from_url(cwd, url), not verdict["ready"])
+                out["draft"] = not verdict["ready"]
+            except ValueError as exc:
+                out["draft_error"] = str(exc)[:300]  # unchanged
+    return out
+
+
+def check_names(items: list[str]) -> list[str]:
+    """The check names that a run records: the first CI_NAMES_SHOWN, printable, at most CI_NAME_LENGTH long."""
+    return ["".join(c for c in n if c.isprintable())[:CI_NAME_LENGTH] for n in items[:CI_NAMES_SHOWN]]
+
+
 def read_pr(cwd: Path, ref: str, fields: str = PR_FIELDS) -> tuple[dict[str, Any] | None, str]:
     """One read of a PR, by default with everything pr_ready needs: its head and its checks come from the same call."""
     viewed = forge_execute(["gh", "pr", "view", ref, "--json", fields], cwd, timeout=120)
@@ -2693,7 +2729,7 @@ def read_pr(cwd: Path, ref: str, fields: str = PR_FIELDS) -> tuple[dict[str, Any
 
 
 def wait_for_ready(cwd: Path, heads: dict[str, str], target_branch: str, require_checks: bool, wait: float,
-                   clock: Callable[[], float], sleep: Callable[[float], None]
+                   clock: Callable[[], float], sleep: Callable[[float], None], branch_prefix: str = RUN_BRANCH_PREFIX
                    ) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any]]]:
     """Wait for the checks of PRs that were just pushed (issues #203, #423). heads maps each PR url to the commit its
     head must be. It reads every PR that has not settled every CI_POLL_SECONDS, all under one deadline of `wait`
@@ -2704,7 +2740,7 @@ def wait_for_ready(cwd: Path, heads: dict[str, str], target_branch: str, require
         for url, head in heads.items():
             if url not in results or results[url][1]["state"] not in ("GREEN", "RED", "SKIPPED"):
                 current, _ = read_pr(cwd, url)
-                results[url] = (current, pr_ready(current, target_branch, head, require_checks))
+                results[url] = (current, pr_ready(current, target_branch, head, require_checks, branch_prefix))
         left = deadline - clock()
         if left <= 0 or all(verdict["state"] in ("GREEN", "RED", "SKIPPED") for _, verdict in results.values()):
             return results
@@ -6312,9 +6348,9 @@ class Gates:
             result.update(draft=False, draft_error=str(exc)[:300])
 
     def ci(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Wait for the project's checks of the published commit (wait_for_ready, up to ci_wait_seconds), then mark
-        the PR ready only when pr_ready says so (issue #203). Anything else leaves the PR a draft, and puts a ready PR
-        back to draft. The node passes in every case: a red CI is the project's news, not a failed run.
+        """Wait for the project's checks of the published commit, then mark the PR ready only when pr_ready says so
+        (issue #203): settle_pr_ready, for at most ci_wait_seconds. Anything else leaves the PR a draft, and puts a
+        ready PR back to draft. The node passes in every case: a red CI is the project's news, not a failed run.
         publication.json and the run state get the outcome; one notice names the checks."""
         policy = self.policy()
         target, require = policy.get("target_branch", "main"), policy.get("ci_checks", True)
@@ -6326,24 +6362,17 @@ class Gates:
         url, commit = saved.get("pr_url"), saved.get("commit")
         verdict: dict[str, Any] = {"ready": False, "state": "SKIPPED", "reasons": ["no-publication"], "failed": [],
                                    "unfinished": []}
-        current: dict[str, Any] | None = None
-        if saved.get("ci_due") is True and isinstance(url, str) and url and isinstance(commit, str):
-            current, verdict = wait_for_ready(self.cwd, {url: commit}, target, require, wait, self.clock,
-                                              self.sleep)[url]
         draft = saved.get("draft")
-        if current is not None and isinstance(url, str) and verdict["state"] != "SKIPPED":
-            is_draft = current.get("isDraft")
-            saved.pop("draft_error", None)
-            draft = is_draft is not False
-            if (verdict["ready"] and draft) or (not verdict["ready"] and is_draft is False):
-                try:
-                    set_pr_draft(self.cwd, pr_ref_from_url(self.cwd, url), not verdict["ready"])
-                    draft = not verdict["ready"]
-                except ValueError as exc:
-                    saved["draft_error"] = str(exc)[:300]  # unchanged
-        def names(items: list[str]) -> list[str]:
-            return ["".join(c for c in n if c.isprintable())[:CI_NAME_LENGTH] for n in items[:CI_NAMES_SHOWN]]
-        ci = {"status": verdict["state"], "failed": names(verdict["failed"]), "unfinished": names(verdict["unfinished"]),
+        if saved.get("ci_due") is True and isinstance(url, str) and url and isinstance(commit, str):
+            settled = settle_pr_ready(self.cwd, url, target, commit, require, wait, self.clock, self.sleep)
+            verdict = settled["verdict"]
+            if settled["draft"] is not None:
+                draft = settled["draft"]
+                saved.pop("draft_error", None)
+                if settled["draft_error"]:
+                    saved["draft_error"] = settled["draft_error"]
+        ci = {"status": verdict["state"], "failed": check_names(verdict["failed"]),
+              "unfinished": check_names(verdict["unfinished"]),
               "reasons": verdict["reasons"]}
         saved.update(draft=draft, ci=ci)
         if saved.get("pr_url"):

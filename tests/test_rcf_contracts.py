@@ -859,11 +859,13 @@ class AnalyzeWorkflowTests(unittest.TestCase):
     def test_finish_follows_every_node_and_the_result_decides(self):
         top = {n["id"]: n for n in self.doc()["nodes"]}
         self.assertEqual(top["finish"]["trigger_rule"], "all_done")
-        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "publish", "result", "stopped", "issue-end", "issue-failed"})
+        self.assertEqual(set(top["finish"]["depends_on"]), set(top) - {"finish", "publish", "ready", "result", "stopped", "issue-end", "issue-failed"})
         # publish reads the run state after finish, also after a failure; the result reads what publish recorded.
         self.assertEqual((top["publish"]["depends_on"], top["publish"]["trigger_rule"]), (["finish"], "all_done"))
         self.assertNotIn("when", top["publish"])
-        self.assertEqual(top["result"]["depends_on"], ["finish", "publish"])
+        # ready runs only for a PR that publish opened with publication_ready; the result waits for it.
+        self.assertEqual((top["ready"]["depends_on"], top["ready"]["when"]), (["publish"], "$publish.output.ready_due == true"))
+        self.assertEqual(top["result"]["depends_on"], ["finish", "publish", "ready"])
         self.assertEqual(top["publish"]["output_format"]["properties"]["status"]["enum"],
                          ["KEPT_LOCAL", "SKIPPED", "PR_OPEN", "NOT_PUBLISHED"])
         self.assertEqual(top["stopped"]["when"], "$result.output.ok != true")

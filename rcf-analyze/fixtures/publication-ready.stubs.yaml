@@ -1,0 +1,59 @@
+# publication pull-request with publication_ready: publish opens a draft PR and asks for the ready rule (ready_due),
+# the ready node marks the green PR ready, and the run ends ok.
+fixture:
+  expect: completed
+  reached: [preflight, denials, intake, survey, lock, loop-start, session-end, static, compare, verify, plan-result, settle, review-start, result-write, review-diff, review-route, review-lenses, review-evidence, review-completeness, review-consistency, review-code, review-findings, review-gate, review-end, result-check, finish, publish, ready, result, issue-end]
+  resolved-text-contains:
+    static: MANIFEST-FILE
+    result-write: CANDIDATES-FILE
+preflight: {ready: true, problems: [], bench: false, max_loops: 2, max_hypotheses: 50, covered: 3, total: 10}
+denials: {written: true}
+request: {request: "Read the channel table.", issue: 0, source: message, label_actor: "", labeled_at: "", kind: protocol}
+intake: {files: 2, bytes: 100, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+survey:
+  subjects: []
+  summary: The repository documents the header block.
+  hypotheses: []
+  scope: []
+  scope_note: The survey could not tell which files apply.
+lock: {ready: true, problems: [], mode: repository, entries: 0}
+loop-start: {loop: 1, session: false, vm_start: false, max_hypotheses: 50, reason: Loop 1 analyses the data folder, grading: GRADING-TEXT, scope: SCOPE-FILE, scope_files: 2, scope_all: true, subjects: SUBJECTS-FILE, kind: protocol, inventory: "", ui_rules: ""}
+session-end: {loop: 1, session: NONE, analyse: true, outputs: 0, files: 2, manifest: MANIFEST-FILE, data_dir: DATA-DIR}
+static:
+  notes: []
+  hypotheses:
+    - subject: Header block
+      property: length
+      value: "16"
+      grade: C
+      location: HeaderReader.Read, offset 0
+      evidence:
+        - {file: sample-a.bin, sha256: aaaa}
+compare:
+  notes: []
+  hypotheses: []
+verify: {loop: 1, valid: 1, refused: 0, downgraded: 0, candidates: 1, open: 0, checks_pass: true, failing: [], covered: 3, total: 10, plan: false, questions: QUESTIONS-FILE}
+plan-result: {status: NONE, continue: false, ask: "", reason: Nothing is open}
+settle: {write: true, candidates: 1, open: 0, hypotheses: CANDIDATES-FILE, questions: QUESTIONS-FILE, reason: Nothing is open, docs_paths: '["docs/**"]', test_paths: '["tests/**"]', notes_path: docs/notes.md, notes_new: false, generated_paths: '[]', new_id: "", review: true, kind: protocol}
+result-write:
+  summary: Documented the header length; the test builds a header in memory.
+  files: [docs/header.md, tests/test_header.py]
+review-start: {round: 1, brief: "none: this is the first round", hypotheses: HYPOTHESIS-IDS-FILE, consistency: false, code: false, write: true, done: false, rework: "none: this is no rework round"}
+review-diff: {review: true, diff: DIFF-FILE, index: INDEX-FILE, files: 2, code: true}
+review-route: {consistency: true, reason: The change adds a docs file only}
+review-lenses: {evidence: true, completeness: true, consistency: true, code: true}
+review-evidence: {findings: [], resolved: []}
+review-completeness: {findings: [], resolved: []}
+review-consistency: {findings: [], resolved: []}
+review-code: {findings: [], resolved: []}
+review-findings: {verify: false, blocking: 0, notes: 0, refused: 0, findings: FINDINGS-FILE}
+review-gate: {rewrite: false, ask: false, kept: 0, demoted: 0, notes: 0, resolved: 0, carried: 0, reason: Reviewed}
+review-end: {ask: false, check: true, attention: "", kept: 0, reason: Reviewed}
+result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 2, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
+finish: {}
+publish: {status: PR_OPEN, pr_url: "https://example.invalid/owner/repo/pull/12", reason: A draft PR to main is open, ready_due: true}
+ready: {status: GREEN, draft: false, reasons: []}
+result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
+issue-start: {posted: false, reason: not_from_issue}
+issue-end: {posted: false, reason: not_from_issue}
+issue-failed: {posted: false, reason: not_failed}

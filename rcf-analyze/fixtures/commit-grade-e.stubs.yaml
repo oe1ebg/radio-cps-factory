@@ -53,7 +53,7 @@ review-gate: {rewrite: false, ask: false, kept: 0, demoted: 0, notes: 0, resolve
 review-end: {ask: false, check: true, attention: "", kept: 0, reason: Reviewed}
 result-check: {status: COMMITTED, commit: COMMIT-ID, confirmed: 1, files: 3, failing: [], covered: 4, total: 10, reason: The change passed every check and is committed}
 finish: {}
-publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch}
+publish: {status: KEPT_LOCAL, pr_url: "", reason: The policy keeps the result on the run's local branch, ready_due: false}
 result: {ok: true, status: COMMITTED, reason: The change passed every check and is committed, report: REPORT-FILE}
 issue-start: {posted: false, reason: not_from_issue}
 issue-end: {posted: false, reason: not_from_issue}

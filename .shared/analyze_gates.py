@@ -61,7 +61,8 @@ NODE_TIMEOUT_SECONDS = {"preflight": 7200, "verify": 7200, "result-check": 7200,
                         "dispatch": bench_gates.NODE_TIMEOUT_SECONDS["dispatch"],
                         "collect": bench_gates.NODE_TIMEOUT_SECONDS["collect"],
                         "session-end": bench_gates.NODE_TIMEOUT_SECONDS["finish"],
-                        "finish": bench_gates.NODE_TIMEOUT_SECONDS["finish"], "publish": 1200}
+                        "finish": bench_gates.NODE_TIMEOUT_SECONDS["finish"], "publish": 1200,
+                        "ready": rcf.NODE_TIMEOUT_SECONDS["ci"]}
 # The rea-container MCP server of the static lane: a config file in the checkout that git does not see. The static
 # node names it (mcp:), so only that agent gets the server.
 MCP_DIR = ".rcf-analyze"
@@ -122,14 +123,18 @@ NOTICES = {
     "publish-open": leakguard.Template("Analysis result: draft PR #{pr} opened", {"pr": _n()}),
     "publish-open-unnumbered": leakguard.Template("Analysis result: draft PR opened"),
     "publish-refused": leakguard.Template("Analysis result not published"),
+    "ready-marked": leakguard.Template("Analysis result: the PR is marked ready"),
+    "ready-draft": leakguard.Template("Analysis result: the PR stays a draft ({reasons})",
+                                      {"reasons": leakguard.code(rcf.READY_REASONS + ("not-marked",), many=True)}),
     "result": leakguard.Template("Analysis ended: {outcome}",
                                  {"outcome": leakguard.code([s.lower() for s in END_STATUSES] + ["not_published"])}),
 }
 NOTICE_STAGE = leakguard.code(("preflight", "intake", "lock", "session", "verify", "loop", "settle", "review",
-                               "result-check", "publish", "result"))
+                               "result-check", "publish", "ready", "result"))
 NOTICE_STATUS = leakguard.code([s.lower() for s in END_STATUSES + bench_gates.END_STATUSES]
                                + ["not_published", "pr_open", "hashed", "pass", "fail", "interrupted", "write",
-                                  "passed", "rewrite", "ask", "rework"])
+                                  "passed", "rewrite", "ask", "rework", "green", "red", "pending",
+                                  "unreadable", "skipped"])
 TITLE = leakguard.Template("docs: record {candidates} graded findings of an analysis run", {"candidates": _n()})
 UI_TITLE = leakguard.Template(ui_workflow.COMMIT_SUBJECT)
 _status = leakguard.code(END_STATUSES)
@@ -152,6 +157,8 @@ BODY = {
     "ui-note": leakguard.Template("\nThe observations stay in the result file of this repository; this text holds "
                                   "their IDs, grades, gap kinds and conflicts only."),
     "draft": leakguard.Template("\nThis PR stays a draft; the owner reviews and merges it."),
+    "ready": leakguard.Template("\nThe run marks this PR ready when the ready rule allows it; the owner reviews and "
+                                "merges it."),
     "fixes": leakguard.Template("\nFixes #{issue}", {"issue": _n()}),
     "refs": leakguard.Template("\nRefs #{issue}", {"issue": _n()}),
 }
@@ -182,7 +189,7 @@ ACTIONS = ("analyze_preflight", "analyze_denials", "analyze_request", "analyze_i
            "analyze_plan_start", "analyze_plan_check", "analyze_plan_result", "analyze_settle",
            "analyze_run_check", "analyze_review_start", "analyze_review_diff", "analyze_review_lenses",
            "analyze_review_findings", "analyze_review_gate", "analyze_review_end", "analyze_result_check",
-           "analyze_finish", "analyze_publish", "analyze_result")
+           "analyze_finish", "analyze_publish", "analyze_ready", "analyze_result")
 
 
 def coverage_counts(result: dict[str, Any]) -> dict[str, int] | None:
@@ -496,6 +503,7 @@ class AnalyzeGates:
             loaded, source = rcf.load_policy(rcf.checkout_reader(self.cwd))
             analyze.validate_analyze(loaded, rcf.matches, rcf.validate_commands, rcf.safe_argv, rcf.plain_relative)
             rcf.check_limits(loaded)
+            rcf.validate_types({k: loaded[k] for k in ("ci_checks", "ci_wait_seconds") if k in loaded})
             whole, policy = loaded, loaded["analyze"]
         except (OSError, ValueError) as exc:
             problems.append("Analyze policy: " + str(exc))
@@ -518,6 +526,8 @@ class AnalyzeGates:
                        "leak_allow": [x for x in whole.get("leak_allow") or [] if isinstance(x, str)],
                        "target_remote": whole.get("target_remote", "origin"),
                        "target_branch": whole.get("target_branch", "main"),
+                       "ci_checks": whole.get("ci_checks", True),
+                       "ci_wait_seconds": whole.get("ci_wait_seconds", rcf.CI_WAIT_DEFAULT),
                        "policy_digest": rcf.sha({"analyze": policy, "bench": whole.get("bench")})}
             try:
                 self.data_dir(policy)
@@ -2095,7 +2105,7 @@ class AnalyzeGates:
                 parts.append((BODY["review"], {"rounds": review["round"], "kept": len(review["kept"]),
                                                "notes": len(notes), "refused": self.refused_findings(review)}))
             complete = status == "COMMITTED" and settled.get("open", 0) == 0
-        parts.append((BODY["draft"], {}))
+        parts.append((BODY["ready" if analyze.publication_ready(self.policy()) else "draft"], {}))
         if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
             parts.append((BODY["fixes" if complete else "refs"], {"issue": issue}))
         return self.title(settled), leakguard.compose(parts, *self.outbound_scan()) + "\n"
@@ -2110,7 +2120,8 @@ class AnalyzeGates:
         pass of a resumed run released it) takes it back by compare-and-set when nothing live excludes it, then checks
         the open result PRs again; a topic run takes its topic and checks them every time. A topic run records its PR's
         scope before the push. Any refusal pushes nothing
-        (NOT_PUBLISHED, with the reason). Then the lock is released. Never a merge, never ready."""
+        (NOT_PUBLISHED, with the reason). Then the lock is released. Never a merge, never ready: with
+        publication_ready, ready_due hands an opened PR to analyze_ready."""
         try:
             state = self.get()[1]
         except ValueError:
@@ -2132,6 +2143,7 @@ class AnalyzeGates:
             result["lock"] = self.release_lock()
         if (state.get("lock_step") or {}).get("entries"):
             result["topic_lock"] = self.release_topic()
+        result["ready_due"] = result["status"] == "PR_OPEN" and analyze.publication_ready(context.get("analyze") or {})
         if context:
             self.save("publication.json", result)
             self.update(publication={k: result[k] for k in ("status", "branch", "pr_url")})
@@ -2140,7 +2152,40 @@ class AnalyzeGates:
                 name, values = (("publish-refused", {}) if result["status"] != "PR_OPEN" else
                                 ("publish-open", {"pr": int(pr.group(1))}) if pr else ("publish-open-unnumbered", {}))
                 self.notice("publish", name, "publish", result["status"].lower(), **values)
-        return {"status": result["status"], "pr_url": result["pr_url"], "reason": result["reason"][:600]}
+        return {"status": result["status"], "pr_url": result["pr_url"], "reason": result["reason"][:600],
+                "ready_due": result["ready_due"]}
+
+    def analyze_ready(self, data: dict[str, Any]) -> dict[str, Any]:
+        """After publish, with publication_ready: apply the ready rule (rcf.pr_ready, through rcf.settle_pr_ready) to
+        the result PR publish opened. It waits up to ci_wait_seconds for the checks of the result commit, as
+        ci_checks says, and marks the PR ready only when the rule says GREEN; anything else leaves it a draft, with
+        the reasons in publication.json. The node passes in every case, and it never merges."""
+        context = self.context()
+        saved = self.read("publication.json", {}) or {}
+        url, commit = saved.get("pr_url"), saved.get("commit")
+        if saved.get("ready_due") is not True or not url or not commit:
+            return {"status": "SKIPPED", "draft": True, "reasons": ["not-due"]}
+        _, target = self.target_of(context)
+        settled = rcf.settle_pr_ready(self.cwd, url, target, commit, context.get("ci_checks", True),
+                                      context.get("ci_wait_seconds", rcf.CI_WAIT_DEFAULT),
+                                      clock=lambda: self.clock().timestamp(), sleep=self.sleep,
+                                      branch_prefix=RUN_BRANCH_PREFIX)
+        verdict = settled["verdict"]
+        draft = settled["draft"] is not False
+        ready = {"status": verdict["state"], "reasons": verdict["reasons"], "draft": draft,
+                 "failed": rcf.check_names(verdict["failed"]), "unfinished": rcf.check_names(verdict["unfinished"])}
+        if settled["draft_error"]:
+            ready["draft_error"] = settled["draft_error"]
+        self.save("publication.json", {**saved, "ready": ready})
+        _, state = self.get()
+        self.update(publication={**(state.get("publication") or {}),
+                                 "ready": {k: ready[k] for k in ("status", "reasons", "draft")}})
+        if draft:
+            self.notice("ready", "ready-draft", "ready", verdict["state"].lower(),
+                        reasons=[r for r in verdict["reasons"] if r in rcf.READY_REASONS] or ["not-marked"])
+        else:
+            self.notice("ready", "ready-marked", "ready", verdict["state"].lower())
+        return {"status": verdict["state"], "draft": draft, "reasons": verdict["reasons"]}
 
     def publish_result(self, state: dict[str, Any], context: dict[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
         def refuse(reason: str, **extra: Any) -> dict[str, Any]:
@@ -2293,12 +2338,15 @@ class AnalyzeGates:
                  "- Coverage before: " + str(before.get("covered", "-")) + "/" + str(before.get("total", "-"))
                  + ", after: " + (str(checked["covered"]) + "/" + str(checked["total"]) if checked.get("total", -1) >= 0 else "-"),
                  "- Commit: " + (checked.get("commit") or "none")
-                 + (" (draft PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
+                 + (" (PR: " + str(publication["pr_url"]) + ")" if publication.get("pr_url")
                     else " (local branch; nothing was pushed)"), ""]
         rework = state.get("result_rework")
         if rework:
             lines[-1:-1] = ["- Rework: round " + str(rework["round"] + 1) + " after the result gate refused "
                             + ", ".join(rework["codes"]) + " (result/rework/)"]
+        if publication.get("ready"):
+            lines[-1:-1] = ["- Ready: " + str(publication["ready"]["status"]) + ", draft: "
+                            + str(publication["ready"]["draft"]).lower()]
         notes, left_out = self.search_notes(state)
         if left_out:
             lines[-1:-1] = ["- Search notes left out: " + str(left_out) + " (loops/<n>/hypotheses.json, dropped)"]

@@ -37,7 +37,8 @@ REA_IMAGE = re.compile(r"ghcr\.io/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?/[a-z0-9
                        r"@sha256:[0-9a-f]{64}")
 ANALYZE_KEYS = {"data_env", "checks", "coverage", "rea_image", "rea_image_env", "max_hypotheses", "docs_paths", "test_paths", "bench",
                 "max_loops", "grading", "commit_grades", "notes_path", "notes_dir",
-                "max_open_questions", "publication", "generated_paths", "new_id", "lock", "ui_workflow"}
+                "max_open_questions", "publication", "publication_ready", "generated_paths", "new_id", "lock",
+                "ui_workflow"}
 UI_WORKFLOW_KEYS = {"evidence_env", "result_path"}  # analyze.ui_workflow: the evidence folder and the result file
 COVERAGE_KEYS = {"argv", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
@@ -123,6 +124,11 @@ def bench_on(analyze: dict[str, Any]) -> bool:
 def publication(analyze: dict[str, Any]) -> str:
     """local (default): the result commit stays on the run's branch. pull-request: publish pushes it as a draft PR."""
     return analyze.get("publication", PUBLICATIONS[0])
+
+
+def publication_ready(analyze: dict[str, Any]) -> bool:
+    """false (default): the result PR stays a draft. true: the run applies the ready rule to it after publish."""
+    return analyze.get("publication_ready", False) is True
 
 
 def lock_mode(analyze: dict[str, Any]) -> str:
@@ -293,6 +299,10 @@ def validate_analyze(policy: Any, matches: Any = None, validate_commands: Any = 
         raise ValueError("Policy analyze commit_grades must be [\"C\"] or [\"C\", \"E\"]")
     if "publication" in analyze and analyze["publication"] not in PUBLICATIONS:
         raise ValueError("Policy analyze publication must be \"local\" or \"pull-request\"")
+    if "publication_ready" in analyze and type(analyze["publication_ready"]) is not bool:
+        raise ValueError("Policy analyze publication_ready must be true or false")
+    if publication_ready(analyze) and publication(analyze) != "pull-request":
+        raise ValueError("Policy analyze publication_ready needs publication \"pull-request\"")
     if "lock" in analyze and analyze["lock"] not in LOCKS:
         raise ValueError("Policy analyze lock must be \"repository\" or \"topic\"")
     if lock_mode(analyze) == "topic":

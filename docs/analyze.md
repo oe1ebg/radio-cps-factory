@@ -168,7 +168,7 @@ flowchart TD
    - `review-end` (gate): after a finished review, `review-ask` (issue comment) and `review-owner` (wait, approval form) when blocking findings are still kept, or for every UI-workflow result. The owner's answer goes to `result-check` in the next iteration.
    - `result-check` (gate), when the review passed or the owner answered: the review, paths, generated files, new item IDs, grade markers, notes, the test's source, leak filter, checks and coverage with the change, then the commit. A first refusal with [fixable codes](#rework-round) only opens one rework round.
    For a UI-workflow question the loop runs without a write: `review-end` asks the owner, and the next iteration runs `result-check`.
-9. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists) ([Publication](#publication)), `result`, `stopped`.
+9. `finish` (always), `publish` (always; it releases the analysis lock after the PR exists), `ready` (only with `publication_ready`) ([Publication](#publication)), `result`, `stopped`.
 
 The run state is the native state document `rcf/analyze/<run id>`; each loop's bench records are in `rcf/analyze/<run id>/bench/<loop>`.
 
@@ -522,7 +522,13 @@ With `publication: "pull-request"`:
   - The last line is `Fixes #<n>` only for a run from an issue whose result is committed with no open question; `Refs #<n>` for any other run from an issue; no line without an issue.
   - A value the allowlist does not admit withholds the PR (`NOT_PUBLISHED`, "The outbound allowlist withheld the PR", reason codes only).
   - Then the outbound leak filter of `rcf-deliver`'s publish scans the title, the body and the commit messages; a finding withholds the PR (`NOT_PUBLISHED`, reason codes only).
-- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then a draft PR to `target_branch` with the typed forge call `pr.create`. Before the push, the run's repository must be the one the remote pushes to and, when `FACTORY_GH_TOKEN` is set, the forge's account must be the token's ([Forge credentials](architecture.md#forge-credentials)). Nothing merges, nothing marks the PR ready. The owner reviews and merges it.
+- **Push and PR.** `git push <remote> HEAD:refs/heads/<branch>`, never with force, then a draft PR to `target_branch` with the typed forge call `pr.create`. Before the push, the run's repository must be the one the remote pushes to and, when `FACTORY_GH_TOKEN` is set, the forge's account must be the token's ([Forge credentials](architecture.md#forge-credentials)). Without `publication_ready` the PR stays a draft. Nothing merges; the owner reviews and merges it.
+- **`ready`** runs after `publish` only with `publication_ready: true` and a PR that `publish` opened (`ready_due`).
+  - It applies `rcf-deliver`'s ready rule to the result PR ([Ready rule](architecture.md#ready-rule)): the same wait as the `ci` gate, up to the policy's `ci_wait_seconds`, with the checks required as `ci_checks` says, for the result commit.
+  - Green: it marks the PR ready with the typed forge call `pr.ready`. Anything else (a conflict, a failed or unfinished check, a moved head, the `factory:conflict` label) leaves it a draft.
+  - `publication.json` gets `ready: {status, reasons, draft, failed, unfinished}`, the run state `publication.ready`, `report.md` one line. One notice says "marked ready" or "stays a draft" with the reason codes only.
+  - The run's result does not change: the node passes whatever the rule says. It never merges.
+  - The body's last fixed line says that the run marks the PR ready when the ready rule allows it.
 - **Result.** `publication.json` in the artifacts, `{status, branch, pr_url}` in the run state. With a topic, `publication.json` also has `topic_lock` (the release) and, when the run pushed or tried to, `scope_record`. `NOT_PUBLISHED` makes the run's result not ok, with the reason; the commit stays on the local branch. The report names the PR.
 
 ### One analysis per topic

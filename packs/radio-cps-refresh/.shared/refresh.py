@@ -381,8 +381,9 @@ class Refresh:
         drafted = ""  # the PR was put back to draft by this call
         if pr.get("isDraft") is False and pr["headRefName"].startswith(rcf.RUN_BRANCH_PREFIX):
             # A push starts the checks again, so a ready delivery PR goes back to draft first; ready_drafted marks it
-            # ready again once they pass (issues #203, #423). The ready rule admits no other branch: an analysis PR
-            # that went back to draft would stay one. A failure here is recorded and never blocks the merge.
+            # ready again once they pass (issues #203, #423). Only delivery PRs: the ready rule admits an analysis
+            # branch only in its own run's ready node (publication_ready), so an analysis PR that went back to draft
+            # would stay one. A failure here is recorded and never blocks the merge.
             try:
                 rcf.set_pr_draft(self.cwd, rcf.pr_ref_from_url(self.cwd, url), True)
                 self.found["drafted"].append(url)
