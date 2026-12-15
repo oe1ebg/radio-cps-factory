@@ -11,11 +11,13 @@ import shutil
 import os
 from pathlib import Path
 import platform
+import pwd
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -569,6 +571,64 @@ class NestedSandboxEnvTests(unittest.TestCase):
     def test_an_isolated_command_on_macos_is_told_it_runs_in_the_sandbox(self):
         self.assertEqual(rcf.sandbox_env(["/usr/bin/sandbox-exec", "-p", "(version 1)"])["RCF_NESTED_SANDBOX"], "1")
         self.assertEqual(rcf.execute(self.MARKER, Path.cwd(), isolate=True)["stdout"].strip(), "1")
+
+
+class FirefoxProfileTests(unittest.TestCase):
+    """Issue #449: macOS privacy protection can block the content of the personal profiles.ini while the file stays
+    visible, and Firefox then exits with "Could not find profile folder". A gate command does not see that folder."""
+    EXISTS = "import os, sys\nfor name in sys.argv[1:]:\n    print(os.path.exists(name))\n"
+
+    def setUp(self):
+        if not (DARWIN and Path("/usr/bin/sandbox-exec").exists()):
+            self.skipTest("needs macOS sandbox-exec")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_a_gate_command_sees_no_personal_firefox_folder(self):
+        support = self.root / "Library/Application Support"
+        profiles, other = support / "Firefox/profiles.ini", support / "other"
+        profiles.parent.mkdir(parents=True)
+        for path in (profiles, other):
+            path.write_text("invented\n", encoding="utf-8")
+        argv = [PY, "-c", self.EXISTS, str(profiles), str(other)]
+        # The account's home, not HOME: Firefox ignores HOME.
+        with patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(self.root))):
+            for name, options in (("no devices", {"isolate": True}),
+                                  ("devices allowed", {"secrets": rcf.Secrets(paths=(str(self.root / "secret"),))})):
+                with self.subTest(name):
+                    result = rcf.execute(argv, Path.cwd(), **options)
+                    self.assertEqual(result["stdout"].split(), ["False", "True"], result["stderr"])
+
+    def test_firefox_starts_when_its_profiles_file_is_blocked(self):
+        """The real browser. A sandbox rule stands in for the privacy protection; only some Firefox builds fail on it."""
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        profiles = home / "Library/Application Support/Firefox/profiles.ini"
+        builds = sorted((home / "Library/Caches/ms-playwright").glob("firefox-*/firefox/Nightly.app/Contents/MacOS/firefox"))
+        if not profiles.exists() or not builds:
+            self.skipTest("needs a personal profiles.ini and a Firefox of Playwright")
+        blocked = rcf.DEVICE_PROFILE + "(deny file-read-data (literal " + rcf.sbpl(os.path.realpath(profiles)) + "))"
+
+        def launch(build, name):
+            folder = self.root / (build.parents[4].name + "-" + name)
+            folder.mkdir()
+            shot = folder / "s.png"
+            return [str(build), "-no-remote", "-headless", "-profile", str(folder), "-screenshot", str(shot), "about:blank"], shot
+
+        affected = []
+        for build in builds:
+            control = subprocess.run(["/usr/bin/sandbox-exec", "-p", blocked, *launch(build, "control")[0]], timeout=60,
+                                     env={**os.environ, **rcf.NESTED_SANDBOX_ENV}, capture_output=True, text=True)
+            if control.returncode and "Could not find profile folder" in control.stdout + control.stderr:
+                affected.append(build)
+        if not affected:
+            self.skipTest("no installed Firefox build fails on a blocked profiles.ini")
+        for build in affected:
+            with self.subTest(build.parents[4].name), patch.object(rcf, "DEVICE_PROFILE", blocked):
+                argv, shot = launch(build, "gate")
+                result = rcf.execute(argv, Path.cwd(), timeout=60, isolate=True)
+                self.assertEqual(result["exit_code"], 0, result["stdout"] + result["stderr"])
+                self.assertTrue(shot.exists())
 
 
 class CheckLimitsTests(unittest.TestCase):
