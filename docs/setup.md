@@ -156,6 +156,24 @@ A run that waits for the owner (approve, reject, respond, answer) or that failed
 - `archon workflow abandon <run>` and `archon workflow attention` make no GitHub call and work in both modes.
 - The run's issue comments and failure errors name the way of the machine's mode.
 
+### Start a run through the API
+
+In App mode, a run that needs inputs (for example `target_ref` and `reuse_spec` of `rcf-deliver`) starts through `archon serve`: a label passes only the issue, and a run that the CLI starts has no credential source.
+
+1. `GET /api/codebases` lists the projects with their `id`.
+2. `POST /api/conversations` with that `id` returns a `conversationId`.
+3. `POST /api/workflows/<name>/run` starts the run in that conversation and returns its `runId`. Every value in `inputs` is a string.
+
+```sh
+curl -X POST -H 'Content-Type: application/json' -d '{"codebaseId":"PROJECT_ID"}' http://localhost:3090/api/conversations
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"conversationId":"CONVERSATION_ID","message":"Same request as before","inputs":{"target_ref":"refs/heads/BRANCH"}}' \
+  http://localhost:3090/api/workflows/rcf-deliver/run
+```
+
+- Archon cuts the branch `archon/task-web-worker-<n>` for such a run. With publication `pull-request`, `init` of `rcf-deliver` and `preflight` of `rcf-analyze` put the checkout on the run's branch, `archon/task-<workflow>-<first 8 characters of the run ID>`. If the branch cannot be created, the run stops before an agent starts.
+- Archon records the branch it cut, so it refuses to adopt such a run (`--adopt`, `adopt_run_id`). Continue a deliver run with a new run and `target_ref` set to its run branch ([Continue an escalated run](deliver.md#continue-an-escalated-run)).
+
 ## Product repository setup
 
 The repository that `rcf-deliver` changes.

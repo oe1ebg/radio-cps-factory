@@ -163,8 +163,9 @@ BODY = {
     "refs": leakguard.Template("\nRefs #{issue}", {"issue": _n()}),
 }
 del _n, _status
-# Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix (Archon names it
-# archon/task-<workflow>-<id>) and the repository's lock is one native state document.
+# Publication (analyze.publication "pull-request"): the run's branch name starts with this prefix and the
+# repository's lock is one native state document. Archon names the branch of a label or CLI run so
+# (archon/task-<workflow>-<id>); preflight puts the checkout of a run started through the API on such a branch.
 RUN_BRANCH_PREFIX = "archon/task-rcf-analyze-"
 LOCK_KEY = "rcf/analyze-lock"
 # analyze.lock "topic": one document holds every topic holder, so a take of several scope entries is one
@@ -549,6 +550,11 @@ class AnalyzeGates:
         if rcf.changed(self.cwd):
             problems.append("The checkout has changes; the result commit needs a clean checkout")
         problems += rcf.agent_settings_problems(self.cwd) + self.mcp_problems() + self.unprojected_agents()
+        if policy and not problems and analyze.publication(policy) == "pull-request":
+            try:
+                rcf.take_run_branch(self.cwd, self.run_id, RUN_BRANCH_PREFIX)
+            except ValueError as exc:
+                problems.append(str(exc))
         # With lock "topic" both wait for the survey's scope (analyze_lock).
         repository_lock = (bool(policy) and analyze.publication(policy) == "pull-request"
                            and analyze.lock_mode(policy) == "repository")

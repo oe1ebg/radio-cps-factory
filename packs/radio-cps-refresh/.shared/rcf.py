@@ -2642,6 +2642,23 @@ def baseline_store(cwd: Path) -> NativeState:
 
 
 RUN_BRANCH_PREFIX = "archon/task-rcf-deliver-"
+
+
+def take_run_branch(cwd: Path, run_id: str, prefix: str = RUN_BRANCH_PREFIX,
+                    continues: Callable[[], Any] | None = None) -> None:
+    """Put the checkout on the run's branch, at HEAD. Archon names a label or CLI run's branch with the workflow's
+    prefix, but cuts `archon/task-web-worker-<n>` for a run started through the serve API; publish, the ready rule and
+    the refresh know a run by the prefix (issue #446). continues, asked only without the prefix, says that the run
+    updates the open PR of the branch it is on: it stays there. The branch that Archon cut stays as it is: Archon
+    removes it with the worktree. A name that is taken stops the run; it can hold another run's work."""
+    if git(cwd, "rev-parse", "--abbrev-ref", "HEAD").startswith(prefix) or (continues and continues()):
+        return
+    name = prefix + run_id[:8]
+    made = execute(["git", "switch", "-q", "--no-track", "-c", name], cwd)
+    if made["exit_code"] != 0:
+        raise ValueError("The run's branch " + name + " could not be created: " + made["stderr"].strip()[:200])
+
+
 CONFLICT_LABEL = "factory:conflict"  # the refresh sets it; a person removes it (issue #290)
 PR_FIELDS = ("number,url,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,"
              "statusCheckRollup,labels")
@@ -3364,6 +3381,9 @@ class Gates:
             self.restore_seed(prior["context"])  # a resumed run: finish removed the seed files
             return prior["context"]
         policy = preflight["policy"]
+        if policy.get("publication", "pull-request") == "pull-request":
+            # Before the stack and target_ref move the checkout: the branch that Archon cut stays at its start commit.
+            take_run_branch(self.cwd, self.order_id, continues=lambda: self.own_pr(policy))
         # Before any agent starts: a seed that is not allowed or cannot be exported stops the run here.
         seed = self.export_seed(policy, data.get("seed"), data.get("seed_paths")) if data.get("seed") else None
         target_ref, parent = None, None
@@ -6621,15 +6641,18 @@ class Gates:
             return
         if execute(["git", "merge-base", "--is-ancestor", "HEAD", resolved], self.cwd)["exit_code"] == 0:
             return
-        branch = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD")
-        if not self.on_remote(policy.get("target_remote", "origin"), branch):
-            return  # never published: no PR can depend on these commits
-        own = self.open_pr(branch, policy.get("target_remote", "origin"))
+        own = self.own_pr(policy)
         if own:
             raise ValueError("This run's branch has open PR #" + str(own.get("number")) + ", and target_ref does not "
                              "contain its commits: they would be dropped and the push to the PR could not succeed. Start "
                              "the run without target_ref to continue that PR, or start a fresh run (not adopted) to build "
                              "on target_ref")
+
+    def own_pr(self, policy: dict[str, Any]) -> dict[str, Any] | None:
+        """The open PR of the current branch, if any. A branch that is not on the remote has none: the forge is not
+        asked."""
+        branch, remote = git(self.cwd, "rev-parse", "--abbrev-ref", "HEAD"), policy.get("target_remote", "origin")
+        return self.open_pr(branch, remote) if self.on_remote(remote, branch) else None
 
     def open_pr(self, branch: str, remote: str) -> dict[str, Any] | None:
         """The open PR whose head is this branch of the repository, if any; a fork's branch is another head. Fails
@@ -6648,7 +6671,11 @@ class Gates:
                              + str(exc)[:300]) from None
 
     def on_remote(self, remote: str, branch: str) -> bool:
+        """Whether the branch is on the remote. A remote that cannot be asked is an error, never a no."""
         listed = forge_execute(["git", "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch], self.cwd, timeout=60)
+        if listed["exit_code"] not in (0, 2):  # 2: --exit-code found no such branch
+            raise ValueError("The remote " + remote + " could not be asked for the branch " + branch + ": "
+                             + listed["stderr"].strip()[:300])
         return listed["exit_code"] == 0
 
     def pr_body(self, spec: dict[str, Any], verdict: dict[str, Any], base: str) -> str:

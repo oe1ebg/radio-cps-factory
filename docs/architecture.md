@@ -102,6 +102,10 @@ Any problem fails the run before an agent starts; see [Failed node](#failed-node
 
 Records the policy and the oracle fixture digests, and stacks on the open `rcf-deliver` PR stack (policy `stack`).
 
+**The run's branch**
+
+- With publication `pull-request`, init first puts a checkout whose branch does not start with `archon/task-rcf-deliver-` on the run's branch, `archon/task-rcf-deliver-<first 8 characters of the run ID>`, created at HEAD: Archon names the branch of a [run started through the API](setup.md#start-a-run-through-the-api) otherwise, and publish, the ready rule and the refresh know a run by this name. A run on the branch of its own open PR stays there. If the branch cannot be created, or the remote cannot be asked, init stops the run.
+
 **When it does not stack**
 
 - A run from an issue (input `issue`) does not stack: an issue is a separate request, so the run builds on `target_branch` unless `target_ref` names a base.

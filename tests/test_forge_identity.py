@@ -275,7 +275,7 @@ class PublishTests(T.Repo):
         self.assertNotIn(TOKEN, json.dumps(forge.calls))
         for argv, kwargs in calls:
             self.assert_forge_call(argv, kwargs)
-        self.assertIn("refs/heads/rcf-deliver-1", self.git("ls-remote", "origin"))  # the prefixed push worked
+        self.assertIn("refs/heads/archon/task-rcf-deliver-run1", self.git("ls-remote", "origin"))  # the prefixed push worked
         self.assertNotIn(TOKEN, self.stored())
 
     def test_a_failing_push_fails_as_before_and_its_message_never_shows_the_token(self):
