@@ -1342,7 +1342,8 @@ class OpenSpecRoundTests(Repo):
     ALPHA = "openspec/specs/alpha/spec.md"
     ARCHIVED = "openspec/changes/archive/2026-12-14-7-add-tone/"
 
-    def approve(self, spec_change=True, new=False, changes=("8-other",), parent=None, earlier=None, ref="R5.1"):
+    def approve(self, spec_change=True, new=False, changes=("8-other",), parent=None, earlier=None, ref="R5.1",
+                change=CHANGE):
         """Init and an approved specification. parent: the ALPHA text of a local commit that the target lacks, as in
         a stacked run. earlier: an earlier run's commit that rewords R5.1, adds R5.2 and archives the change, on a
         local-only branch that this run carries ("carried") or on this run's branch with an open PR ("continued")."""
@@ -1376,8 +1377,8 @@ class OpenSpecRoundTests(Repo):
         reqs = [{"id": "REQ-1", "spec_refs": [ref], "statement": "width is 8", "acceptance": ["width() == 8"],
                  "verification": "test", **({"spec_change": True} if spec_change else {})}]
         reqs += [{"id": "REQ-2", "spec_refs": ["new"], "statement": "t", "acceptance": ["b"], "verification": "test"}] if new else []
-        check = self.spec(requirements=reqs, change_dir=self.CHANGE,
-                          affected_paths=["src/channels.py", "openspec/specs/**", self.CHANGE + "**",
+        check = self.spec(requirements=reqs, change_dir=change,
+                          affected_paths=["src/channels.py", "openspec/specs/**", change + "**",
                                           "openspec/changes/archive/**"])
         self.assertEqual(check["status"], "READY", check)
         decision = {"decision": {"decision": "approve"}} if earlier == "carried" else {}  # it always asks the owner
@@ -1413,7 +1414,7 @@ class OpenSpecRoundTests(Repo):
             "openspec/specs/gamma/spec.md": "# Gamma\n\n### Requirement: R8.1 Tone\n",
             "openspec/changes/archive/2026-12-15-7-add-tone/proposal.md": "# Proposal\n"})
         self.assertEqual((self.entry(record)["exit_code"], point["failing"], point["qa"]), (0, [], True))
-        self.assertEqual(record["openspec"], {"archived": "2026-12-15-7-add-tone", "added": ["R8.1"],
+        self.assertEqual(record["openspec"], {"archived": ["2026-12-15-7-add-tone"], "added": ["R8.1"],
                                               "modified": ["R5.1"], "undeclared": []})
         self.assertEqual(self.line(record),
                          "archived openspec/changes/archive/2026-12-15-7-add-tone/; added R8.1; modified R5.1")
@@ -1438,7 +1439,7 @@ class OpenSpecRoundTests(Repo):
         self.assertEqual((point["failing"], point["qa"]), (["@openspec"], False))
         self.assertEqual(self.entry(record)["digest"],
                          ["error: OpenSpec change openspec/changes/7-add-tone/ is still active: archive it"])
-        self.assertIsNone(record["openspec"]["archived"])
+        self.assertEqual(record["openspec"]["archived"], [])
         self.assertNotIn("8-other", json.dumps(record["checks"]))  # the target's own active change is not the run's
 
     def test_a_declared_change_without_its_spec_file_fails_and_names_the_requirement(self):
@@ -1498,6 +1499,24 @@ class OpenSpecRoundTests(Repo):
         self.assertEqual(self.line(record), "archived " + self.ARCHIVED + "; added R5.2; changed spec files that no "
                          "requirement declares: " + self.ALPHA)
 
+    def test_the_pr_line_names_an_archive_of_another_name(self):
+        """A new specification may pick another change_dir than the earlier run whose archive the PR holds."""
+        self.approve(spec_change=False, earlier="carried", change="openspec/changes/7-fix-tone-width/")
+        _, record = self.round({})
+        self.assertEqual(self.line(record), "archived " + self.ARCHIVED + "; added R5.2; changed spec files that no "
+                         "requirement declares: " + self.ALPHA)
+
+    def test_the_pr_line_names_every_archive_of_the_pr(self):
+        self.approve(new=True, earlier="carried", change="openspec/changes/7-tone-field/")
+        own = "openspec/changes/archive/2026-12-15-7-tone-field/"
+        _, record = self.round({own + "proposal.md": "# Proposal\n"})
+        self.assertEqual(self.line(record), "archived " + self.ARCHIVED + ", " + own + "; added R5.2; modified R5.1")
+
+    def test_an_edit_to_an_archive_of_the_target_is_not_an_archived_change(self):
+        self.approve(spec_change=False, changes=("archive/2026-01-01-1-old",))
+        _, record = self.round({"openspec/changes/archive/2026-01-01-1-old/proposal.md": "# Proposal, corrected\n"})
+        self.assertEqual(record["openspec"]["archived"], [])
+
     def test_a_carried_spec_edit_satisfies_the_declared_changes(self):
         """reuse_spec brings the requirements along; their spec edits are in the earlier run's commits."""
         self.approve(new=True, earlier="carried")
@@ -1551,7 +1570,7 @@ class OpenSpecRoundTests(Repo):
         self.approve(spec_change=False)
         point, record = self.round({})
         self.assertEqual((self.entry(record)["exit_code"], point["qa"]), (0, True))
-        self.assertEqual(record["openspec"], {"archived": None, "added": [], "modified": [], "undeclared": []})
+        self.assertEqual(record["openspec"], {"archived": [], "added": [], "modified": [], "undeclared": []})
         self.assertEqual(self.line(record), "no OpenSpec change (no new behaviour)")
 
     def test_a_reused_checkpoint_makes_the_openspec_entry_again(self):

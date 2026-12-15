@@ -806,13 +806,14 @@ def active_changes(cwd: Path, rev: str) -> list[str]:
 
 
 def openspec_line(record: dict[str, Any]) -> str:
-    """The PR body's line from the checkpoint's OpenSpec record (Gates.openspec_problems): the archived change or that
+    """The PR body's line from the checkpoint's OpenSpec record (Gates.openspec_problems): the archived changes or that
     there is none, the requirement IDs added and modified, and the changed spec files that no requirement declares. Only
     a run that changed no spec file and archived no change has no new behaviour."""
     if not any(record.values()):
         return "**OpenSpec:** no OpenSpec change (no new behaviour)"
     return "**OpenSpec:** " + "; ".join(
-        ["archived " + OPENSPEC_CHANGES + "archive/" + record["archived"] + "/" if record["archived"] else "no archived change"]
+        ["archived " + ", ".join(OPENSPEC_CHANGES + "archive/" + name + "/" for name in record["archived"])
+         if record["archived"] else "no archived change"]
         + [label + " " + ", ".join(record[key]) for key, label in (
             ("added", "added"), ("modified", "modified"),
             ("undeclared", "changed spec files that no requirement declares:")) if record[key]])
@@ -4884,8 +4885,9 @@ class Gates:
         2. Every spec_refs ID of a requirement with spec_change: true is held by a spec file that the run changed.
         3. A ["new"] requirement: a spec file that the run changed holds an ID that is not known.
         Returns the problems, which name change directories, IDs and spec paths only, and the record for the PR body:
-        the archived change (a directory openspec/changes/archive/[<date>-]<own>/ with a file the run changed), the IDs
-        added, the IDs found modified, and the changed spec files that no requirement declares (undeclared)."""
+        the archived changes (the directories under openspec/changes/archive/ that reference does not have and that hold
+        a changed file, whatever their name), the IDs added, the IDs found modified, and the changed spec files that no
+        requirement declares (undeclared)."""
         context, policy = self.context(), self.policy()
         change = str(spec.get("change_dir") or "")
         own = change[len(OPENSPEC_CHANGES):-1] or None
@@ -4923,11 +4925,11 @@ class Gates:
                     problems.append(r["id"] + " changes " + ref + " (" + ", ".join(held) + "): the change does not "
                                     "modify that spec file")
         archive = OPENSPEC_CHANGES + "archive/"
+        before = set(tree_dirs(self.cwd, reference, archive))
         archived = [name for name in tree_dirs(self.cwd, "HEAD", archive)
-                    if own and re.fullmatch(r"(\d{4}-\d{2}-\d{2}-)?" + re.escape(own), name)
-                    and any(f.startswith(archive + name + "/") for f in files)]
+                    if name not in before and any(f.startswith(archive + name + "/") for f in files)]
         added = {i for ids in now.values() for i in ids} - known
-        return problems, {"archived": archived[-1] if archived else None, "added": sorted(added),
+        return problems, {"archived": archived, "added": sorted(added),
                           "modified": sorted(modified - added), "undeclared": sorted(specs - declared)}
 
     def generate(self, policy: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
