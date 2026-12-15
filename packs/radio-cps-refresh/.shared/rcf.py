@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
 import shutil
 import shlex
@@ -247,12 +248,20 @@ def sbpl(path: str) -> str:
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def firefox_folder() -> str:
+    """The account's personal Firefox folder on macOS; Firefox ignores HOME. macOS privacy protection can block the
+    content of its profiles.ini while the file stays visible, and Firefox then exits, also with -profile. With the
+    folder hidden, Firefox starts as if there were no personal profile (issue #449). The sandbox matches real paths."""
+    return os.path.realpath(os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "Library/Application Support/Firefox"))
+
+
 def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: tuple[str, ...] = ()) -> list[str]:
     """Commands run without serial/USB device access unless the policy allows it. With device, exactly that
     radio port is opened up and every other device stays denied. deny_read lists paths (a directory with
     everything below it, or a file) the command cannot read, also when devices are allowed. Network access
     stays. Fails closed.
-    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names) and the paths.
+    macOS: sandbox-exec denies the device nodes (the port under both its cu. and tty. names), the paths
+    and the account's Firefox folder.
     Linux: bubblewrap mounts the host filesystem without device nodes and an empty /dev (null, zero,
     random, tty, pts, shm); the port alone is bound into it. A denied directory is an empty tmpfs, a denied file
     is /dev/null."""
@@ -261,6 +270,7 @@ def isolation_prefix(allow_devices: bool, device: str | None = None, deny_read: 
     system = platform.system()
     if system == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
         profile = "(version 1)(allow default)" if allow_devices else DEVICE_PROFILE
+        profile += "(deny file-read* (subpath " + sbpl(firefox_folder()) + "))"
         if device and not allow_devices:
             names = sorted({device, re.sub(r"^/dev/(cu|tty)\.", lambda m: "/dev/" + ("tty" if m.group(1) == "cu" else "cu") + ".", device)})
             profile += "(allow file-read* file-write* file-ioctl " + " ".join('(literal "' + n + '")' for n in names) + ")"

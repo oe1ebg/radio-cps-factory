@@ -846,6 +846,9 @@ Archon's Console shows an ask's text as one plain paragraph: it keeps no line br
 - Firefox cannot set up its own sandbox inside `sandbox-exec`, so on macOS a command under the gate's sandbox gets `MOZ_DISABLE_CONTENT_SANDBOX`, `MOZ_DISABLE_GMP_SANDBOX`, `MOZ_DISABLE_RDD_SANDBOX`, `MOZ_DISABLE_SOCKET_PROCESS_SANDBOX`, `MOZ_DISABLE_UTILITY_SANDBOX` and `MOZ_DISABLE_GPU_SANDBOX` set to `1`; the gate's own sandbox stays.
 - Chrome cannot either, and it has no such variable on macOS: only its `--no-sandbox` switch turns its sandbox off.
 - So the command also gets `RCF_NESTED_SANDBOX=1`, and a project test that starts a Chromium-based browser passes `--no-sandbox` when that variable is set.
+- Firefox reads `profiles.ini` in the account's Firefox folder (`~/Library/Application Support/Firefox`) at start, also with `-profile`. Under a server that launchd started, macOS privacy protection can block that read, and Firefox then exits with `Could not find profile folder`. The macOS log names the app, not the file: the link to `profiles.ini` is inferred.
+- So on macOS the gate's sandbox denies `file-read*` on that whole folder, and Firefox starts as if there were no personal profile. The devices and the factory's secrets stay denied.
+- Limit: the test simulates the block with a sandbox rule. If macOS checks privacy protection before the sandbox rule, this rule does not help. Full Disk Access or a broader exception is not the remedy.
 - Gate-run commands (`checks`, `oracle_checks`, `generate`, `qa_setup`, local radio checks, the implementer's `run_check`, and the checks of rcf-refresh and rcf-analyze; radio checks on a bench host are unchanged) also start at a lower CPU priority: `nice -n <check_niceness>` (default 10) runs inside the isolation prefix, so a parallel build cannot starve the machine. No I/O throttling by default (`taskpolicy -b` or `ionice -c3` would make timeouts likelier). Every such command gets `RCF_GATE_CHECK=1` on every platform; the optional `check_jobs` also sets `RCF_CHECK_JOBS`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS=-j<n>` and `PYTEST_XDIST_AUTO_NUM_WORKERS`. See [policy](policy.md).
 
 **Without a sandbox**
@@ -859,7 +862,7 @@ Archon's Console shows an ask's text as one plain paragraph: it keeps no line br
 - `PATH`, `HOME`, `LANG` and the rest stay, because builds need them.
 - The same sandbox also denies them read access to the folder of the automation private key (only the key file when that folder is the home directory or `/`), the identity file, the bench job signing key, the App's key file, and each file that a deny-list variable names.
 - Network access stays as it is.
-- This applies also with `allow_device_access: true`: the sandbox then denies only these reads, and preflight stops where no sandbox exists (macOS `sandbox-exec`, Linux `bwrap`).
+- This applies also with `allow_device_access: true`: the sandbox then denies only these reads (on macOS also the account's [Firefox folder](#gate-commands)), and preflight stops where no sandbox exists (macOS `sandbox-exec`, Linux `bwrap`).
 
 ### Forge credentials
 
