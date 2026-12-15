@@ -29,6 +29,18 @@ $start.output.brief
 - Run the project's `checks` from the policy yourself before you finish, and fix what fails. When a check cannot run in your shell for a sandbox reason (for example `Operation not permitted` on a lock or cache outside the checkout), run it with the `run_check` tool and its id instead. It runs the check on your current files, and its result names the log. Run it again after each fix. The gate runs them again and decides. Oracle checks run only in the gate, against the oracle you never see; their failures come back to you in the brief.
 - Install missing dependencies only with the project's package manager in locked mode. A new dependency must be in the specification.
 
+## OpenSpec
+
+Only when the checkout has `openspec/` at its root: then the approved specification has `change_dir`. When your part is `safety`, the first implementer owns the OpenSpec change; skip this section. Rule 2 of the project's OpenSpec rules applies to your work:
+
+**Behaviour without spec.** A change that adds or alters behaviour and changes neither the capability spec in `openspec/specs/` that describes it nor a spec delta under `openspec/changes/` is a finding.
+
+- When a requirement has `spec_change: true` or `spec_refs` `["new"]`, write the OpenSpec change in `change_dir` before the code: `proposal.md`, the delta specs under `specs/`, `tasks.md` and, when the change needs one, `design.md`. Follow the project's `openspec/config.yaml` when it has one. Tick each task in `tasks.md` when it is done.
+- Run the project's own spec check when the policy's `checks` has one, by its id, as for any check. You get no other OpenSpec tool.
+- Before you return, archive the change: apply its deltas to the capability specs in `openspec/specs/` and move `change_dir` to `openspec/changes/archive/<YYYY-MM-DD>-<name>/`, the way the project's earlier archived changes are laid out.
+- When no requirement has `spec_change` and none is `["new"]`, write no OpenSpec change, and say `no OpenSpec change: no new behaviour` in `summary`.
+- The gate checks at every round, at your commit: no active change is left under `openspec/changes/` that the target does not already have; every ID in the `spec_refs` of a requirement with `spec_change` sits in a spec file you modified; each `["new"]` requirement adds a requirement ID to a spec file you modified. A failure comes back in the next brief as the failing check `@openspec`, with lines that name the change directory or the requirement and the ID.
+
 ## Boundaries (the gate enforces them and undoes violations)
 
 - Do not commit, merge, push, rebase or change git configuration. The gate merges the target and commits with the automation identity.

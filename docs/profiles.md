@@ -122,7 +122,7 @@ Only for a repository that has `openspec/` at its root. A repository without it 
 4. **Area specs.** Triage reads the capability specs in `openspec/specs/` of the area the item touches and cites them.
 
 - **Triage.** Rule 4. When the item alters behaviour that a capability spec describes, the result cites that spec.
-- **Build.** Rules 1 to 3 hold before the change is handed over: it updates the spec with the behaviour, keeps every scenario true, and tests each scenario it adds or modifies, or names it as a manual check in the pull request.
+- **Build.** Rules 1 to 3 hold before the change is handed over: it updates the spec with the behaviour, keeps every scenario true, and tests each scenario it adds or modifies, or names it as a manual check in the pull request. In rcf-deliver the gate holds rule 2 at every round: no active change is left, and each requirement that declares a change of behaviour changes the spec file that describes it ([OpenSpec change directory](architecture.md#openspec-change-directory)).
 - **Tests.** Rules 1 and 3.
 - **Review.** Rules 1 to 3. Each finding starts with the rule's name. Findings stay proposals, and the review's existing rules decide what blocks.
 

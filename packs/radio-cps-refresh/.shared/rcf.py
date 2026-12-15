@@ -753,7 +753,26 @@ def spec_paths(cwd: Path, policy: dict[str, Any]) -> list[str]:
     return found
 
 
+def spec_index(cwd: Path, files: list[str], policy: dict[str, Any], rev: str | None = None) -> dict[str, list[str]]:
+    """The requirement IDs of each spec file (spec_paths), sorted: the one place that scans spec files for IDs. Init
+    records the base tree's index in the run context, and spec_ids is its union. Without rev it reads the working
+    tree; with rev, the files at that commit, leaving out a file the commit does not have."""
+    pattern = r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b"
+    index = {}
+    for name in files:
+        if rev is None:
+            text = (cwd / name).read_text(encoding="utf-8")
+        else:
+            shown = execute(["git", "show", rev + ":" + name], cwd)
+            if shown["exit_code"] != 0:
+                continue
+            text = shown["stdout"]
+        index[name] = sorted(set(re.findall(pattern, text)))
+    return index
+
+
 OPENSPEC_CHANGES = "openspec/changes/"
+OPENSPEC_CHECK = "@openspec"  # the checkpoint's entry for the OpenSpec rules; "@" is never a policy check ID
 CHANGE_SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 CHANGE_NAME_MAX = 64
 
@@ -767,12 +786,32 @@ def openspec_changes(cwd: Path, issue: int | None) -> dict[str, Any]:
     tracked = [p for p in git(cwd, "ls-files", "-z", "--", "openspec/").split("\0") if p]
     if not tracked:
         return {"present": False, "config": "", "active": [], "mine": [], "issue": issue}
-    entries = [e for e in git(cwd, "ls-tree", "-z", "HEAD", OPENSPEC_CHANGES).split("\0") if e]
-    active = sorted(name.rsplit("/", 1)[-1] for meta, name in (e.split("\t", 1) for e in entries)
-                    if meta.split()[1] == "tree" and name.rsplit("/", 1)[-1] != "archive")
+    active = active_changes(cwd, "HEAD")
     mine = [n for n in active if re.fullmatch(str(issue) + "-" + CHANGE_SLUG, n)] if issue is not None else []
     return {"present": True, "config": "openspec/config.yaml" if "openspec/config.yaml" in tracked else "",
             "active": active, "mine": mine, "issue": issue}
+
+
+def tree_dirs(cwd: Path, rev: str, folder: str) -> list[str]:
+    """The names of the directories directly under folder (with a trailing /) in rev's tree, sorted. A symlink or a
+    file there is not a directory."""
+    entries = [e for e in git(cwd, "ls-tree", "-z", rev, folder).split("\0") if e]
+    return sorted(name.rsplit("/", 1)[-1] for meta, name in (e.split("\t", 1) for e in entries) if meta.split()[1] == "tree")
+
+
+def active_changes(cwd: Path, rev: str) -> list[str]:
+    """The active OpenSpec changes in rev's tree: the directories directly under openspec/changes/, without archive.
+    The one owner: init's facts (openspec_changes) and the checkpoint's OpenSpec rules read it."""
+    return [n for n in tree_dirs(cwd, rev, OPENSPEC_CHANGES) if n != "archive"]
+
+
+def openspec_line(record: dict[str, Any]) -> str:
+    """The PR body's line from the checkpoint's OpenSpec record (Gates.openspec_problems): the archived change and the
+    requirement IDs it added or modified, or that the change has no OpenSpec change."""
+    parts = [label + " " + value for label, value in (
+        ("archived", OPENSPEC_CHANGES + "archive/" + record["archived"] + "/" if record.get("archived") else ""),
+        ("added", ", ".join(record.get("added") or [])), ("modified", ", ".join(record.get("modified") or []))) if value]
+    return "**OpenSpec:** " + ("; ".join(parts) if parts else "no OpenSpec change (no new behaviour)")
 
 
 # Path globs, as in gitignore: `*` and `?` stay within one path segment, `[...]` is one character of a segment,
@@ -3336,8 +3375,8 @@ class Gates:
             # Like a stack parent: the oracle desk, the specification and the implementer see the target's tree.
             git(self.cwd, "reset", "-q", "--keep", resolved)
         files = spec_paths(self.cwd, policy)
-        pattern = r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b"
-        ids = sorted({i for f in files for i in re.findall(pattern, (self.cwd / f).read_text(encoding="utf-8"))})
+        index = spec_index(self.cwd, files, policy)
+        ids = sorted({i for found in index.values() for i in found})
         try:
             issue = intake.issue_number(data.get("issue"))
         except ValueError:  # the request node refuses an invalid issue input with its reason
@@ -3347,7 +3386,8 @@ class Gates:
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
             "identity_public": preflight["identity_public"], "policy_source": preflight.get("policy_source"),
             "target_ref": target_ref, "stack_parent": parent,
-            "spec_ids": ids, "spec_files": files, "openspec": openspec, "fixtures": self.fixture_digest(policy),
+            "spec_ids": ids, "spec_files": files, "spec_index": index, "openspec": openspec,
+            "fixtures": self.fixture_digest(policy),
             "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
         self.put_state(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
@@ -3882,6 +3922,15 @@ class Gates:
                 problems.append(str(rid) + " must name the project specification IDs it implements, or [\"new\"]")
             elif refs != ["new"] and set(refs) - known:
                 problems.append(str(rid) + " names unknown specification IDs: " + ", ".join(sorted(set(refs) - known)))
+            # A declared change of the behaviour its spec_refs describe: the checkpoint's OpenSpec rules hold the
+            # round to a change of their spec files. ["new"] always declares one.
+            if "spec_change" in r:
+                if not (context.get("openspec") or {}).get("present"):
+                    problems.append(str(rid) + ": spec_change needs openspec/")
+                elif refs == ["new"]:
+                    problems.append(str(rid) + ": spec_change is implied by [\"new\"]")
+                elif r["spec_change"] is not True:
+                    problems.append(str(rid) + ": spec_change must be true, or left out")
             if not r.get("acceptance"):
                 problems.append(str(rid) + " has no acceptance criteria")
             method = str(r.get("verification", ""))
@@ -4759,13 +4808,20 @@ class Gates:
         oracle = [] if blocked or rejected or reuse else [self.run_oracle_check(c) for c in oracle_checks(policy)]
         cleaned = self.remove_check_output(before)
         checks = [g for g in generated if g["ran"]] + checks  # a failed generate command fails like a check
+        openspec = None
+        if (self.context().get("openspec") or {}).get("present") and not blocked and not rejected:
+            # The OpenSpec rules bind to this commit like a check. They are never reused from an earlier checkpoint.
+            found, openspec = self.openspec_problems(spec, state.get("reference_commit") or self.context()["base_sha"])
+            checks.append({"id": OPENSPEC_CHECK, "exit_code": 1 if found else 0, "timed_out": False,
+                           "stdout": "\n".join("error: " + x for x in found), "stderr": "", "argv": ["(gate) openspec"]})
         failing = [c["id"] for c in checks + oracle if c["exit_code"] != 0]
         record = {"round": number, "commit": self.head(), "committed": committed, "reverted": reverted,
                   "leaks": leaks, "markers": leaks_or_markers, "fixtures_unchanged": fixtures_ok,
                   "blocked": blocked, "commit_rejected": rejected, "cleaned": cleaned, "trailers": trailers,
                   "trailers_refused": trailers_refused, **digests,
                   "generated": [{k: g[k] for k in ("id", "ran", "exit_code", "wrote", "undone")} for g in generated],
-                  "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")}}
+                  "report": {k: report.get(k) for k in ("status", "summary", "notes", "needed_paths")},
+                  **({"openspec": openspec} if openspec is not None else {})}
         stored = []
         for c in checks + oracle:
             path = self.artifacts / "rounds" / str(number) / "checks" / (c["id"] + ".log")
@@ -4775,7 +4831,7 @@ class Gates:
                            "oracle": c.get("oracle"), "digest": digest_lines(c["stdout"] + "\n" + c["stderr"]) if c["exit_code"] else []})
         if reuse:
             # The earlier entries as they were: same ids, exit codes and log paths. This round's own generate commands stay.
-            stored += [c for c in earlier["checks"] if not c["id"].startswith("generate-")]
+            stored += [c for c in earlier["checks"] if not c["id"].startswith(("generate-", OPENSPEC_CHECK))]
             record["reused_from"] = earlier.get("reused_from", earlier["round"])
         record["checks"] = stored
         self.save("rounds/" + str(number) + "/checkpoint.json", record)
@@ -4807,6 +4863,41 @@ class Gates:
                 and all(c["id"] in ran for c in [*policy["checks"], *oracle_checks(policy)])) else None
         except (KeyError, TypeError, OSError, ValueError):
             return None
+
+    def openspec_problems(self, spec: dict[str, Any], reference: str) -> tuple[list[str], dict[str, Any]]:
+        """The OpenSpec rules of a project with openspec/, at HEAD, against the files this run changed since reference
+        (own_files). 1. No active change is left that reference does not have; the run's own change_dir always counts.
+        2. Every spec_refs ID of a requirement with spec_change: true is held by a spec file that the run changed
+        (spec_index of the base, from init). 3. A ["new"] requirement: a spec file that the run changed holds an ID
+        that the base has not. Returns the problems, which name change directories, IDs and spec paths only, and the
+        record for the PR body: the archived change (a directory openspec/changes/archive/[<date>-]<own>/), the IDs
+        added and the IDs found modified."""
+        context, policy = self.context(), self.policy()
+        change = str(spec.get("change_dir") or "")
+        own = change[len(OPENSPEC_CHANGES):-1] or None
+        kept = set(active_changes(self.cwd, reference)) - {own}
+        problems = ["OpenSpec change " + OPENSPEC_CHANGES + name + "/ is still active: archive it"
+                    for name in active_changes(self.cwd, "HEAD") if name not in kept]
+        files, known, base = set(self.own_files(reference)), set(context["spec_ids"]), context["spec_index"]
+        now = spec_index(self.cwd, spec_paths(self.cwd, policy), policy, "HEAD")
+        modified = []
+        for r in spec["requirements"]:
+            if r["spec_refs"] == ["new"]:
+                if not any(set(ids) - known for name, ids in now.items() if name in files):
+                    problems.append(r["id"] + " is new behaviour: the change adds no requirement ID to the spec files")
+                continue
+            for ref in r["spec_refs"] if r.get("spec_change") is True else []:
+                held = [name for name, ids in base.items() if ref in ids]
+                if files & set(held):
+                    modified.append(ref)
+                else:
+                    problems.append(r["id"] + " changes " + ref + " (" + ", ".join(held) + "): the change does not "
+                                    "modify that spec file")
+        archived = [name for name in tree_dirs(self.cwd, "HEAD", OPENSPEC_CHANGES + "archive/")
+                    if own and re.fullmatch(r"(\d{4}-\d{2}-\d{2}-)?" + re.escape(own), name)]
+        return problems, {"archived": archived[-1] if archived else None,
+                          "added": sorted({i for ids in now.values() for i in ids} - known),
+                          "modified": sorted(set(modified))}
 
     def generate(self, policy: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
         """Run the policy's generate commands in the checkout, without device access unless the policy allows it. A
@@ -5806,7 +5897,8 @@ class Gates:
         candidate ready, whatever QA's file says: policy validation requires at least one check, so an empty record is
         never "nothing to check"."""
         ran = {c["id"] for c in point["checks"]}
-        return (all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy())])
+        openspec = [{"id": OPENSPEC_CHECK}] if (self.context().get("openspec") or {}).get("present") else []
+        return (all(c["id"] in ran for c in [*self.policy()["checks"], *oracle_checks(self.policy()), *openspec])
                 and all(c["exit_code"] == 0 for c in point["checks"]) and not point["leaks"] and not point["markers"]
                 and point["fixtures_unchanged"] and qa is not None and qa["status"] == "PASS"
                 and qa["commit"] == self.head() and all(v in ("PASS", "PENDING") for v in qa["coverage"].values()))
@@ -6545,6 +6637,7 @@ class Gates:
                   + coverage_after_radio(qa["coverage"].get(r["id"], "?"), r, verdict) + " |" for r in spec["requirements"]]
         lines += ["", "**Checks at `" + verdict["commit"][:12] + "`:** " + ", ".join(
             c["id"] + (" (oracle " + str(c["oracle"]) + ")" if c["oracle"] else "") + " ✓" for c in point["checks"]),
+            *([openspec_line(point["openspec"])] if "openspec" in point else []),
             *(["**Repaired baseline checks:** " + ", ".join("`" + c + "`" for c in repaired) + ": failed at the base "
                "commit `" + context["base_sha"][:12] + "`, pass at `" + verdict["commit"][:12] + "`."] if repaired else []),
             "**Independent QA:** " + str(len(qa["tests"])) + (" test" if len(qa["tests"]) == 1 else " tests")

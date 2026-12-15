@@ -1333,6 +1333,144 @@ class OpenSpecChangeTests(Repo):
         self.assertNotIn("OpenSpec", (self.gates.artifacts / "00-specification.md").read_text())
 
 
+class OpenSpecRoundTests(Repo):
+    """Issue #438: in a project with openspec/ every round's checkpoint holds the OpenSpec rules as the check entry
+    @openspec, made by the gate at the commit: no active change is left, and every declared change of behaviour
+    changes its spec file. The checkpoint record keeps what the PR body says about the change."""
+    CHANGE = "openspec/changes/7-add-tone/"
+    ALPHA = "openspec/specs/alpha/spec.md"
+
+    def approve(self, spec_change=True, new=False, changes=("8-other",)):
+        self.write(self.ALPHA, "# Alpha\n\n### Requirement: R5.1 Read the channel list\n")
+        for name in changes:
+            self.write("openspec/changes/" + name + "/proposal.md", "# Proposal\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "openspec")
+        pol = policy(spec_files=["openspec/specs/*/spec.md"], requirement_pattern=r"R\d+(?:\.\d+)?")
+        self.write(".archon/radio-cps-factory.json", json.dumps(pol))
+        self.git("commit", "-q", "-am", "policy")
+        self.git("push", "-q", "origin", "HEAD:main")  # the target already has the project's OpenSpec tree
+        pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        self.gates.init({"preflight": pre, "issue": "7"})
+        reqs = [{"id": "REQ-1", "spec_refs": ["R5.1"], "statement": "width is 8", "acceptance": ["width() == 8"],
+                 "verification": "test", **({"spec_change": True} if spec_change else {})}]
+        reqs += [{"id": "REQ-2", "spec_refs": ["new"], "statement": "t", "acceptance": ["b"], "verification": "test"}] if new else []
+        check = self.spec(requirements=reqs, change_dir=self.CHANGE,
+                          affected_paths=["src/channels.py", "openspec/specs/**", self.CHANGE + "**",
+                                          "openspec/changes/archive/**"])
+        self.assertEqual(check["status"], "READY", check)
+        self.assertEqual(self.gates.approve({"check": check})["status"], "PASS")
+
+    def round(self, files):
+        """One round whose implementer writes files ({path: text}) and widens the channel; the checkpoint's result."""
+        self.gates.round_start({})
+        self.write("src/channels.py", "def width():\n    return 8\n")
+        for name, text in files.items():
+            self.write(name, text)
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        return point, self.gates.read("rounds/1/checkpoint.json")
+
+    def entry(self, record):
+        found = [c for c in record["checks"] if c["id"] == "@openspec"]
+        self.assertEqual(len(found), 1, record["checks"])
+        return found[0]
+
+    def test_an_archived_change_with_updated_specs_passes_and_is_recorded(self):
+        self.approve(new=True)
+        point, record = self.round({
+            self.ALPHA: "# Alpha\n\n### Requirement: R5.1 Read the channel list, eight wide\n",
+            "openspec/specs/gamma/spec.md": "# Gamma\n\n### Requirement: R8.1 Tone\n",
+            "openspec/changes/archive/2026-12-15-7-add-tone/proposal.md": "# Proposal\n"})
+        self.assertEqual((self.entry(record)["exit_code"], point["failing"], point["qa"]), (0, [], True))
+        self.assertEqual(record["openspec"], {"archived": "2026-12-15-7-add-tone", "added": ["R8.1"], "modified": ["R5.1"]})
+        self.gates.save("rounds/1/qa.json", {"coverage": {}, "tests": []})
+        body = self.gates.pr_body(self.gates.approved(), {"commit": record["commit"], "round": 1}, "main")
+        self.assertIn("\n**OpenSpec:** archived openspec/changes/archive/2026-12-15-7-add-tone/; added R8.1; modified R5.1\n",
+                      body)
+
+    def test_an_active_change_left_fails_and_names_it(self):
+        self.approve()
+        point, record = self.round({self.ALPHA: "# Alpha\n\n### Requirement: R5.1 Eight wide\n",
+                                    self.CHANGE + "proposal.md": "# Proposal\n"})
+        self.assertEqual((point["failing"], point["qa"]), (["@openspec"], False))
+        self.assertEqual(self.entry(record)["digest"],
+                         ["error: OpenSpec change openspec/changes/7-add-tone/ is still active: archive it"])
+        self.assertIsNone(record["openspec"]["archived"])
+        self.assertNotIn("8-other", json.dumps(record["checks"]))  # the target's own active change is not the run's
+
+    def test_a_declared_change_without_its_spec_file_fails_and_names_the_requirement(self):
+        self.approve()
+        point, record = self.round({})
+        self.assertEqual(point["failing"], ["@openspec"])
+        self.assertEqual(self.entry(record)["digest"], ["error: REQ-1 changes R5.1 (" + self.ALPHA + "): the change does "
+                                                        "not modify that spec file"])
+        verdict = self.gates.verdict({"start": {"allowed": True}})
+        self.assertFalse(verdict["ready"])
+        brief = self.gates.round_start({})["brief"]
+        brief = json.loads(brief) if isinstance(brief, str) else brief
+        self.assertEqual([c["id"] for c in brief["previous"]["failing_checks"]], ["@openspec"])
+
+    def test_new_behaviour_needs_a_new_requirement_id_in_a_changed_spec_file(self):
+        self.approve(spec_change=False, new=True)
+        _, record = self.round({self.ALPHA: "# Alpha\n\n### Requirement: R5.1 Eight wide\n"})
+        self.assertEqual(self.entry(record)["digest"], ["error: REQ-2 is new behaviour: the change adds no requirement "
+                                                        "ID to the spec files"])
+        self.write(self.ALPHA, "# Alpha\n\n### Requirement: R5.1 Eight wide\n\n### Requirement: R5.2 Tone\n")
+        point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.assertEqual(point["failing"], [])
+        self.assertEqual(self.gates.read("rounds/1/checkpoint.json")["openspec"]["added"], ["R5.2"])
+
+    def test_no_new_behaviour_passes_without_an_openspec_change(self):
+        self.approve(spec_change=False)
+        point, record = self.round({})
+        self.assertEqual((self.entry(record)["exit_code"], point["qa"]), (0, True))
+        self.assertEqual(record["openspec"], {"archived": None, "added": [], "modified": []})
+        self.assertEqual(rcf.openspec_line(record["openspec"]), "**OpenSpec:** no OpenSpec change (no new behaviour)")
+
+    def test_a_reused_checkpoint_makes_the_openspec_entry_again(self):
+        self.approve(spec_change=False)
+        self.round({})
+        with patch.object(self.gates, "openspec_problems", return_value=(["REQ-1 invented"], {})):
+            point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})  # nothing new: checks reused
+        record = self.gates.read("rounds/1/checkpoint.json")
+        self.assertEqual((record["reused_from"], point["failing"]), (1, ["@openspec"]))
+        self.assertEqual(self.entry(record)["digest"], ["error: REQ-1 invented"])
+
+    def test_a_checkpoint_without_the_openspec_entry_is_not_validated(self):
+        self.approve(spec_change=False)
+        self.round({})
+        point = self.gates.read("rounds/1/checkpoint.json")
+        qa = {"status": "PASS", "commit": self.gates.head(), "coverage": {"REQ-1": "PASS"}}
+        self.assertTrue(self.gates.validated(point, qa))
+        point["checks"] = [c for c in point["checks"] if c["id"] != "@openspec"]
+        self.assertFalse(self.gates.validated(point, qa))
+
+    def test_spec_change_is_checked_by_the_specification_gate(self):
+        self.approve(spec_change=False)
+        for value, problem in ((False, "REQ-1: spec_change must be true, or left out"),
+                               ("yes", "REQ-1: spec_change must be true, or left out")):
+            with self.subTest(value):
+                req = {"id": "REQ-1", "spec_refs": ["R5.1"], "statement": "s", "acceptance": ["a"],
+                       "verification": "test", "spec_change": value}
+                check = self.spec(requirements=[req], change_dir=self.CHANGE, affected_paths=[self.CHANGE + "**"])
+                self.assertEqual(check["problems"], [problem])
+        req = {"id": "REQ-1", "spec_refs": ["new"], "statement": "s", "acceptance": ["a"], "verification": "test",
+               "spec_change": True}
+        check = self.spec(requirements=[req], change_dir=self.CHANGE, affected_paths=[self.CHANGE + "**"])
+        self.assertEqual(check["problems"], ['REQ-1: spec_change is implied by ["new"]'])
+
+    def test_a_project_without_openspec_has_no_openspec_rules(self):
+        self.start()
+        req = {"id": "REQ-1", "spec_refs": ["R1"], "statement": "s", "acceptance": ["a"], "verification": "test",
+               "spec_change": True}
+        self.assertEqual(self.spec(requirements=[req])["problems"], ["REQ-1: spec_change needs openspec/"])
+        self.gates.approve({"check": self.spec()})
+        _, record = self.round({})
+        self.assertEqual([c["id"] for c in record["checks"]], ["unit", "conformance"])
+        self.assertNotIn("openspec", record)
+
+
 class ReuseSpecTests(Repo):
     """Issue #82 item 3: a continuation run reuses the approved specification of an earlier run of the project. The
     earlier run's state and artifacts come through Archon; here a stand-in command serves them from a directory."""

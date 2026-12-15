@@ -597,6 +597,8 @@ nodes:
                       type: array
                       items:
                         type: string
+                    spec_change:
+                      type: boolean
                     statement:
                       type: string
                     acceptance:
