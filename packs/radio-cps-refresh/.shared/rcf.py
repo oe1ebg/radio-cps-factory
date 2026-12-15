@@ -6729,7 +6729,7 @@ class Gates:
                       "of #" + number + ", and its diff holds only its own changes once `" + target_branch + "` is "
                       "merged into it. `rcf-refresh` (with `refresh_prs`) or `tools/rcf_refresh.py --apply` merges it once "
                       "the base of this PR is `" + target_branch + "`, and pushes nothing that conflicts or fails a "
-                      "check. You can also merge it by hand or with a run adopted onto this PR."]
+                      "check. You can also merge it by hand."]
         until = ("its checks have passed" if self.policy().get("ci_checks", True)
                  else "it has no conflict with `" + target_branch + "`")
         if base != target_branch:

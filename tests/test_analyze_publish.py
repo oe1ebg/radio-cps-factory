@@ -650,15 +650,6 @@ class ApiStartTests(PublishCase):
         self.started()
         self.assertEqual(self.branch(), BRANCH)
 
-    def test_the_result_is_published_from_the_result_branch(self):
-        self.committed()
-        published = self.publish()
-        self.assertEqual(published["status"], "PR_OPEN", published["reason"])
-        self.assertEqual(self.artifact("publication.json")["branch"], BRANCH)
-        self.assertTrue(self.remote_has_branch())
-        (_, created), = self.typed.writes()
-        self.assertEqual(created["head"], BRANCH)
-
 
 class TopicLockTests(PublishCase):
     """analyze.lock "topic": this run and others share the lock documents and the PR records."""

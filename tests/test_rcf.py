@@ -6822,8 +6822,9 @@ class RunBranchTests(Repo):
 
     def test_a_published_branch_without_an_open_pr_is_left(self):
         self.published_with_a_commit()
+        start = self.gates.head()  # not main: the run's branch is cut at HEAD
         self.init()
-        self.assertEqual(self.branch(), self.RUN)
+        self.assertEqual((self.branch(), self.gates.head()), (self.RUN, start))
 
     def test_a_taken_name_stops_the_run_before_any_agent(self):
         self.git("branch", self.RUN, "main")
