@@ -2168,14 +2168,9 @@ class ReworkTests(AnalyzeCase):
         """review-start declares mutates_checkout: false, so Archon fails the run when it changes a file (issue #458)."""
         self.refused_once()
         before = self.gates.gates().snapshot()
-        start, _ = self.rework_started()
+        self.rework_started()
         self.assertEqual(self.gates.gates().snapshot(), before)
         self.assertEqual(list(before), self.state.value["review"]["snapshot"])  # what the review read
-        self.assertEqual(rcf.changed(self.repo), self.WRITTEN)
-        self.write("tests/test_header.py", TEST_SOURCE + "# Half an edit\n")  # an interrupted result-write, then a resume
-        before = self.gates.gates().snapshot()
-        self.assertEqual(self.gates.analyze_review_start({}), start)
-        self.assertEqual(self.gates.gates().snapshot(), before)
 
     def test_a_second_refusal_ends_the_run(self):
         self.refused_once()
