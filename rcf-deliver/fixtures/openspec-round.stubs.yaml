@@ -1,0 +1,45 @@
+# A round in a project with openspec/ (issue #438). The specification declares a change of behaviour with
+# `spec_change`, which the specification node's output_format must accept. The implementer leaves its OpenSpec change
+# active, so the checkpoint's gate-made check `@openspec` fails: QA, the review and publish are skipped, and the
+# verdict ends the run like any failed check. The QA, review and publish nodes have no stub.
+fixture:
+  expect: cancelled
+  inputs: {issue: "7"}
+  reached: [specification, spec-check, implement, checkpoint, verdict, finish, result]
+  resolved-text-contains:
+    implement: BRIEF-TEXT
+preflight: {ready: true}
+init:
+  order_id: order-1
+  oracle: false
+  oracles: []
+  openspec: {present: true, config: openspec/config.yaml, active: [], mine: [], issue: 7}
+denials: {written: true}
+baseline: {status: PASS, failing: []}
+answers: {answers: [], withheld: [], unanswered: []}
+specification:
+  status: READY
+  title: Add a tone field
+  commit_message: "feat: add a tone field"
+  summary: The channel editor gains a tone field.
+  requirements:
+    - {id: REQ-1, spec_refs: [R5.1], spec_change: true, statement: The editor stores the tone., acceptance: [The tone survives a round trip.], verification: test}
+  affected_paths: [src/channel.txt, openspec/specs/**, openspec/changes/7-add-tone/**, openspec/changes/archive/**]
+  change_dir: openspec/changes/7-add-tone/
+  dependencies: []
+  decisions: []
+  questions: []
+spec-check: {status: READY, approval_required: false, owner: false, review: REVIEW-TEXT}
+spec-decide: {status: SPECIFY, specify: true, round: 1, brief: "none: this is the first specification", reason: ""}
+spec-result: {status: PASS, reason: Approved}
+start: {allowed: true, round: 1, implement: true, safety: false, model: sonnet, brief: BRIEF-TEXT}
+implement: {status: DONE, summary: Added the field and its OpenSpec change.}
+checkpoint: {qa: false, failing: ["@openspec"]}
+verdict: {ready: false, stop: true, reason: Round limit exhausted}
+radio-plan: {ready: false, reason: no radio requirement, session: ""}
+finish: {}
+result: {ready: false, detail: DETAIL-TEXT}
+request: {request: "# Add a tone field\n\nISSUE-BODY-TEXT", issue: 7, source: issue, label_actor: some-owner, labeled_at: "2026-01-01T00:00:00Z"}
+issue-start: {posted: true, reason: ""}
+issue-end: {posted: true, reason: ""}
+issue-failed: {posted: false, reason: not_failed}

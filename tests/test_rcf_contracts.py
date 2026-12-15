@@ -1091,7 +1091,7 @@ class SkillTests(unittest.TestCase):
 
 
 OPENSPEC_GUARD = "has `openspec/` at its root"
-OPENSPEC_QUOTES = {"rcf-deliver/commands/qa.md": [1, 2, 3], "rcf-deliver/commands/review-lens.md": [1, 2, 3],
+OPENSPEC_QUOTES = {"rcf-deliver/commands/implement.md": [2], "rcf-deliver/commands/qa.md": [1, 2, 3], "rcf-deliver/commands/review-lens.md": [1, 2, 3],
                    "rcf-deliver/commands/review-verify.md": [1, 2, 3], "rcf-deliver/commands/review-route.md": [3],
                    "rcf-triage/commands/classify.md": [4]}
 
