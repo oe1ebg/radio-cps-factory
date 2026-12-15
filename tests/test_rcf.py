@@ -1270,7 +1270,8 @@ class OpenSpecChangeTests(Repo):
         self.assertEqual([r["spec_refs"] for r in spec["requirements"]], [["R5.1"], ["new"]])
         self.assertIn("OpenSpec change: " + self.NEW + " (new)", (self.gates.artifacts / "00-specification.md").read_text())
         report = {**self.gates.read("spec.json"), "status": "READY", "questions": []}
-        self.assertIn("OpenSpec change: " + self.NEW + " (new)", self.gates.spec_check({"report": report})["ask"]["extras"])
+        self.assertIn("OpenSpec change: " + self.NEW + " (new); the run archives it",
+                      self.gates.spec_check({"report": report})["ask"]["extras"])
 
     def test_a_missing_change_dir_is_refused(self):
         self.project()
@@ -1340,7 +1341,9 @@ class OpenSpecRoundTests(Repo):
     CHANGE = "openspec/changes/7-add-tone/"
     ALPHA = "openspec/specs/alpha/spec.md"
 
-    def approve(self, spec_change=True, new=False, changes=("8-other",)):
+    def approve(self, spec_change=True, new=False, changes=("8-other",), parent=None):
+        """Init and an approved specification. parent: the ALPHA text of a local commit that the target lacks, as in
+        a stacked run."""
         self.write(self.ALPHA, "# Alpha\n\n### Requirement: R5.1 Read the channel list\n")
         for name in changes:
             self.write("openspec/changes/" + name + "/proposal.md", "# Proposal\n")
@@ -1350,6 +1353,9 @@ class OpenSpecRoundTests(Repo):
         self.write(".archon/radio-cps-factory.json", json.dumps(pol))
         self.git("commit", "-q", "-am", "policy")
         self.git("push", "-q", "origin", "HEAD:main")  # the target already has the project's OpenSpec tree
+        if parent:
+            self.write(self.ALPHA, parent)
+            self.git("commit", "-q", "-am", "stack parent")
         pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
                "identity_public": self.gates.identity()}
         self.gates.init({"preflight": pre, "issue": "7"})
@@ -1371,6 +1377,15 @@ class OpenSpecRoundTests(Repo):
         point = self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
         return point, self.gates.read("rounds/1/checkpoint.json")
 
+    def line(self, record):
+        """The OpenSpec line of the PR body, which must pass the filter that publish runs on the body."""
+        self.gates.save("rounds/1/qa.json", {"coverage": {}, "tests": []})
+        body = self.gates.pr_body(self.gates.approved(), {"commit": record["commit"], "round": 1}, "main")
+        found = [x for x in body.splitlines() if x.startswith("**OpenSpec:** ")]
+        self.assertEqual(len(found), 1, body)
+        self.assertEqual(rcf.leakguard.scan_outbound({"body": found[0]}, self.gates.terms()), [])
+        return found[0].removeprefix("**OpenSpec:** ")
+
     def entry(self, record):
         found = [c for c in record["checks"] if c["id"] == "@openspec"]
         self.assertEqual(len(found), 1, record["checks"])
@@ -1383,11 +1398,23 @@ class OpenSpecRoundTests(Repo):
             "openspec/specs/gamma/spec.md": "# Gamma\n\n### Requirement: R8.1 Tone\n",
             "openspec/changes/archive/2026-12-15-7-add-tone/proposal.md": "# Proposal\n"})
         self.assertEqual((self.entry(record)["exit_code"], point["failing"], point["qa"]), (0, [], True))
-        self.assertEqual(record["openspec"], {"archived": "2026-12-15-7-add-tone", "added": ["R8.1"], "modified": ["R5.1"]})
-        self.gates.save("rounds/1/qa.json", {"coverage": {}, "tests": []})
-        body = self.gates.pr_body(self.gates.approved(), {"commit": record["commit"], "round": 1}, "main")
-        self.assertIn("\n**OpenSpec:** archived openspec/changes/archive/2026-12-15-7-add-tone/; added R8.1; modified R5.1\n",
-                      body)
+        self.assertEqual(record["openspec"], {"archived": "2026-12-15-7-add-tone", "added": ["R8.1"],
+                                              "modified": ["R5.1"], "undeclared": []})
+        self.assertEqual(self.line(record),
+                         "archived openspec/changes/archive/2026-12-15-7-add-tone/; added R8.1; modified R5.1")
+
+    def test_the_pr_line_names_a_spec_edit_that_no_requirement_declares(self):
+        self.approve(spec_change=False)
+        _, record = self.round({self.ALPHA: "# Alpha\n\n### Requirement: R5.1 Eight wide\n"})
+        self.assertEqual(self.entry(record)["exit_code"], 0)
+        self.assertEqual(self.line(record), "no archived change; changed spec files that no requirement declares: "
+                         + self.ALPHA)
+
+    def test_the_pr_line_says_when_a_declared_change_is_not_archived(self):
+        self.approve()
+        _, record = self.round({self.ALPHA: "# Alpha\n\n### Requirement: R5.1 Eight wide\n"})
+        self.assertEqual(self.entry(record)["exit_code"], 0)
+        self.assertEqual(self.line(record), "no archived change; modified R5.1")
 
     def test_an_active_change_left_fails_and_names_it(self):
         self.approve()
@@ -1438,6 +1465,30 @@ class OpenSpecRoundTests(Repo):
                                                         "ID to the spec files"])
         self.assertEqual(record["openspec"]["added"], [])
 
+    def test_an_id_of_the_stack_parent_is_not_the_runs_own(self):
+        """The target lacks the stack parent's ID, so only init's base knows it."""
+        text = "# Alpha\n\n### Requirement: R5.1 %s\n\n### Requirement: R5.3 Scan\n"
+        self.approve(spec_change=False, new=True, parent=text % "Read the channel list")
+        _, record = self.round({self.ALPHA: text % "Eight wide"})
+        self.assertEqual(self.entry(record)["digest"], ["error: REQ-2 is new behaviour: the change adds no requirement "
+                                                        "ID to the spec files"])
+        self.assertEqual(record["openspec"]["added"], [])
+
+    def test_a_continued_change_is_archived_when_no_requirement_declares_one(self):
+        """The review, the gate and the PR line agree: an active change_dir is archived whatever is declared."""
+        self.approve(spec_change=False, changes=("7-add-tone",))
+        review = (self.gates.artifacts / "00-specification.md").read_text()
+        self.assertIn("OpenSpec change: " + self.CHANGE + " (continued); the run archives it", review)
+        self.assertNotIn("none is written", review)
+        _, record = self.round({})
+        self.assertEqual(self.entry(record)["digest"],
+                         ["error: OpenSpec change openspec/changes/7-add-tone/ is still active: archive it"])
+        shutil.move(self.repo / self.CHANGE, self.repo / "openspec/changes/archive/2026-12-15-7-add-tone")
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        record = self.gates.read("rounds/1/checkpoint.json")
+        self.assertEqual(self.entry(record)["exit_code"], 0)
+        self.assertEqual(self.line(record), "archived openspec/changes/archive/2026-12-15-7-add-tone/")
+
     def test_the_review_shows_the_declared_change(self):
         self.approve()
         review = (self.gates.artifacts / "00-specification.md").read_text()
@@ -1455,8 +1506,8 @@ class OpenSpecRoundTests(Repo):
         self.approve(spec_change=False)
         point, record = self.round({})
         self.assertEqual((self.entry(record)["exit_code"], point["qa"]), (0, True))
-        self.assertEqual(record["openspec"], {"archived": None, "added": [], "modified": []})
-        self.assertEqual(rcf.openspec_line(record["openspec"]), "**OpenSpec:** no OpenSpec change (no new behaviour)")
+        self.assertEqual(record["openspec"], {"archived": None, "added": [], "modified": [], "undeclared": []})
+        self.assertEqual(self.line(record), "no OpenSpec change (no new behaviour)")
 
     def test_a_reused_checkpoint_makes_the_openspec_entry_again(self):
         self.approve(spec_change=False)

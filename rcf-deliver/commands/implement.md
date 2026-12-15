@@ -35,10 +35,10 @@ Only when the checkout has `openspec/` at its root: then the approved specificat
 
 **Behaviour without spec.** A change that adds or alters behaviour and changes neither the capability spec in `openspec/specs/` that describes it nor a spec delta under `openspec/changes/` is a finding.
 
-- When a requirement has `spec_change: true` or `spec_refs` `["new"]`, write the OpenSpec change in `change_dir` before the code: `proposal.md`, the delta specs under `specs/`, `tasks.md` and, when the change needs one, `design.md`. Follow the project's `openspec/config.yaml` when it has one. Tick each task in `tasks.md` when it is done.
+- When a requirement has `spec_change: true` or `spec_refs` `["new"]`, write the OpenSpec change in `change_dir` before the code, or continue the one that is already there: `proposal.md`, the delta specs under `specs/`, `tasks.md` and, when the change needs one, `design.md`. Follow the project's `openspec/config.yaml` when it has one. Tick each task in `tasks.md` when it is done.
 - Run the project's own spec check when the policy's `checks` has one, by its id, as for any check. You get no other OpenSpec tool.
-- Before you return, archive the change: apply its deltas to the capability specs in `openspec/specs/` and move `change_dir` to `openspec/changes/archive/<YYYY-MM-DD>-<name>/`, the way the project's earlier archived changes are laid out.
-- When no requirement has `spec_change` and none is `["new"]`, write no OpenSpec change, and say `no OpenSpec change: no new behaviour` in `summary`.
+- Before you return, archive the change. Do this also when `change_dir` was already in the checkout and no requirement declares a change of behaviour: the gate fails a round that leaves it active. To archive it, apply its deltas to the capability specs in `openspec/specs/` and move `change_dir` to `openspec/changes/archive/<YYYY-MM-DD>-<name>/`, the way the project's earlier archived changes are laid out.
+- When no requirement has `spec_change`, none is `["new"]` and `change_dir` is not in the checkout, write no OpenSpec change, and say `no OpenSpec change: no new behaviour` in `summary`.
 - The gate checks at every round, at your commit: no active change is left under `openspec/changes/` that the target does not already have; every ID in the `spec_refs` of a requirement with `spec_change` sits in a spec file you modified; each `["new"]` requirement adds a requirement ID to a spec file you modified. A failure comes back in the next brief as the failing check `@openspec`, with lines that name the change directory or the requirement and the ID.
 
 ## Boundaries (the gate enforces them and undoes violations)

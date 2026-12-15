@@ -806,12 +806,16 @@ def active_changes(cwd: Path, rev: str) -> list[str]:
 
 
 def openspec_line(record: dict[str, Any]) -> str:
-    """The PR body's line from the checkpoint's OpenSpec record (Gates.openspec_problems): the archived change and the
-    requirement IDs it added or modified, or that the change has no OpenSpec change."""
-    parts = [label + " " + value for label, value in (
-        ("archived", OPENSPEC_CHANGES + "archive/" + record["archived"] + "/" if record.get("archived") else ""),
-        ("added", ", ".join(record.get("added") or [])), ("modified", ", ".join(record.get("modified") or []))) if value]
-    return "**OpenSpec:** " + ("; ".join(parts) if parts else "no OpenSpec change (no new behaviour)")
+    """The PR body's line from the checkpoint's OpenSpec record (Gates.openspec_problems): the archived change or that
+    there is none, the requirement IDs added and modified, and the changed spec files that no requirement declares. Only
+    a run that changed no spec file and archived no change has no new behaviour."""
+    if not any(record.values()):
+        return "**OpenSpec:** no OpenSpec change (no new behaviour)"
+    return "**OpenSpec:** " + "; ".join(
+        ["archived " + OPENSPEC_CHANGES + "archive/" + record["archived"] + "/" if record["archived"] else "no archived change"]
+        + [label + " " + ", ".join(record[key]) for key, label in (
+            ("added", "added"), ("modified", "modified"),
+            ("undeclared", "changed spec files that no requirement declares:")) if record[key]])
 
 
 # Path globs, as in gitignore: `*` and `?` stay within one path segment, `[...]` is one character of a segment,
@@ -4016,11 +4020,14 @@ class Gates:
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", []),
                 **({"change_dir": change} if change else {}), **({"trailers": trailers} if trailers else {}),
                 **({"baseline_failing_allowed": allowed} if allowed else {})}
-        # Whether the implementer writes an OpenSpec change: only for a declared change of behaviour.
+        # The run has an OpenSpec change to archive when its change directory is already active, whatever the
+        # requirements declare, or when a requirement declares a change of behaviour (openspec_problems).
         declared = any(r.get("spec_change") is True or r.get("spec_refs") == ["new"] for r in reqs if isinstance(r, dict))
-        change_line = (["OpenSpec change: " + str(change) + (" (continued)" if str(change)[len(OPENSPEC_CHANGES):-1]
-                        in facts.get("active", []) else " (new)") if declared else
-                        "OpenSpec change: none is written (no requirement has spec_change or [\"new\"])"] if change else [])
+        change_line = ([] if not change else
+                       ["OpenSpec change: " + str(change) + " (continued); the run archives it"]
+                       if str(change)[len(OPENSPEC_CHANGES):-1] in facts.get("active", []) else
+                       ["OpenSpec change: " + str(change) + " (new); the run archives it"] if declared else
+                       ["OpenSpec change: none is written (no requirement has spec_change or [\"new\"])"])
         # Information for the owner only: it never stops the specification or changes it (issue #186).
         companions = self.companions(affected, 10) if affected else []
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
@@ -4874,8 +4881,9 @@ class Gates:
         2. Every spec_refs ID of a requirement with spec_change: true is held by a spec file that the run changed
         (spec_index of init's base and of reference). 3. A ["new"] requirement: a spec file that the run changed holds
         an ID that neither init's base nor reference has. Returns the problems, which name change directories, IDs and
-        spec paths only, and the record for the PR body: the archived change (a directory openspec/changes/archive/[<date>-]<own>/), the IDs
-        added and the IDs found modified."""
+        spec paths only, and the record for the PR body: the change the run archived (a directory
+        openspec/changes/archive/[<date>-]<own>/ with a file the run changed), the IDs added, the IDs found modified,
+        and the changed spec files that no requirement declares (undeclared)."""
         context, policy = self.context(), self.policy()
         change = str(spec.get("change_dir") or "")
         own = change[len(OPENSPEC_CHANGES):-1] or None
@@ -4890,24 +4898,30 @@ class Gates:
             base[name] = base.get(name, set()) | set(ids)
         files, known = set(self.own_files(reference)), {i for ids in base.values() for i in ids}
         now = spec_index(self.cwd, paths, policy, "HEAD")
-        modified = []
+        specs = {name for name in files if name in base or name in now or name.startswith("openspec/specs/")}
+        fresh = {name for name, ids in now.items() if name in files and set(ids) - known}
+        modified, declared = set(), set()
         for r in spec["requirements"]:
             if r["spec_refs"] == ["new"]:
-                if not any(set(ids) - known for name, ids in now.items() if name in files):
+                declared |= fresh
+                if not fresh:
                     problems.append(r["id"] + " is new behaviour: the change adds no requirement ID to the spec files")
                 continue
             for ref in r["spec_refs"] if r.get("spec_change") is True else []:
                 held = [name for name, ids in base.items() if ref in ids]
+                declared |= files & set(held)
                 if files & set(held):
-                    modified.append(ref)
+                    modified.add(ref)
                 else:
                     problems.append(r["id"] + " changes " + ref + " (" + ", ".join(held) + "): the change does not "
                                     "modify that spec file")
-        archived = [name for name in tree_dirs(self.cwd, "HEAD", OPENSPEC_CHANGES + "archive/")
-                    if own and re.fullmatch(r"(\d{4}-\d{2}-\d{2}-)?" + re.escape(own), name)]
+        archive = OPENSPEC_CHANGES + "archive/"
+        archived = [name for name in tree_dirs(self.cwd, "HEAD", archive)
+                    if own and re.fullmatch(r"(\d{4}-\d{2}-\d{2}-)?" + re.escape(own), name)
+                    and any(f.startswith(archive + name + "/") for f in files)]
         return problems, {"archived": archived[-1] if archived else None,
                           "added": sorted({i for ids in now.values() for i in ids} - known),
-                          "modified": sorted(set(modified))}
+                          "modified": sorted(modified), "undeclared": sorted(specs - declared)}
 
     def generate(self, policy: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
         """Run the policy's generate commands in the checkout, without device access unless the policy allows it. A

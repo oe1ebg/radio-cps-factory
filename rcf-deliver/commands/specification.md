@@ -23,7 +23,7 @@ When `openspec.present` in the run context is `true`, the project keeps its spec
 - When `openspec.mine` names a change, the branch already has this issue's active change. Continue it: set `change_dir` to `openspec/changes/<that name>/`, read its files, and do not open a second change.
 - List `<change_dir>**` in `affected_paths`, for example `openspec/changes/7-add-tone/**`.
 - Set `spec_change: true` on a requirement that adds or alters behaviour that a requirement in its `spec_refs` describes. Leave it out otherwise. `["new"]` always declares a change of behaviour; do not set `spec_change` there. The gate holds every round to it: each ID in the `spec_refs` of such a requirement must sit in a spec file that the change modifies, and a `["new"]` requirement must add a requirement ID to a spec file.
-- When a requirement has `spec_change` or is `["new"]`, the implementer writes the OpenSpec change and archives it. Then also list `openspec/changes/archive/**` and the capability spec files it updates (or the globs of new ones) in `affected_paths`. When no requirement has either, the change writes no OpenSpec change.
+- The implementer archives an OpenSpec change when a requirement has `spec_change` or is `["new"]`, and also when `change_dir` is already in `openspec.active`, whatever the requirements declare. In both cases also list `openspec/changes/archive/**` and the capability spec files that the change updates (or the globs of new ones) in `affected_paths`. In every other case the run writes no OpenSpec change.
 
 When `openspec.present` is not `true`, leave `change_dir` and `spec_change` out. The gate refuses them there.
 
