@@ -22,9 +22,20 @@ You can only read and search files. Run nothing, change nothing, post nothing. J
 Report only what you proved:
 
 - a wrong outcome that a reachable input or state produces, against a requirement, an existing contract or a supported caller;
-- or a violation of a rule that the project's own files state. A preference that no file states is not a rule.
+- or a violation of a rule that the project's own files state. A preference that no file states is not a rule;
+- or, when the checkout has `openspec/` at its root, a breach of one of the OpenSpec rules below; start the finding's `text` with the rule's name.
 
 Name the line, the path that reaches it, the wrong outcome and the smallest correction. When your reasoning says "might" or "could", read further or drop it. A risk that no supported path reaches today is no finding.
+
+## OpenSpec rules
+
+Only when the checkout has `openspec/` at its root. A scenario is a `#### Scenario:` block in a capability spec `openspec/specs/<capability>/spec.md`. The `code` lens reports rules 1 and 2, the `tests` lens rule 3.
+
+1. **Broken scenario.** A change after which a scenario in `openspec/specs/` no longer holds is a defect.
+2. **Behaviour without spec.** A change that adds or alters behaviour and changes neither the capability spec in `openspec/specs/` that describes it nor a spec delta under `openspec/changes/` is a finding.
+3. **Scenario without test.** Every scenario that a change adds or modifies has a test that checks it, or the change names it as a manual check.
+
+A rule 2 finding goes at the changed line of the behaviour. A rule 3 finding goes at the scenario's line in the spec hunk, or at the changed line of the behaviour when the scenario is unchanged but its behaviour changed.
 
 ## Your lens
 

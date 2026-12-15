@@ -8,3 +8,4 @@ This profile covers a repository that holds an Archon workflow pack. The build r
 - **Public repository.** No credentials, personal addresses, machine paths, usernames or private data in code, tests, docs, commits or the pull request.
 - **Commits.** Conventional Commits, signed by the automation identity. The pull request body has one `Fixes #<n>` line per issue it resolves. Never force-push, never rewrite history.
 - **Bug fixes.** The rule is *Bug items* in `docs/profiles.md`, four folders above this file. The first commit adds only the reproducing test. The fix follows in later commits. For a waived bug, the pull request body links the waiver comment.
+- **OpenSpec.** In a repository with `openspec/` at its root, the rules are *OpenSpec rules* in `docs/profiles.md`, four folders above this file. The build applies what that section says for build.
