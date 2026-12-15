@@ -2141,15 +2141,15 @@ class ReworkTests(AnalyzeCase):
         self.assertNotIn("result_check", state)
         self.assertNotIn("result_codes", state)
         self.assertEqual((state["result_rework"]["round"], state["result_rework"]["codes"]), (1, ["test"]))
-        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual(rcf.changed(self.repo), self.WRITTEN)
         self.assertTrue((self.root / "artifacts" / "result" / "rework" / "withheld" / "tests" / "test_header.py").is_file())
         self.assertIn("Analysis result sent back once: test", self.notices)
         self.assertEqual(self.check(), first)  # recorded: the same answer, and the checkout stays as it is
-        self.assertEqual(rcf.changed(self.repo), [])
+        self.assertEqual(rcf.changed(self.repo), self.WRITTEN)
         start, brief = self.rework_started()
-        self.assertEqual((brief["codes"], brief["restored"], brief["left_out"]), (["test"], self.WRITTEN, []))
+        self.assertEqual((brief["codes"], brief["in_checkout"], brief["left_out"]), (["test"], self.WRITTEN, []))
         self.assertEqual((self.repo / "tests" / "test_header.py").read_text(encoding="utf-8"), self.READER)
-        self.assertEqual(self.gates.analyze_review_start({}), start)  # a resumed round restores nothing twice
+        self.assertEqual(self.gates.analyze_review_start({}), start)  # a resumed round starts the same
         self.write("tests/test_header.py", TEST_SOURCE)
         _, _, gate = self.reviewed()
         self.assertEqual((gate["rewrite"], gate["ask"]), (False, False))
@@ -2201,9 +2201,9 @@ class ReworkTests(AnalyzeCase):
         self.reviewed()
         self.to_check()
         self.assertEqual(self.check()["status"], "REWORK")
-        _, brief = self.rework_started()
-        self.assertEqual((brief["codes"], brief["restored"], brief["left_out"]), (["scope"], self.WRITTEN, ["check.py"]))
         self.assertEqual(rcf.changed(self.repo), self.WRITTEN)
+        _, brief = self.rework_started()
+        self.assertEqual((brief["codes"], brief["in_checkout"], brief["left_out"]), (["scope"], self.WRITTEN, ["check.py"]))
 
     def test_the_rework_input_holds_codes_problem_lines_and_paths_only(self):
         self.refused_once(test=TEST_SOURCE + "# " + self.PLANTED + "\nNAME = 'sample-a.bin'\n")
