@@ -4877,26 +4877,33 @@ class Gates:
 
     def openspec_problems(self, spec: dict[str, Any], reference: str) -> tuple[list[str], dict[str, Any]]:
         """The OpenSpec rules of a project with openspec/, at HEAD, against the files this run changed since reference
-        (own_files). 1. No active change is left that reference does not have; the run's own change_dir always counts.
-        2. Every spec_refs ID of a requirement with spec_change: true is held by a spec file that the run changed
-        (spec_index of init's base and of reference). 3. A ["new"] requirement: a spec file that the run changed holds
-        an ID that neither init's base nor reference has. Returns the problems, which name change directories, IDs and
-        spec paths only, and the record for the PR body: the change the run archived (a directory
-        openspec/changes/archive/[<date>-]<own>/ with a file the run changed), the IDs added, the IDs found modified,
-        and the changed spec files that no requirement declares (undeclared)."""
+        (own_files) and the IDs known without it: those of init's base and of reference (spec_index). When the PR also
+        holds an earlier run's commits (a carried branch, or the run's own open PR), they count as the run's: the files
+        are the PR's diff against reference, and only reference's IDs are known.
+        1. No active change is left that reference does not have; the run's own change_dir always counts.
+        2. Every spec_refs ID of a requirement with spec_change: true is held by a spec file that the run changed.
+        3. A ["new"] requirement: a spec file that the run changed holds an ID that is not known.
+        Returns the problems, which name change directories, IDs and spec paths only, and the record for the PR body:
+        the archived change (a directory openspec/changes/archive/[<date>-]<own>/ with a file the run changed), the IDs
+        added, the IDs found modified, and the changed spec files that no requirement declares (undeclared)."""
         context, policy = self.context(), self.policy()
         change = str(spec.get("change_dir") or "")
         own = change[len(OPENSPEC_CHANGES):-1] or None
         kept = set(active_changes(self.cwd, reference)) - {own}
         problems = ["OpenSpec change " + OPENSPEC_CHANGES + name + "/ is still active: archive it"
                     for name in active_changes(self.cwd, "HEAD") if name not in kept]
-        # The IDs known before this run's change: init's base and the target tree the round merged. A sibling run's
-        # IDs that came in with the target are not this run's.
+        # base finds the spec file of a declared ID: init's tree and the target tree the round merged. The known IDs are
+        # the ones this change did not add: a sibling run's ID that came in with the target is not this run's.
         paths = spec_paths(self.cwd, policy)
         base = {name: set(ids) for name, ids in context["spec_index"].items()}
-        for name, ids in spec_index(self.cwd, paths, policy, reference).items():
+        merged = spec_index(self.cwd, paths, policy, reference)
+        for name, ids in merged.items():
             base[name] = base.get(name, set()) | set(ids)
-        files, known = set(self.own_files(reference)), {i for ids in base.values() for i in ids}
+        if (context.get("pr_base") or {}).get("carried") or (context.get("stack_parent") or {}).get("status") == "CONTINUES":
+            diff = git(self.cwd, "diff", "--name-only", "--no-renames", "-z", reference + "...HEAD")
+            files, known = {f for f in diff.split("\0") if f}, {i for ids in merged.values() for i in ids}
+        else:
+            files, known = set(self.own_files(reference)), {i for ids in base.values() for i in ids}
         now = spec_index(self.cwd, paths, policy, "HEAD")
         specs = {name for name in files if name in base or name in now or name.startswith("openspec/specs/")}
         fresh = {name for name, ids in now.items() if name in files and set(ids) - known}
@@ -4919,9 +4926,9 @@ class Gates:
         archived = [name for name in tree_dirs(self.cwd, "HEAD", archive)
                     if own and re.fullmatch(r"(\d{4}-\d{2}-\d{2}-)?" + re.escape(own), name)
                     and any(f.startswith(archive + name + "/") for f in files)]
-        return problems, {"archived": archived[-1] if archived else None,
-                          "added": sorted({i for ids in now.values() for i in ids} - known),
-                          "modified": sorted(modified), "undeclared": sorted(specs - declared)}
+        added = {i for ids in now.values() for i in ids} - known
+        return problems, {"archived": archived[-1] if archived else None, "added": sorted(added),
+                          "modified": sorted(modified - added), "undeclared": sorted(specs - declared)}
 
     def generate(self, policy: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
         """Run the policy's generate commands in the checkout, without device access unless the policy allows it. A

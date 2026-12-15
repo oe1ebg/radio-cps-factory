@@ -1340,10 +1340,12 @@ class OpenSpecRoundTests(Repo):
     changes its spec file. The checkpoint record keeps what the PR body says about the change."""
     CHANGE = "openspec/changes/7-add-tone/"
     ALPHA = "openspec/specs/alpha/spec.md"
+    ARCHIVED = "openspec/changes/archive/2026-12-14-7-add-tone/"
 
-    def approve(self, spec_change=True, new=False, changes=("8-other",), parent=None):
+    def approve(self, spec_change=True, new=False, changes=("8-other",), parent=None, earlier=None, ref="R5.1"):
         """Init and an approved specification. parent: the ALPHA text of a local commit that the target lacks, as in
-        a stacked run."""
+        a stacked run. earlier: an earlier run's commit that rewords R5.1, adds R5.2 and archives the change, on a
+        local-only branch that this run carries ("carried") or on this run's branch with an open PR ("continued")."""
         self.write(self.ALPHA, "# Alpha\n\n### Requirement: R5.1 Read the channel list\n")
         for name in changes:
             self.write("openspec/changes/" + name + "/proposal.md", "# Proposal\n")
@@ -1356,17 +1358,30 @@ class OpenSpecRoundTests(Repo):
         if parent:
             self.write(self.ALPHA, parent)
             self.git("commit", "-q", "-am", "stack parent")
+        if earlier:
+            run = self.git("rev-parse", "--abbrev-ref", "HEAD")
+            if earlier == "carried":
+                self.git("switch", "-q", "-c", "archon/task-earlier")
+            self.write(self.ALPHA, "# Alpha\n\n### Requirement: R5.1 Eight wide\n\n### Requirement: R5.2 Tone\n")
+            self.write(self.ARCHIVED + "proposal.md", "# Proposal\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "earlier run")
+            self.git("switch", "-q", run)
         pre = {"ready": True, "policy": rcf.validate_policy(pol), "policy_digest": "d", "pack_digest": "p",
                "identity_public": self.gates.identity()}
-        self.gates.init({"preflight": pre, "issue": "7"})
-        reqs = [{"id": "REQ-1", "spec_refs": ["R5.1"], "statement": "width is 8", "acceptance": ["width() == 8"],
+        with patch.object(self.gates, "stack_parent", return_value={
+                "status": "CONTINUES" if earlier == "continued" else "NONE", "branch": "main"}):
+            self.gates.init({"preflight": pre, "issue": "7",
+                             **({"target_ref": "refs/heads/archon/task-earlier"} if earlier == "carried" else {})})
+        reqs = [{"id": "REQ-1", "spec_refs": [ref], "statement": "width is 8", "acceptance": ["width() == 8"],
                  "verification": "test", **({"spec_change": True} if spec_change else {})}]
         reqs += [{"id": "REQ-2", "spec_refs": ["new"], "statement": "t", "acceptance": ["b"], "verification": "test"}] if new else []
         check = self.spec(requirements=reqs, change_dir=self.CHANGE,
                           affected_paths=["src/channels.py", "openspec/specs/**", self.CHANGE + "**",
                                           "openspec/changes/archive/**"])
         self.assertEqual(check["status"], "READY", check)
-        self.assertEqual(self.gates.approve({"check": check})["status"], "PASS")
+        decision = {"decision": {"decision": "approve"}} if earlier == "carried" else {}  # it always asks the owner
+        self.assertEqual(self.gates.approve({"check": check, **decision})["status"], "PASS")
 
     def round(self, files):
         """One round whose implementer writes files ({path: text}) and widens the channel; the checkpoint's result."""
@@ -1473,6 +1488,36 @@ class OpenSpecRoundTests(Repo):
         self.assertEqual(self.entry(record)["digest"], ["error: REQ-2 is new behaviour: the change adds no requirement "
                                                         "ID to the spec files"])
         self.assertEqual(record["openspec"]["added"], [])
+
+    def test_the_pr_line_names_what_an_earlier_run_left_in_the_pr(self):
+        """The PR of a carried branch holds the earlier run's commits; this run changes only code."""
+        self.approve(spec_change=False, earlier="carried")
+        self.assertEqual(self.gates.context()["pr_base"]["carried"]["commits"], 1)
+        _, record = self.round({})
+        self.assertEqual(self.entry(record)["exit_code"], 0)
+        self.assertEqual(self.line(record), "archived " + self.ARCHIVED + "; added R5.2; changed spec files that no "
+                         "requirement declares: " + self.ALPHA)
+
+    def test_a_carried_spec_edit_satisfies_the_declared_changes(self):
+        """reuse_spec brings the requirements along; their spec edits are in the earlier run's commits."""
+        self.approve(new=True, earlier="carried")
+        _, record = self.round({})
+        self.assertEqual((self.entry(record)["exit_code"], self.entry(record)["digest"]), (0, []))
+        self.assertEqual(self.line(record), "archived " + self.ARCHIVED + "; added R5.2; modified R5.1")
+
+    def test_a_continued_pr_is_judged_as_a_whole(self):
+        self.approve(new=True, earlier="continued")
+        self.assertEqual(self.gates.context()["stack_parent"]["status"], "CONTINUES")
+        _, record = self.round({})
+        self.assertEqual((self.entry(record)["exit_code"], self.entry(record)["digest"]), (0, []))
+        self.assertEqual(self.line(record), "archived " + self.ARCHIVED + "; added R5.2; modified R5.1")
+
+    def test_a_requirement_may_change_an_id_that_the_earlier_run_added(self):
+        """The specification gate knows R5.2 from init's tree; the target does not have it. For the PR it is added."""
+        self.approve(earlier="carried", ref="R5.2")
+        _, record = self.round({})
+        self.assertEqual((self.entry(record)["exit_code"], self.entry(record)["digest"]), (0, []))
+        self.assertEqual(self.line(record), "archived " + self.ARCHIVED + "; added R5.2")
 
     def test_a_continued_change_is_archived_when_no_requirement_declares_one(self):
         """The review, the gate and the PR line agree: an active change_dir is archived whatever is declared."""
