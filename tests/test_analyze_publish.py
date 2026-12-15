@@ -606,6 +606,51 @@ class PublishTests(PublishCase):
         self.assertEqual(self.gates.analyze_result({})["status"], "OPEN")
 
 
+class ApiStartTests(PublishCase):
+    """Issue #446: Archon cuts archon/task-web-worker-<n> for a run started through the serve API. Preflight puts the
+    checkout on the run's result branch (BRANCH), or refuses before any agent runs."""
+    API = "archon/task-web-worker-1"
+
+    def setUp(self):
+        super().setUp()
+        self.git("switch", "-q", "-c", self.API, "main")
+        self.git("branch", "-q", "-D", BRANCH)
+
+    def branch(self):
+        return self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+
+    def test_preflight_moves_to_the_result_branch_at_head_once(self):
+        start = self.head()
+        for _ in range(2):  # a gate that runs again finds the branch and changes nothing
+            self.started()
+            self.assertEqual((self.branch(), self.head()), (BRANCH, start))
+            self.assertEqual(self.git("rev-parse", self.API).strip(), start)
+
+    def test_a_taken_name_is_refused_before_the_coverage_and_the_lock(self):
+        self.git("branch", BRANCH, "main")
+        with self.forge(), patch.object(self.gates, "coverage") as coverage:
+            result = self.gates.analyze_preflight({})
+        self.assertFalse(result["ready"])
+        problem, = result["problems"]
+        self.assertIn("branch " + BRANCH + " could not be created", problem)
+        self.assertEqual((self.branch(), self.lock.value, self.gh_calls), (self.API, {}, []))
+        coverage.assert_not_called()
+
+    def test_local_publication_keeps_the_branch(self):
+        self.write_policy(publication="local")
+        self.git("commit", "-qam", "local")
+        self.started()
+        self.assertEqual(self.branch(), self.API)
+
+    def test_lock_topic_moves_too(self):
+        policy = base.whole_policy(publication="pull-request", **TopicLockTests.TOPIC)
+        del policy["analyze"]["notes_path"]
+        self.write(".archon/radio-cps-factory.json", json.dumps(policy))
+        self.git("commit", "-qam", "topic")
+        self.started()
+        self.assertEqual(self.branch(), BRANCH)
+
+
 class TopicLockTests(PublishCase):
     """analyze.lock "topic": this run and others share the lock documents and the PR records."""
     TOPIC = {"lock": "topic", "notes_dir": "docs/notes", "new_id": "U-{issue}{suffix}"}

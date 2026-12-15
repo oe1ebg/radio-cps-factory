@@ -102,10 +102,14 @@ Any problem fails the run before an agent starts; see [Failed node](#failed-node
 
 Records the policy and the oracle fixture digests, and stacks on the open `rcf-deliver` PR stack (policy `stack`).
 
+**The run's branch**
+
+- With publication `pull-request`, init first puts a checkout whose branch does not start with `archon/task-rcf-deliver-` on the run's branch, `archon/task-rcf-deliver-<first 8 characters of the run ID>`, created at HEAD: Archon names the branch of a [run started through the API](setup.md#start-a-run-through-the-api) otherwise, and publish, the ready rule and the refresh know a run by this name. A run on the branch of its own open PR stays there. If the branch cannot be created, or the remote cannot be asked, init stops the run.
+
 **When it does not stack**
 
 - A run from an issue (input `issue`) does not stack: an issue is a separate request, so the run builds on `target_branch` unless `target_ref` names a base.
-- A run whose branch already has an open PR (for example `--adopt` of an earlier run, to merge the target into its PR) does not stack: it keeps its checkout and builds against that PR's base.
+- A run whose branch already has an open PR (for example `--adopt` of an earlier run, to merge the target into its PR) does not stack: it keeps its checkout and builds against that PR's base. Archon refuses to adopt a run that was [started through the API](setup.md#start-a-run-through-the-api).
 - Such a run with a `target_ref` that does not contain its branch's commits stops at init: the reset would drop the PR's commits and the push to the PR could not succeed.
 - It finds the pack's PRs by the run line of their body, not by branch names, which differ between Archon 0.14 and later versions.
 - When several independent stacks are open, it stops before agents start and names their last PRs; run again with `target_ref`.
@@ -495,7 +499,7 @@ Every merge of the target (the round's merge, this recomputation and the PR refr
 
 - It goes to the parent branch and is stacked: its description says to merge the parent first.
 - GitHub moves it to the target branch when the parent branch is deleted; when the branch is kept, the owner changes its base.
-- Its diff holds only the run's changes once the target is merged into it: the owner merges it into the PR's branch, by hand or with a run adopted onto the PR.
+- Its diff holds only the run's changes once the target is merged into it: the owner merges it into the PR's branch, by hand or, unless the PR's run was [started through the API](setup.md#start-a-run-through-the-api), with a run adopted onto the PR.
 - The [refresh](#refresh-of-open-prs) (`rcf-refresh`, or `tools/rcf_refresh.py --apply`) does it too once the PR's base is the target branch, and pushes nothing that conflicts or fails a check.
 
 #### Sync round
@@ -963,6 +967,7 @@ Agent shells run in the Claude sandbox with the same device paths denied, and ne
 
 - The pack keeps two things on purpose.
 - A run's local branch stays, so a later run can continue from it; `archon complete <branch>` removes the worktree and the local branch and keeps the remote branch.
+  - For a [run started through the API](setup.md#start-a-run-through-the-api), give `archon complete` the branch that Archon cut (`archon/task-web-worker-<n>`, shown by `archon isolation list`). That command and `archon isolation cleanup --merged` keep the run branch: delete it with `git branch -D archon/task-<workflow>-<id>` when you no longer need it.
 - No code deletes the `rcf/orders/*` state documents; remove one with `archon state delete <name>`.
 
 ## Refresh of open PRs

@@ -500,6 +500,7 @@ Limits:
 
 With `publication: "pull-request"`:
 
+- **The result branch.** Before the PR list and the lock, preflight puts a checkout whose branch does not start with `archon/task-rcf-analyze-` (a [run started through the API](setup.md#start-a-run-through-the-api)) on `archon/task-rcf-analyze-<first 8 characters of the run ID>`, created at HEAD. If it cannot, the run stops before an agent starts.
 - **One analysis at a time per repository** (`lock: "repository"`). Preflight lists the open PRs with `gh`.
   - A PR whose head branch starts with `archon/task-rcf-analyze-` stops the run: "An analysis result PR is open (#<n>); merge or close it before the next run".
   - When `gh` cannot list them, the run stops too.

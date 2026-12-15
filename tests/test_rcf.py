@@ -2697,7 +2697,7 @@ class RoundTests(Repo):
                 earlier = self.git("rev-parse", "archon/task-earlier")
                 self.assertEqual((context["base_sha"], self.gates.head()), (earlier, earlier))
                 self.assertTrue((self.repo / "src/earlier.py").exists())
-                self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-now")
+                self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-rcf-deliver-run1")
 
     def start_adopted_on_main(self, prs):
         """An adopted run: its branch holds its PR's commit, and the run is started with target_ref the target branch."""
@@ -2726,7 +2726,7 @@ class RoundTests(Repo):
 
     def test_target_ref_on_an_unpublished_branch_asks_no_forge(self):
         self.start_on("refs/heads/main", cut_from_main=True)  # nothing is faked: a forge call would fail the init
-        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-now")
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "archon/task-rcf-deliver-run1")
 
     def test_target_ref_on_a_branch_without_an_open_pr_still_moves_the_checkout(self):
         context = self.start_adopted_on_main(None)
@@ -6754,6 +6754,101 @@ class PreflightTests(Repo):
         self.assertRegex(found[0], r"^Only \d+ GB disk free; at least 1000000000 GB needed$")
         self.assertEqual(self.problems(min_free_gb=0, max_worktrees=0),
                          ["1 worktrees exist; clean up with tools/rcf_sweep.py before starting more runs"])
+
+
+class RunBranchTests(Repo):
+    """Issue #446: Archon cuts archon/task-web-worker-<n> for a run started through the serve API. Init puts the
+    checkout on the run's branch, which publish, the ready rule and the refresh know."""
+    API = "archon/task-web-worker-1"
+    RUN = rcf.RUN_BRANCH_PREFIX + "0a1b2c3d"
+
+    def setUp(self):
+        super().setUp()
+        self.gates.order_id = "0a1b2c3d-0000-4000-8000-000000000000"
+        self.git("switch", "-q", "-c", self.API, "main")
+
+    def branch(self):
+        return self.git("rev-parse", "--abbrev-ref", "HEAD")
+
+    def init(self, prs=(), view=None, **data):
+        pol = rcf.validate_policy(policy(**{"publication": "pull-request", **data.pop("policy", {})}))
+        pre = {"ready": True, "policy": pol, "policy_digest": "d", "pack_digest": "p",
+               "identity_public": self.gates.identity()}
+        real = rcf.execute
+
+        def fake(argv, *args, **kwargs):
+            if argv[0] == "gh":
+                return {"argv": argv, "exit_code": 0, "stdout": json.dumps(list(prs)), "stderr": "", "timed_out": False}
+            return real(argv, *args, **kwargs)
+        self.forge = F.Forge(fake, view=view)
+        with patch.object(rcf, "execute", self.forge):
+            return self.gates.init({"preflight": pre, **data})
+
+    def published_with_a_commit(self):
+        self.write("src/pr.py", "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: the PR's work")
+        self.git("push", "-q", "origin", self.API)
+
+    def test_an_api_run_moves_to_the_runs_branch_at_head(self):
+        start = self.git("rev-parse", "HEAD")
+        context = self.init()
+        self.assertEqual((self.branch(), self.gates.head(), context["base_sha"]), (self.RUN, start, start))
+        self.assertEqual(self.git("rev-parse", self.API), start)  # Archon removes the branch it cut, not the gate
+        self.assertEqual(self.forge.calls, [])  # a branch that is not on the remote has no PR: the forge is not asked
+
+    def test_target_ref_moves_only_the_runs_branch(self):
+        start = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "-c", "archon/task-earlier")
+        self.write("src/earlier.py", "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: earlier run's work")
+        self.git("switch", "-q", self.API)
+        self.init(target_ref="refs/heads/archon/task-earlier")
+        self.assertEqual((self.branch(), self.gates.head()), (self.RUN, self.git("rev-parse", "archon/task-earlier")))
+        self.assertEqual(self.git("rev-parse", self.API), start)
+
+    def test_a_run_on_a_run_branch_stays_there(self):
+        named = rcf.RUN_BRANCH_PREFIX + "1700000000009"
+        self.git("switch", "-q", "-c", named)
+        self.init()
+        self.assertEqual((self.branch(), self.git("branch", "--list", self.RUN)), (named, ""))
+
+    def test_a_run_on_the_branch_of_its_open_pr_stays_there(self):
+        self.published_with_a_commit()
+        context = self.init([StackTests.pr(12, self.API)], F.open_pr(12), policy={"stack": True})
+        self.assertEqual((self.branch(), context["stack_parent"]["status"]), (self.API, "CONTINUES"))
+        self.assertEqual(self.forge.of("pr.view")[0]["selector"]["head"], self.API)
+
+    def test_a_published_branch_without_an_open_pr_is_left(self):
+        self.published_with_a_commit()
+        start = self.gates.head()  # not main: the run's branch is cut at HEAD
+        self.init()
+        self.assertEqual((self.branch(), self.gates.head()), (self.RUN, start))
+
+    def test_a_taken_name_stops_the_run_before_any_agent(self):
+        self.git("branch", self.RUN, "main")
+        with self.assertRaisesRegex(ValueError, "branch " + self.RUN + " could not be created: .*already exists"):
+            self.init()
+        self.assertEqual((self.branch(), self.gates.state.value), (self.API, {}))
+
+    def test_other_publications_keep_the_branch(self):
+        for publication in ("none", "push"):
+            with self.subTest(publication):
+                self.gates.state = MemoryState()
+                self.init(policy={"publication": publication})
+                self.assertEqual(self.branch(), self.API)
+
+    def test_a_remote_that_cannot_be_asked_is_not_a_no(self):
+        """A network failure must not move a run off the branch of its open PR."""
+        self.assertTrue(self.gates.on_remote("origin", "main"))
+        self.assertFalse(self.gates.on_remote("origin", self.API))
+        self.git("remote", "set-url", "origin", str(self.root / "gone.git"))
+        with self.assertRaisesRegex(ValueError, "remote origin could not be asked for the branch main"):
+            self.gates.on_remote("origin", "main")
+        with self.assertRaisesRegex(ValueError, "could not be asked"):
+            self.init()
+        self.assertEqual(self.branch(), self.API)
 
 
 class StackTests(Repo):

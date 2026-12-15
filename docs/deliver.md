@@ -130,6 +130,7 @@ Read them with `archon workflow artifacts RUN_ID`. Archon removes them after a t
 ## Continue an escalated run
 
 - To continue an escalated run, start a new run from its kept branch: `--input target_ref=refs/heads/<branch>`.
+- In App mode, [start the new run through the API](setup.md#start-a-run-through-the-api) with the same inputs. The kept branch of a run that was started so is its run branch, `archon/task-rcf-deliver-<id>`, not `archon/task-web-worker-<n>`.
 - Init checks that the ref exists and decides the PR base.
 - If the branch is on the remote, the PR goes to it.
 - If it exists only here, the PR goes to `target_branch` and carries that branch's commits; the rounds then merge the current `target_branch`, as for any run, so the candidate contains it, including its owner changes to protected paths.
