@@ -5,8 +5,9 @@ hypotheses and the manifest are in analyze.py. A bench session runs the gates of
 one instance per analysis loop: its own state document, its own artifacts folder, the approve node inside the loop
 and a job number per loop. The run state is the native Archon state document rcf/analyze/<run id>; evidence (the
 manifest, the hypotheses, the open questions, check logs, the bench records) is in the run's artifacts. With the
-policy's default publication "local" nothing of an analysis run leaves the machine, except the input files of a bench
-session that the owner approved, which go to the bench host and the VM. With "pull-request" the publish gate
+policy's default publication "local" nothing of an analysis run leaves the machine, except what the owner approved with a
+bench session: its input files, which go to the bench host and the VM, and for a batch that uses {checkout} the
+repository at the session's commit, which goes to the bench host. With "pull-request" the publish gate
 pushes the signed result commit and opens a draft PR, after the outbound allowlist (leakguard.compose: the title and
 body hold fixed templates, states, counts and observation IDs only) and the outbound leak filter; one
 analysis at a time per repository (an open result PR or a live run with the repository's lock stops preflight), or with
@@ -477,7 +478,7 @@ class AnalyzeGates:
                     raise ValueError("The policy's analyze key does not use the bench")
                 value.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
                                       "policy_digest": rcf.sha(policy), "commit": gates.run_commit(),
-                                      "created_at": rcf.now()}, stage="PLAN")
+                                      "target_remote": self.target_of(self.context())[0], "created_at": rcf.now()}, stage="PLAN")
                 state.put(revision, value)
         return gates
 

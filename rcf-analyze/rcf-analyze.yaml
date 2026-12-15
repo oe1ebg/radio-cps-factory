@@ -1,5 +1,5 @@
 name: rcf-analyze
-description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), reviewers that did not write the result check it against the hypotheses, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except the input files the owner approved with a bench batch, which go to the bench host and the VM; with pull-request a gate pushes the signed commit and opens a draft PR (with publication_ready, marked ready when the ready rule allows it), one analysis at a time per repository, or per topic with the policy's lock topic."
+description: "One analysis question in an oracle repository: a gate hashes the data folder, agents survey the repository and analyse the vendor material in a static lane (rea-container over MCP, no network) and a compare lane, a gate checks their typed hypotheses and runs the repository's checks, an optional bench session settles open questions that are bench work (capture or bench_change), reviewers that did not write the result check it against the hypotheses, and a gate commits the docs and one data-free test on the run's branch, fast-forwarded to the target first. With publication local (the default) nothing of the run leaves the machine, except what the owner approved with a bench batch: its input files, which go to the bench host and the VM, and, for a batch that uses {checkout}, the repository at the session's commit, which goes to the bench host; with pull-request a gate pushes the signed commit and opens a draft PR (with publication_ready, marked ready when the ready rule allows it), one analysis at a time per repository, or per topic with the policy's lock topic."
 provider: claude
 worktree:
   enabled: true
@@ -494,7 +494,7 @@ nodes:
         - id: dispatch
           display:
             label: "Dispatch"
-            text: "Checks the owner's answer against Archon's record, takes the bench lock, runs the before steps and writes the job."
+            text: "Checks the owner's answer, takes the bench lock, brings a used checkout to the session's commit, runs the before steps and writes the job."
           mutates_checkout: false
           depends_on: [loop-start, vm-start]
           when: "$loop-start.output.session == true"

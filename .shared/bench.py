@@ -16,8 +16,9 @@ Plan format (what the plan agent writes, and what plan_problems checks):
     }
 
 - A command step names a command of the policy's bench.commands by id and gives a value for each of its params.
-  {job} in a command's argv is reserved: the gate expands it to the run's job folder on the bench host. A policy
-  does not declare a param named job and a plan does not set it.
+  {job} and {checkout} in a command's argv are reserved (RESERVED): the gate expands them to the run's job folder and
+  to the project's clone on the bench host, which dispatch brings to the run's start commit before the first step. A
+  policy does not declare a param with such a name and a plan does not set it.
   phase "before" runs at dispatch, before the VM agent starts; phase "after" runs at collect, after the job is done.
   Every "before" step comes before the first VM step and every "after" step after the last VM step.
 - A VM step is plain text for the VM agent and the names of the files it delivers in out/. Names are flat:
@@ -43,13 +44,15 @@ ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 COMMAND_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 PARAM_NAME = re.compile(r"[a-z][a-z0-9_]*")
 PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")  # {param}; other braces stay as they are
-JOB_PLACEHOLDER = "job"  # reserved: the gate's job folder, never a param
+# The placeholders the gate fills, never params: what each one is on the bench host.
+RESERVED = {"job": "the run's job folder", "checkout": "the project's clone at the run's start commit"}
 OUTPUT_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
 JOB_ID = re.compile(r"[a-z0-9-]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 
-BENCH_KEYS = {"host_env", "jobs_env", "vm_env", "libvirt_uri_env", "commands", "max_steps", "wait_seconds",
+ENV_KEYS = ("host_env", "jobs_env", "checkouts_env", "vm_env", "libvirt_uri_env")  # each names a machine variable
+BENCH_KEYS = {*ENV_KEYS, "commands", "max_steps", "wait_seconds",
               "poll_seconds", "lock_wait_seconds", "queue_wait_seconds", "agent_task", "agents", "agent_start_seconds", "vm_tools"}
 COMMAND_KEYS = {"id", "argv", "params", "timeout_seconds"}
 # (default, lowest, highest) of the whole-number settings.
@@ -113,9 +116,9 @@ def placeholders(element: str) -> list[str]:
     return PLACEHOLDER.findall(element)
 
 
-def uses_job(command: dict[str, Any]) -> bool:
-    """True when the argv of a bench command holds the reserved {job} placeholder."""
-    return any(JOB_PLACEHOLDER in placeholders(element) for element in command.get("argv", []))
+def uses(command: dict[str, Any], name: str) -> bool:
+    """True when the argv of a bench command holds the placeholder {name}."""
+    return any(name in placeholders(element) for element in command.get("argv", []))
 
 
 def validate_bench(bench: Any) -> None:
@@ -125,7 +128,7 @@ def validate_bench(bench: Any) -> None:
     unknown = sorted(set(bench) - BENCH_KEYS)
     if unknown:
         raise ValueError("Unknown bench key: " + ", ".join(unknown) + ". Bench is {" + ", ".join(sorted(BENCH_KEYS)) + "}")
-    for key in ("host_env", "jobs_env", "vm_env", "libvirt_uri_env"):
+    for key in ENV_KEYS:
         if (key in ("host_env", "jobs_env") or key in bench) and (not isinstance(bench.get(key), str) or not ENV_NAME.fullmatch(bench[key])):
             raise ValueError("Policy bench " + key + " must name an environment variable (A-Z, 0-9, _)")
     for key, (_, low, high) in LIMITS.items():
@@ -169,6 +172,9 @@ def validate_bench(bench: Any) -> None:
     ids: set[str] = set()
     for command in commands:
         validate_command(command, ids)
+        if uses(command, "checkout") and "checkouts_env" not in bench:
+            raise ValueError("Bench command " + command["id"] + " uses {checkout}: the policy's bench key needs checkouts_env, "
+                             "the variable with the checkouts folder on the bench host")
 
 
 def validate_command(command: Any, ids: set[str]) -> None:
@@ -196,9 +202,9 @@ def validate_command(command: Any, ids: set[str]) -> None:
     for name, pattern in params.items():
         if not PARAM_NAME.fullmatch(name):
             raise ValueError("Bench command " + cid + ": param names are lowercase words (a-z, 0-9, _)")
-        if name == JOB_PLACEHOLDER:
-            raise ValueError("Bench command " + cid + ": the param name " + JOB_PLACEHOLDER + " is reserved; {"
-                             + JOB_PLACEHOLDER + "} is the run's job folder")
+        if name in RESERVED:
+            raise ValueError("Bench command " + cid + ": the param name " + name + " is reserved; {" + name + "} is "
+                             + RESERVED[name])
         if not isinstance(pattern, str) or not pattern or len(pattern) > PATTERN_MAX:
             raise ValueError("Bench command " + cid + " param " + name + ": the pattern must be a regular expression of"
                              " 1.." + str(PATTERN_MAX) + " characters")
@@ -206,7 +212,7 @@ def validate_command(command: Any, ids: set[str]) -> None:
             re.compile(pattern)
         except re.error as exc:
             raise ValueError("Bench command " + cid + " param " + name + ": invalid pattern: " + str(exc))
-    used = {name for element in argv for name in placeholders(element)} - {JOB_PLACEHOLDER}
+    used = {name for element in argv for name in placeholders(element)} - set(RESERVED)
     undeclared = sorted(used - set(params))
     if undeclared:
         raise ValueError("Bench command " + cid + " uses {" + "}, {".join(undeclared) + "} but params does not declare it")
@@ -218,11 +224,10 @@ def validate_command(command: Any, ids: set[str]) -> None:
         raise ValueError("Bench command " + cid + ": timeout_seconds must be 1..7200")
 
 
-def expand(command: dict[str, Any], params: dict[str, Any], job: str | None = None) -> list[str]:
+def expand(command: dict[str, Any], params: dict[str, Any], gate: dict[str, str] | None = None) -> list[str]:
     """The argv of a bench command with every {param} replaced. Each value must match its pattern in full. A value is
-    inserted once: a { in a value is never expanded again. {job} is the gate's job folder: it is replaced by the
-    argument job, and stays as written when job is None (the plan check and the owner's text). It is never a param.
-    Raises ValueError."""
+    inserted once: a { in a value is never expanded again. gate holds the gate's values of the RESERVED placeholders;
+    one without a value stays as written (the plan check and the owner's text). Raises ValueError."""
     declared = command.get("params", {})
     if not isinstance(params, dict):
         raise ValueError("Bench command " + str(command.get("id")) + ": params must be an object")
@@ -240,8 +245,8 @@ def expand(command: dict[str, Any], params: dict[str, Any], job: str | None = No
                              " its pattern " + declared[name])
 
     def put(match: re.Match[str]) -> str:
-        if match.group(1) == JOB_PLACEHOLDER:
-            return match.group(0) if job is None else job
+        if match.group(1) in RESERVED:
+            return (gate or {}).get(match.group(1), match.group(0))
         if match.group(1) not in params:
             raise ValueError("Bench command " + str(command.get("id")) + ": unknown placeholder {" + match.group(1) + "}")
         return params[match.group(1)]

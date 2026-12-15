@@ -354,18 +354,18 @@ class RemoteRadioTests(base.RadioTests):
         self.ready()
         place = rcf.bench_radio(self.gates.policy(), rcf.radios(self.gates.policy())[0])
         commit = self.gates.head()
-        self.assertEqual(rcf.sync_bench_checkout(self.gates.cwd, place, "p", commit), "")
+        self.assertEqual(rcf.sync_bench_checkout(self.gates.cwd, place.alias, place.checkouts, "p", commit), "")
         clone = self.checkouts / "p"
         (clone / "remote_check.py").write_text("changed", encoding="utf-8")
         (clone / "stray.txt").write_text("x", encoding="utf-8")
         (clone / ".git" / "hooks" / "reference-transaction").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         (clone / ".git" / "hooks" / "reference-transaction").chmod(0o755)  # never runs: hooks are off there
-        self.assertEqual(rcf.sync_bench_checkout(self.gates.cwd, place, "p", commit), "")
+        self.assertEqual(rcf.sync_bench_checkout(self.gates.cwd, place.alias, place.checkouts, "p", commit), "")
         self.assertEqual((clone / "remote_check.py").read_text(encoding="utf-8"), CHECK_SCRIPT)
         self.assertFalse((clone / "stray.txt").exists())
         self.assertEqual(sorted(p.name for p in self.checkouts.iterdir()), ["p"])  # the bundle is gone
-        self.assertEqual(rcf.sync_bench_checkout(self.gates.cwd, place, "p", "0" * 40),
-                         "the checkout is not the validated commit")
+        self.assertEqual(rcf.sync_bench_checkout(self.gates.cwd, place.alias, place.checkouts, "p", "0" * 40),
+                         "the checkout is not at the expected commit")
 
     def test_preflight_probes_each_bench_host_once(self):
         pol = rcf.validate_policy(base.policy(radios=[{"id": "a", **self.radio_policy()},

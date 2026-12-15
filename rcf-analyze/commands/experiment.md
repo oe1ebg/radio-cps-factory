@@ -10,7 +10,7 @@ For a question of the UI-workflow kind, `subject` is the ID of an observation (`
 
 Bench work is a question of one of these kinds: $plan-start.output.bench_kinds. Plan steps for these questions only. Leave every other question out and name it in `summary`.
 
-The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value):
+The bench commands of the policy, as JSON. These are the only commands the batch may run on the bench host. Each has an `id`, its `params` (each param name with the regular expression its value must match in full) and its `argv` (`{name}` is replaced by the param's value). `{job}` and `{checkout}` are not params; the gate fills them. `{checkout}` is this project's clone on the bench host: the gate brings it to the run's start commit before the first step. A plan needs no step for that and cannot set it:
 
 $plan-start.output.commands
 
