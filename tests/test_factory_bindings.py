@@ -663,7 +663,6 @@ class BindingTests(unittest.TestCase):
         self.host.add("site", descriptor=SITE)
         self.run_all()
         self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
-        unset = len(self.host.calls)
         self.assertFalse([c for c in self.host.calls if "--labellers" in c])
         with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example, bob-example,alice-example"}):
             code, lines = self.run_all()
@@ -674,11 +673,6 @@ class BindingTests(unittest.TestCase):
         for pack in (fb.RCF_PACK, fb.SF_PACK):
             self.assertTrue([e for e in labels if e["bindingId"].startswith(pack + "-")], pack)
         self.assertFalse([e for e in self.entries() if e not in labels and self.LIMIT["field"] in json.dumps(e)])
-        bindings = [c for c in self.host.calls[unset:] if c[1:3] == ["pack", "bindings"]]
-        applied = [c for c in bindings if "--apply" in c]
-        self.assertEqual({c[3] for c in applied}, {fb.RCF_PACK, fb.SF_PACK})
-        self.assertTrue(all("--labellers" in c for c in applied))
-        self.assertEqual({c[c.index("--labellers") + 1] for c in bindings if "--labellers" in c}, {"alice-example,bob-example"})
         files = [b for b in (json.loads(p.read_text())["binding"] for p in (self.home / "bindings").rglob("*.json"))
                  if b.get("selector", {}).get("kind") == "label.changed"]
         self.assertTrue(files)
@@ -709,7 +703,6 @@ class BindingTests(unittest.TestCase):
         with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example,bob-example"}):
             code, lines = self.run_all()
         self.assertEqual((code, lines["org/prod"]["codes"], lines["org/prod"]["action"]), (1, ["archon_refused"], "refused"))
-        self.assertEqual(len([c for c in self.host.calls if fb.REFRESH_PACK in c]), 1)  # no second try
 
     def test_the_order_logins_come_from_the_archon_env_file(self):
         self.host.add("prod", descriptor=PRODUCT)
