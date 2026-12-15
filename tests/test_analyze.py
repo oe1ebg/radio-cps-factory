@@ -2372,6 +2372,7 @@ class SessionTests(AnalyzeCase):
     """Loop 1 leaves a question open and plans a batch; the owner answers; loop 2 runs the session with rcf-bench's
     gates and takes the outputs into the data folder."""
     inputs: list[str] = []
+    first_steps: list[dict] = []  # command steps before the batch of planned()
 
     def setUp(self):
         super().setUp()
@@ -2397,6 +2398,7 @@ class SessionTests(AnalyzeCase):
         self.assertTrue(started["plan"])
         self.assertEqual(json.loads(started["commands"])[0]["id"], "mark")
         plan = {"summary": "Read the radio.", "steps": [
+            *self.first_steps,
             {"kind": "command", "id": "mark", "params": {"name": "before-1"}, "phase": "before"},
             {"kind": "vm", "program": "none", "text": "Read the radio and save the image.", "outputs": ["read-1.img"],
              "inputs": self.inputs},
@@ -2419,6 +2421,24 @@ class SessionTests(AnalyzeCase):
         self.planned()
         self.next_loop()
         self.assertEqual((self.job_dir() / "in" / "sample-b.bin").read_bytes(), b"other")
+
+    def test_a_session_runs_its_checkout_at_the_sessions_commit(self):
+        command = {"id": "notes", "argv": ["git", "-C", "{checkout}", "rev-parse", "HEAD"], "timeout_seconds": 30}
+        self.write(".archon/radio-cps-factory.json", json.dumps({
+            **whole_policy(bench=True), "target_remote": "upstream",
+            "bench": bench_policy(commands=bench_policy()["commands"] + [command], checkouts_env="FACTORY_BENCH_CHECKOUTS")}))
+        self.git("commit", "-qam", "checkout")
+        self.git("remote", "add", "upstream", "https://example.invalid/group/notes.git")
+        checkouts = Path(self.stub.path("checkouts"))
+        self.env["FACTORY_BENCH_CHECKOUTS"] = str(checkouts)
+        self.first_steps = [{"kind": "command", "id": "notes", "params": {}, "phase": "before"}]
+        self.planned()
+        self.assertEqual(self.next_loop()["steps_run"], 2)
+        # The same clone as a radio check of rcf-deliver with this policy.
+        self.assertEqual([p.name for p in checkouts.iterdir()],
+                         [rcf.bench_checkout_name(self.repo, {"target_remote": "upstream"})])
+        log = self.gates.artifacts / "loops" / "1" / "bench" / "commands" / "1-notes.log"
+        self.assertIn(rcf.git(self.repo, "rev-parse", "HEAD"), log.read_text(encoding="utf-8"))
 
     def next_loop(self, decision="approve"):
         answer = {"decision": decision, "text": ""}

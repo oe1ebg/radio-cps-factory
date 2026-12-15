@@ -3,10 +3,11 @@
 rcf.py's main() hands every action that starts with "bench_" to BenchGates. The rules of the plan, the job files and
 the outputs are in bench.py; every remote step goes through remote.py. The run state is the native Archon state
 document rcf/bench/<run id>; evidence (the plan, command logs, the job's files and outputs, the analysis) is in the
-run's artifacts. Nothing of a bench run leaves the machine, except that the input files the owner approved with the
-batch go to the bench host and the VM: finish removes the job folder on the bench host, the VM agent removes its own
-copies, which no gate can check. Node outputs and notices carry states, counts, step numbers and command ids, never
-the output of a bench command or a file of the job.
+run's artifacts. Nothing of a bench run leaves the machine, with two exceptions, both approved with the batch. The input
+files go to the bench host and the VM: finish removes the job folder on the bench host, the VM agent removes its own
+copies, which no gate can check. For a batch that uses {checkout}, the repository at the run's start commit, with its
+history, goes to the project's clone on the bench host, which stays there. Node outputs and notices carry states,
+counts, step numbers and command ids, never the output of a bench command or a file of the job.
 """
 from __future__ import annotations
 
@@ -104,11 +105,15 @@ def numbered(plan: dict[str, Any], kind: str, phase: str | None = None) -> list[
             if s.get("kind") == kind and (phase is None or s.get("phase") == phase)]
 
 
+def plan_uses(plan: dict[str, Any], policy: dict[str, Any], name: str) -> bool:
+    """Whether a command step of the plan, before or after, uses the reserved placeholder {name} (bench.RESERVED)."""
+    commands = {c["id"]: c for c in policy.get("commands", [])}
+    return any(bench.uses(commands[s["id"]], name) for _, s in numbered(plan, "command") if s.get("id") in commands)
+
+
 def needs_job_folder(plan: dict[str, Any], policy: dict[str, Any]) -> bool:
     """A job folder on the bench host: for a VM step, and for a batch whose commands use {job}."""
-    commands = {c["id"]: c for c in policy.get("commands", [])}
-    return bool(numbered(plan, "vm")) or any(bench.uses_job(commands[s["id"]]) for _, s in numbered(plan, "command")
-                                             if s.get("id") in commands)
+    return bool(numbered(plan, "vm")) or plan_uses(plan, policy, "job")
 
 
 def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
@@ -120,9 +125,11 @@ def timing_problems(plan: dict[str, Any], policy: dict[str, Any]) -> list[str]:
                    if s.get("id") in commands)
     problems = []
     copies = 2 * bench.INPUT_COPY_SECONDS * len(bench.inputs_of(plan))
-    before = bench.setting(policy, "lock_wait_seconds") + total("before") + copies + rcf.GATE_MARGIN_SECONDS
+    sync = rcf.SYNC_SECONDS if plan_uses(plan, policy, "checkout") else 0
+    before = bench.setting(policy, "lock_wait_seconds") + sync + total("before") + copies + rcf.GATE_MARGIN_SECONDS
     if before > NODE_TIMEOUT_SECONDS["dispatch"]:
-        problems.append("The lock wait, the before steps and the copies of the inputs may take " + str(before) + " seconds; dispatch allows "
+        problems.append("The lock wait, " + ("the update of the bench checkout, " if sync else "")
+                        + "the before steps and the copies of the inputs may take " + str(before) + " seconds; dispatch allows "
                         + str(NODE_TIMEOUT_SECONDS["dispatch"]) + ". Use fewer or shorter steps")
     after = total("after") + FETCH_SECONDS + rcf.GATE_MARGIN_SECONDS
     if after > min(NODE_TIMEOUT_SECONDS["collect"], NODE_TIMEOUT_SECONDS["finish"]):
@@ -149,8 +156,10 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
             where = "bench host, before the VM job" if step["phase"] == "before" else "bench host, after the VM job"
             argv = bench.expand(commands[step["id"]], step.get("params", {}))
             lines += [str(n) + ". " + where + ": " + step["id"], "   argv: " + shlex.join(argv)]
-            if bench.uses_job(commands[step["id"]]):
+            if bench.uses(commands[step["id"]], "job"):
                 lines += ["   {job} is this run's job folder on the bench host."]
+            if bench.uses(commands[step["id"]], "checkout"):
+                lines += ["   {checkout} is this project's clone on the bench host."]
         else:
             agent = bench.plan_agent(plan, policy)
             program = ("none (no vendor program)" if step["program"] == bench.PROGRAM_NONE else
@@ -161,6 +170,10 @@ def batch_text(run_id: str, plan: dict[str, Any], policy: dict[str, Any], digest
                       "   Program: " + program, "   Outputs: " + (", ".join(outputs) or "none")]
             if step.get("inputs"):
                 lines.append("   Inputs: " + ", ".join(bench.input_name(p) + " (from " + p + ")" for p in step["inputs"]))
+    if plan_uses(plan, policy, "checkout"):
+        lines += ["", "Checkout. Approval sends this repository at commit " + commit + ", with its history, to the bench "
+                  "host. Before step 1 the run brings {checkout} to exactly this commit and removes everything else in it. "
+                  "The clone stays on the bench host after the run."]
     if inputs:
         lines += ["", "Input files. Approval sends exactly this content to the bench host and the VM. The run removes the "
                   "job folder on the bench host; the VM agent removes its own copies, which the run cannot check:"]
@@ -368,12 +381,19 @@ class BenchGates:
         except ValueError as exc:
             raise ValueError(str(exc).replace("The bench host alias", policy["host_env"])) from None
 
-    def jobs(self, policy: dict[str, Any] | None = None) -> str:
-        policy = policy or self.policy()
+    def folder(self, policy: dict[str, Any], key: str) -> str:
+        """The bench host folder in the variable that the policy's key names."""
         try:
-            return remote.check_path(self.env_value(policy, "jobs_env")).rstrip("/")
+            return remote.check_path(self.env_value(policy, key)).rstrip("/")
         except ValueError as exc:
-            raise ValueError(policy["jobs_env"] + ": " + str(exc)) from None
+            raise ValueError(policy[key] + ": " + str(exc)) from None
+
+    def jobs(self, policy: dict[str, Any] | None = None) -> str:
+        return self.folder(policy or self.policy(), "jobs_env")
+
+    def checkout(self) -> tuple[str, str]:
+        """The project's clone on the bench host: (the checkouts folder, the clone's name in it)."""
+        return self.folder(self.policy(), "checkouts_env"), rcf.bench_checkout_name(self.cwd, self.context())
 
     def job_dir(self, job_id: str) -> str:
         if not bench.JOB_ID.fullmatch(job_id):
@@ -408,7 +428,8 @@ class BenchGates:
         return []
 
     def run_commit(self) -> str:
-        """The commit the run's repository inputs come from: HEAD when the bench context is made."""
+        """The run's start commit, which {checkout} and the repository inputs come from: HEAD when the bench context is
+        made."""
         return rcf.git(self.cwd, "rev-parse", "--verify", "HEAD^{commit}")
 
     # -- input files of VM steps: a path relative to the data folder or to the repository at the run's commit
@@ -503,6 +524,7 @@ class BenchGates:
         if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
             problems.append("Archon 0.19.x is required")
         policy: dict[str, Any] = {}
+        whole: dict[str, Any] = {}
         source: dict[str, Any] = {}
         try:
             whole, source = rcf.load_policy(rcf.checkout_reader(self.cwd))
@@ -542,7 +564,7 @@ class BenchGates:
         if not state.get("context"):
             state.update(context={"schema_version": 1, "run_id": self.run_id, "bench": policy,
                                   "policy_digest": result["policy_digest"], "commit": self.run_commit(),
-                                  "created_at": rcf.now()}, stage="PLAN")
+                                  "target_remote": whole.get("target_remote", "origin"), "created_at": rcf.now()}, stage="PLAN")
             self.state.put(revision, state)
         elif state["context"].get("policy_digest") != result["policy_digest"]:
             raise ValueError("The bench policy changed since this run started; start a new run")
@@ -552,6 +574,7 @@ class BenchGates:
     def remote_problems(self, policy: dict[str, Any]) -> list[str]:
         try:
             alias, jobs = self.host(policy), self.jobs(policy)
+            checkouts = self.folder(policy, "checkouts_env") if policy.get("checkouts_env") else None
             vm = self.env_value(policy, "vm_env") if policy.get("vm_env") else None
             uri = self.env_value(policy, "libvirt_uri_env") if vm is not None and policy.get("libvirt_uri_env") else None
         except (ValueError, KeyError) as exc:
@@ -566,6 +589,14 @@ class BenchGates:
         folder = remote.run(alias, ["sh", "-c", '[ -d "$1" ] && [ ! -L "$1" ] && [ -w "$1" ]', "sh", jobs], PROBE_SECONDS)
         if folder["exit_code"] != 0:
             problems.append("The jobs folder (" + policy["jobs_env"] + ") is missing or not writable on the bench host")
+        if checkouts is not None:
+            # The first sync makes the folder, so it may be absent. Exit 3: no git. Exit 4: no writable folder.
+            probe = remote.run(alias, ["sh", "-c", 'command -v git >/dev/null 2>&1 || exit 3; [ -e "$1" ] || [ -L "$1" ] '
+                                       '|| exit 0; [ -d "$1" ] && [ -w "$1" ] || exit 4', "sh", checkouts], PROBE_SECONDS)
+            if probe["exit_code"] == 3:
+                problems.append("The bench host has no git; {checkout} needs it")
+            elif probe["exit_code"] != 0:
+                problems.append("The checkouts folder (" + policy["checkouts_env"] + ") is not a writable folder on the bench host")
         if vm is not None:
             state = remote.run(alias, ["virsh", *(["-c", uri] if uri else []), "domstate", vm], PROBE_SECONDS)
             found = state["stdout"].strip() if state["exit_code"] == 0 else None
@@ -671,8 +702,11 @@ class BenchGates:
         self.save("batch.txt", text + "\n")
         steps = plan["steps"]
         agent = bench.plan_agent(plan, policy) if numbered(plan, "vm") else ""
+        # Second, so that a shortened ask loses it last.
+        checkout = ("Approval also sends this repository at commit " + self.context()["commit"] + ", with its history, to the "
+                    "bench host, and the batch runs on that commit. ") if plan_uses(plan, policy, "checkout") else ""
         owner = ask.ask_text(
-            "A bench batch of " + str(len(steps)) + " steps needs your approval (digest " + digest[:16] + "). Approve to "
+            "A bench batch of " + str(len(steps)) + " steps needs your approval (digest " + digest[:16] + "). " + checkout + "Approve to "
             "run it on the bench host and in the VM exactly as written in the full detail; the VM agent will not ask "
             "again. " + str(data.get("on_reject") or "Reject to stop the run.") + " Your text is recorded, not executed.",
             [closing], [], summary=plan.get("summary", ""),
@@ -1069,8 +1103,9 @@ class BenchGates:
                 "reason": (str(older) + " runs ahead in the queue") if older else "The bench lock is not free"}
 
     def bench_dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
-        """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock, runs the
-        job folder (for a VM step, or a command that uses {job}), the before steps on the bench host and, for a VM step,
+        """After the owner's answer: a rejection ends the batch here. An approval takes the bench lock,
+        brings the project's clone to the run's start commit (for a command that uses {checkout}), makes the job folder
+        (for a VM step, or a command that uses {job}), runs the before steps on the bench host and, for a VM step, writes
         the job for the VM agent: signed first, then written as the inputs in in/, SHEET.md, JOB.sig and JOB.json last.
         Each input must still have the content the owner approved, here and in its copy on the bench host."""
         revision, state = self.get()
@@ -1098,7 +1133,8 @@ class BenchGates:
             attempt = state.get("attempt", 1) + 1
             if (self.artifacts / "job").exists():
                 (self.artifacts / "job").rename(self.artifacts / ("job-attempt-" + str(attempt - 1)))
-            for key in ("job", "job_folder", "vm", "collect", "lock", "ran_before", "ran_after", "after_started"):
+            for key in ("job", "job_folder", "vm", "collect", "lock", "ran_before", "ran_after", "after_started",
+                        "checkout", "steps_started"):
                 state.pop(key, None)
             state["attempt"] = attempt
             self.state.put(revision, state)
@@ -1120,6 +1156,13 @@ class BenchGates:
         self.update(lock={"taken_at": iso(now), "stale_removed": taken.get("stale_removed")})
         self.clean_stale(alias, jobs, taken)
         self.clean_orphans(alias, jobs, job["job_id"])
+        if plan_uses(plan, policy, "checkout"):
+            commit = self.context()["commit"]
+            why = rcf.sync_bench_checkout(self.cwd, alias, *self.checkout(), commit)
+            if why:
+                raise ValueError("The bench checkout could not be brought to commit " + commit[:12] + ": " + why
+                                 + ". No bench command ran")
+            self.update(checkout={"commit": commit, "synced_at": rcf.now()})
         folder = self.job_dir(job["job_id"])
         if needs_job_folder(plan, policy):
             # Before the before steps, so what they put in the folder stays. The folder of this run's own job: left
@@ -1128,6 +1171,8 @@ class BenchGates:
             made = remote.run(alias, ["sh", "-c", 'rm -rf -- "$1" && mkdir -- "$1"', "sh", folder], 300)
             if made["exit_code"] != 0:
                 raise remote.failure(made, "Making the job folder failed")
+        # Recorded first: from here on finish runs the after steps, to clean up what a before step began.
+        self.update(steps_started=True)
         ran = self.run_steps(plan, "before", job["job_id"])
         failed = [r for r in ran if r["exit_code"] != 0]
         if failed:
@@ -1176,17 +1221,20 @@ class BenchGates:
 
     def run_steps(self, plan: dict[str, Any], phase: str, job_id: str | None) -> list[dict[str, Any]]:
         """Run the plan's command steps of one phase on the bench host, in order, and log each into the run's
-        artifacts. {job} is the job folder of job_id. The first failure stops the phase. Returns step, id, exit_code
+        artifacts. {job} is the job folder of job_id, {checkout} the project's clone. The first failure stops the phase. Returns step, id, exit_code
         and timed_out of each."""
         policy = self.policy()
         commands = {c["id"]: c for c in policy["commands"]}
         alias = self.host(policy)
+        gate = {"job": self.job_dir(job_id)} if job_id else {}
+        if plan_uses(plan, policy, "checkout"):
+            gate["checkout"] = "/".join(self.checkout())
         ran: list[dict[str, Any]] = []
         for n, step in numbered(plan, "command", phase):
             command = commands[step["id"]]
-            if bench.uses_job(command) and not job_id:
+            if bench.uses(command, "job") and not job_id:
                 raise ValueError("Step " + str(n) + " (" + step["id"] + ") uses {job} but the run has no job folder")
-            argv = bench.expand(command, step.get("params", {}), self.job_dir(job_id) if job_id else None)
+            argv = bench.expand(command, step.get("params", {}), gate)
             result = remote.run(alias, argv, command.get("timeout_seconds", 300))
             (self.artifacts / "commands").mkdir(parents=True, exist_ok=True)
             rcf.write_command_log(self.artifacts / "commands" / (str(n) + "-" + step["id"] + ".log"), argv,
@@ -1323,7 +1371,7 @@ class BenchGates:
             steps: list[tuple[str, Callable[[], Any]]] = []
             if queue.get("ticket") and not queue.get("ticket_removed"):  # a failure, a cancel or a rejection in the queue
                 steps.append(("ticket", lambda: remote.remove_file(self.host(policy), remote.queue_path(self.jobs(policy)), queue["ticket"])))
-            if started and state.get("lock"):  # the lock was taken, so the before steps may have run: the after steps clean up
+            if state.get("steps_started"):  # a before step may have run: the after steps clean up
                 steps.append(("after steps", self.run_after))
             if job.get("written"):
                 steps.append(("job", lambda: self.end_job(job["job_id"], (state.get("collect") or {}).get("status") == "DONE")))

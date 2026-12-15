@@ -1,5 +1,5 @@
 name: rcf-bench
-description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, verify and copy the outputs into the run's artifacts, and an agent analyses them read-only. Nothing of the run leaves the machine, except the input files the owner approved with the batch, which go to the bench host and the VM."
+description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, verify and copy the outputs into the run's artifacts, and an agent analyses them read-only. Nothing of the run leaves the machine, except what the owner approved with the batch: its input files, which go to the bench host and the VM, and, for a batch that uses {checkout}, the repository at the start commit, which goes to the bench host."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Bench batch
   short: Bench
-  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs verified into the run's artifacts and analysed. Only approved input files leave the machine, to the bench host and the VM."
+  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs verified into the run's artifacts and analysed. Only what the owner approves leaves the machine: input files to the bench host and the VM, and the repository to the bench host when the batch uses its checkout there."
   phases:
     - label: "Preflight"
       cards:
@@ -495,7 +495,7 @@ nodes:
   - id: dispatch
     display:
       label: "Dispatch"
-      text: "Checks the owner's answer against Archon's record, takes the bench lock again as its holder, makes the job folder, runs the before steps and writes the job."
+      text: "Checks the owner's answer, takes the bench lock, brings a used checkout to the start commit, makes the job folder, runs the before steps and writes the job."
     mutates_checkout: false
     depends_on: [approve, queue, vm-start]
     trigger_rule: none_failed_min_one_success

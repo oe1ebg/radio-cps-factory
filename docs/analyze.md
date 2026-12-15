@@ -36,7 +36,7 @@ This page describes its nodes, its gates, its result and its publication.
 
 - Agents propose; the gates decide.
 - With `publication: "local"` (the default) a run pushes nothing and opens no PR.
-- A bench session that the owner approved uses the bench: the bench host gets the lock, the job files and the approved bench commands, and its approved [input files](bench.md#inputs) go to the bench host and the VM.
+- A bench session that the owner approved uses the bench: the bench host gets the lock, the job files and the approved bench commands, and its approved [input files](bench.md#inputs) go to the bench host and the VM. When the batch uses `{checkout}`, the repository at the session's commit goes to the bench host ([Checkout](bench.md#checkout)).
 - With `"pull-request"` the `publish` gate pushes the signed result commit and opens a draft PR ([Publication](#publication)).
 - A question of the kind `ui-workflow` records how the programming software behaves for the operator instead, in one private result file ([UI-workflow questions](#ui-workflow-questions)).
 

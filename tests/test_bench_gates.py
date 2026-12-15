@@ -900,6 +900,117 @@ class CheckoutTests(CheckoutCase):
         self.assertEqual(self.dispatched(self.plan())["steps_run"], 1)
         self.assertIn("only the start commit has this", self.artifact("commands/1-devices.log"))
 
+    def test_the_clone_is_at_exactly_the_start_commit_and_stays(self):
+        (self.clone / "stray.txt").write_text("x", encoding="utf-8")
+        self.dispatched(self.plan())
+        self.assertEqual(self.clone_head(), self.state.value["context"]["commit"])
+        self.assertEqual(self.state.value["checkout"]["commit"], self.head)
+        self.assertFalse((self.clone / "stray.txt").exists())
+        self.assertNotIn(str(self.checkouts), json.dumps(self.state.value) + "".join(self.notices))
+        self.gates.bench_collect({})
+        self.gates.bench_finish({})
+        self.assertTrue((self.clone / "devices.txt").is_file())
+
+    def test_the_first_batch_makes_the_clone(self):
+        shutil.rmtree(self.checkouts)
+        self.dispatched(self.plan())
+        self.assertEqual(self.clone_head(), self.head)
+
+    def clone_head(self):
+        return (self.clone / ".git" / "HEAD").read_text(encoding="utf-8").strip()  # detached: the commit itself
+
+    def refused_sync(self, reason):
+        """A failed sync: dispatch names the reason and the commit, and no bench command ran, also not in finish."""
+        with self.assertRaises(ValueError) as caught:
+            self.dispatched(self.plan())
+        message = str(caught.exception)
+        self.assertIn("could not be brought to commit " + self.head[:12] + ": " + reason, message)
+        self.assertIn("No bench command ran", message)
+        self.assertNotIn(str(self.checkouts), message)
+        self.assertFalse(self.job_dir().exists())
+        result = self.gates.bench_finish({})
+        self.assertNotIn("after steps", result["done"])
+        self.assertFalse((self.root / "artifacts" / "commands").exists())
+        self.assertFalse(Path(self.stub.path("after-ran")).exists())
+        self.assertFalse((self.jobs / ".lock").exists())
+
+    def test_a_failed_sync_stops_the_batch_before_step_1_and_a_resume_syncs_again(self):
+        shutil.rmtree(self.clone)
+        self.clone.write_text("a file where the clone belongs", encoding="utf-8")
+        self.refused_sync("Updating the bench checkout failed")
+        self.clone.unlink()
+        with patch.object(self.gates, "run_record", return_value=record()):
+            again = self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}})
+        self.assertEqual(again["steps_run"], 1)
+        self.assertEqual(self.clone_head(), self.head)
+
+    def test_a_checkout_that_moved_since_the_plan_stops_the_batch(self):
+        plan_result = self.gates.bench_plan_result
+
+        def moved(data):
+            result = plan_result(data)
+            self.git("checkout", "-q", "--detach", "HEAD~1")
+            return result
+        with patch.object(self.gates, "bench_plan_result", moved):
+            self.refused_sync("the checkout is not at the expected commit")
+
+    def test_a_failed_before_step_still_gets_its_after_steps(self):
+        plan = self.plan()
+        plan["steps"].insert(1, {"kind": "command", "id": "fail", "params": {}, "phase": "before"})
+        with self.assertRaisesRegex(ValueError, r"Step 2 \(fail\)"):
+            self.dispatched(plan)
+        self.assertIn("after steps", self.gates.bench_finish({})["done"])
+        self.assertTrue(Path(self.stub.path("after-ran")).exists())
+
+    def test_the_owner_is_told_the_commit_and_what_goes_to_the_bench_host(self):
+        owner, batch = self.planned(self.plan())["ask"], self.artifact("batch.txt")
+        for text in (owner, batch):
+            self.assertIn("this repository at commit " + self.head + ", with its history, to the bench host", text)
+            self.assertNotIn(str(self.checkouts), text)
+        self.assertIn("{checkout}/devices.txt", batch)
+        self.assertIn("{checkout} is this project's clone on the bench host.", batch)
+        # A long summary shortens the ask, never the commit.
+        self.state.value.clear()
+        long = self.planned({**self.plan(), "summary": "A long reason. " * 130})["ask"]
+        self.assertIn(self.head, long)
+
+    def test_a_batch_that_does_not_use_the_checkout_syncs_nothing(self):
+        plan = {"steps": [{"kind": "command", "id": "mark", "params": {"name": "only"}, "phase": "before"}]}
+        owner = self.planned(plan)["ask"]
+        self.assertNotIn(self.head, owner + self.artifact("batch.txt"))
+        with patch.object(self.gates, "run_record", return_value=record()):
+            self.gates.bench_dispatch({"decision": {"decision": "approve", "text": ""}})
+        self.assertNotIn("checkout", self.state.value)
+        self.assertFalse(any("bundle" in (c["command"] or "") for c in self.stub.calls()))
+
+    def test_the_sync_counts_against_the_dispatch_time(self):
+        policy = json.loads((self.repo / ".archon" / "radio-cps-factory.json").read_text(encoding="utf-8"))["bench"]
+        room = bench_gates.NODE_TIMEOUT_SECONDS["dispatch"] - rcf.GATE_MARGIN_SECONDS - 30  # devices takes 30
+        self.assertEqual(bench_gates.timing_problems(self.plan(), {**policy, "lock_wait_seconds": room - rcf.SYNC_SECONDS}), [])
+        problems = bench_gates.timing_problems(self.plan(), {**policy, "lock_wait_seconds": room - rcf.SYNC_SECONDS + 1})
+        self.assertIn("the update of the bench checkout", problems[0])
+
+    def test_preflight_names_a_bad_checkouts_variable_and_a_host_that_cannot_sync(self):
+        for value in ("", "relative/path"):
+            with self.subTest(value):
+                self.env["FACTORY_BENCH_CHECKOUTS"] = value
+                with self.assertRaisesRegex(ValueError, "FACTORY_BENCH_CHECKOUTS"):
+                    self.gates.bench_preflight({})
+        blocked = self.checkouts / "file"
+        blocked.write_text("x", encoding="utf-8")
+        self.env["FACTORY_BENCH_CHECKOUTS"] = str(blocked)
+        with self.assertRaisesRegex(ValueError, r"checkouts folder \(FACTORY_BENCH_CHECKOUTS\) is not a writable folder") as caught:
+            self.gates.bench_preflight({})
+        self.assertNotIn(str(blocked), str(caught.exception))
+        self.env["FACTORY_BENCH_CHECKOUTS"] = str(self.checkouts)
+        policy = json.loads((self.repo / ".archon" / "radio-cps-factory.json").read_text(encoding="utf-8"))["bench"]
+        tools = self.root / "no-git"
+        tools.mkdir()
+        (tools / "sh").symlink_to("/bin/sh")
+        stub_ssh = str(Path(shutil.which("ssh")).parent)
+        with patch.dict(os.environ, {"PATH": stub_ssh + os.pathsep + str(tools)}):
+            self.assertIn("The bench host has no git; {checkout} needs it", self.gates.remote_problems(policy))
+
 
 class JobSignatureTests(BenchCase):
     """The gate signs JOB.json and SHEET.md together (docs/bench.md, "Job signing key"); verifies runs the verify

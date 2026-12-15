@@ -815,6 +815,7 @@ Archon's Console shows an ask's text as one plain paragraph: it keeps no line br
 
 - When an open question is bench work (kind `capture` or `bench_change`), an agent plans a bench batch for it in the rcf-bench plan format, the owner approves it once, and the next loop runs it with rcf-bench's gates (same lock, approval record and job protocol) and takes the verified outputs into the data folder.
 - A VM step may name [input files](bench.md#inputs) from the data folder or the repository: after the owner approved them by hash, they go unfiltered to the bench host and the VM, at most 5 files and 20 MiB. The run removes the job folder on the bench host; the VM agent removes its own copies, which no gate can check.
+- When the batch uses `{checkout}`, the repository at the session's commit, with its history, goes to the project's clone on the bench host ([Checkout](bench.md#checkout)).
 - The run writes what stays open to `open-questions.json`: `capture` and `bench_change` entries are work at the radio, the others desk work.
 
 **Result and publication**

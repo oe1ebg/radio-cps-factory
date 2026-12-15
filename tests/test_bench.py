@@ -181,6 +181,16 @@ class ValidateBenchTests(unittest.TestCase):
                 bench.validate_bench(with_command(argv=argv, params={"job": "[a-z]+"}))
         self.refused(with_command(argv=["{job}/tool"]), "executable must be fixed")
 
+    def test_checkout_is_a_reserved_placeholder_that_needs_checkouts_env(self):
+        def with_command(**fields):
+            return policy_bench(checkouts_env="FACTORY_BENCH_CHECKOUTS", commands=[{"id": "x", **fields}])
+        good = with_command(argv=["git", "-C", "{checkout}", "status"])
+        bench.validate_bench(good)
+        self.refused(with_command(argv=["git", "{checkout}"], params={"checkout": ".*"}), "param name checkout is reserved")
+        self.refused({**good, "checkouts_env": "/srv/checkouts"}, "bench checkouts_env must name")
+        del good["checkouts_env"]
+        self.refused(good, "Bench command x uses {checkout}: the policy's bench key needs checkouts_env")
+
     def test_other_braces_are_literal(self):
         bench.validate_bench(policy_bench(commands=[{"id": "x", "argv": ["/srv/tools/x", "{}", "{Upper}"]}]))
 
@@ -228,6 +238,8 @@ class PolicyTests(unittest.TestCase):
         for name in ("FACTORY_BENCH_HOST", "FACTORY_BENCH_JOBS", "FACTORY_BENCH_VM", "FACTORY_RADIO_HOST",
                      "FACTORY_BENCH_CHECKOUTS"):
             self.assertIn(name, env)
+        alone = self.policy(bench=policy_bench(checkouts_env="FACTORY_BENCH_CHECKOUTS"))  # without a radio that names it
+        self.assertIn("FACTORY_BENCH_CHECKOUTS", rcf.secrets_for(alone).env)
         without_vm = {k: v for k, v in policy_bench().items() if k != "vm_env"}
         self.assertNotIn("FACTORY_BENCH_VM", rcf.secrets_for(self.policy(bench=without_vm)).env)
 
@@ -265,16 +277,23 @@ class ExpandTests(unittest.TestCase):
 
     def test_job_is_the_gates_folder_and_never_a_param(self):
         command = {"id": "x", "argv": ["/srv/tools/x", "{job}/src", "--name={name}"], "params": {"name": "[a-z/{}]+"}}
-        self.assertTrue(bench.uses_job(command))
-        self.assertFalse(bench.uses_job(self.commands["capture-start"]))
-        self.assertEqual(bench.expand(command, {"name": "abc"}, "/jobs/run-1"),
+        self.assertTrue(bench.uses(command, "job"))
+        self.assertFalse(bench.uses(self.commands["capture-start"], "job"))
+        self.assertEqual(bench.expand(command, {"name": "abc"}, {"job": "/jobs/run-1"}),
                          ["/srv/tools/x", "/jobs/run-1/src", "--name=abc"])
         # Without a folder (the plan check, the owner's text) {job} stays as written.
         self.assertEqual(bench.expand(command, {"name": "abc"})[1], "{job}/src")
         # A plan cannot set it, and a value that holds {job} is not expanded.
         with self.assertRaisesRegex(ValueError, "no params named: job"):
-            bench.expand(command, {"name": "abc", "job": "/etc"}, "/jobs/run-1")
-        self.assertEqual(bench.expand(command, {"name": "{job}"}, "/jobs/run-1")[2], "--name={job}")
+            bench.expand(command, {"name": "abc", "job": "/etc"}, {"job": "/jobs/run-1"})
+        self.assertEqual(bench.expand(command, {"name": "{job}"}, {"job": "/jobs/run-1"})[2], "--name={job}")
+
+    def test_a_plan_cannot_set_the_checkout(self):
+        command = {"id": "x", "argv": ["git", "-C", "{checkout}", "status"]}
+        self.assertEqual(bench.expand(command, {}, {"checkout": "/srv/clone"})[2], "/srv/clone")
+        self.assertEqual(bench.expand(command, {}, {"job": "/jobs/run-1"})[2], "{checkout}")
+        with self.assertRaisesRegex(ValueError, "no params named: checkout"):
+            bench.expand(command, {"checkout": "/etc"})
 
     def test_missing_and_extra_params(self):
         with self.assertRaisesRegex(ValueError, "needs params: name"):

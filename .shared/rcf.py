@@ -3,8 +3,9 @@
 
 Agents propose. A stage passes only on evidence this module produced itself, bound to the approved
 specification digest and the exact commit. Every check and test runs without access to serial or USB
-devices unless the project policy allows it. Nothing confidential from an oracle may leave the machine; the one
-exception is the input files the owner approves with a bench batch (docs/bench.md, "Inputs").
+devices unless the project policy allows it. Nothing confidential from an oracle may leave the machine, with two
+exceptions, both to the bench host and only with a bench batch the owner approved: its input files, and the repository
+at the run's commit when the batch uses {checkout} (docs/bench.md, "Inputs" and "Checkout").
 """
 from __future__ import annotations
 
@@ -1763,11 +1764,12 @@ def bench_checkout_name(cwd: Path, policy: dict[str, Any]) -> str:
 
 REMOTE_CALL_SECONDS = 120  # each bench host step around a radio check: probe, sync, copy back, clean up
 BUNDLE_SECONDS = 600  # each of: bundle the commit, write the bundle to the bench host, fetch it into the clone
+SYNC_SECONDS = REMOTE_CALL_SECONDS + 3 * BUNDLE_SECONDS  # the longest sync_bench_checkout: the folder, the bundle steps
 KILL_AFTER_SECONDS = 30  # a remote check that ignores SIGTERM at its timeout gets SIGKILL this much later
 # What one bench host adds to the radio node besides the checks and the lock wait (validate_node_timeouts): taking
 # the lock (one 60 s call and a 5 s poll beyond the wait), releasing it (read and remove, 60 s each), the probe
-# (30 s and 60 s), the checkouts folder, the three bundle steps, the state of the clone, removing the output folder.
-BENCH_SESSION_SECONDS = 65 + 120 + 90 + REMOTE_CALL_SECONDS + 3 * BUNDLE_SECONDS + 2 * REMOTE_CALL_SECONDS
+# (30 s and 60 s), bringing the commit to the clone, the state of the clone, removing the output folder.
+BENCH_SESSION_SECONDS = 65 + 120 + 90 + SYNC_SECONDS + 2 * REMOTE_CALL_SECONDS
 # What each remote check adds to its own timeout: the kill delay, the local margin, copying back, removing {out}.
 BENCH_CHECK_SECONDS = 2 * KILL_AFTER_SECONDS + 2 * REMOTE_CALL_SECONDS
 RADIO_OUTPUT_MAX = 256 * 1024 * 1024  # bytes a remote radio check may leave in {out}
@@ -1853,28 +1855,28 @@ class bench_lock:
             self.record["bench_lock_released"] = False
 
 
-def sync_bench_checkout(cwd: Path, place: BenchRadio, name: str, commit: str) -> str:
-    """Bring commit (the checkout's HEAD) to <checkouts>/<name> on the bench host, checked out detached and clean.
-    Returns "" or the problem."""
+def sync_bench_checkout(cwd: Path, alias: str, checkouts: str, name: str, commit: str) -> str:
+    """Bring commit (the checkout's HEAD), with its history, to the clone <checkouts>/<name> on the bench host, checked
+    out detached and clean. For the radio gate and for a bench batch that uses {checkout}; the caller holds the bench
+    lock. Returns "" or the problem."""
     head = execute(["git", "rev-parse", "HEAD"], cwd)["stdout"].strip()
     if head != commit:
-        return "the checkout is not the validated commit"
-    made = remote.run(place.alias, ["mkdir", "-p", "--", place.checkouts], REMOTE_CALL_SECONDS)
+        return "the checkout is not at the expected commit"
+    made = remote.run(alias, ["mkdir", "-p", "--", checkouts], REMOTE_CALL_SECONDS)
     if made["exit_code"] != 0:
         return str(remote.failure(made, "Creating the checkouts folder failed"))
     with tempfile.TemporaryDirectory(prefix="rcf-bundle-") as tmp:
         bundle = Path(tmp) / "check.bundle"
         if execute(["git", "bundle", "create", str(bundle), "HEAD"], cwd, BUNDLE_SECONDS)["exit_code"] != 0:
-            return "git could not bundle the validated commit"
-        target = place.checkouts + "/." + name + ".bundle"
+            return "git could not bundle the commit"
+        target = checkouts + "/." + name + ".bundle"
         try:
-            remote.write_file(place.alias, target, bundle.read_bytes(), timeout=BUNDLE_SECONDS)
+            remote.write_file(alias, target, bundle.read_bytes(), timeout=BUNDLE_SECONDS)
         except ValueError as exc:
             return str(exc)
-    synced = remote.run(place.alias, ["sh", "-c", SYNC_SCRIPT, "sh", place.checkouts + "/" + name, target, commit],
-                        BUNDLE_SECONDS)
+    synced = remote.run(alias, ["sh", "-c", SYNC_SCRIPT, "sh", checkouts + "/" + name, target, commit], BUNDLE_SECONDS)
     if synced["exit_code"] == 5:
-        return "the bench checkout did not receive the validated commit"
+        return "the bench checkout did not receive the commit"
     if synced["exit_code"] != 0:
         return str(remote.failure(synced, "Updating the bench checkout failed"))
     return ""
@@ -2112,8 +2114,7 @@ def secrets_for(policy: dict[str, Any], keep_env: str | None = None, cwd: Path |
     # The bench variables (docs/bench.md): the gates use them; commands never need the bench host's name or paths.
     env |= {r[key] for r in radios(policy) for key in ("host_env", "checkouts_env") if isinstance(r.get(key), str)}
     if isinstance(policy.get("bench"), dict):
-        env |= {policy["bench"][key] for key in ("host_env", "jobs_env", "vm_env", "libvirt_uri_env")
-                if isinstance(policy["bench"].get(key), str)}
+        env |= {policy["bench"][key] for key in bench.ENV_KEYS if isinstance(policy["bench"].get(key), str)}
     env.discard(keep_env)
     paths: list[str] = []
     for path in [*signing_paths(), *job_key_paths(), *app_key_paths(), *deny_files(policy), *archon_env_files(cwd)]:
@@ -5868,7 +5869,8 @@ class Gates:
                             if not why and (place.alias, place.checkouts) not in synced:
                                 stack.callback(remote.run, place.alias,
                                                ["rm", "-rf", "--", place.checkouts + "/." + name + ".out"], REMOTE_CALL_SECONDS)
-                                why = sync_bench_checkout(self.cwd, place, name, str((state.get("verdict") or {}).get("commit")))
+                                why = sync_bench_checkout(self.cwd, place.alias, place.checkouts, name,
+                                                          str((state.get("verdict") or {}).get("commit")))
                                 synced.add((place.alias, place.checkouts))
                             if why:
                                 result.update(status="BLOCKED", reason="The bench host of the radio"
