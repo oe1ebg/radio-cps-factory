@@ -88,7 +88,7 @@ TEST_RULE_CODES = ("test", "data_name")
 # with a new review (docs/analyze.md, Result gate). Any other code, alone or mixed in, ends the run.
 FIXABLE_CODES = ("test", "data_name", "scope", "new_id", "facts")
 NO_REWORK = "none: this is no rework round"
-REWORK_COPIES = "result/rework/withheld"  # in the run's artifacts: the refused files the rework round starts from
+REWORK_COPIES = "result/rework/withheld"  # in the run's artifacts: the record of the first refusal, left_out files included
 PROBLEMS_MAX = 50
 # What leaves the machine from an analysis run goes through the outbound allowlist (leakguard.compose,
 # docs/analyze.md, Outbound allowlist): the notices, their labels, and the result PR's title and body.
@@ -1469,9 +1469,9 @@ class AnalyzeGates:
         """Decides what this iteration of the review group does, from the run state only. done: the result gate
         decided. write: a round opens: the first, a resumed one (its stored start; its steps record again), one after
         kept findings (their brief, their lenses forced on), or the one rework round after a fixable refusal of the
-        result gate (its brief in rework; the refused files are back in the checkout). Otherwise nothing is written: a
-        finished review waits for the owner or the result gate (also a ui-workflow result). The first round gives the
-        hypotheses their IDs."""
+        result gate (its brief in rework; its files are still in the checkout). Otherwise nothing is written: a finished
+        review waits for the owner or the result gate (also a ui-workflow result). The first round gives the hypotheses
+        their IDs. It never changes the checkout."""
         state = self.get()[1]
         if not (state.get("settled") or {}).get("write"):
             raise ValueError("The review works only while the result is written")
@@ -1495,7 +1495,6 @@ class AnalyzeGates:
                     self.read("hypotheses.json", []), questions)})
             lenses = {f["lens"] for f in review.get("kept") or []}
             if fixing:
-                self.restore_rework(rework["brief"])
                 brief = "none: this round fixes the result gate's refusal"
             elif number > 1:
                 brief = str(self.artifacts / "review" / str(number - 1) / "brief.json")
@@ -1506,16 +1505,6 @@ class AnalyzeGates:
         review.update(open=start, current={})
         self.update(review=review, stage="REVIEW")
         return {**start, "write": True, "done": False}
-
-    def restore_rework(self, brief: str) -> None:
-        """The rework round starts from the refused change: each file of the brief's restored list goes back into the
-        checkout from the copy result-check kept. Again on a re-run, the same files."""
-        gates = self.gates()
-        for name in json.loads(Path(brief).read_text(encoding="utf-8"))["restored"]:
-            gates.restore(name)
-            path = self.cwd / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes((self.artifacts / REWORK_COPIES / name).read_bytes())
 
     def analyze_review_diff(self, data: dict[str, Any]) -> dict[str, Any]:
         """The change the reviewers read: its diff, the lines each finding may name, and the snapshot that result-check
@@ -1904,8 +1893,8 @@ class AnalyzeGates:
         the change in place. Then one commit with the
         automation identity on the run's branch; no push. Otherwise the change leaves the checkout (a copy stays in
         the run's artifacts) and nothing is confirmed. A first refusal whose every code is in FIXABLE_CODES is not
-        final: REWORK records it (result_rework) and the review group opens one rework round. Any decision after it
-        is final."""
+        final: REWORK records it (result_rework), leaves the files the rework round continues from in the checkout, and
+        the review group opens that one round. Any decision after it is final."""
         state = self.get()[1]
         if state.get("result_check"):
             return state["result_check"]
@@ -1965,28 +1954,29 @@ class AnalyzeGates:
 
     def send_back(self, gates: rcf.Gates, names: list[str], problems: list[str], codes: list[str],
                   leaks: list[dict[str, Any]], reason: str) -> dict[str, Any]:
-        """The one rework round of the run: keeps the refused files, writes the brief for the result agent (codes,
-        problem lines, file names and leak reason codes; never matched text) and records result_rework before the
-        change leaves the checkout, so a re-run returns the same REWORK."""
+        """The one rework round of the run: keeps a copy of the refused files, writes the brief for the result agent
+        (codes, problem lines, file names and leak reason codes; never matched text) and records result_rework, so a
+        re-run returns the same REWORK. Then only the left_out files leave the checkout: the round continues from the
+        in_checkout files where they are."""
         policy = self.policy()
         self.keep_copies(names, REWORK_COPIES)
         allowed, generated = policy["docs_paths"] + policy["test_paths"], policy.get("generated_paths") or []
-        restored = [n for n in names if rcf.matches(n, allowed) and not rcf.matches(n, generated)
-                    and (self.artifacts / REWORK_COPIES / n).is_file()]
+        in_checkout = [n for n in names if rcf.matches(n, allowed) and not rcf.matches(n, generated)
+                       and (self.artifacts / REWORK_COPIES / n).is_file()]
+        left_out = [n for n in names if n not in in_checkout]
         number = self.get()[1]["review"]["round"]
         record = {"schema_version": 1, "round": number, "codes": codes, "problems": problems,
                   "leaks": [{"file": f["file"], "reasons": f["reasons"]} for f in leaks]}
         self.save("result/rework/refusal.json", {**record, "names": names})
-        brief = self.save("result/rework/brief.json", {**record, "restored": restored,
-                                                       "left_out": [n for n in names if n not in restored]})
+        brief = self.save("result/rework/brief.json", {**record, "in_checkout": in_checkout, "left_out": left_out})
         result = {"status": "REWORK", "commit": "", "confirmed": 0, "files": len(names), "failing": [], "covered": -1,
                   "total": -1, "reason": reason[:600]}
         self.update(result_rework={"round": number, "codes": codes, "brief": str(brief), "result": result})
         rcf.git(self.cwd, "reset", "-q")
-        for name in names:
+        for name in left_out:
             gates.restore(name)
-        if rcf.changed(self.cwd):
-            raise ValueError("The checkout is not clean after the result gate")
+        if rcf.changed(self.cwd) != in_checkout:
+            raise ValueError("The checkout does not hold exactly the files of the rework round")
         self.notice("result-rework", "result-rework", "result-check", "rework", codes=codes)
         return result
 

@@ -486,6 +486,22 @@ class ReadOnlyNodeTests(unittest.TestCase):
         self.assertFalse(guarded & self.WRITES)
         self.assertLessEqual(self.READ_ONLY | self.WRITES, set(by_id))
 
+    # rcf-analyze: every node is in one of the two sets, so a new node needs a decision (issue #458).
+    ANALYZE_GUARDED = {
+        "request", "intake", "issue-start", "survey", "lock", "loop-start", "vm-start", "dispatch", "vm-check", "collect",
+        "session-end", "static", "compare", "ui", "plan-start", "experiment", "plan-check", "plan-result", "issue-ask",
+        "review-start", "review-route", "review-lenses", "review-evidence", "review-completeness", "review-consistency",
+        "review-code", "review-findings", "review-verify-1", "review-verify-2", "review-verify-3", "review-gate",
+        "review-end", "review-ask", "ready", "result", "issue-end", "issue-failed"}
+    ANALYZE_UNGUARDED = {
+        "preflight", "denials", "loops", "vm-wait", "verify", "planning", "approve", "settle", "review", "result-write",
+        "review-diff", "result-check", "review-owner", "finish", "publish", "stopped"}
+
+    def test_every_analysis_node_is_guarded_or_listed_as_unguarded(self):
+        by_id = {n["id"]: n for n in nodes(load(ROOT / "rcf-analyze" / "rcf-analyze.yaml")["nodes"])}
+        self.assertEqual({i for i, n in by_id.items() if n.get("mutates_checkout") is False}, self.ANALYZE_GUARDED)
+        self.assertEqual({i for i, n in by_id.items() if n.get("mutates_checkout") is not False}, self.ANALYZE_UNGUARDED)
+
 
 class BaselineOrderTests(unittest.TestCase):
     """A dry run does not simulate the order of nodes, so a lost dependency on `baseline` would pass every fixture.

@@ -37,8 +37,8 @@ When that names a file, this is the run's one rework round: the result gate refu
 - `codes`: the reason codes of the refusal.
 - `problems`: the gate's problem lines (counts and file names).
 - `leaks`: each file with a leak reason code, such as `data_name`.
-- `restored`: your files of the refused change. They are back in the checkout. Continue from them.
-- `left_out`: your files that the gate did not put back, because they were outside the paths you may change. Put what they held inside those paths, or leave it out.
+- `in_checkout`: your files of the refused change. They are still in the checkout. Continue from them.
+- `left_out`: your files that the gate took out of the checkout, because they were outside the paths you may change. Put what they held inside those paths, or leave it out.
 
 Fix what each code names, by the rule above it in this text:
 
