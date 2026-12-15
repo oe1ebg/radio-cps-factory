@@ -31,6 +31,7 @@ OTHER_RUN = "99999999-0000-0000-0000-000000000000"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 TOUCH = shutil.which("touch") or "/usr/bin/touch"
 FALSE = shutil.which("false") or "/usr/bin/false"
+CAT = shutil.which("cat") or "/bin/cat"
 SECRET = "INVENTED-OUTPUT-CONTENT"
 
 
@@ -863,6 +864,41 @@ class DispatchTests(BenchCase):
             self.assertFalse(bench_gates.is_live(OTHER_RUN))
         with patch.object(bench_gates, "rcf", object()):
             self.assertTrue(bench_gates.is_live(OTHER_RUN))
+
+
+class CheckoutCase(BenchCase):
+    """A policy whose commands use {checkout}, and the project's clone on the bench host one commit behind the run."""
+    def setUp(self):
+        super().setUp()
+        self.checkouts = Path(self.stub.path("checkouts"))
+        self.checkouts.mkdir()
+        self.env["FACTORY_BENCH_CHECKOUTS"] = str(self.checkouts)
+        commands = [{"id": "devices", "argv": [CAT, "{checkout}/devices.txt"], "timeout_seconds": 30},
+                    {"id": "stop", "argv": [TOUCH, "after-ran"], "timeout_seconds": 30}]
+        self.write_policy(bench_policy(commands=bench_policy()["commands"] + commands,
+                                       checkouts_env="FACTORY_BENCH_CHECKOUTS"))
+        self.commit("policy")
+        self.clone = self.checkouts / rcf.bench_checkout_name(self.repo, {})
+        self.git("clone", "-q", str(self.repo), str(self.clone))
+        (self.repo / "devices.txt").write_text("only the start commit has this\n", encoding="utf-8")
+        self.head = self.commit("devices")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def plan(self):
+        return {"steps": [{"kind": "command", "id": "devices", "params": {}, "phase": "before"},
+                          {"kind": "command", "id": "stop", "params": {}, "phase": "after"}]}
+
+
+class CheckoutTests(CheckoutCase):
+    def test_a_batch_without_a_sync_step_runs_on_the_start_commit(self):
+        self.assertFalse((self.clone / "devices.txt").exists())
+        self.assertEqual(self.dispatched(self.plan())["steps_run"], 1)
+        self.assertIn("only the start commit has this", self.artifact("commands/1-devices.log"))
 
 
 class JobSignatureTests(BenchCase):
