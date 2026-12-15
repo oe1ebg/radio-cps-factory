@@ -58,7 +58,8 @@ class Host:
         text = self.repos[name]["files"].get(path)
         return {"code": 0, "out": text, "err": ""} if text is not None else {"code": 1, "out": "", "err": "gh: Not Found (HTTP 404)"}
 
-    def written(self, pack, repo, inputs, out, labellers=None):
+    def built(self, pack, repo, labellers=None):
+        """The pack's binding files for the repository, by file name."""
         base = pack + "-" + repo.replace("/", "-") + "-"
         resource = pack + ":github.com/" + repo + ":x"
         files = {base + "run-ended.json": {"binding": {"bindingId": base + "run-ended", "resource": resource, "launch": {"inputs": {}}},
@@ -68,6 +69,13 @@ class Host:
                                                                "predicates": [{"field": "label.name", "equals": "factory:triage"}]},
                                                   "variant": self.variant},
                                        "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}}
+        if pack == fb.REFRESH_PACK:  # its event binding starts on a merged pull request; no label starts this pack
+            del files[base + "label.json"]
+            files[base + "after-merge.json"] = {
+                "binding": {"bindingId": base + "after-merge", "resource": resource, "launch": {"inputs": {}},
+                            "selector": {"kind": "pr.lifecycle", "actions": ["merged"],
+                                         "repository": {"host": "github.com", "path": repo}}},
+                "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "b"}}
         if pack == fb.SF_PACK and self.land:  # a run-ended trigger that starts the land workflow
             files[base + "land-after-landgate.json"] = {
                 "version": 1, "sourceInstanceId": base + "land-after-landgate",
@@ -90,6 +98,10 @@ class Host:
             selector = value["binding"].get("selector", {})
             if labellers and selector.get("kind") == "label.changed":
                 selector["predicates"].append({"field": "label.actor.login", "in": labellers})
+        return files
+
+    def written(self, pack, repo, inputs, out, labellers=None):
+        files = self.built(pack, repo, labellers)
         for name, value in files.items():
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_text(json.dumps(value))
@@ -138,6 +150,11 @@ class Host:
             labellers = args[args.index("--labellers") + 1].split(",") if "--labellers" in args else None
             if pack in self.missing:
                 return {"code": 1, "out": "", "err": "Error: No workflow pack '" + pack + "' was found from /x."}
+            built = [v["binding"] for v in self.built(pack, repo).values()]
+            if labellers and not any(b.get("selector", {}).get("kind") == "label.changed" for b in built):
+                return {"code": 1, "out": "", "err": "Error: --labellers limits who may start a binding by adding a label, but none "
+                        "of the bindings written (" + ", ".join(b["bindingId"] for b in built) + ") is started by a label. "
+                        "Nothing was written."}
             if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
                 return {"code": 1, "out": "", "err": "counts as written by hand"}  # Archon writes nothing
             if "--dry-run" in args:
@@ -654,16 +671,45 @@ class BindingTests(unittest.TestCase):
         labels = [e for e in self.entries() if e["selector"].get("kind") == "label.changed"]
         self.assertTrue(labels)
         self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
+        for pack in (fb.RCF_PACK, fb.SF_PACK):
+            self.assertTrue([e for e in labels if e["bindingId"].startswith(pack + "-")], pack)
         self.assertFalse([e for e in self.entries() if e not in labels and self.LIMIT["field"] in json.dumps(e)])
         bindings = [c for c in self.host.calls[unset:] if c[1:3] == ["pack", "bindings"]]
-        self.assertTrue(bindings)
-        self.assertTrue(all(c[c.index("--labellers") + 1] == "alice-example,bob-example" for c in bindings))
+        applied = [c for c in bindings if "--apply" in c]
+        self.assertEqual({c[3] for c in applied}, {fb.RCF_PACK, fb.SF_PACK})
+        self.assertTrue(all("--labellers" in c for c in applied))
+        self.assertEqual({c[c.index("--labellers") + 1] for c in bindings if "--labellers" in c}, {"alice-example,bob-example"})
         files = [b for b in (json.loads(p.read_text())["binding"] for p in (self.home / "bindings").rglob("*.json"))
                  if b.get("selector", {}).get("kind") == "label.changed"]
         self.assertTrue(files)
         self.assertTrue(all(b["selector"]["predicates"][-1] == self.LIMIT for b in files))
         self.run_all()  # unset again: the entries the tool owns lose the limit
         self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+
+    def test_the_order_logins_do_not_refuse_a_pack_without_a_label_binding(self):
+        self.host.add("prod", descriptor=PRODUCT_REFRESH)
+        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example,bob-example"}):
+            code, lines = self.run_all(apply=False)
+            self.assertEqual((code, lines["org/prod"]["codes"], lines["org/prod"]["action"]), (0, [], "would_bind"))
+            code, lines = self.run_all()
+            self.assertEqual((code, lines["org/prod"]["codes"], lines["org/prod"]["action"]), (0, [], "bound"))
+            self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
+        labels = [e for e in self.entries() if e["selector"]["kind"] == "label.changed"]
+        self.assertTrue(labels)
+        self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
+        self.assertIn("radio-cps-refresh-org-prod-after-merge", [e["bindingId"] for e in self.entries()])
+        for folder, names in (("bindings/org/prod", ["after-merge", "run-ended"]), ("triggers", ["run-ended"])):
+            self.assertEqual(sorted(p.name for p in (self.home / folder).glob("radio-cps-refresh-*")),
+                             ["radio-cps-refresh-org-prod-" + n + ".json" for n in names])
+        self.assertFalse([c for c in self.host.calls if fb.REFRESH_PACK in c and "--labellers" in c])
+
+    def test_another_refusal_by_archon_stays_a_refusal_with_the_order_logins(self):
+        self.host.add("prod", descriptor=PRODUCT_REFRESH)
+        self.host.missing.add(fb.REFRESH_PACK)
+        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example,bob-example"}):
+            code, lines = self.run_all()
+        self.assertEqual((code, lines["org/prod"]["codes"], lines["org/prod"]["action"]), (1, ["archon_refused"], "refused"))
+        self.assertEqual(len([c for c in self.host.calls if fb.REFRESH_PACK in c]), 1)  # no second try
 
     def test_the_order_logins_come_from_the_archon_env_file(self):
         self.host.add("prod", descriptor=PRODUCT)
