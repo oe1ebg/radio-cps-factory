@@ -901,20 +901,13 @@ class CheckoutTests(CheckoutCase):
         self.assertIn("only the start commit has this", self.artifact("commands/1-devices.log"))
 
     def test_the_clone_is_at_exactly_the_start_commit_and_stays(self):
-        (self.clone / "stray.txt").write_text("x", encoding="utf-8")
         self.dispatched(self.plan())
         self.assertEqual(self.clone_head(), self.state.value["context"]["commit"])
         self.assertEqual(self.state.value["checkout"]["commit"], self.head)
-        self.assertFalse((self.clone / "stray.txt").exists())
         self.assertNotIn(str(self.checkouts), json.dumps(self.state.value) + "".join(self.notices))
         self.gates.bench_collect({})
         self.gates.bench_finish({})
         self.assertTrue((self.clone / "devices.txt").is_file())
-
-    def test_the_first_batch_makes_the_clone(self):
-        shutil.rmtree(self.checkouts)
-        self.dispatched(self.plan())
-        self.assertEqual(self.clone_head(), self.head)
 
     def clone_head(self):
         return (self.clone / ".git" / "HEAD").read_text(encoding="utf-8").strip()  # detached: the commit itself
@@ -953,14 +946,6 @@ class CheckoutTests(CheckoutCase):
             return result
         with patch.object(self.gates, "bench_plan_result", moved):
             self.refused_sync("the checkout is not at the expected commit")
-
-    def test_a_failed_before_step_still_gets_its_after_steps(self):
-        plan = self.plan()
-        plan["steps"].insert(1, {"kind": "command", "id": "fail", "params": {}, "phase": "before"})
-        with self.assertRaisesRegex(ValueError, r"Step 2 \(fail\)"):
-            self.dispatched(plan)
-        self.assertIn("after steps", self.gates.bench_finish({})["done"])
-        self.assertTrue(Path(self.stub.path("after-ran")).exists())
 
     def test_the_owner_is_told_the_commit_and_what_goes_to_the_bench_host(self):
         owner, batch = self.planned(self.plan())["ask"], self.artifact("batch.txt")

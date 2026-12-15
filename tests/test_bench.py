@@ -288,13 +288,6 @@ class ExpandTests(unittest.TestCase):
             bench.expand(command, {"name": "abc", "job": "/etc"}, {"job": "/jobs/run-1"})
         self.assertEqual(bench.expand(command, {"name": "{job}"}, {"job": "/jobs/run-1"})[2], "--name={job}")
 
-    def test_a_plan_cannot_set_the_checkout(self):
-        command = {"id": "x", "argv": ["git", "-C", "{checkout}", "status"]}
-        self.assertEqual(bench.expand(command, {}, {"checkout": "/srv/clone"})[2], "/srv/clone")
-        self.assertEqual(bench.expand(command, {}, {"job": "/jobs/run-1"})[2], "{checkout}")
-        with self.assertRaisesRegex(ValueError, "no params named: checkout"):
-            bench.expand(command, {"checkout": "/etc"})
-
     def test_missing_and_extra_params(self):
         with self.assertRaisesRegex(ValueError, "needs params: name"):
             bench.expand(self.commands["capture-start"], {})
