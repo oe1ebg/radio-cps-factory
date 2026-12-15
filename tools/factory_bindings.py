@@ -37,7 +37,8 @@ wanted id that the tool did not write and that differs is hand-written: the repo
 FACTORY_ORDER_LOGINS (the environment, else <ARCHON_HOME>/.env) lists the accounts allowed to add an order label, comma
 separated. When it is set, the tool passes it to `archon pack bindings --labellers`, so every label binding, its binding
 file and its source entry, carries Archon's `label.actor.login` limit, and an existing entry with that same limit is not
-hand-written; a malformed value stops the tool.
+hand-written; a malformed value stops the tool. The tool passes it only for a pack whose bindings, as Archon renders
+them, have a label binding: Archon refuses the option for any other pack.
 The deny-list variables a descriptor names are read from <ARCHON_HOME>/.env when the environment does not set them;
 a descriptor that names a credential variable there is refused with `deny_list_credential`. A
 Software Factory pack that is not installed refuses with `sf_pack_missing`. A repository the listing no longer shows is reported as `kept` with `repo_not_listed`, and
@@ -227,11 +228,17 @@ class Binder:
 
     def pack_args(self, pack: str, repo: str, cwd: Path) -> list[str]:
         args = ["pack", "bindings", pack, "--repo", HOST + "/" + repo, "--cwd", str(cwd)]
-        labellers = ",".join(self.logins) if self.logins else None
-        for flag, value in (("--host", self.host), ("--run-as", self.run_as), ("--labellers", labellers)):
+        for flag, value in (("--host", self.host), ("--run-as", self.run_as)):
             if value:
                 args += [flag, value]
         return args
+
+    def limit_args(self, rendered: dict[str, dict[str, Any]]) -> list[str]:
+        """The order-login limit for a pack, from Archon's rendering of it: empty when no binding starts on a label,
+        because Archon then refuses the option and writes nothing."""
+        if self.logins and any(v["binding"].get("selector", {}).get("kind") == "label.changed" for v in rendered.values()):
+            return ["--labellers", ",".join(self.logins)]
+        return []
 
     # -- the forge
     def listing(self) -> list[dict[str, str]]:
@@ -328,9 +335,15 @@ class Binder:
 
     # -- binding one pack
     def render(self, pack: str, repo: str, cwd: Path) -> dict[str, dict[str, Any]]:
-        """Archon's binding files of the pack for the repository, by file name; nothing is applied."""
+        """Archon's binding files of the pack for the repository, by file name, with the order-login limit where the
+        pack has a label binding; nothing is applied."""
+        rendered = self.render_with(pack, repo, cwd, [])
+        limit = self.limit_args(rendered)
+        return self.render_with(pack, repo, cwd, limit) if limit else rendered
+
+    def render_with(self, pack: str, repo: str, cwd: Path, limit: list[str]) -> dict[str, dict[str, Any]]:
         with tempfile.TemporaryDirectory(prefix="rcf-bindings-") as scratch:
-            wrote = self.archon(*self.pack_args(pack, repo, cwd), "--out", scratch)
+            wrote = self.archon(*self.pack_args(pack, repo, cwd), *limit, "--out", scratch)
             if wrote["code"] != 0:
                 if pack == self.sf_pack and "No workflow pack" in wrote["err"]:
                     raise Refused("sf_pack_missing")
@@ -351,8 +364,9 @@ class Binder:
         binding files, and its triggers but the merge queue step's (bind_land_queue)."""
         inputs = inputs or {}
         out = self.home / "bindings" / repo
+        rendered = self.render(pack, repo, cwd)
         new = {}
-        for name, value in self.render(pack, repo, cwd).items():
+        for name, value in rendered.items():
             if keep(value):
                 value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}), **inputs}
                 new[name] = value
@@ -368,7 +382,7 @@ class Binder:
         if not files_differ and recorded is not None and (sources is None or sources[2] == sources[1]):
             return False, codes
         if files_differ and not subset:
-            call = [*self.pack_args(pack, repo, cwd), "--apply"] + ([] if self.apply else ["--dry-run"])
+            call = [*self.pack_args(pack, repo, cwd), *self.limit_args(rendered), "--apply"] + ([] if self.apply else ["--dry-run"])
             if self.archon(*call)["code"] != 0:
                 raise ValueError("archon pack bindings --apply failed")
         if not self.apply:
