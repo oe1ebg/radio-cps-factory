@@ -1421,6 +1421,36 @@ class OpenSpecRoundTests(Repo):
         self.assertEqual(point["failing"], [])
         self.assertEqual(self.gates.read("rounds/1/checkpoint.json")["openspec"]["added"], ["R5.2"])
 
+    def test_an_id_the_target_added_is_not_the_runs_own(self):
+        """A sibling run's requirement ID that the round merged in with the target neither satisfies ["new"] nor is
+        listed as added."""
+        self.approve(spec_change=False, new=True)
+        sibling = self.root / "sibling"
+        subprocess.run(["git", "clone", "-q", str(self.root / "origin.git"), str(sibling)], check=True)
+        (sibling / self.ALPHA).write_text("# Alpha\n\n### Requirement: R5.1 Read the channel list\n\n"
+                                          "### Requirement: R5.3 Scan\n", encoding="utf-8")
+        for args in (["-c", "user.name=Sibling", "-c", "user.email=sibling@example.invalid", "commit", "-qam", "R5.3"],
+                     ["push", "-q", "origin", "HEAD:main"]):
+            subprocess.run(["git", *args], cwd=sibling, check=True)
+        _, record = self.round({self.ALPHA: "# Alpha\n\n### Requirement: R5.1 Eight wide\n\n### Requirement: R5.3 Scan\n"})
+        self.assertIn("R5.3", (self.repo / self.ALPHA).read_text())  # the round merged the target
+        self.assertEqual(self.entry(record)["digest"], ["error: REQ-2 is new behaviour: the change adds no requirement "
+                                                        "ID to the spec files"])
+        self.assertEqual(record["openspec"]["added"], [])
+
+    def test_the_review_shows_the_declared_change(self):
+        self.approve()
+        review = (self.gates.artifacts / "00-specification.md").read_text()
+        self.assertIn("| REQ-1 | R5.1 (changes spec) | test |", review)
+        self.assertIn("OpenSpec change: " + self.CHANGE + " (new)", review)
+
+    def test_the_review_says_when_no_change_is_written(self):
+        self.approve(spec_change=False)
+        review = (self.gates.artifacts / "00-specification.md").read_text()
+        self.assertIn("| REQ-1 | R5.1 | test |", review)
+        self.assertIn('OpenSpec change: none is written (no requirement has spec_change or ["new"])', review)
+        self.assertNotIn("(new)", review)
+
     def test_no_new_behaviour_passes_without_an_openspec_change(self):
         self.approve(spec_change=False)
         point, record = self.round({})

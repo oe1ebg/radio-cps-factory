@@ -4016,8 +4016,11 @@ class Gates:
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", []),
                 **({"change_dir": change} if change else {}), **({"trailers": trailers} if trailers else {}),
                 **({"baseline_failing_allowed": allowed} if allowed else {})}
+        # Whether the implementer writes an OpenSpec change: only for a declared change of behaviour.
+        declared = any(r.get("spec_change") is True or r.get("spec_refs") == ["new"] for r in reqs if isinstance(r, dict))
         change_line = (["OpenSpec change: " + str(change) + (" (continued)" if str(change)[len(OPENSPEC_CHANGES):-1]
-                        in facts.get("active", []) else " (new)")] if change else [])
+                        in facts.get("active", []) else " (new)") if declared else
+                        "OpenSpec change: none is written (no requirement has spec_change or [\"new\"])"] if change else [])
         # Information for the owner only: it never stops the specification or changes it (issue #186).
         companions = self.companions(affected, 10) if affected else []
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
@@ -4033,7 +4036,8 @@ class Gates:
             + (["**Stopped:**"] + ["- " + p for p in problems] + ["- Question: " + str(q) for q in report.get("questions", [])] + [""]
                if status == "STOP" else [])
             + ["| Requirement | Implements | Verification | Statement |", "|---|---|---|---|"]
-            + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
+            + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", []))
+               + (" (changes spec)" if r.get("spec_change") is True else "") + " | " + str(r.get("verification"))
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
             + ["", "Affected: " + ", ".join(p for p in affected if p not in always)]
             + change_line
@@ -4868,9 +4872,9 @@ class Gates:
         """The OpenSpec rules of a project with openspec/, at HEAD, against the files this run changed since reference
         (own_files). 1. No active change is left that reference does not have; the run's own change_dir always counts.
         2. Every spec_refs ID of a requirement with spec_change: true is held by a spec file that the run changed
-        (spec_index of the base, from init). 3. A ["new"] requirement: a spec file that the run changed holds an ID
-        that the base has not. Returns the problems, which name change directories, IDs and spec paths only, and the
-        record for the PR body: the archived change (a directory openspec/changes/archive/[<date>-]<own>/), the IDs
+        (spec_index of init's base and of reference). 3. A ["new"] requirement: a spec file that the run changed holds
+        an ID that neither init's base nor reference has. Returns the problems, which name change directories, IDs and
+        spec paths only, and the record for the PR body: the archived change (a directory openspec/changes/archive/[<date>-]<own>/), the IDs
         added and the IDs found modified."""
         context, policy = self.context(), self.policy()
         change = str(spec.get("change_dir") or "")
@@ -4878,8 +4882,14 @@ class Gates:
         kept = set(active_changes(self.cwd, reference)) - {own}
         problems = ["OpenSpec change " + OPENSPEC_CHANGES + name + "/ is still active: archive it"
                     for name in active_changes(self.cwd, "HEAD") if name not in kept]
-        files, known, base = set(self.own_files(reference)), set(context["spec_ids"]), context["spec_index"]
-        now = spec_index(self.cwd, spec_paths(self.cwd, policy), policy, "HEAD")
+        # The IDs known before this run's change: init's base and the target tree the round merged. A sibling run's
+        # IDs that came in with the target are not this run's.
+        paths = spec_paths(self.cwd, policy)
+        base = {name: set(ids) for name, ids in context["spec_index"].items()}
+        for name, ids in spec_index(self.cwd, paths, policy, reference).items():
+            base[name] = base.get(name, set()) | set(ids)
+        files, known = set(self.own_files(reference)), {i for ids in base.values() for i in ids}
+        now = spec_index(self.cwd, paths, policy, "HEAD")
         modified = []
         for r in spec["requirements"]:
             if r["spec_refs"] == ["new"]:
