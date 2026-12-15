@@ -753,6 +753,28 @@ def spec_paths(cwd: Path, policy: dict[str, Any]) -> list[str]:
     return found
 
 
+OPENSPEC_CHANGES = "openspec/changes/"
+CHANGE_SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+CHANGE_NAME_MAX = 64
+
+
+def openspec_changes(cwd: Path, issue: int | None) -> dict[str, Any]:
+    """The OpenSpec facts of the run's base tree. The one owner: init records them in the run context, and the
+    specification gate and the agents read them there. present: openspec/ has tracked files. config:
+    "openspec/config.yaml" when it is tracked, else "". active: the directories directly under openspec/changes/ in
+    HEAD's tree, without archive, sorted; a symlink or a file there is not a change. mine: the active changes of the
+    run's issue (named "<issue>-<slug>"), [] without an issue. issue: the run's issue number or None."""
+    tracked = [p for p in git(cwd, "ls-files", "-z", "--", "openspec/").split("\0") if p]
+    if not tracked:
+        return {"present": False, "config": "", "active": [], "mine": [], "issue": issue}
+    entries = [e for e in git(cwd, "ls-tree", "-z", "HEAD", OPENSPEC_CHANGES).split("\0") if e]
+    active = sorted(name.rsplit("/", 1)[-1] for meta, name in (e.split("\t", 1) for e in entries)
+                    if meta.split()[1] == "tree" and name.rsplit("/", 1)[-1] != "archive")
+    mine = [n for n in active if re.fullmatch(str(issue) + "-" + CHANGE_SLUG, n)] if issue is not None else []
+    return {"present": True, "config": "openspec/config.yaml" if "openspec/config.yaml" in tracked else "",
+            "active": active, "mine": mine, "issue": issue}
+
+
 # Path globs, as in gitignore: `*` and `?` stay within one path segment, `[...]` is one character of a segment,
 # `**` as a whole segment matches any number of segments (`dir/**` is the whole tree below dir, `**/x` is x at
 # any depth, `a/**/b` is b anywhere below a, a/b included).
@@ -3316,17 +3338,24 @@ class Gates:
         files = spec_paths(self.cwd, policy)
         pattern = r"\b(" + policy.get("requirement_pattern", r"R\d+[a-z]?") + r")\b"
         ids = sorted({i for f in files for i in re.findall(pattern, (self.cwd / f).read_text(encoding="utf-8"))})
+        try:
+            issue = intake.issue_number(data.get("issue"))
+        except ValueError:  # the request node refuses an invalid issue input with its reason
+            issue = None
+        openspec = openspec_changes(self.cwd, issue)
         context = {"schema_version": 1, "order_id": self.order_id, "base_sha": self.head(),
             "policy": policy, "policy_digest": preflight["policy_digest"], "pack_digest": preflight["pack_digest"],
             "identity_public": preflight["identity_public"], "policy_source": preflight.get("policy_source"),
             "target_ref": target_ref, "stack_parent": parent,
-            "spec_ids": ids, "spec_files": files, "fixtures": self.fixture_digest(policy), "pr_base": pr_base, "seed": seed}
+            "spec_ids": ids, "spec_files": files, "openspec": openspec, "fixtures": self.fixture_digest(policy),
+            "pr_base": pr_base, "seed": seed}
         self.save("context.json", context)
         self.put_state(revision, {"context": context, "stage": "NEW", "round": 0, "model": "sonnet",
                                   **({"reuse": {"run": reuse}} if reuse else {})})
         if reuse:
             self.reuse_spec(reuse)  # before any agent starts: a refused reuse stops the run here
-        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed")} | {
+        return {k: context[k] for k in ("order_id", "base_sha", "target_ref", "stack_parent", "pr_base", "seed",
+                                        "openspec")} | {
             "oracle": bool(desk_ids(policy)), "oracles": desk_ids(policy), "spec_ids": len(ids),
             "spec_files": files}
 
@@ -3836,7 +3865,8 @@ class Gates:
         for found in leakguard.scan_outbound({"title": str(report.get("title") or ""),
                                               "commit_message": str(report.get("commit_message") or ""),
                                               "summary": str(report.get("summary") or ""),
-                                              "requirements (id, spec_refs, verification)": table}, self.terms(), self.allow(),
+                                              "requirements (id, spec_refs, verification)": table,
+                                              "change_dir": str(report.get("change_dir") or "")}, self.terms(), self.allow(),
                                              self.literals()):
             problems.append(found["field"] + " fails the outbound leak filter (" + "/".join(found["reasons"])
                             + "). Publish would refuse it: write it without that content")
@@ -3878,6 +3908,8 @@ class Gates:
         affected = [p for p in report.get("affected_paths", []) if isinstance(p, str)]
         if not affected:
             problems.append("affected_paths must list the files or globs the change will touch")
+        change, facts = report.get("change_dir") or None, context.get("openspec") or {}
+        problems += self.change_dir_problems(change, facts, affected)
         # The policy's always-affected globs join every specification (issue #194). They do not count toward the
         # size limit: the owner chose them once, in the policy.
         always = list(policy.get("always_affected", []))
@@ -3933,8 +3965,10 @@ class Gates:
         spec = {"schema_version": 1, "radio_checks": [c["id"] for c in radio_used], "title": report.get("title"), "commit_message": report.get("commit_message"),
                 "summary": report.get("summary"), "requirements": reqs, "affected_paths": affected,
                 "safety": safety, "dependencies": report.get("dependencies", []), "decisions": report.get("decisions", []),
-                **({"trailers": trailers} if trailers else {}),
+                **({"change_dir": change} if change else {}), **({"trailers": trailers} if trailers else {}),
                 **({"baseline_failing_allowed": allowed} if allowed else {})}
+        change_line = (["OpenSpec change: " + str(change) + (" (continued)" if str(change)[len(OPENSPEC_CHANGES):-1]
+                        in facts.get("active", []) else " (new)")] if change else [])
         # Information for the owner only: it never stops the specification or changes it (issue #186).
         companions = self.companions(affected, 10) if affected else []
         refused = (self.state.get()[1].get("spec_rework") or {}).get("owner_text_refused")
@@ -3953,6 +3987,7 @@ class Gates:
             + ["| " + str(r.get("id")) + " | " + ", ".join(r.get("spec_refs", [])) + " | " + str(r.get("verification"))
                + " | " + str(r.get("statement", "")).replace("|", "/") + " |" for r in reqs]
             + ["", "Affected: " + ", ".join(p for p in affected if p not in always)]
+            + change_line
             + (["Always affected (policy `always_affected`): " + ", ".join(always)] if always else [])
             + (["Commit trailers on every round's commit: " + "; ".join(t["key"] + ": " + t["value"] for t in trailers)]
                if trailers else [])
@@ -3985,6 +4020,7 @@ class Gates:
             "counted": ("requirements", [str(r.get("id")) + " (" + str(r.get("verification")) + "): "
                                          + str(r.get("statement", "")) for r in reqs]),
             "extras": ["Affected: " + ", ".join(p for p in affected if p not in always)]
+                      + change_line
                       + (["Always affected (policy always_affected): " + ", ".join(always)] if always else [])
                       + (["Commit trailers on every round's commit: " + "; ".join(t["key"] + ": " + t["value"] for t in trailers)]
                          if trailers else [])
@@ -3996,6 +4032,36 @@ class Gates:
                                 "reasons": [r for r in reasons if r != carried_reason][:20],
                                 "round": self.state.get()[1].get("spec_round", 1), "digest": sha(spec)})
         return check
+
+    def change_dir_problems(self, change: Any, facts: dict[str, Any], affected: list[str]) -> list[str]:
+        """The rules of the specification's OpenSpec change directory, against the base tree's facts (openspec_changes).
+        A project with openspec/ names exactly one change directory, openspec/changes/<issue>-<slug>/ (<slug> without
+        an issue) that is no symlink, lists it in affected_paths, and continues the issue's active change instead of
+        opening a second one. Without openspec/ the field is refused, and a specification without it is unchanged."""
+        if not facts.get("present"):
+            return ["change_dir is only for a project with openspec/"] if change else []
+        if not change:
+            return ["change_dir must name the OpenSpec change directory, " + OPENSPEC_CHANGES + "<issue>-<slug>/"]
+        issue, mine = facts.get("issue"), facts.get("mine") or []
+        problems = []
+        if len(mine) > 1:
+            problems.append("The branch has " + str(len(mine)) + " active changes of issue #" + str(issue) + " ("
+                            + ", ".join(mine) + "); at most one may belong to the issue")
+        prefix = str(issue) + "-" if issue is not None else ""
+        found = re.fullmatch(re.escape(OPENSPEC_CHANGES) + "(" + re.escape(prefix) + CHANGE_SLUG + ")/", change) \
+            if isinstance(change, str) else None
+        if not found or len(found[1]) > CHANGE_NAME_MAX or found[1] == "archive":
+            return problems + ["change_dir must be " + OPENSPEC_CHANGES + "<name>/ with the name " + prefix + "<slug>, "
+                               "at most " + str(CHANGE_NAME_MAX) + " characters of lowercase letters, digits and hyphens"]
+        path = self.cwd / change
+        if path.is_symlink() or not path.resolve().is_relative_to(self.cwd.resolve() / OPENSPEC_CHANGES):
+            return problems + ["change_dir " + change + " is a symlink or leads outside " + OPENSPEC_CHANGES]
+        if change + "**" not in affected:
+            problems.append("affected_paths must list " + change + "**")
+        if len(mine) == 1 and found[1] != mine[0]:
+            problems.append("The branch already has the active change " + OPENSPEC_CHANGES + mine[0] + "/ of this "
+                            "issue: continue it, do not open a second one")
+        return problems
 
     def reuse_spec(self, run_id: str) -> dict[str, Any]:
         """A continuation run takes the approved specification of an earlier run, without the specification agent.
@@ -4031,7 +4097,8 @@ class Gates:
         if not isinstance(approved.get("requirements"), list) or not isinstance(approved.get("affected_paths"), list):
             raise fail("its approved specification is malformed")
         report = {key: approved.get(key) for key in ("title", "commit_message", "summary", "requirements",
-                                                    "affected_paths", "dependencies", "decisions", "trailers")}
+                                                    "affected_paths", "dependencies", "decisions", "trailers",
+                                                    "change_dir")}
         for entry in approved.get("path_approvals") or []:
             paths = entry.get("paths") if isinstance(entry, dict) else None
             if not isinstance(paths, list) or overlapping([str(p) for p in paths], self.policy().get("protected_paths", [])):
