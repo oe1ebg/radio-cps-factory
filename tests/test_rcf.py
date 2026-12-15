@@ -5399,6 +5399,22 @@ class SecretDenialTests(Repo):
                                 self.repo, isolate=True, secrets=rcf.secrets_for(self.gates.policy()))
             self.assertNotEqual(probe["exit_code"], 0)
 
+    @unittest.skipUnless(DARWIN and ISOLATED, "needs macOS sandbox-exec")
+    def test_one_command_is_denied_the_devices_the_secrets_and_the_firefox_folder(self):
+        """Issue #449: the rule for the Firefox folder leaves the other denials in place."""
+        self.start_secret_policy()
+        profiles = self.root / "home/Library/Application Support/Firefox/profiles.ini"
+        profiles.parent.mkdir(parents=True)
+        profiles.write_text("invented\n", encoding="utf-8")
+        denied = [self.keys / "automation", self.keys / "identity.json", self.root / "deny.txt", profiles,
+                  *sorted(Path("/dev").glob("cu.*"))[:1]]
+        probe = ("import os, sys\nfor name in sys.argv[1:]:\n    try:\n        os.open(name, os.O_RDONLY | os.O_NONBLOCK); print('read')\n"
+                 "    except PermissionError:\n        print('denied')\n")
+        with patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(self.root / "home"))):
+            result = rcf.execute([PY, "-c", probe, *map(str, denied), str(self.repo / "SPEC.md")], self.repo,
+                                 isolate=True, secrets=rcf.secrets_for(self.gates.policy()))
+        self.assertEqual(result["stdout"].split(), ["denied"] * len(denied) + ["read"], result["stderr"])
+
     def test_the_profile_denies_reads_and_keeps_the_network(self):
         deny = (str(self.keys), str(self.root / "deny.txt"))
         if DARWIN and Path("/usr/bin/sandbox-exec").exists():
