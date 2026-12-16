@@ -108,7 +108,7 @@ class Rules(unittest.TestCase):
                          [".archon/**", ".github/**", "AGENTS.md", ".archon/factory.json", ".shared/**", ".pack/**",
                           "archon-plugin.json", "tools/ci.sh", "rcf-land-queue/**"])
         for gate in (".shared/land_queue.py", "rcf-land-queue/rcf-land-queue.yaml", "rcf-land-queue/scripts/sync.ts",
-                     ".pack/pack.yaml"):
+                     ".pack/pack.yaml", "profiles/pack/factory/policy/land.md", "profiles/site/factory/settings.json"):
             self.assertEqual(decide(files=[{"filename": gate}], land=land), ["protected_path"], gate)
 
     def test_the_land_policy_comes_from_the_frozen_pack_only(self):
