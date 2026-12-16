@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Bench batch
   short: Bench
-  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs copied into the run's artifacts and analysed. Only what the owner approves leaves the machine: input files to the bench host and the VM, and the repository to the bench host when the batch uses its checkout there."
+  blurb: "One approved batch of bench-host commands and VM steps, run by the gates, outputs copied into the run's artifacts and analysed. Only what the owner approves leaves the machine: input files to the bench host and the VM, and the repository to the bench host when the batch uses its checkout there."
   phases:
     - label: "Preflight"
       cards:
