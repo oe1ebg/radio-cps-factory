@@ -769,7 +769,7 @@ Archon's Console shows an ask's text as one plain paragraph: it keeps no line br
 
 "Posted" follows the rule under **Full detail** below. The bench batch and the analysis reports stay in the run's artifacts: the ask names their path, and nothing makes a second copy. rcf-triage, rcf-refresh, rcf-land-queue and rcf-oracle create no Console ask; their issue and PR comments are plain sentences or ask nobody to decide.
 
-- **Plain text.** Plain sentences, no markdown and no tables. Line markers, backticks, emphasis and table bars are removed, and a markdown link becomes `text (url)`. Globs such as `src/**` stay as they are.
+- **Plain text.** Plain sentences, no markdown and no tables. Line markers, backticks, emphasis and table bars are removed, and a markdown link becomes `text (url)`. An unmatched `](` becomes `] (`. When emphasis would form across two parts of the ask, its opening marker is removed. Globs such as `src/**` stay as they are.
 - **Order.** What is decided (fixed sentences: the decision and how to answer); the summary; why a person is needed (the reasons); the decisions as numbered sentences, `1) ... 2) ...`; the counted list (the requirements); the extras (affected and always-affected paths, trailers, companions); and last `Full detail: <link or path>`.
 - **Limit.** At most 1500 characters, the ending included.
 - **Shortening.** When the text is longer, it is shortened one step at a time until it fits:

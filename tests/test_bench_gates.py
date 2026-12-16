@@ -473,6 +473,12 @@ class PlanTests(BenchCase):
         batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
         self.assertIn("10. VM agent: Read the channel list number 10 of the radio", batch)
 
+    def test_batch_txt_keeps_the_step_text_as_written(self):
+        step = dict(vm_plan()["steps"][1], text="Choose [File](Save As) and save the image.")
+        self.assertEqual(self.planned(vm_plan(steps=[step]))["status"], "PASS")
+        batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
+        self.assertIn("Choose [File](Save As) and save the image.", batch)
+
     def test_a_closing_sentence_is_in_the_ask_and_in_batch_txt(self):
         closing = "This batch is meant to close: UI-0003, UI-0007."
         self.gates.bench_preflight({})

@@ -115,6 +115,30 @@ class AskTextTests(unittest.TestCase):
         self.assertTrue(cut.startswith("word0 word1"))
         self.assertTrue(words(cut) <= words(huge))  # no word split: every word is one of the input
 
+    def test_an_unmatched_link_bracket_becomes_plain_text(self):
+        text = self.build(why=["Step File](x y) runs.", "[File](Save As)"])
+        self.assertLessEqual(len(text), ask.LIMIT)
+        self.assertIsNone(ask.MARKDOWN.search(text), text)
+        self.assertIn("Step File] (x y) runs. [File] (Save As).", text)  # rewritten, not dropped
+
+    def test_plain_never_returns_markdown(self):
+        for given in ("File](x y)", "[File](Save As)", "`- x", "**- x**", "`# x", "[a]`(b)`", "[a]**(b)**", "__a](b__"):
+            with self.subTest(given=given):
+                self.assertIsNone(ask.MARKDOWN.search(ask.plain(given)), ask.plain(given))
+
+    def test_emphasis_across_parts_is_no_markdown(self):
+        text = self.build(decided="Approve **now.", why=["The glob a** is used."])
+        self.assertIsNone(ask.MARKDOWN.search(text), text)
+        self.assertTrue(text.startswith("Approve now. The glob a** is used."), text)
+        text = self.build(why=["Uses **kwargs.", "x** and src/**"])
+        self.assertIsNone(ask.MARKDOWN.search(text), text)
+        self.assertIn("src/**", text)  # only the opening marker goes: the closing one may be a glob
+
+    def test_markdown_in_the_detail_is_a_caller_error(self):
+        with self.assertRaisesRegex(AssertionError, "ask_text broke its own format"):
+            self.build(detail="a](b")
+
+
 class FakeGh:
     def __init__(self, stdout=URL + "\n", exit_code=0):
         self.stdout, self.exit_code, self.calls = stdout, exit_code, []
