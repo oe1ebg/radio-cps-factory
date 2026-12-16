@@ -6,7 +6,7 @@ A change lands without a question only when all of these hold:
 
 - Its pull request has an approving review from a maintainer with write access to the repository, at its current head, and no review that requests changes.
 - Every check the landing branch's rules require is green at its head.
-- It touches no protected path. Protected paths: `.archon/**`, `.github/**`, `AGENTS.md`, `.archon/factory.json`, `.shared/**`, `.pack/**`, `archon-plugin.json`, `tools/ci.sh`, `rcf-land-queue/**`.
+- It touches no protected path. Protected paths: `.archon/**`, `.github/**`, `AGENTS.md`, `.archon/factory.json`, `.shared/**`, `.pack/**`, `archon-plugin.json`, `tools/ci.sh`, `rcf-land-queue/**`, `profiles/**`.
 
 Otherwise the factory asks.
 
