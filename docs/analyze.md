@@ -295,7 +295,7 @@ The lock, the approval record (`approval.json`, checked against Archon's `wait_a
 
 - `vm-start` and `dispatch` check the owner's answer against Archon's record, as in rcf-bench. A rejection runs nothing on the bench host and ends the loops; the run goes to its result with what is confirmed.
 - `vm-wait`: Archon refuses a wait nested below another loop group, so the durable wait of rcf-bench cannot sit inside `loops`. `vm-check` waits itself: after a check that found the job waiting, it waits until the next check is due (`poll_seconds` later, at the latest the deadline), then reads the job. The node holds its process during that wait (at most `poll_seconds`).
-- `collect`: the after steps, the copy, `bench.verify_outputs`.
+- `collect`: the after steps, the copy and, for a VM job, `bench.verify_outputs`.
 - `session-end`: rcf-bench's finish for the session (the after steps if collect did not run them, `CANCELLED` when the job is not done, a copy of what exists, the job folder goes, the bench lock is released).
   - Then the verified outputs of a done session go into `<data folder>/bench-<job id>/`; each copy is checked against its hash, and the manifest grows by exactly these files.
   - A folder of that name already there, or any other change of the data folder, fails closed.

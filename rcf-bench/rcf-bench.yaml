@@ -1,5 +1,5 @@
 name: rcf-bench
-description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, verify and copy the outputs into the run's artifacts, and an agent analyses them read-only. Nothing of the run leaves the machine, except what the owner approved with the batch: its input files, which go to the bench host and the VM, and, for a batch that uses {checkout}, the repository at the start commit, which goes to the bench host."
+description: "One batch of bench work in an oracle repository: an agent plans bench-host commands and VM steps from the policy's bench commands, a gate checks the plan, the owner approves the whole batch once, then the gates run it on the bench host, wait for the VM agent, copy the outputs into the run's artifacts and verify those of a VM job, and an agent analyses them read-only. Nothing of the run leaves the machine, except what the owner approved with the batch: its input files, which go to the bench host and the VM, and, for a batch that uses {checkout}, the repository at the start commit, which goes to the bench host."
 provider: claude
 worktree:
   enabled: true
@@ -16,7 +16,7 @@ sandbox:
 display:
   label: Bench batch
   short: Bench
-  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs verified into the run's artifacts and analysed. Only what the owner approves leaves the machine: input files to the bench host and the VM, and the repository to the bench host when the batch uses its checkout there."
+  blurb: "One approved batch of bench work: bench-host commands and VM steps, run by the gates, outputs copied into the run's artifacts and analysed. Only what the owner approves leaves the machine: input files to the bench host and the VM, and the repository to the bench host when the batch uses its checkout there."
   phases:
     - label: "Preflight"
       cards:
@@ -86,7 +86,7 @@ display:
             - vm-wait.vm-check
             - vm-wait.vm-pause
         - title: "Collect"
-          text: "Runs the after steps, then copies and verifies the outputs into the run's artifacts."
+          text: "Runs the after steps, then copies the job's files into the run's artifacts and verifies the outputs of a VM job."
           icon: check
           kind: gate
           covers:
