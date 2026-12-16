@@ -2597,6 +2597,22 @@ class SessionTests(AnalyzeCase):
         self.assertFalse(self.job_dir().exists())
         self.assertTrue(Path(self.stub.path("after-1")).exists())
 
+    def test_finish_and_result_name_the_job_folder_of_a_session_that_was_not_copied(self):
+        self.planned()
+        self.next_loop()
+        self.vm_agent_done()
+        (self.job_dir() / "out" / "link").symlink_to("read-1.img")  # the copy refuses links
+        with self.assertRaises(ValueError) as finish:
+            self.gates.analyze_finish({})
+        with patch.object(rcf, "failed_nodes", return_value=[{"node_id": "loops", "error": "boom"}]), \
+                self.assertRaises(ValueError) as result:
+            self.gates.analyze_result({})
+        for caught in (finish, result):
+            self.assertIn("Job folder " + RUN_ID[:8] + "-1 on the bench host was kept", str(caught.exception))
+            self.assertNotIn(str(self.jobs), str(caught.exception))
+            self.assertNotIn("read-1.img", str(caught.exception))
+        self.assertTrue((self.job_dir() / "out" / "read-1.img").is_file())
+
 
 _bench_tests = importlib.util.spec_from_file_location("bench_tests_for_analyze", HERE / "test_bench_gates.py")
 bench_tests = importlib.util.module_from_spec(_bench_tests)

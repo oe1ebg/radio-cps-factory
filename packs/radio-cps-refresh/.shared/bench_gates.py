@@ -251,6 +251,14 @@ def fingerprint_script(folder: str, sha: str) -> str:
             "{ 'present' } else { 'absent' }")
 
 
+def kept_text(job_ids: list[str | None]) -> str:
+    """The end of an error after the copy of a job folder failed: which folder stays, and for how long. An empty job ID
+    is no kept folder."""
+    return "".join(". Job folder " + job_id + " on the bench host was kept: its files were not copied into the run's "
+                   "artifacts. A resume tries the copy again. The next gate that takes the bench can remove the folder, "
+                   "so resume or copy the files by hand before that" for job_id in job_ids if job_id)
+
+
 def sign_job(key: Path, message: bytes) -> bytes:
     """The SSH signature (JOB.sig) of message with the job key. ssh-keygen asks before it overwrites a signature file,
     so it signs in a fresh folder; no prompt can open (no terminal, no askpass), so an encrypted key fails at once. The
@@ -1107,7 +1115,8 @@ class BenchGates:
         brings the project's clone to the run's start commit (for a command that uses {checkout}), makes the job folder
         (for a VM step, or a command that uses {job}), runs the before steps on the bench host and, for a VM step, writes
         the job for the VM agent: signed first, then written as the inputs in in/, SHEET.md, JOB.sig and JOB.json last.
-        Each input must still have the content the owner approved, here and in its copy on the bench host."""
+        Each input must still have the content the owner approved, here and in its copy on the bench host.
+        A resume after a failed attempt first ends that attempt's job folder (end_job) and stops when it cannot."""
         revision, state = self.get()
         if state.get("dispatch"):
             return state["dispatch"]  # a resume: the batch was dispatched
@@ -1129,12 +1138,23 @@ class BenchGates:
             self.notice("approval", "Bench batch rejected by the owner", stage="approval", status="rejected")
             return result
         if state.get("started"):
-            # An earlier attempt failed and finish cleaned up after it: start this attempt from a clean record.
+            # An earlier attempt failed. Its job folder goes first, and only with its files copied: finish may have
+            # failed to copy them, or did not run. Until then the record stays, so each resume tries the copy again.
+            if state.get("job_folder"):
+                try:
+                    self.end_job(state)
+                except (ValueError, OSError) as exc:
+                    # The way to go on before the cause: result cuts the text of a failed node.
+                    raise ValueError("This attempt did not start: the job folder of the earlier attempt could not be copied "
+                                     "and removed. Fix the cause and resume. Or copy the files by hand, remove the folder, "
+                                     "then resume. Cause: " + str(exc)
+                                     + kept_text([] if self.job_copied() else [state["started"]["job_id"]])) from exc
+            # Then this attempt starts from a clean record.
             attempt = state.get("attempt", 1) + 1
             if (self.artifacts / "job").exists():
                 (self.artifacts / "job").rename(self.artifacts / ("job-attempt-" + str(attempt - 1)))
             for key in ("job", "job_folder", "vm", "collect", "lock", "ran_before", "ran_after", "after_started",
-                        "checkout", "steps_started"):
+                        "checkout", "steps_started", "finished"):
                 state.pop(key, None)
             state["attempt"] = attempt
             self.state.put(revision, state)
@@ -1165,10 +1185,10 @@ class BenchGates:
             self.update(checkout={"commit": commit, "synced_at": rcf.now()})
         folder = self.job_dir(job["job_id"])
         if needs_job_folder(plan, policy):
-            # Before the before steps, so what they put in the folder stays. The folder of this run's own job: left
-            # over only from an earlier attempt of this run. Recorded first: finish removes it also after a failure.
+            # Before the before steps, so what they put in the folder stays. A folder that is there already fails
+            # dispatch: only end_job removes one. Recorded first: finish removes it also after a failure.
             self.update(job_folder=True)
-            made = remote.run(alias, ["sh", "-c", 'rm -rf -- "$1" && mkdir -- "$1"', "sh", folder], 300)
+            made = remote.run(alias, ["sh", "-c", 'mkdir -- "$1"', "sh", folder], 300)
             if made["exit_code"] != 0:
                 raise remote.failure(made, "Making the job folder failed")
         # Recorded first: from here on finish runs the after steps, to clean up what a before step began.
@@ -1282,10 +1302,14 @@ class BenchGates:
                         stage="vm", status=status["state"])
         return {"state": status["state"], "waiting": waiting, "next_at": iso(next_at), "reason": status["reason"]}
 
+    def job_copied(self) -> bool:
+        """Whether the files of this attempt's job folder are in the run's artifacts (the marker of fetch_job)."""
+        return (self.artifacts / "job" / "fetched").exists()
+
     def fetch_job(self, job_id: str) -> list[str]:
         """Copy what exists of the job's files into the run's artifacts (job/), once."""
         target = self.artifacts / "job"
-        if (target / "fetched").exists():
+        if self.job_copied():
             return []
         shutil.rmtree(target, ignore_errors=True)  # a copy that did not complete
         staging = self.artifacts / "job-copy"
@@ -1356,10 +1380,12 @@ class BenchGates:
     def bench_finish(self, data: dict[str, Any]) -> dict[str, Any]:
         """Runs after success and failure (trigger_rule all_done). On the bench host: the after steps when collect did
         not run them, CANCELLED when a VM job is not done, a copy of what exists, then the job folder goes and the lock
-        is released (only while this run holds it). When the copy fails, the job folder stays. In the checkout: the
-        agents' read denials go. Every part is tried; then a failed part, or a failed node of the run, fails finish."""
+        is released (only while this run holds it). When the copy fails, the job folder stays and kept_job names it. In
+        the checkout: the agents' read denials go. Every part is tried; then a failed part, or a failed node of the
+        run, fails finish."""
         errors: list[str] = []
         done: list[str] = []
+        kept_job = ""
         try:
             state = self.get()[1]
         except ValueError:
@@ -1368,15 +1394,13 @@ class BenchGates:
         queue = state.get("queue") if isinstance(state.get("queue"), dict) else {}
         if (started or queue) and state.get("context"):
             policy = self.policy()
-            job = state.get("job") or {}
             steps: list[tuple[str, Callable[[], Any]]] = []
             if queue.get("ticket") and not queue.get("ticket_removed"):  # a failure, a cancel or a rejection in the queue
                 steps.append(("ticket", lambda: remote.remove_file(self.host(policy), remote.queue_path(self.jobs(policy)), queue["ticket"])))
             if state.get("steps_started"):  # a before step may have run: the after steps clean up
                 steps.append(("after steps", self.run_after))
             if state.get("job_folder"):
-                cancel = bool(job.get("written")) and (state.get("collect") or {}).get("status") != "DONE"
-                steps.append(("job", lambda: self.end_job(started["job_id"], cancel)))
+                steps.append(("job", lambda: self.end_job(state)))
             if started or queue.get("lock"):  # the queue check takes the lock before dispatch records the start
                 steps.append(("lock", lambda: remote.release_lock(self.host(policy), self.jobs(policy), self.run_id)))
             for name, step in steps:
@@ -1385,23 +1409,27 @@ class BenchGates:
                     done.append(name)
                 except (ValueError, OSError) as exc:
                     errors.append(name + ": " + str(exc))
+                    if name == "job" and not self.job_copied():
+                        kept_job = started["job_id"]
         removed = [] if self.embedded else remove_denials(self.cwd)
-        result = {"stage": state.get("stage"), "done": done, "errors": errors, "removed": removed,
+        result = {"stage": state.get("stage"), "done": done, "errors": errors, "removed": removed, "kept_job": kept_job,
                   "failed_nodes": [str(n.get("node_id")) for n in rcf.failed_nodes()]}
         self.save("finish.json", result)
         if state.get("context"):
             self.update(finished=result)
         if errors:
             raise ValueError("Finish could not clean up on the bench host: " + "; ".join(errors)[:800]
-                             + ". Check the jobs folder and the bench lock by hand")
+                             + ". Check the jobs folder and the bench lock by hand" + kept_text([kept_job]))
         if not self.embedded:
-            self.fail_for_failed_node()
+            self.fail_for_failed_node([])
         return result
 
-    def end_job(self, job_id: str, cancel: bool) -> None:
-        """CANCELLED for a VM job that is not done (cancel), a copy of what exists, then the job folder goes. A copy
-        that fails raises before the folder goes, so no file is lost. A folder that is gone already (a resumed finish)
-        needs nothing."""
+    def end_job(self, state: dict[str, Any]) -> None:
+        """The only code that removes this run's own job folder: CANCELLED for a VM job that is not done, a copy of
+        what exists, then the folder goes. A copy that fails raises before the folder goes, so no file is lost. A
+        folder that is gone already (a resume, or removed by hand) needs nothing."""
+        job_id = state["started"]["job_id"]
+        cancel = bool((state.get("job") or {}).get("written")) and (state.get("collect") or {}).get("status") != "DONE"
         alias, folder = self.host(), self.job_dir(job_id)
         exists = remote.run(alias, ["sh", "-c", '[ -d "$1" ] && [ ! -L "$1" ]', "sh", folder], PROBE_SECONDS)
         if exists["exit_code"] == 1:
@@ -1415,13 +1443,14 @@ class BenchGates:
         if removed["exit_code"] != 0:
             raise remote.failure(removed, "Removing the job folder failed")
 
-    def fail_for_failed_node(self) -> None:
+    def fail_for_failed_node(self, kept: list[str | None]) -> None:
+        """Fails for the run's first failed node, and warns of the job folders that finish kept (job IDs)."""
         failed = rcf.failed_nodes()
         if failed:
             first = failed[0]
             raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
                              + ". Fix the cause, then resume: " + rcf.continue_command("resume", self.run_id)
-                             + ". Or end it: archon workflow abandon " + self.run_id)
+                             + ". Or end it: archon workflow abandon " + self.run_id + kept_text(kept))
 
     def bench_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The run's result from the run state: ok only for a collected batch with an analysis. Writes the analysis
@@ -1434,7 +1463,7 @@ class BenchGates:
         if isinstance(analysis, dict):
             self.save("analysis.json", analysis)
             self.save("report.md", report_text(analysis))
-        self.fail_for_failed_node()
+        self.fail_for_failed_node([(state.get("finished") or {}).get("kept_job")])
         collect = state.get("collect") or {}
         if state.get("stage") == "STOPPED":
             status, reason = "STOPPED", "Stopped at the plan: " + str(state.get("stopped"))[:600]

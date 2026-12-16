@@ -2040,8 +2040,9 @@ class AnalyzeGates:
             self.update(finished=result)
         if errors:
             raise ValueError("Finish could not clean up: " + "; ".join(errors)[:800]
-                             + ". Check the jobs folder, the bench lock and the podman volume by hand")
-        self.fail_for_failed_node()
+                             + ". Check the jobs folder, the bench lock and the podman volume by hand"
+                             + bench_gates.kept_text(self.kept_jobs(state)))
+        self.fail_for_failed_node([])
         return result
 
     def remove_volume(self) -> bool:
@@ -2058,13 +2059,27 @@ class AnalyzeGates:
             raise ValueError("Removing the run's podman volume failed")
         return True
 
-    def fail_for_failed_node(self) -> None:
+    def kept_jobs(self, state: dict[str, Any]) -> list[str | None]:
+        """Per planned session, the job folder that its finish left on the bench host without a copy (job ID, else
+        empty)."""
+        kept = []
+        loops = state.get("loops") or {}
+        for key in sorted(loops, key=int):
+            if loops[key].get("planned"):
+                try:
+                    kept.append((self.bench(int(key), create=False).get()[1].get("finished") or {}).get("kept_job"))
+                except (ValueError, OSError):
+                    continue  # finish names a session whose state cannot be read
+        return kept
+
+    def fail_for_failed_node(self, kept: list[str | None]) -> None:
+        """Fails for the run's first failed node, and warns of the job folders that finish kept (job IDs)."""
         failed = rcf.failed_nodes()
         if failed:
             first = failed[0]
             raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
                              + ". Fix the cause, then resume: " + rcf.continue_command("resume", self.run_id)
-                             + ". Or end it: archon workflow abandon " + self.run_id)
+                             + ". Or end it: archon workflow abandon " + self.run_id + bench_gates.kept_text(kept))
 
     # -- publication
     def title(self, settled: dict[str, Any]) -> str:
@@ -2296,7 +2311,7 @@ class AnalyzeGates:
             state = self.get()[1]
         except ValueError:
             state = {}
-        self.fail_for_failed_node()
+        self.fail_for_failed_node(self.kept_jobs(state))
         checked = state.get("result_check") or {}
         settled = state.get("settled") or {}
         context = state.get("context") or {}

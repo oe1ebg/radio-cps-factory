@@ -33,6 +33,7 @@ TOUCH = shutil.which("touch") or "/usr/bin/touch"
 FALSE = shutil.which("false") or "/usr/bin/false"
 CAT = shutil.which("cat") or "/bin/cat"
 SECRET = "INVENTED-OUTPUT-CONTENT"
+MAKE_FOLDER = """sh -c 'mkdir -- "$1"'"""  # how dispatch makes the job folder, as the bench host gets it
 
 
 # A stand-in for virsh and the QEMU guest agent behind it. It reads and writes the scenario in $VIRSH_SCENARIO (JSON)
@@ -582,7 +583,7 @@ class DispatchTests(BenchCase):
         self.assertTrue((self.job_dir() / "src-marker").is_file())
         self.assertIn("$ " + TOUCH + " " + str(self.job_dir()) + "/src-marker", self.artifact("commands/1-drop.log"))
         calls = [c["command"] for c in self.stub.calls() if c["ok"]]
-        made = [i for i, c in enumerate(calls) if '&& mkdir -- "$1"' in c and c.endswith(str(self.job_dir()))]
+        made = [i for i, c in enumerate(calls) if MAKE_FOLDER in c and c.endswith(str(self.job_dir()))]
         dropped = [i for i, c in enumerate(calls) if "src-marker" in c and TOUCH in c]
         sheet = [i for i, c in enumerate(calls) if "partial" in c and c.rstrip("'").endswith("/SHEET.md")]
         job = [i for i, c in enumerate(calls) if "partial" in c and c.rstrip("'").endswith("/JOB.json")]
@@ -657,7 +658,7 @@ class DispatchTests(BenchCase):
         self.dispatched(plan)
         self.assertFalse(self.job_dir().exists())
         self.assertNotIn("job_folder", self.state.value)
-        self.assertFalse(any('&& mkdir -- "$1"' in (c["command"] or "") for c in self.stub.calls()))
+        self.assertFalse(any(MAKE_FOLDER in (c["command"] or "") for c in self.stub.calls()))
         self.assertNotIn("job", self.gates.bench_finish({})["done"])
 
     def test_the_owner_is_told_what_job_means(self):
