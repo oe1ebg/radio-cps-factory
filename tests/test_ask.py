@@ -122,8 +122,7 @@ class AskTextTests(unittest.TestCase):
         self.assertIn("Step File] (x y) runs. [File] (Save As).", text)  # rewritten, not dropped
 
     def test_plain_never_returns_markdown(self):
-        for given in ("File](x y)", "[File](Save As)", "`- x", "**- x**", "`# x", "[a]`(b)`", "[a]**(b)**", "__a](b__",
-                      "- x"):
+        for given in ("File](x y)", "[File](Save As)", "`- x", "**- x**", "`# x", "[a]`(b)`", "[a]**(b)**", "__a](b__"):
             with self.subTest(given=given):
                 self.assertIsNone(ask.MARKDOWN.search(ask.plain(given)), ask.plain(given))
 

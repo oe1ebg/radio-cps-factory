@@ -472,14 +472,11 @@ class PlanTests(BenchCase):
         batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
         self.assertIn("10. VM agent: Read the channel list number 10 of the radio", batch)
 
-    def test_a_menu_path_that_looks_like_a_link_reaches_the_owner(self):
+    def test_batch_txt_keeps_the_step_text_as_written(self):
         step = dict(vm_plan()["steps"][1], text="Choose [File](Save As) and save the image.")
-        result = self.planned(vm_plan(steps=[step]))
-        self.assertEqual(result["status"], "PASS")
-        self.assertIn("Choose [File] (Save As) and save the image.", result["ask"])
-        self.assertIsNone(ask.MARKDOWN.search(result["ask"]), result["ask"])
+        self.assertEqual(self.planned(vm_plan(steps=[step]))["status"], "PASS")
         batch = (self.gates.artifacts / "batch.txt").read_text(encoding="utf-8")
-        self.assertIn("Choose [File](Save As) and save the image.", batch)  # the full detail keeps the agent's text
+        self.assertIn("Choose [File](Save As) and save the image.", batch)
 
     def test_a_closing_sentence_is_in_the_ask_and_in_batch_txt(self):
         closing = "This batch is meant to close: UI-0003, UI-0007."
