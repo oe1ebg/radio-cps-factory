@@ -26,23 +26,32 @@ ELLIPSIS = "..."
 EMPHASIS = re.compile(r"(?<![\w/*])\*\*(?=\S)(.+?)(?<=\S)\*\*(?![\w*])|(?<![\w/])__(?=\S)(\S[^_]*\s[^_]*\S)__(?!\w)")
 LINK = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
 LINE_MARKER = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+|>\s*|\d{1,3}[.)]\s+)+")
-MARKDOWN = re.compile(r"\n|`|\||\]\(|" + EMPHASIS.pattern + r"|^\s*(?:#{1,6}|[-*+>]) ")
+START_MARKER = re.compile(r"^\s*(?:#{1,6}|[-*+>]) ")
+MARKDOWN = re.compile(r"\n|`|\||\]\(|" + EMPHASIS.pattern + "|" + START_MARKER.pattern)
 SENTENCE_END = re.compile(r"(?<=[.?!])\s+(?=\S)")
+
+
+def unmark(text: str, emphasis: Callable[[re.Match[str]], str]) -> str:
+    """text on one line without the inline markdown that is left in it: each emphasis pair becomes emphasis(match), an
+    unmatched "](" becomes "] (", a marker at the start goes, all whitespace is one space. One rewrite can show
+    another, so it repeats until nothing changes."""
+    while True:
+        out = EMPHASIS.sub(emphasis, text).replace("](", "] (")
+        out = START_MARKER.sub("", " ".join(out.split()))
+        if out == text:
+            return out
+        text = out
 
 
 def plain(text: Any) -> str:
     """One agent or gate string as plain text: no line markers (headings, list items, quotes), no backticks, no
-    emphasis, no table bars, links as "text (url)", all whitespace one space. Underscores and stars inside words and
-    globs stay. This is formatting, not leak filtering: it never decides what is withheld."""
+    emphasis, no table bars, links as "text (url)", any other "](" as "] (", all whitespace one space. Underscores and
+    stars inside words and globs stay. The result never matches MARKDOWN. This is formatting, not leak filtering: it
+    never decides what is withheld."""
     lines = [LINE_MARKER.sub("", line) for line in str(text or "").splitlines()]
     out = " ".join(line for line in lines if line.strip() and not re.fullmatch(r"[\s|:-]+", line))
     out = LINK.sub(r"\1 (\2)", out).replace("`", "").replace("|", "/")
-    while True:
-        emphasis = EMPHASIS.sub(lambda m: m.group(1) or m.group(2), out)
-        if emphasis == out:
-            break
-        out = emphasis
-    return " ".join(out.split())
+    return unmark(out, lambda m: m.group(1) or m.group(2))
 
 
 def sentence(text: Any) -> str:
@@ -73,7 +82,9 @@ def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, deta
     companions, trailers), then "Full detail: <detail>". At most LIMIT characters. Shortened in this order until it
     fits: (1) drop the extras; (2) shorten each reason to its head; (3) reduce the counted list to its count; (4) drop
     whole sentences from the end: the summary, then the reasons, then the decisions, then the decided part down to its
-    first sentence. Last resort: that sentence is cut at a word boundary and ends in "...". The ending is always kept."""
+    first sentence. Last resort: that sentence is cut at a word boundary and ends in "...". The ending is always kept.
+    When emphasis would form across two parts, its opening marker goes; the closing one may belong to a glob. detail is
+    not cleaned, so a link or path stays exact: markdown in it is a caller error and raises AssertionError."""
     decided_parts = [s for s in SENTENCE_END.split(plain(decided)) if s]
     summary_parts = [s for s in SENTENCE_END.split(plain(summary)) if s]
     reasons = [s for s in map(sentence, why) if s]
@@ -82,14 +93,15 @@ def ask_text(decided: str, why: Iterable[str], decisions: Iterable[str], *, deta
     listed = [s for s in map(sentence, members) if s]
     counted_text = (plain(label).capitalize() + ": " + " ".join(listed)) if listed else ""
     extra = [s for s in map(sentence, extras) if s]
-    ending = DETAIL_LEAD + " ".join(str(detail).split())
+    ending = " ".join(str(detail).split())
     dropped = 0
 
     def compose() -> str:
         numbered = " ".join(str(n) + ") " + d for n, d in enumerate(items, 1))
         more = (str(dropped) + " more decision" + ("s are" if dropped > 1 else " is") + " in the full detail.") if dropped else ""
-        return " ".join(p for p in (*decided_parts, *summary_parts, *reasons, numbered, more, counted_text, *extra, ending)
-                        if p)
+        body = " ".join(p for p in (*decided_parts, *summary_parts, *reasons, numbered, more, counted_text, *extra,
+                                    DETAIL_LEAD) if p)
+        return unmark(body, lambda m: m.group(0)[2:]) + " " + ending
 
     text = compose()
     if len(text) > LIMIT:  # (1)
