@@ -611,7 +611,8 @@ class DispatchTests(BenchCase):
         self.assertNotIn("job", self.state.value)
         collected = self.gates.bench_collect({})
         self.assertEqual(collected["status"], "DONE")  # the after step found the marker in the same folder
-        self.assertFalse((self.root / "artifacts" / "job").exists())
+        self.assertEqual((collected["outputs"], Path(collected["folder"]).name), (0, "commands"))
+        self.assertFalse((self.root / "artifacts" / "job" / "src-marker").exists())  # only out/ and the protocol files
         result = self.gates.bench_finish({})
         self.assertIn("job", result["done"])
         self.assertFalse(self.job_dir().exists())

@@ -559,7 +559,7 @@ nodes:
         - id: collect
           display:
             label: "Collect"
-            text: "Runs the after steps, then copies the job's files into the run's artifacts and verifies every output."
+            text: "Runs the after steps, then copies the job's files into the run's artifacts and verifies the outputs of a VM job."
           mutates_checkout: false
           depends_on: [dispatch, vm-wait]
           when: "$dispatch.output.approved == true"

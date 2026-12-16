@@ -6,7 +6,11 @@ $request.output.request
 
 The approved plan: $plan-result.output.plan_file
 
-The outputs: $collect.output.folder ($collect.output.outputs files). The gate verified every file against its SHA-256 and size. The VM agent's notes are in `RESULTS.md` and `RESULT.json` in the folder above it. The logs of the bench commands are in `commands/` next to that folder.
+The outputs: $collect.output.folder ($collect.output.outputs files, files in subfolders included). With 0 files, that folder may hold only the logs of the bench commands.
+
+What the gate checked: $collect.output.reason. Only a batch with a VM step has outputs that the gate checked against their SHA-256 and size. The files of a batch without a VM step are copied as the bench commands wrote them. When a finding rests on such files, say so in the summary.
+
+With a VM step, the VM agent's notes are in `$ARTIFACTS_DIR/job/RESULTS.md` and `$ARTIFACTS_DIR/job/RESULT.json`. The logs of the bench commands are in `$ARTIFACTS_DIR/commands/`.
 
 Read the outputs and compare them with what the repository already knows. Report what they show for the request.
 

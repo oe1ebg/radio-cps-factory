@@ -257,7 +257,7 @@ The `request` gate node, after the read denials, gives the agents the request as
    - An approval takes the bench lock again (the queue check holds it, so this does not wait; `lock_wait_seconds` matters only when the queue check did not run), brings the project's clone to the run's start commit when any command uses `{checkout}` ([Checkout](#checkout)), makes the job folder (removes a leftover of an earlier attempt of this run first) when the plan has a VM step or any command uses `{job}`, runs the before steps and, when the plan has a VM step, writes the [inputs](#inputs) into `in/`, then `SHEET.md`, `JOB.sig`, then `JOB.json`.
    - It reads every input again and signs the job before it makes the job folder or runs a before step; a key that cannot sign, or an input that changed since the approval, fails `dispatch` there, `finish` releases the lock, and a VM that `vm-start` started stays up.
    - A batch without a VM step and without `{job}` makes no folder.
-   - With `{job}` and no VM step the folder holds only what the commands put there.
+   - With `{job}` and no VM step the folder starts empty and holds only what the commands put there. Files to keep go in the folder `{job}/out`. `dispatch` does not make `out/`: the command, or a step before it, must make it ([Bench commands](policy.md#bench-commands)).
    - `approved_by` is the name Archon recorded for the answer; when it recorded none (an answer from the CLI), it names the channel.
    - `approved_at` is the time of the answer.
    - The approval record is in the run's `approval.json`.
@@ -265,9 +265,15 @@ The `request` gate node, after the read denials, gives the agents the request as
    - Archon's `wait: duration_ms` takes no runtime value, so the gate computes the time.
    - A bench host that does not answer counts as waiting.
    - At the deadline (`wait_seconds` after the approval) the job is expired.
-10. `collect`: runs the after steps (also for a failed or expired job, so they stop what a before step started), copies `CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md` and `out/` into the run's artifacts (`job/`) and checks the outputs with `bench.verify_outputs`. `DONE` only when every step passed and every output matches.
+10. `collect`: runs the after steps (also for a failed or expired job, so they stop what a before step started), then, whenever the run has a job folder, copies `CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md` and `out/` with its subfolders into the run's artifacts (`job/`).
+    - With a VM step, it checks the outputs with `bench.verify_outputs`. `DONE` only when every step passed and every output matches.
+    - Without a VM step, it copies and counts the files in `out/` but does not verify them. `DONE` when every step passed.
+    - The copy is refused when `out/` holds a link or a special file, or when the files are larger than 2 GiB together.
 11. `analyse` (agent, read-only, only after `DONE`): what the outputs show for the request.
-12. `finish` (always): the after steps if `collect` did not run them and `dispatch` reached the first step, `CANCELLED` when the job is not done, a copy of what exists (for a VM job only), then the job folder, also one made only for `{job}` or left by a failed dispatch, and the run's queue ticket go and the lock is released (only while this run holds it); the agents' read denials go. A part that fails fails `finish`.
+12. `finish` (always): the after steps if `collect` did not run them and `dispatch` reached the first step, `CANCELLED` when a VM job is not done, a copy of what exists if `collect` did not make it, then the job folder, also one made only for `{job}` or left by a failed dispatch, and the run's queue ticket go and the lock is released (only while this run holds it); the agents' read denials go. A part that fails fails `finish`.
+    - When the copy fails, `finish` fails and leaves the job folder on the bench host. It releases the lock only when the bench host answers.
+    - A resume of the run tries the copy again, except when `dispatch` failed: then `dispatch` runs again and removes the leftover folder. Copy the files by hand before you resume such a run.
+    - Resume the run or copy the files before another batch or a radio check takes the bench. When the lock was not released, the next gate that takes the bench removes the job folder, with or without `JOB.json` ([Stale lock and its job](#stale-lock-and-its-job)). When the lock was released, that gate removes only a folder with `JOB.json` ([The bench queue](#the-bench-queue), Cleanup); remove any other kept folder by hand.
 13. `result`: writes the analysis into the run's artifacts (`analysis.json`, `report.md`) and decides. A batch without a result (stopped at the plan, rejected, failed, expired) ends the run cancelled with the reason.
 
 ### Read the result

@@ -1309,9 +1309,9 @@ class BenchGates:
         return self.run_steps(self.read("plan.json"), "after", (state.get("started") or {}).get("job_id"))
 
     def bench_collect(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Run the after steps, copy the job's files into the run's artifacts and verify the outputs
-        (bench.verify_outputs). DONE only when every after step passed and the VM job (if any) is done with outputs
-        that match RESULT.json and the job's expected names."""
+        """Run the after steps, copy the job's files into the run's artifacts whenever the run has a job folder, and
+        verify the outputs of a VM job (bench.verify_outputs). DONE only when every after step passed and the VM job
+        (if any) is done with outputs that match RESULT.json and the job's expected names."""
         state = self.get()[1]
         if state.get("collect"):
             return state["collect"]
@@ -1322,15 +1322,15 @@ class BenchGates:
         problems: list[str] = []
         job = state.get("job") or {}
         vm_state = (state.get("vm") or {}).get("state")
+        if job.get("written") and (vm_state in WAITING_STATES or vm_state is None):
+            vm_state = "expired"  # the wait loop ended without an end state of the job
         outputs = 0
-        if job.get("written"):
-            if vm_state in WAITING_STATES or vm_state is None:
-                vm_state = "expired"  # the wait loop ended without an end state of the job
-            self.fetch_job(job["job_id"])
-            out = self.artifacts / "job" / "out"
-            outputs = len([p for p in out.iterdir() if p.is_file()]) if out.is_dir() else 0
-            if vm_state == "done":
-                problems = bench.verify_outputs(self.artifacts / "job", self.read("job.json"))[:PROBLEMS_MAX]
+        out = self.artifacts / "job" / "out"
+        if state.get("job_folder"):
+            self.fetch_job(state["started"]["job_id"])
+            outputs = sum(1 for p in out.rglob("*") if p.is_file())
+        if vm_state == "done":
+            problems = bench.verify_outputs(self.artifacts / "job", self.read("job.json"))[:PROBLEMS_MAX]
         if failed:
             status = "FAILED"
             reason = ("Step " + str(failed[0]["step"]) + " (" + failed[0]["id"] + ") "
@@ -1342,9 +1342,10 @@ class BenchGates:
         elif problems:
             status, reason = "FAILED", "The outputs do not match RESULT.json or the job: " + str(len(problems)) + " problems"
         else:
-            status, reason = "DONE", "Every step passed" + (" and every output matches RESULT.json" if job.get("written") else "")
+            status, reason = "DONE", "Every step passed" + (" and every output matches RESULT.json" if job.get("written")
+                                                            else "; the batch has no VM step, so no output was verified")
         result = {"status": status, "outputs": outputs, "reason": reason,
-                  "folder": str(self.artifacts / "job" / "out") if job.get("written") else str(self.artifacts / "commands")}
+                  "folder": str(out if out.is_dir() else self.artifacts / "commands")}
         self.save("collect.json", {**result, "problems": problems, "after": ran})
         self.update(collect=result, stage="COLLECTED")
         self.notice("collect", "Bench batch collected: " + status + ", " + str(outputs) + " outputs",
@@ -1354,9 +1355,9 @@ class BenchGates:
     # -- end of run
     def bench_finish(self, data: dict[str, Any]) -> dict[str, Any]:
         """Runs after success and failure (trigger_rule all_done). On the bench host: the after steps when collect did
-        not run them, CANCELLED when the job is not done, a copy of what exists, then the job folder goes and the lock
-        is released (only while this run holds it). In the checkout: the agents' read denials go. Every part is tried;
-        then a failed part, or a failed node of the run, fails finish."""
+        not run them, CANCELLED when a VM job is not done, a copy of what exists, then the job folder goes and the lock
+        is released (only while this run holds it). When the copy fails, the job folder stays. In the checkout: the
+        agents' read denials go. Every part is tried; then a failed part, or a failed node of the run, fails finish."""
         errors: list[str] = []
         done: list[str] = []
         try:
@@ -1373,10 +1374,9 @@ class BenchGates:
                 steps.append(("ticket", lambda: remote.remove_file(self.host(policy), remote.queue_path(self.jobs(policy)), queue["ticket"])))
             if state.get("steps_started"):  # a before step may have run: the after steps clean up
                 steps.append(("after steps", self.run_after))
-            if job.get("written"):
-                steps.append(("job", lambda: self.end_job(job["job_id"], (state.get("collect") or {}).get("status") == "DONE")))
-            elif state.get("job_folder"):  # a folder without a VM job: made for {job}, or left by a failed dispatch
-                steps.append(("job", lambda: self.end_job(started["job_id"], True, copy=False)))
+            if state.get("job_folder"):
+                cancel = bool(job.get("written")) and (state.get("collect") or {}).get("status") != "DONE"
+                steps.append(("job", lambda: self.end_job(started["job_id"], cancel)))
             if started or queue.get("lock"):  # the queue check takes the lock before dispatch records the start
                 steps.append(("lock", lambda: remote.release_lock(self.host(policy), self.jobs(policy), self.run_id)))
             for name, step in steps:
@@ -1398,19 +1398,19 @@ class BenchGates:
             self.fail_for_failed_node()
         return result
 
-    def end_job(self, job_id: str, done: bool, copy: bool = True) -> None:
-        """CANCELLED when the job is not done, a copy of what exists, then the job folder goes (copy False: only
-        the folder goes). A folder that is gone already (a resumed finish) needs nothing."""
+    def end_job(self, job_id: str, cancel: bool) -> None:
+        """CANCELLED for a VM job that is not done (cancel), a copy of what exists, then the job folder goes. A copy
+        that fails raises before the folder goes, so no file is lost. A folder that is gone already (a resumed finish)
+        needs nothing."""
         alias, folder = self.host(), self.job_dir(job_id)
         exists = remote.run(alias, ["sh", "-c", '[ -d "$1" ] && [ ! -L "$1" ]', "sh", folder], PROBE_SECONDS)
         if exists["exit_code"] == 1:
             return
         if exists["exit_code"] != 0:
             raise remote.failure(exists, "Looking for the job folder failed")
-        if copy:
-            if not done:
-                remote.write_file(alias, folder + "/CANCELLED", (rcf.now() + "\n").encode("utf-8"))
-            self.fetch_job(job_id)
+        if cancel:
+            remote.write_file(alias, folder + "/CANCELLED", (rcf.now() + "\n").encode("utf-8"))
+        self.fetch_job(job_id)
         removed = remote.run(alias, ["rm", "-rf", "--", folder], 300)
         if removed["exit_code"] != 0:
             raise remote.failure(removed, "Removing the job folder failed")
