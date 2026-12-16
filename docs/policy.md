@@ -143,6 +143,8 @@ A project's policy holds no machine paths, so `{job}` is how a command reaches a
 
 The job folder is made before the before steps (see `dispatch` in [the `rcf-bench` workflow](bench.md#rcf-bench-workflow)), so what they put there stays. `collect` copies only the job protocol files (`CLAIMED`, `FAILED`, `RESULT.json`, `RESULTS.md`, `out/`); anything else the commands put in the folder stays on the bench host and goes with the folder in `finish`.
 
+A bench command keeps a result file by writing it to `{job}/out`, also in a batch without a VM step. In a batch with a VM step, `out/` belongs to the VM agent: a file there that `RESULT.json` does not list, or a subfolder, fails the check.
+
 A radio in `radios` may add `"host_env": "FACTORY_BENCH_HOST"` and `"checkouts_env": "FACTORY_BENCH_CHECKOUTS"`. Its `port_env` then holds the port path on the bench host.
 
 ## Analyze key (`analyze`)

@@ -15,7 +15,7 @@ plan-result: {status: PASS, reason: The plan passed the plan gate, ask: "A bench
 approve: {decision: approve, text: ""}
 queue-check: {state: ready, waiting: false, position: 0, next_at: "", reason: This run is the oldest in the queue and took the bench lock}
 dispatch: {approved: true, vm: false, job_id: abcdefgh-1, steps_run: 1, reason: Dispatched}
-collect: {status: DONE, outputs: 0, folder: LOG-FOLDER, reason: Every step passed}
+collect: {status: DONE, outputs: 0, folder: LOG-FOLDER, reason: "Every step passed; the batch has no VM step, so no output was verified"}
 analyse:
   summary: SUMMARY-TEXT
   findings:

@@ -301,7 +301,7 @@ The lock, the approval record (`approval.json`, checked against Archon's `wait_a
   - A folder of that name already there, or any other change of the data folder, fails closed.
   - A failed or expired session ends the loops.
 
-Only the outputs of VM steps reach the data folder; bench-host commands leave only their logs.
+Only the outputs of VM steps reach the data folder. Files that bench-host commands write to `{job}/out` are copied to the session's artifacts, not to the data folder.
 
 **Data files can leave the Archon host.** A VM step of a session may name files of the data folder, or files of the repository, as [inputs](bench.md#inputs). They go, unfiltered, to the bench host and the VM: at most 5 files and 20 MiB together, each approved by the owner with its hash, never copied back.
 
