@@ -77,7 +77,7 @@ ITEM_TITLE_WORKFLOW = "rcf-item-title"  # its bindings in .pack/pack.yaml title 
 SF_PACK = "dynamous-community.archon-software-factory"
 HOST = "github.com"
 POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test_policy": "tests.md",
-                 "review_policy": "review.md", "land_policy": "land.md"}
+                 "review_policy": "review.md", "land_policy": "land.md", "discoveries_policy": "discoveries.md"}
 RECORD = "rcf/factory-bindings"
 SOURCES_NOT_SET = "sources_not_set"
 ORDER_LOGINS_ENV = "FACTORY_ORDER_LOGINS"  # the accounts allowed to add an order label, install-wide

@@ -325,8 +325,17 @@ class BindingTests(unittest.TestCase):
         inputs = written[0]["binding"]["launch"]["inputs"]
         self.assertEqual(inputs["triage_policy"], "/pack/profiles/site/factory/policy/triage.md")
         self.assertEqual(inputs["test_policy"], "/pack/profiles/site/factory/policy/tests.md")
+        self.assertEqual(inputs["discoveries_policy"], "/pack/profiles/site/factory/policy/discoveries.md")
         self.assertEqual(inputs["land_gate"], "shadow")  # the descriptor wins over the profile's policy
         self.assertEqual(self.run_all()[1]["org/web"]["action"], "unchanged")
+
+    def test_every_software_factory_profile_holds_every_policy_document_a_binding_names(self):
+        self.assertIn("discoveries_policy", fb.POLICY_INPUTS)
+        for kind in sorted(fb.rcf.SF_PROFILES):
+            folder = Path(fb.__file__).resolve().parents[1] / "profiles" / kind / "factory" / "policy"
+            for name, file in fb.POLICY_INPUTS.items():
+                with self.subTest(kind=kind, input=name):
+                    self.assertTrue((folder / file).read_text(encoding="utf-8").strip())
 
     def test_a_removed_descriptor_retires_the_bindings(self):
         self.host.add("prod", descriptor=PRODUCT)
