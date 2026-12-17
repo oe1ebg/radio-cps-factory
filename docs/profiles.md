@@ -52,13 +52,14 @@ A run reads the profile from the pack copy it froze, the descriptor from the tar
 
 ## Software Factory profiles
 
-`profiles/<kind>/factory/` holds `settings.json` and the policy documents `policy/{triage,build,tests,review,land,rulings}.md`. The documents are plain text for the Software Factory's agents. They name no project and no person. `settings.json` sets `land_gate` to `policy` for every kind.
+`profiles/<kind>/factory/` holds `settings.json` and the policy documents `policy/{triage,build,tests,review,land,discoveries,rulings}.md`. The documents are plain text for the Software Factory's agents. They name no project and no person. `settings.json` sets `land_gate` to `policy` for every kind.
 
 - **Protected paths** are generic per kind and listed in `land.md`: `.archon/**`, `.github/**`, `AGENTS.md` and `.archon/factory.json` for every kind; `pack` adds `.shared/**`, `.pack/**`, `archon-plugin.json`, `tools/ci.sh`, `rcf-land-queue/**` (the merge queue step's workflow; its rules are in `.shared/land_queue.py`) and `profiles/**` (the land policies and settings of every kind, this list included); `site` adds container and deployment files; `service` adds lock files.
 - **Required checks** are what the branch rules of the project require. The documents name no check.
 - A descriptor of one of these kinds takes only `validate_command`, `in_work_label`, `member_issues`, `land_gate`, `shadows`, `drain`, `drain_size`, `merge_queue` and `short_name`. The first seven override the profile's settings. `merge_queue` (`true` or `false`, default `false`) is no Software Factory setting: it says whether the [binding script](#binding-script) binds the [merge queue step](#merge-queue-step). Nor is `short_name`: it names the project in [item titles](#item-titles).
+- **Discoveries.** `discoveries.md`, the same text for every kind, says which faults the Software Factory files as items after a change landed: only severe ones. The run's result names what it dropped.
 - The policy documents of `service` and `pack` cite [OpenSpec rules](#openspec-rules) for a repository that has `openspec/` at its root.
-- The agents read the documents from outside the checkout, as absolute paths of the installed pack, passed as binding inputs (`triage_policy`, `build_policy`, `test_policy`, `review_policy`, `land_policy`). A binding input overrides the project's settings file, so the project needs none. The Software Factory reads `rulings.md` from beside the policy documents.
+- The agents read the documents from outside the checkout, as absolute paths of the installed pack, passed as binding inputs (`triage_policy`, `build_policy`, `test_policy`, `review_policy`, `land_policy`, `discoveries_policy`). A binding input overrides the project's settings file, so the project needs none. The Software Factory reads `rulings.md` from beside the policy documents.
 
 ## Who may order, answer and merge
 
