@@ -11,7 +11,7 @@ display:
     - label: "Refresh"
       cards:
         - title: "Refresh open PRs"
-          text: "Merges the target into each factory PR that is behind it, runs the checks and pushes; a conflict or a failed check labels the PR for a person. A PR it put back to draft for the push is marked ready again when its checks pass."
+          text: "Merges the target into each factory PR that is behind it, runs the checks and pushes; a conflict or a failed check labels the PR for a person."
           icon: check
           kind: gate
           covers:

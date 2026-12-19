@@ -439,6 +439,37 @@ def step_ids(items, group=None):
         yield from step_ids((node.get("loop_group") or {}).get("nodes", []), step)
 
 
+# Archon 0.19 ignores a whole display block, with only a warning, when a string in it is longer than this.
+# It trims a string before it counts.
+WORKFLOW_WORDS = {"label": 80, "short": 24, "blurb": 300}
+PHASE_LABEL = 80
+PHASE_CARDS = 6
+CARD_WORDS = {"title": 80, "text": 160}
+NODE_WORDS = {"label": 80, "text": 160}
+
+
+def display_problems(doc):
+    """One problem for each display string of a workflow that is longer than Archon accepts, and for each phase
+    with more cards than it accepts. A missing field is no problem here."""
+    def over(place, words, limits):
+        return [f"{place} {key}: {len(words[key].strip())} > {limit}" for key, limit in limits.items()
+                if isinstance(words.get(key), str) and len(words[key].strip()) > limit]
+
+    display = doc.get("display") or {}
+    problems = over("workflow", display, WORKFLOW_WORDS)
+    for phase in display.get("phases") or []:
+        label = phase.get("label", "")
+        problems += over("phase", {"label": label}, {"label": PHASE_LABEL})
+        cards = phase.get("cards") or []
+        if len(cards) > PHASE_CARDS:
+            problems.append(f"phase {label} cards: {len(cards)} > {PHASE_CARDS}")
+        for card in cards:
+            problems += over(f"phase {label} card {card.get('title', '')!r}", card, CARD_WORDS)
+    for node in nodes(doc.get("nodes") or []):
+        problems += over("node " + node["id"], node.get("display") or {}, NODE_WORDS)
+    return problems
+
+
 class DisplayTests(unittest.TestCase):
     """The Console reads the words in display: blocks. Archon only warns on missing or wrong words, so this test
     keeps them complete: every node has a label, and the phases' cards cover every step exactly once."""
@@ -453,13 +484,23 @@ class DisplayTests(unittest.TestCase):
             if covered:
                 self.assertEqual(sorted(covered), sorted(step_ids(doc["nodes"])), workflow.name)
 
-    def test_node_words_fit_archons_limit(self):
-        """Archon ignores a node's display block, with only a warning, when its text is longer than 160
-        characters."""
+    def test_display_words_fit_archons_limit(self):
         for workflow in workflows():
-            for node in nodes(load(workflow)["nodes"]):
-                self.assertLessEqual(len((node.get("display") or {}).get("text") or ""), 160,
-                                     workflow.name + ": " + node["id"])
+            self.assertEqual(display_problems(load(workflow)), [], workflow.name)
+
+    def test_a_display_word_over_the_limit_is_found(self):
+        card_text = ("Merges the target into each factory PR that is behind it, runs the checks and pushes; a conflict "
+                     "or a failed check labels the PR for a person. A PR it put back to draft for the push is marked "
+                     "ready again when its checks pass.")
+        doc = {"display": {"label": "x", "blurb": "b" * 301,
+                           "phases": [{"label": "P", "cards": [{"title": "t", "text": card_text, "covers": ["n"]}]}]},
+               "nodes": [{"id": "n", "display": {"label": "n", "text": "x" * 161}}]}
+        self.assertEqual(display_problems(doc), ["workflow blurb: 301 > 300", "phase P card 't' text: 225 > 160",
+                                                 "node n text: 161 > 160"])
+        doc["display"]["blurb"] = "b" * 300
+        doc["display"]["phases"][0]["cards"][0]["text"] = " " + "c" * 160 + " "
+        doc["nodes"][0]["display"]["text"] = "x" * 160
+        self.assertEqual(display_problems(doc), [])
 
     def test_a_missing_step_is_found(self):
         doc = load(ROOT / "rcf-deliver" / "rcf-deliver.yaml")
