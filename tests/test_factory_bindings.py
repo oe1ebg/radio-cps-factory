@@ -1,6 +1,8 @@
 """tools/factory_bindings.py with a stand-in for gh and archon: which repositories get bindings, and which lose them."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -36,6 +38,7 @@ class Host:
         self.variant = 0  # written into the label binding, so a change of it changes the wanted event binding
         self.land = True  # the Software Factory's rendering has a land trigger
         self.problem = None  # a problem trigger check reports for the merge queue step's trigger
+        self.render_fail = None  # Archon's error text for a rendering (`pack bindings --out`) it refuses
 
     def add(self, name, descriptor=None, old=None, archived=False):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
@@ -140,7 +143,7 @@ class Host:
             return {"code": 0, "err": "", "out": json.dumps({"projects": [{"key": k, "default_cwd": v} for k, v in self.projects.items()]})}
         if args[:2] == ["trigger", "remove"]:
             if not self.remove_ok:
-                return {"code": 1, "out": "", "err": "no"}
+                return {"code": 1, "out": "", "err": "Error: trigger example-remove-refused is locked"}
             for path in (self.home / "triggers").glob("*.json"):
                 if json.loads(path.read_text())["binding"]["bindingId"] == args[2]:
                     path.unlink()
@@ -155,6 +158,11 @@ class Host:
                 return {"code": 1, "out": "", "err": "Error: --labellers limits who may start a binding by adding a label, but none "
                         "of the bindings written (" + ", ".join(b["bindingId"] for b in built) + ") is started by a label. "
                         "Nothing was written."}
+            if "--apply" in args and "--dry-run" in args and "--run-as" not in args:  # Archon 0.19.0's text
+                return {"code": 1, "out": "", "err": "Error: --dry-run writes nothing, and choosing your user for --run-as can "
+                        "create it. Pass --run-as <user-id>: `archon trigger whoami` prints yours."}
+            if "--out" in args and self.render_fail:
+                return {"code": 1, "out": "", "err": self.render_fail}
             if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
                 return {"code": 1, "out": "", "err": "counts as written by hand"}  # Archon writes nothing
             if "--dry-run" in args:
@@ -188,6 +196,7 @@ class BindingTests(unittest.TestCase):
         os.environ.pop(fb.ORDER_LOGINS_ENV, None)
 
     def binder(self, apply=True, sources=True, **kwargs):
+        kwargs.setdefault("run_as", "example-user")  # a plan needs it
         return fb.Binder("org", self.host, sources=self.sources if sources else None, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
 
     def run_all(self, **kwargs):
@@ -503,12 +512,66 @@ class BindingTests(unittest.TestCase):
     def test_the_command_line_only_plans_unless_apply_is_given(self):
         self.host.add("prod", descriptor=PRODUCT)
         with patch("builtins.print"):
-            self.assertEqual(fb.main(["--owner", "org", "--sources", str(self.sources), "--pack-dir", "/pack"], self.host), 0)
+            self.assertEqual(fb.main(["--owner", "org", "--run-as", "example-user", "--sources", str(self.sources),
+                                      "--pack-dir", "/pack"], self.host), 0)
         self.assertFalse(list(self.home.glob("triggers")) or list(self.home.glob("bindings")))
         self.assertTrue(all("--dry-run" in c for c in self.host.applied()))
         self.assertFalse([c for c in self.host.calls if c[1:3] == ["state", "put"]])
         with self.assertRaises(SystemExit):
             fb.main(["--owner", "org", "--apply", "--dry-run"], self.host)
+
+    def test_a_plan_without_run_as_stops_before_the_first_repository(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.add("site", descriptor=SITE)
+        lines = []
+        with self.assertRaises(fb.Stop) as stop:
+            self.binder(apply=False, run_as=None).all(lines.append)
+        self.assertIn("--run-as", str(stop.exception))
+        self.assertIn("whoami", str(stop.exception))
+        self.assertEqual(lines, [])
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["pack", "bindings"]])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = fb.main(["--owner", "org", "--sources", str(self.sources), "--pack-dir", "/pack"], self.host)
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn("--run-as", err.getvalue())
+
+    def refused_with_reason(self, reason, **kwargs):
+        """Run with a warn sink: the refused line keeps its code, Archon's reason goes only to the sink, and no
+        refused apply or remove is tried again."""
+        warned, lines = [], []
+        self.host.calls.clear()
+        code = self.binder(warn=warned.append, **kwargs).all(lines.append)
+        tries = [tuple(c) for c in self.host.calls if c[1:3] in (["pack", "bindings"], ["trigger", "remove"]) and "--out" not in c]
+        self.assertEqual(len(tries), len(set(tries)), "a refused call was tried again")
+        refused = [line for line in lines if line["action"] == "refused"]
+        self.assertEqual((code, [line["codes"] for line in refused]), (1, [["archon_refused"]]))
+        self.assertTrue([w for w in warned if w.startswith(refused[0]["repo"] + ": ") and reason in w], warned)
+        self.assertNotIn(reason, json.dumps(lines))
+        return warned
+
+    def test_archons_reason_reaches_stderr_for_a_refused_render(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.host.render_fail = "Error: example render refusal"
+        warned = self.refused_with_reason("Error: example render refusal")
+        self.assertIn("org/prod: archon pack bindings failed: Error: example render refusal", warned)
+
+    def test_archons_reason_reaches_stderr_for_a_refused_apply(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        mine = self.home / "triggers" / "radio-cps-factory-org-prod-run-ended.json"
+        mine.parent.mkdir(parents=True)
+        mine.write_text(json.dumps({"binding": {"bindingId": "hand"}}))
+        for apply in (False, True):
+            warned = self.refused_with_reason("counts as written by hand", apply=apply)
+            self.assertIn("--apply failed", " ".join(warned))
+
+    def test_archons_reason_reaches_stderr_for_a_failed_trigger_remove(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        del self.host.repos["prod"]["files"][".archon/factory.json"]
+        self.host.remove_ok = False
+        warned = self.refused_with_reason("example-remove-refused is locked")
+        self.assertIn("archon trigger remove failed", " ".join(warned))
 
     def test_both_files_are_refused_and_nothing_is_bound(self):
         self.host.add("both", descriptor=PRODUCT, old=PRODUCT)

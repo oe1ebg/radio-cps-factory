@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Bind the owner's repositories that have a factory descriptor, and retire the bindings of those that lost it.
 
-    python3 tools/factory_bindings.py --owner <org-or-user>            # print the plan, change nothing
-    python3 tools/factory_bindings.py --owner <org-or-user> --apply    # register and retire bindings
+    python3 tools/factory_bindings.py --owner <org-or-user> --run-as <user-id>            # print the plan, change nothing
+    python3 tools/factory_bindings.py --owner <org-or-user> --run-as <user-id> --apply    # register and retire bindings
+
+A plan needs --run-as: Archon refuses `--apply --dry-run` without it, and a plan must not create an Archon user, so
+without it the tool stops before the first repository. `archon trigger whoami` prints the id.
 
 A repository holds `.archon/factory.json` (docs/profiles.md). For each repository of the owner that has it on its
 default branch, the tool binds the pack that runs the descriptor's profile: the rcf packs for `oracle` and `product`
 (the refresh pack only where the merged policy has refresh_prs), the Archon Software Factory for `site`, `service` and
 `pack`, with the profile's policy documents as absolute paths of the installed pack in the bindings' launch inputs. It
 applies them with `archon pack bindings --apply`, never with `--force`: a file at a pack path without the pack's
-provenance is hand-written, Archon refuses it, and the repository is refused with `archon_refused`.
+provenance is hand-written, Archon refuses it, and the repository is refused with `archon_refused`. Whenever Archon
+refuses a call for a repository, the line has `archon_refused`, and Archon's error text goes to stderr.
 
 Two workflows of the delivery pack run only on a Software Factory repository, which gets nothing else of that pack.
 Its item-title bindings (rcf-item-title, "Item titles" in docs/profiles.md) are bound for every Software Factory
@@ -169,6 +173,11 @@ class Binder:
         self.logins: list[str] | None = None  # FACTORY_ORDER_LOGINS, read by all() before anything else
 
     # -- Archon calls
+    @staticmethod
+    def refusal(what: str, got: dict[str, Any]) -> ValueError:
+        """A failed Archon call as the ValueError that refuses the repository, with Archon's error text."""
+        return ValueError(what + ": " + (got["err"].strip() or "exit " + str(got["code"])))
+
     def archon(self, *args: str, cwd: Path | None = None, input: str | None = None) -> dict[str, Any]:
         return self.run([*rcf.archon_command(), *args], cwd, input)
 
@@ -347,7 +356,7 @@ class Binder:
             if wrote["code"] != 0:
                 if pack == self.sf_pack and "No workflow pack" in wrote["err"]:
                     raise Refused("sf_pack_missing")
-                raise ValueError("archon pack bindings failed")
+                raise self.refusal("archon pack bindings failed", wrote)
             found = {path.name: read_json(path) for path in sorted(Path(scratch).glob("*.json"))}
         return {name: value for name, value in found.items()
                 if isinstance(value, dict) and isinstance(value.get("binding"), dict)}
@@ -383,16 +392,18 @@ class Binder:
             return False, codes
         if files_differ and not subset:
             call = [*self.pack_args(pack, repo, cwd), *self.limit_args(rendered), "--apply"] + ([] if self.apply else ["--dry-run"])
-            if self.archon(*call)["code"] != 0:
-                raise ValueError("archon pack bindings --apply failed")
+            got = self.archon(*call)
+            if got["code"] != 0:
+                raise self.refusal("archon pack bindings --apply failed", got)
         if not self.apply:
             return True, codes
         what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
         try:
             if files_differ and subset:
                 for _, value in stale:
-                    if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
-                        raise ValueError("archon trigger remove failed")
+                    got = self.archon("trigger", "remove", value["binding"]["bindingId"])
+                    if got["code"] != 0:
+                        raise self.refusal("archon trigger remove failed", got)
                 for name, value in new.items():
                     atomic_write(out / name, value)
                 for name in set(old) - set(new):
@@ -451,8 +462,9 @@ class Binder:
             atomic_write(path, value)
             added = self.archon("trigger", "add", str(path))["code"] == 0
         if added and self.trigger_problems(binding_id):
-            if self.archon("trigger", "remove", binding_id)["code"] != 0:
-                raise ValueError("archon trigger remove failed")
+            got = self.archon("trigger", "remove", binding_id)
+            if got["code"] != 0:
+                raise self.refusal("archon trigger remove failed", got)
             added = False
         return True, [] if added else [LAND_QUEUE_REFUSED]
 
@@ -460,8 +472,9 @@ class Binder:
         """Remove the merge queue step's trigger of the repository; True when there was one."""
         found = [value for _, value in self.triggers(RCF_PACK, repo) if land_queue(value)]
         for value in found if self.apply else []:
-            if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
-                raise ValueError("archon trigger remove failed")
+            got = self.archon("trigger", "remove", value["binding"]["bindingId"])
+            if got["code"] != 0:
+                raise self.refusal("archon trigger remove failed", got)
         return bool(found)
 
     def trigger_problems(self, binding_id: str) -> list[Any]:
@@ -493,8 +506,9 @@ class Binder:
         if not self.apply:
             return changed, codes
         for _, value in self.triggers(pack, repo):
-            if self.archon("trigger", "remove", value["binding"]["bindingId"])["code"] != 0:
-                raise ValueError("archon trigger remove failed")
+            got = self.archon("trigger", "remove", value["binding"]["bindingId"])
+            if got["code"] != 0:
+                raise self.refusal("archon trigger remove failed", got)
         try:
             for path, _ in self.files(self.home / "bindings" / repo, pack, repo):
                 path.unlink()
@@ -512,7 +526,8 @@ class Binder:
                       for p in packs)
         try:
             retired = [self.retire_pack(p, repo) for p in packs]
-        except ValueError:
+        except ValueError as exc:
+            self.warn(repo + ": " + str(exc))
             return {**result, "action": "refused", "codes": ["archon_refused"]}
         action = "retired" if any(changed for changed, _ in retired) else "kept" if foreign else "unchanged"
         codes = ["bindings_not_ours"] if foreign else []
@@ -610,7 +625,8 @@ class Binder:
                     bind_codes += [c for c in more if c not in bind_codes]
         except Refused as exc:
             return {**result, "action": "refused", "codes": [exc.code]}
-        except ValueError:
+        except ValueError as exc:
+            self.warn(repo + ": " + str(exc))
             return {**result, "action": "refused", "codes": ["archon_refused"]}
         retired_code = "refresh_pack_retired" if family == "rcf" else "land_queue_retired"
         codes = ([retired_code] if changed and retired else []) + bind_codes
@@ -647,6 +663,9 @@ class Binder:
         return result
 
     def all(self, emit: Callable[[dict[str, Any]], None]) -> int:
+        if not self.apply and not self.run_as:
+            raise Stop("A plan needs --run-as <user-id>: Archon refuses --apply --dry-run without it, and a plan must "
+                       "not create an Archon user. `archon trigger whoami` prints yours.")
         self.logins = self.order_logins()
         self.check("")
         self.record_load()
@@ -676,7 +695,7 @@ def main(argv: list[str] | None = None, execute: Run = run) -> int:
     parser = argparse.ArgumentParser(description="Bind the owner's repositories that have .archon/factory.json.")
     parser.add_argument("--owner", required=True, help="the organization or user whose repositories are bound")
     parser.add_argument("--host", help="the Archon execution host (default: Archon's)")
-    parser.add_argument("--run-as", help="the Archon user the runs act as (default: Archon's)")
+    parser.add_argument("--run-as", help="the Archon user the runs act as; a plan needs it (with --apply the default is Archon's)")
     parser.add_argument("--sources", default=os.environ.get("ARCHON_WEBHOOK_SOURCES"),
                         help="the GitHub source plugin's config file (default: $ARCHON_WEBHOOK_SOURCES); "
                              "needed for label intake and CI waits")
