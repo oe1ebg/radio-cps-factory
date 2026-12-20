@@ -209,7 +209,7 @@ class SourceTests(base.Repo):
         self.git("push", "-q", "origin", "HEAD:main")
 
     def preflight(self):
-        cli = [base.PY, "-c", "import sys; print('Archon CLI v0.19.0')"]
+        cli = [base.PY, "-c", "import sys; print('Archon CLI v0.20.2')"]
         with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}):
             return self.gates.preflight({})
 

@@ -552,7 +552,7 @@ class RefreshTests(RefreshRepo):
         self.git("push", "-q", "origin", "HEAD:main")
         before = self.remote_head()
         gates = rcf.Gates(self.repo, self.root / "artifacts", "run1", T.MemoryState())
-        cli = [T.PY, "-c", "print('Archon CLI v0.19.0')"]
+        cli = [T.PY, "-c", "print('Archon CLI v0.20.2')"]
         with self.fake([]), patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), \
                 patch.object(rcf, "execute", F.Forge(rcf.execute)):
             gates.preflight({})

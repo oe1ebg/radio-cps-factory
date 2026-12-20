@@ -63,10 +63,11 @@ def section(text, title):
 class ServeBodyTests(unittest.TestCase):
     def test_continue_a_run_names_the_approve_and_reject_bodies(self):
         setup = section((ROOT / "docs/setup.md").read_text(encoding="utf-8"), "Continue a run")
-        for field in ("`comment`", "`reason`", '{"comment":', '{"reason":'):
+        for field in ("`text`", '"choose":["approve"]', '"choose":["reject"],"text":', '{"run":', "/api/attention/answer",
+                      "/api/run/resume"):  # Archon 0.20
             self.assertIn(field, setup)
         deliver = section((ROOT / "docs/deliver.md").read_text(encoding="utf-8"), "Approve the specification")
-        self.assertIn("`reason`", deliver)
+        self.assertIn("`text`", deliver)
 
     def test_the_check_finds_a_section_without_the_field(self):
         text = "## Continue a run\n`comment` only\n```sh\n# reason\n```\n## Next\n`reason`\n"

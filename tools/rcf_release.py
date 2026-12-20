@@ -35,7 +35,8 @@ def main() -> int:
     parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
-    home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+    home = Path(os.environ.get("ARCHON_HOME", "").strip() or os.environ.get("ARCHON_INSTALL_HOME", "").strip()
+                or Path.home() / ".archon").expanduser()
     folders = [home / "workflows" / "radio-cps-factory", home / "workflows" / "radio-cps-refresh"]
     if args.show:
         for link in folders:

@@ -4,7 +4,7 @@
     python3 tools/rcf_sweep.py /path/to/project            # dry run: list what would be removed
     python3 tools/rcf_sweep.py /path/to/project --apply    # salvage, then remove
 
-Scope is the project's own repository only. `archon isolation cleanup` and `archon complete` act on every
+Scope is the project's own repository only. `archon isolation cleanup` and `archon isolation complete` act on every
 registered project; this tool does not call them. It calls two read-only Archon commands:
 `archon isolation list` and `archon workflow runs --all --json`.
 
@@ -120,7 +120,8 @@ def main() -> int:
     args = parser.parse_args()
     listed = worktrees(Path(git(args.project, "rev-parse", "--show-toplevel")))
     repo = Path(listed[0]["worktree"]).resolve()  # the main worktree; it is never a candidate
-    home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon")).resolve()
+    home = Path(os.environ.get("ARCHON_HOME", "").strip() or os.environ.get("ARCHON_INSTALL_HOME", "").strip()
+                or Path.home() / ".archon").expanduser().resolve()
     workspaces = home / "workspaces"
     problems = []
     try:

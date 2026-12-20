@@ -192,9 +192,10 @@ The `bench` key, with every setting, its default and its limits, is in [Project 
 In an oracle repository whose policy has a `bench` key, with the bench variables in `~/.archon/.env` ([Machine settings](#machine-settings-archonenv)):
 
 ```sh
-archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-bench "What to capture or find out"   # installed
-archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or find out"                         # linked
-archon workflow approve RUN_ID          # token mode: run the batch exactly as shown; reject stops the run
+archon workflow run --workflow oe1ebg/radio-cps-factory:rcf-bench --project <project> --message "What to capture or find out"   # installed
+archon workflow run --workflow rcf-bench --project <project> --message "What to capture or find out"                         # linked
+archon workflow answer --ref REF --choose approve          # token mode: run the batch exactly as shown; reject stops the run
+# REF is the wait's ref, as `archon workflow attention RUN_ID` lists it
 ```
 
 In App mode, approve or reject the batch through `archon serve`: its Console or its API ([Continue a run](setup.md#continue-a-run)).
@@ -278,7 +279,7 @@ The `request` gate node, after the read denials, gives the agents the request as
     - When the copy cannot work (a link in `out/`, or more than 2 GiB), remove the cause in the folder and resume.
     - When you can only copy the files by hand, keep your copy outside the run's `job/` folder: the next try of the copy deletes an incomplete `job/`. What comes next depends on the node that failed:
       - `dispatch`: remove the folder on the bench host, then resume. The run starts a new attempt.
-      - `collect`: the run cannot go on, because a resumed `collect` needs the folder. End the run with `archon workflow abandon <run>`, then remove the folder on the bench host. Do not remove the folder of a run that you want to resume.
+      - `collect`: the run cannot go on, because a resumed `collect` needs the folder. End the run with `archon workflow abandon --run <run>`, then remove the folder on the bench host. Do not remove the folder of a run that you want to resume.
     - Resume the run or copy the files before another batch or a radio check takes the bench. When the lock was not released, the next gate that takes the bench removes the job folder, with or without `JOB.json` ([Stale lock and its job](#stale-lock-and-its-job)). When the lock was released, that gate removes only a folder with `JOB.json` ([The bench queue](#the-bench-queue), Cleanup); remove any other kept folder by hand.
 13. `result`: writes the analysis into the run's artifacts (`analysis.json`, `report.md`) and decides. A batch without a result (stopped at the plan, rejected, failed, expired) ends the run cancelled with the reason.
 
