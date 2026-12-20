@@ -186,7 +186,7 @@ The repository that `rcf-deliver` changes.
 3. [ ] **Set each variable the policy names** in `~/.archon/.env`, then restart ([Machine setup](#machine-setup)).
 4. [ ] **Say how CI works.** The project's CI must run on draft PRs. For a repository without CI, set `ci_checks: false` ([Publish](architecture.md#10-publish)).
 5. [ ] **Keep the oracle's tool names out of tracked files,** when needed: an oracle's `runner_env` names the variable that holds the oracle's own command. The gate runs it in the project checkout, only where a check of that oracle holds the argument `{oracle_runner}`. A check that names `{oracle}` also gets the path of a temporary copy of the oracle ([`oracle_checks` and `oracles`](policy.md#project-policy-archonradio-cps-factoryjson)).
-6. [ ] **Start work from issues,** optional: create the labels, then register the bindings with `tools/factory_bindings.py --owner <owner>` ([Binding script](profiles.md#binding-script)). It binds the delivery pack, and the refresh pack only with `refresh_prs: true`. The steps it replaces are in [Setup for a target repository](intake.md#setup-for-a-target-repository).
+6. [ ] **Start work from issues,** optional: create the labels, then register the bindings with `tools/factory_bindings.py --owner <owner> --run-as <user-id>` ([Binding script](profiles.md#binding-script)). It binds the delivery pack, and the refresh pack only with `refresh_prs: true`. The steps it replaces are in [Setup for a target repository](intake.md#setup-for-a-target-repository).
 7. [ ] **Check it.** Start one run ([Start a run](deliver.md#start-a-run)). Preflight names every problem before an agent starts.
 
 ## Oracle repository setup
@@ -196,11 +196,11 @@ Its checklists, for the workflows, CI, labels, bindings and the machine, are in 
 
 ## Bind repositories
 
-`tools/factory_bindings.py` registers the bindings of every repository of an owner that has `.archon/factory.json` on its default branch, and retires the bindings of one that lost it. Without `--apply` it only prints its plan. Run it by hand, plan first, or from the host's scheduler:
+`tools/factory_bindings.py` registers the bindings of every repository of an owner that has `.archon/factory.json` on its default branch, and retires the bindings of one that lost it. Without `--apply` it only prints its plan. A plan needs `--run-as <user-id>`: without it the tool stops before the first repository and names the option. `archon trigger whoami` prints the id. Run it by hand, plan first, or from the host's scheduler:
 
 ```sh
-python3 tools/factory_bindings.py --owner <owner>
-python3 tools/factory_bindings.py --owner <owner> --apply
+python3 tools/factory_bindings.py --owner <owner> --run-as <user-id>
+python3 tools/factory_bindings.py --owner <owner> --run-as <user-id> --apply
 ```
 
 ```cron
@@ -244,7 +244,7 @@ Update only while no run is active, in this order:
 5. **Clean the settings** (from 0.18 to 0.19): remove `ARCHON_PORT` from `~/.archon/.env` and the shell profile. In App mode remove `GH_TOKEN` and `GITHUB_TOKEN` from them too (Archon 0.19 refuses to start with both), and `WEBHOOK_SECRET` if only runs used it.
 6. **Update the pack.** In a linked checkout: `git pull --ff-only`, then `python3 tools/rcf_release.py --dev` again, which also creates the link of the refresh pack. For installed packs: `archon plugin update` for `oe1ebg/radio-cps-factory` and for `oe1ebg/radio-cps-factory/packs/radio-cps-refresh`.
 7. **Labels.** The label of `rcf-triage` is now `factory:triage` (it was `archon-triage`). Create it with `tools/rcf_labels.py` in each repository that bound `rcf-triage`, and move the waiting issues to it. The `archon-*` labels of the retired SDLC pack are no longer in the palette, so `tools/rcf_labels.py` does not create them again; you can delete them from each repository.
-8. **Register the bindings** (`tools/factory_bindings.py` prints the plan, then again with `--apply`; [Bind repositories](#bind-repositories), [Setup for a target repository](intake.md#setup-for-a-target-repository)). `--apply` needs `--run-as <user-id>` (the Archon user the runs act as). It never uses `--force`: a binding file that lacks the pack's provenance refuses its repository (`archon_refused`) until the operator removes it. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
+8. **Register the bindings** (`tools/factory_bindings.py` prints the plan, then again with `--apply`; [Bind repositories](#bind-repositories), [Setup for a target repository](intake.md#setup-for-a-target-repository)). The plan and `--apply` need `--run-as <user-id>` (the Archon user the runs act as). It never uses `--force`. `archon_refused` means Archon refused a call for the repository, and Archon's reason is on stderr; a binding file that lacks the pack's provenance is one such reason, and it refuses the repository until the operator removes the file. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
 9. **Check `githubApp.tokenRepositories`** in `~/.archon/config.yaml`. It should matter only for a folder project ([Machine setup](#machine-setup), step 6). On the first upgrade, check that no `rcf-deliver` run needs an oracle repository there: if one stops on an oracle token, add that repository and report it on #334.
 10. **Reinstall the launchd jobs** (token mode; in App mode only `archon serve` runs as a service). `brew upgrade` removes the old version's Cellar path, and every job still names it: the wake watcher and each `archon trigger schedule` timer then exit with status 78 or 127, and nothing reports it. Reinstall the wake watcher with your own job file, and each timer from its binding file:
 
