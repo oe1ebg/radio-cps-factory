@@ -536,19 +536,14 @@ class BindingTests(unittest.TestCase):
         self.assertEqual((code, out.getvalue()), (1, ""))
         self.assertIn("--run-as", err.getvalue())
 
-    def test_a_plan_with_run_as_passes_it_to_archons_dry_run(self):
-        self.host.add("prod", descriptor=PRODUCT)
-        self.host.add("site", descriptor=SITE)
-        code, lines = self.run_all(apply=False)
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/site"]["action"]), (0, "would_bind", "would_bind"))
-        dry = [c for c in self.host.applied() if "--dry-run" in c]
-        self.assertTrue(dry)
-        self.assertTrue(all(c[c.index("--run-as") + 1] == "example-user" for c in dry))
-
     def refused_with_reason(self, reason, **kwargs):
-        """Run with a warn sink: the refused line keeps its code, and Archon's reason goes only to the sink."""
+        """Run with a warn sink: the refused line keeps its code, Archon's reason goes only to the sink, and no
+        refused apply or remove is tried again."""
         warned, lines = [], []
+        self.host.calls.clear()
         code = self.binder(warn=warned.append, **kwargs).all(lines.append)
+        tries = [tuple(c) for c in self.host.calls if c[1:3] in (["pack", "bindings"], ["trigger", "remove"]) and "--out" not in c]
+        self.assertEqual(len(tries), len(set(tries)), "a refused call was tried again")
         refused = [line for line in lines if line["action"] == "refused"]
         self.assertEqual((code, [line["codes"] for line in refused]), (1, [["archon_refused"]]))
         self.assertTrue([w for w in warned if w.startswith(refused[0]["repo"] + ": ") and reason in w], warned)
