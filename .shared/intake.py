@@ -256,8 +256,8 @@ TEMPLATES = {
     "started": "rcf-{workflow} run {run_id} started for this issue.",
     "waiting": "rcf-{workflow} run {run_id} waits for an owner decision.\n\nApprove: {approve}\nReject with text: {reject_text}\n"
                "Reject without text: {reject}\n\nAt an rcf-deliver specification review, a reject with text reworks the "
-               "specification and a reject without text stops the run. What approve and reject do at this wait is in "
-               "`archon workflow attention {run_id}`.",
+               "specification and a reject without text stops the run. `archon workflow attention {run_id}` lists the wait's "
+               "ref (`<ref>` above) and what approve and reject do at it.",
     "ended": "rcf-{workflow} run {run_id} ended: {status}{fields}.",
 }
 REJECT_PLACEHOLDER = "what to change"  # the text a waiting comment shows for a reject with text (docs/deliver.md)
@@ -271,7 +271,7 @@ FAILED_ADVICE = {
     "baseline": ("Checks fail on the base commit, before any change. To go on, repair the base and start a new run, name "
                  "the checks in this issue's `Baseline failing:` line, or start the run with the input `baseline: continue`."),
     "resume": ("Fix the cause, then resume the run: {resume}. Or end it: "
-               "`archon workflow abandon {run_id}`. The reason is in `archon workflow attention`."),
+               "`archon workflow abandon --run {run_id}`. The reason is in `archon workflow attention`."),
     "restart": ("Nothing completed, so the run cannot be resumed. Fix the cause, then start the run again. The reason is "
                 "in `archon workflow attention`."),
 }
@@ -416,7 +416,8 @@ def run_comment(data: dict[str, Any]) -> dict[str, Any]:
 
 
 # -- the item title (docs/profiles.md, "Item titles")
-# `<project>-<n>-<kind>-<words>`: the run's item gets it through `archon workflow title --item-of $WORKFLOW_ID`. It is
+# `<project>-<n>-<kind>-<words>`: the run's item gets it through `archon item title-set` (Archon 0.20), on the item that
+# `archon workflow runs --item-of $WORKFLOW_ID --json` names. It is
 # built only from the issue title of the target repository, the repository's short name and fixed words. Setting it
 # never fails a run: the outcome is a reason code, and every code but `titled` is one line on stderr, without the title.
 TITLE_KINDS = ("triage", "analyze", "deliver", "bench", "build", "review")
@@ -465,12 +466,26 @@ def item_title(project: str, number: int, kind: str, text: str = "") -> str:
     return title
 
 
+def run_item(run_id: str, cwd: Path, execute: Callable[..., dict[str, Any]]) -> tuple[str, str]:
+    """The (project key, item key) of the item the run belongs to, as `archon workflow runs --item-of` reads it.
+    Raises ValueError when Archon names no item."""
+    import rcf
+    got = execute([*rcf.archon_command(), "workflow", "runs", "--item-of", run_id, "--json"], cwd, timeout=TITLE_SECONDS)
+    if got.get("exit_code") != 0:
+        raise ValueError("Archon did not name the run's item")
+    item = json.loads(got.get("stdout") or "").get("item")
+    project, key = (item.get("projectKey"), item.get("key")) if isinstance(item, dict) else (None, None)
+    if not (isinstance(project, str) and project and isinstance(key, str) and key):
+        raise ValueError("Archon did not name the run's item")
+    return project, key
+
+
 def set_title(project: str, number: int, kind: str, text: str, scan: tuple[list[str], list[str], list[str]] | None,
-              cwd: Path, execute: Callable[..., dict[str, Any]] | None = None, item: str = "") -> str:
-    """Set the title of the run's item, or of the item with the key `item`; returns a code of TITLE_CODES and never
-    raises. scan is the outbound leak filter's (terms, allow, literals) of a repository with an rcf policy, None on a
-    Software Factory repository. A title the filter refuses falls back to the one without words; when that is refused
-    too, nothing is set."""
+              cwd: Path, execute: Callable[..., dict[str, Any]] | None = None, item: str = "", repo: str = "") -> str:
+    """Set the title of the run's item, or of the item with the key `item` in the project `repo` (its project key,
+    `<owner>/<name>`); returns a code of TITLE_CODES and never raises. scan is the outbound leak filter's (terms,
+    allow, literals) of a repository with an rcf policy, None on a Software Factory repository. A title the filter
+    refuses falls back to the one without words; when that is refused too, nothing is set."""
     try:
         import leakguard
         import rcf
@@ -482,9 +497,10 @@ def set_title(project: str, number: int, kind: str, text: str, scan: tuple[list[
         elif not item and not run_id:
             code = "title_no_run"
         else:
-            target = ["--item", item] if item else ["--item-of", run_id]
-            got = (execute or rcf.execute)([*rcf.archon_command(), "workflow", "title", *target, "--text", clean[0]],
-                                           cwd, timeout=TITLE_SECONDS)
+            run = execute or rcf.execute
+            target = (repo or run_item(run_id, cwd, run)[0], item) if item else run_item(run_id, cwd, run)
+            got = run([*rcf.archon_command(), "item", "title-set", "--project", target[0], "--item", target[1],
+                       "--title", clean[0]], cwd, timeout=TITLE_SECONDS)
             code = "title_failed" if got.get("exit_code") != 0 else "titled" if clean[0] == full else "title_fallback"
     except Exception:  # noqa: BLE001  the title never fails the run
         code = "title_failed"
@@ -552,4 +568,4 @@ def run_item_title(data: dict[str, Any], execute: Callable[..., dict[str, Any]] 
         descriptor = {}
     text = text[:TITLE_LIMIT] if isinstance(text, str) else ""
     return {"reason": set_title(project_name(descriptor.get("short_name"), repo), number, SUBJECT_KINDS[subject], text,
-                                None, cwd, execute, member.group(1) if member else "")}
+                                None, cwd, execute, member.group(1) if member else "", repo)}

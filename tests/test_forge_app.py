@@ -87,26 +87,42 @@ class ModeTests(AppCase):
             self.assertEqual(rcf.forge_mode(), "token")
 
     def test_a_run_continues_through_archon_serve_in_app_mode_and_through_the_cli_in_token_mode(self):
+        """Archon 0.20: approve and reject answer the wait by its ref; resume names the run with --run."""
+        app = {"approve": "the Console of archon serve, or `POST /api/attention/answer` with the JSON body "
+                          '`{"ref": "<ref>", "choose": ["approve"]}` on that server',
+               "reject": "the Console of archon serve, or `POST /api/attention/answer` with the JSON body "
+                         '`{"ref": "<ref>", "choose": ["reject"]}` on that server',
+               "resume": "the Console of archon serve, or `POST /api/run/resume` with the JSON body "
+                         '`{"run": "run1"}` on that server'}
+        cli = {"approve": "`archon workflow answer --ref <ref> --choose approve`",
+               "reject": "`archon workflow answer --ref <ref> --choose reject`",
+               "resume": "`archon workflow resume --run run1`"}
+        self.assertEqual(set(rcf.CONTINUE_ACTIONS), set(app))
         for action in rcf.CONTINUE_ACTIONS:
-            self.assertEqual(rcf.continue_command(action, "run1"), "the Console of archon serve, or `POST "
-                             "/api/workflows/runs/run1/" + action + "` on that server")
+            self.assertEqual(rcf.continue_command(action, "run1"), app[action])
             with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):  # conflict: archon serve still acts as the App
-                self.assertIn("/api/workflows/runs/run1/" + action, rcf.continue_command(action, "run1"))
+                self.assertEqual(rcf.continue_command(action, "run1"), app[action])
             with patch.dict(os.environ, {"GITHUB_APP_ID": "", "FACTORY_GH_TOKEN": "tok"}):
-                self.assertEqual(rcf.continue_command(action, "run1"), "`archon workflow " + action + " run1`")
+                self.assertEqual(rcf.continue_command(action, "run1"), cli[action])
             with patch.dict(os.environ, {"GITHUB_APP_ID": ""}):
-                self.assertEqual(rcf.continue_command(action, "run1"), "`archon workflow " + action + " run1`")
-        for action in ("abandon", "run", ""):
+                self.assertEqual(rcf.continue_command(action, "run1"), cli[action])
+            self.assertNotIn("/api/workflows/", rcf.continue_command(action, "run1"))  # removed in Archon 0.20
+        for action in ("abandon", "run", "respond", "answer", ""):
             with self.assertRaises(ValueError):
                 rcf.continue_command(action, "run1")
 
-    def test_a_reject_carries_its_text_as_the_cli_argument_or_the_reason_field_of_the_api_body(self):
+    def test_abandon_names_the_run_with_the_run_flag(self):
+        self.assertEqual(rcf.abandon_command("run1"), "archon workflow abandon --run run1")
+
+    def test_a_reject_carries_its_text_as_the_cli_text_flag_or_the_text_field_of_the_api_body(self):
         self.assertEqual(rcf.continue_command("reject", "run1", "what to change"), "the Console of archon serve, or `POST "
-                         "/api/workflows/runs/run1/reject` with the JSON body `{\"reason\": \"what to change\"}` on that server")
+                         '/api/attention/answer` with the JSON body `{"ref": "<ref>", "choose": ["reject"], '
+                         '"text": "what to change"}` on that server')
         with patch.dict(os.environ, {"FACTORY_GH_TOKEN": "tok"}):  # conflict: archon serve still acts as the App
-            self.assertIn('`{"reason": "what to change"}`', rcf.continue_command("reject", "run1", "what to change"))
+            self.assertIn('"text": "what to change"}`', rcf.continue_command("reject", "run1", "what to change"))
         with patch.dict(os.environ, {"GITHUB_APP_ID": "", "FACTORY_GH_TOKEN": "tok"}):
-            self.assertEqual(rcf.continue_command("reject", "run1", "what to change"), '`archon workflow reject run1 "what to change"`')
+            self.assertEqual(rcf.continue_command("reject", "run1", "what to change"),
+                             '`archon workflow answer --ref <ref> --choose reject --text "what to change"`')
 
     def test_only_a_reject_takes_text_and_only_fixed_plain_words(self):
         for action in rcf.CONTINUE_ACTIONS:
@@ -290,7 +306,7 @@ class PreflightTests(AppCase, T.Repo):
         result, saved = self.app_preflight(ARCHON_GIT_CREDENTIAL_PORT="")
         self.assertIsNone(result)
         self.assertTrue(any("ARCHON_GIT_CREDENTIAL_PORT" in p and "archon serve" in p
-                            and "trigger fire" in p and "wake --watch" in p and "`archon workflow approve`" in p
+                            and "trigger fire" in p and "wake --watch" in p and "`archon workflow answer`" in p
                             for p in saved["problems"]), saved["problems"])
 
 

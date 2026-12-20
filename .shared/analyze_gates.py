@@ -497,7 +497,7 @@ class AnalyzeGates:
         problems: list[str] = []
         version = rcf.execute([*self.archon, "--version"], self.cwd) if self.archon else None
         if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
-            problems.append("Archon 0.19.x is required")
+            problems.append(rcf.ARCHON_REQUIRED)
         whole: dict[str, Any] = {}
         policy: dict[str, Any] = {}
         source: dict[str, Any] = {}
@@ -2079,7 +2079,7 @@ class AnalyzeGates:
             first = failed[0]
             raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
                              + ". Fix the cause, then resume: " + rcf.continue_command("resume", self.run_id)
-                             + ". Or end it: archon workflow abandon " + self.run_id + bench_gates.kept_text(kept))
+                             + ". Or end it: " + rcf.abandon_command(self.run_id) + bench_gates.kept_text(kept))
 
     # -- publication
     def title(self, settled: dict[str, Any]) -> str:

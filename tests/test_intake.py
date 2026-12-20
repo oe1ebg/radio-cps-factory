@@ -549,12 +549,13 @@ class CommentTests(IntakeCase):
         base = {"issue": 7, "source": "issue"}
         want = {
             "started": "rcf-bench run abcd1234efgh started for this issue.",
-            "waiting": "rcf-bench run abcd1234efgh waits for an owner decision.\n\nApprove: `archon workflow approve abcd1234efgh`\n"
-                       "Reject with text: `archon workflow reject abcd1234efgh \"what to change\"`\n"
-                       "Reject without text: `archon workflow reject abcd1234efgh`\n\n"
+            "waiting": "rcf-bench run abcd1234efgh waits for an owner decision.\n\n"
+                       "Approve: `archon workflow answer --ref <ref> --choose approve`\n"
+                       "Reject with text: `archon workflow answer --ref <ref> --choose reject --text \"what to change\"`\n"
+                       "Reject without text: `archon workflow answer --ref <ref> --choose reject`\n\n"
                        "At an rcf-deliver specification review, a reject with text reworks the specification and a reject "
-                       "without text stops the run. What approve and reject do at this wait is in "
-                       "`archon workflow attention abcd1234efgh`.",
+                       "without text stops the run. `archon workflow attention abcd1234efgh` lists the wait's ref "
+                       "(`<ref>` above) and what approve and reject do at it.",
             "ended": "rcf-bench run abcd1234efgh ended: completed.",
         }
         for event, text in want.items():
@@ -565,13 +566,15 @@ class CommentTests(IntakeCase):
     def test_in_app_mode_the_wait_comment_names_archon_serve_not_the_cli(self):
         with patch.dict(os.environ, APP_MODE):
             text = intake.comment_text("bench", self.RUN, "waiting")
-        self.assertIn("Approve: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/approve` on that server", text)
-        self.assertIn("Reject with text: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/reject` "
-                      "with the JSON body `{\"reason\": \"what to change\"}` on that server", text)
-        self.assertIn("Reject without text: the Console of archon serve, or `POST /api/workflows/runs/abcd1234efgh/reject` on that server", text)
+        self.assertIn("Approve: the Console of archon serve, or `POST /api/attention/answer` with the JSON body "
+                      "`{\"ref\": \"<ref>\", \"choose\": [\"approve\"]}` on that server", text)
+        self.assertIn("Reject with text: the Console of archon serve, or `POST /api/attention/answer` with the JSON body "
+                      "`{\"ref\": \"<ref>\", \"choose\": [\"reject\"], \"text\": \"what to change\"}` on that server", text)
+        self.assertIn("Reject without text: the Console of archon serve, or `POST /api/attention/answer` with the JSON body "
+                      "`{\"ref\": \"<ref>\", \"choose\": [\"reject\"]}` on that server", text)
+        self.assertIn("`archon workflow attention abcd1234efgh` lists the wait's ref", text)
         self.assertIn("a reject with text reworks the specification and a reject without text stops the run", text)
-        self.assertNotIn("archon workflow approve", text)
-        self.assertNotIn("archon workflow reject", text)
+        self.assertNotIn("archon workflow answer", text)
 
     def test_the_end_status_is_one_of_two_fixed_words(self):
         base = {"issue": 7, "source": "issue", "event": "ended"}
@@ -744,12 +747,13 @@ class FailedTextTests(unittest.TestCase):
         self.assertTrue(text.startswith("rcf-deliver run run1 ended: failed, node baseline, failing checks unit, radio-check, "
                                         "base commit " + self.COMMIT + ".\n\n"), text)
         self.assertIn("`Baseline failing:`", text)
-        self.assertIn("archon workflow resume run1", intake.failed_text("deliver", self.RUN, "rounds", "resume"))
+        self.assertIn("`archon workflow resume --run run1`", intake.failed_text("deliver", self.RUN, "rounds", "resume"))
         with patch.dict(os.environ, APP_MODE):
             app = intake.failed_text("deliver", self.RUN, "rounds", "resume")
-        self.assertIn("resume the run: the Console of archon serve, or `POST /api/workflows/runs/run1/resume`", app)
+        self.assertIn("resume the run: the Console of archon serve, or `POST /api/run/resume` with the JSON body "
+                      "`{\"run\": \"run1\"}`", app)
         self.assertNotIn("archon workflow resume", app)
-        self.assertIn("`archon workflow abandon run1`", app)
+        self.assertIn("`archon workflow abandon --run run1`", app)
         self.assertIn("cannot be resumed", intake.failed_text("deliver", self.RUN, "rounds", "restart"))
         self.assertIn("withheld", intake.failed_text("deliver", self.RUN, "baseline", "baseline", omitted="withheld"))
         self.assertIn("too long", intake.failed_text("deliver", self.RUN, "baseline", "baseline", commit=self.COMMIT, omitted="unlisted"))
@@ -931,6 +935,10 @@ class TitleRuleTests(unittest.TestCase):
             self.assertEqual(intake.project_name(None, repo), name, repo)
 
 
+# The item `archon workflow runs --item-of <run> --json` names (Archon 0.20).
+ITEM_OF = {"id": "0f8c", "projectKey": "org/acme-radio", "key": "issue-46", "title": None}
+
+
 class SetTitleTests(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ, {"WORKFLOW_ID": "run-1", "ARCHON_CLI_COMMAND": json.dumps(["archon"])})
@@ -938,24 +946,44 @@ class SetTitleTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.calls = []
 
-    def execute(self, code=0):
+    def execute(self, code=0, item=ITEM_OF):
         def run(argv, cwd, timeout=None):
             self.calls.append(argv)
+            if argv[1:4] == ["workflow", "runs", "--item-of"]:
+                return {"exit_code": 0, "stdout": json.dumps({"item": item}), "stderr": ""}
             return {"exit_code": code, "stdout": "", "stderr": "an error"}
         return run
 
-    def set(self, text, scan=None, code=0):
-        return intake.set_title("acme", 46, "deliver", text, scan, ROOT, self.execute(code))
+    def set(self, text, scan=None, code=0, **kw):
+        return intake.set_title("acme", 46, "deliver", text, scan, ROOT, self.execute(code), **kw)
 
     def test_the_title_is_set_on_the_runs_item(self):
+        """Archon 0.20: the run's item comes from `workflow runs --item-of`, the title goes through `item title-set`."""
         self.assertEqual(self.set("Frame dump check"), "titled")
-        self.assertEqual(self.calls, [["archon", "workflow", "title", "--item-of", "run-1", "--text",
-                                       "acme-46-deliver-frame-dump-check"]])
+        self.assertEqual(self.calls, [["archon", "workflow", "runs", "--item-of", "run-1", "--json"],
+                                      ["archon", "item", "title-set", "--project", "org/acme-radio", "--item", "issue-46",
+                                       "--title", "acme-46-deliver-frame-dump-check"]])
+
+    def test_a_named_item_is_set_in_the_named_project_without_a_lookup(self):
+        self.assertEqual(self.set("Frame dump", item="issue-4-x", repo="org/web"), "titled")
+        self.assertEqual(self.calls, [["archon", "item", "title-set", "--project", "org/web", "--item", "issue-4-x",
+                                       "--title", "acme-46-deliver-frame-dump"]])
+        self.calls.clear()
+        self.assertEqual(self.set("Frame dump", item="issue-4-x"), "titled")  # no project: the run's item names it
+        self.assertEqual(self.calls[-1][3:7], ["--project", "org/acme-radio", "--item", "issue-4-x"])
+
+    def test_a_run_without_an_item_sets_nothing(self):
+        for item in (None, {"key": "issue-46"}, {"projectKey": "org/acme-radio", "key": ""}):
+            self.calls.clear()
+            with patch("sys.stderr", new_callable=__import__("io").StringIO):
+                got = intake.set_title("acme", 46, "deliver", "x", None, ROOT, self.execute(item=item))
+            self.assertEqual(got, "title_failed", item)
+            self.assertEqual([c[1] for c in self.calls], ["workflow"], item)
 
     def test_a_refused_title_falls_back_to_the_one_without_words(self):
         scan = (["inventedtool"], [], [])
         self.assertEqual(self.set("Inventedtool frame dump", scan), "title_fallback")
-        self.assertEqual(self.calls[0][-1], "acme-46-deliver")
+        self.assertEqual(self.calls[-1][-1], "acme-46-deliver")
         self.assertEqual(self.set("Frame dump", scan), "titled")
 
     def test_a_refused_fallback_sets_nothing(self):
@@ -990,7 +1018,9 @@ class TitleRequestTests(IntakeCase):
         self.titles = []
         real = rcf.execute
         title = patch.object(rcf, "execute", side_effect=lambda argv, cwd, **kw: self.titles.append(argv[-1]) or
-                             {"exit_code": 0, "stdout": "", "stderr": ""} if argv[1:3] == ["workflow", "title"] else real(argv, cwd, **kw))
+                             {"exit_code": 0, "stdout": "", "stderr": ""} if argv[1:3] == ["item", "title-set"] else
+                             {"exit_code": 0, "stdout": json.dumps({"item": ITEM_OF}), "stderr": ""}
+                             if argv[1:3] == ["workflow", "runs"] else real(argv, cwd, **kw))
         title.start()
         self.addCleanup(title.stop)
 
@@ -1044,6 +1074,8 @@ class ItemTitleActionTests(unittest.TestCase):
 
     def execute(self, argv, cwd, timeout=None):
         self.calls.append(argv)
+        if argv[1:3] == ["workflow", "runs"]:
+            return {"exit_code": 0, "stdout": json.dumps({"item": ITEM_OF}), "stderr": ""}
         return self.answer if argv[0] == "gh" else {"exit_code": 0, "stdout": "", "stderr": ""}
 
     def run_action(self, **data):
@@ -1052,10 +1084,11 @@ class ItemTitleActionTests(unittest.TestCase):
     def test_an_issue_is_a_build_and_a_pr_a_review(self):
         self.assertEqual(self.run_action(), {"reason": "titled"})
         self.assertEqual(self.calls[0], ["gh", "issue", "view", "12", "--repo", "org/web_site", "--json", "title"])
-        self.assertEqual(self.calls[1][-1], "web-12-build-show-frame-list")
+        self.assertEqual(self.calls[1][1:], ["workflow", "runs", "--item-of", "run-1", "--json"])
+        self.assertEqual(self.calls[2][-1], "web-12-build-show-frame-list")
         self.assertEqual(self.run_action(subject="pr", number="3"), {"reason": "titled"})
-        self.assertEqual(self.calls[2][:3], ["gh", "pr", "view"])
-        self.assertEqual(self.calls[3][-1], "web-3-review-show-frame-list")
+        self.assertEqual(self.calls[3][:3], ["gh", "pr", "view"])
+        self.assertEqual(self.calls[5][-1], "web-3-review-show-frame-list")
 
     def test_the_short_name_comes_from_the_descriptor(self):
         (self.root / ".archon" / "factory.json").write_text(json.dumps({"schema_version": 1, "profile": "site",
@@ -1075,8 +1108,8 @@ class ItemTitleActionTests(unittest.TestCase):
                                                              "body": "<!-- software-factory:member issue-4-frame-list -->\n\nBrief."})}
         self.assertEqual(self.run_action(number=15, action="opened"), {"reason": "titled"})
         self.assertEqual(self.calls[0], ["gh", "issue", "view", "15", "--repo", "org/web_site", "--json", "title,body"])
-        self.assertEqual(self.calls[1][1:], ["workflow", "title", "--item", "issue-4-frame-list", "--text",
-                                             "web-15-build-add-frame-list"])
+        self.assertEqual(self.calls[1][1:], ["item", "title-set", "--project", "org/web_site", "--item", "issue-4-frame-list",
+                                             "--title", "web-15-build-add-frame-list"])
 
     def test_a_new_issue_without_the_marker_sets_nothing(self):
         for body in ("Brief.\n<!-- software-factory:member issue-4-x -->", "<!-- software-factory:member  -->", ""):

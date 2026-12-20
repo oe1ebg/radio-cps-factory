@@ -309,13 +309,38 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rcf.validate_policy(policy(protected_paths=["src/gate.py"]))
 
+    def test_archon_home_reads_archon_home_then_the_install_home_then_the_default(self):
+        """Archon 0.20 gives agent node shells an empty ARCHON_HOME and the home in ARCHON_INSTALL_HOME. A blank value
+        counts as unset, so the home is never the working directory."""
+        default = Path.home() / ".archon"
+        for env, want in (({"ARCHON_HOME": "/srv/a", "ARCHON_INSTALL_HOME": "/srv/b"}, Path("/srv/a")),
+                          ({"ARCHON_HOME": "", "ARCHON_INSTALL_HOME": "/srv/b"}, Path("/srv/b")),
+                          ({"ARCHON_HOME": "  ", "ARCHON_INSTALL_HOME": "/srv/b"}, Path("/srv/b")),
+                          ({"ARCHON_HOME": "", "ARCHON_INSTALL_HOME": ""}, default),
+                          ({"ARCHON_HOME": "~/elsewhere"}, Path.home() / "elsewhere")):
+            with patch.dict(os.environ, env):
+                if "ARCHON_INSTALL_HOME" not in env:
+                    os.environ.pop("ARCHON_INSTALL_HOME", None)
+                self.assertEqual(rcf.archon_home(), want, env)
+        with patch.dict(os.environ, {}):
+            os.environ.pop("ARCHON_HOME", None)
+            os.environ.pop("ARCHON_INSTALL_HOME", None)
+            self.assertEqual(rcf.archon_home(), default)
+            self.assertNotEqual(rcf.archon_home(), Path(""))
+
+    def test_the_radio_lock_and_the_oracle_cache_live_in_the_install_home_in_an_agent_shell(self):
+        with patch.dict(os.environ, {"ARCHON_HOME": "", "ARCHON_INSTALL_HOME": "/srv/install"}):
+            self.assertTrue(str(rcf.radio_lock("/dev/ttyUSB0", 1).path).startswith("/srv/install/radio-cps-factory/locks/"))
+
     def test_archon_version(self):
-        self.assertTrue(rcf.archon_supported("0.19.12"))
-        for older in ("Archon CLI v0.15.0", "Archon CLI v0.17.2", "Archon CLI v0.18.0"):
+        self.assertTrue(rcf.archon_supported("0.20.12"))
+        for older in ("Archon CLI v0.15.0", "Archon CLI v0.17.2", "Archon CLI v0.18.0", "Archon CLI v0.19.0"):
             self.assertFalse(rcf.archon_supported(older))
         self.assertFalse(rcf.archon_supported("Archon CLI v0.13.2"))
-        self.assertTrue(rcf.archon_supported("Archon CLI v0.19.0"))
-        self.assertFalse(rcf.archon_supported("Archon CLI v0.20.0"))
+        self.assertTrue(rcf.archon_supported("Archon CLI v0.20.0"))
+        self.assertTrue(rcf.archon_supported("Archon CLI v0.20.2"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.21.0"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.200.0"))
         self.assertFalse(rcf.archon_supported("v10.14.0"))
 
     def test_run_marker_of_a_pr_body(self):
@@ -4640,11 +4665,11 @@ class RoundTests(Repo):
         self.assertEqual(json.loads((self.gates.artifacts / "finish.json").read_text())["failed_nodes"], ["rounds"])
         for caught in (finish, result):
             self.assertIn("Round 1 stopped at the agent provider's usage limit (rounds)", str(caught.exception))
-            self.assertIn("archon workflow resume run1", str(caught.exception))
+            self.assertIn("archon workflow resume --run run1", str(caught.exception))
         with self.outcomes(self.LIMIT), patch.dict(os.environ, APP_MODE):
             with self.assertRaises(ValueError) as app:
                 self.gates.result({})
-        self.assertIn("/api/workflows/runs/run1/resume", str(app.exception))
+        self.assertIn("`POST /api/run/resume` with the JSON body `{\"run\": \"run1\"}`", str(app.exception))
         self.assertNotIn("archon workflow resume", str(app.exception))
         with self.outcomes("Node 'qa' failed: provider reported rate_limited: slow down"):
             with self.assertRaises(ValueError):
@@ -4661,14 +4686,14 @@ class RoundTests(Repo):
                         gate({})
                     text = str(caught.exception)
                     self.assertTrue(text.startswith("Node rounds failed: Loop-group node 'rounds'"), text)
-                    self.assertIn("archon workflow resume run1", text)
-                    self.assertIn("archon workflow abandon run1", text)
+                    self.assertIn("archon workflow resume --run run1", text)
+                    self.assertIn("archon workflow abandon --run run1", text)
                     self.assertNotIn("usage limit (rounds)", text)
                     with patch.dict(os.environ, APP_MODE), self.assertRaises(ValueError) as app:
                         gate({})
-                    self.assertIn("the Console of archon serve, or `POST /api/workflows/runs/run1/resume`", str(app.exception))
+                    self.assertIn("the Console of archon serve, or `POST /api/run/resume`", str(app.exception))
                     self.assertNotIn("archon workflow resume", str(app.exception))
-                    self.assertIn("archon workflow abandon run1", str(app.exception))
+                    self.assertIn("archon workflow abandon --run run1", str(app.exception))
 
     def test_a_run_whose_first_node_failed_must_start_again(self):
         self.approved()
@@ -4766,11 +4791,11 @@ class RoundTests(Repo):
         self.assertTrue(done["posted"])
         text = sent[0][1]
         self.assertIn("ended: failed, node rounds", text)
-        self.assertIn("archon workflow resume run1", text)
+        self.assertIn("archon workflow resume --run run1", text)
         self.assertNotIn("/Users", text + "".join(sent[0][0]))
         with patch.dict(os.environ, APP_MODE):
             _, sent = self.run_issue_failed([("preflight", "completed", ""), ("rounds", "failed", error), ("result", "failed", "x")])
-        self.assertIn("`POST /api/workflows/runs/run1/resume`", sent[0][1])
+        self.assertIn("`POST /api/run/resume`", sent[0][1])
         self.assertNotIn("archon workflow resume", sent[0][1])
 
     def baseline_record(self, checks, allowed=(), fixed=()):
@@ -4821,7 +4846,7 @@ class RoundTests(Repo):
         _, sent = self.run_issue_failed([("preflight", "completed", ""), ("baseline", "failed", "x"), ("result", "failed", "x")])
         self.assertIn("node baseline", sent[0][1])
         self.assertNotIn("failing checks", sent[0][1])
-        self.assertIn("archon workflow resume run1", sent[0][1])
+        self.assertIn("archon workflow resume --run run1", sent[0][1])
 
     def test_nothing_is_posted_for_a_provider_limit_a_normal_end_or_a_run_without_an_issue(self):
         for nodes, issue, reason in (
@@ -4872,7 +4897,7 @@ class RoundTests(Repo):
         after_request = [("preflight", "completed", ""), ("request", "completed", ""), ("queue-check", "failed", "boom in /Users/x"),
                          ("result", "failed", "Node queue-check failed")]
         for workflow in ("bench", "analyze"):
-            for nodes, node, advice in ((after_request, "queue-check", "workflow resume run1"),
+            for nodes, node, advice in ((after_request, "queue-check", "workflow resume --run run1"),
                                         (self.PREFLIGHT_FAILED, "preflight", "start the run again")):
                 with self.subTest(workflow=workflow, node=node):
                     done, sent = self.run_other_issue_failed(workflow, nodes, {"issue": "7"})
@@ -6508,7 +6533,7 @@ class LiveOracleCheckTests(Repo):
 class PreflightTests(Repo):
     """Preflight stops a run before any agent starts. Each rule is tested alone: the saved problem list names
     that rule and nothing else. The Archon CLI is a stand-in command, so no installed Archon is needed."""
-    def preflight(self, version="Archon CLI v0.19.0", exit_code=0, **overrides):
+    def preflight(self, version="Archon CLI v0.20.2", exit_code=0, **overrides):
         if overrides:
             self.write(".archon/radio-cps-factory.json", json.dumps(policy(**overrides)))
             self.git("commit", "-q", "--allow-empty", "-am", "policy")
@@ -6569,10 +6594,10 @@ class PreflightTests(Repo):
         self.assertEqual(self.gates.init({"preflight": result})["order_id"], "run1")
 
     def test_archon_version_rule(self):
-        self.assertEqual(self.problems(version="Archon CLI v0.18.0"), ["Archon 0.19.x is required"])
-        self.assertEqual(self.problems(version="Archon CLI v0.19.0", exit_code=3), ["Archon 0.19.x is required"])
-        self.assertEqual(self.problems(version="Archon CLI v0.20.0"), ["Archon 0.19.x is required"])
-        self.assertTrue(self.preflight(version="Archon CLI v0.19.0")["ready"])
+        self.assertEqual(self.problems(version="Archon CLI v0.19.0"), ["Archon 0.20.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.20.2", exit_code=3), ["Archon 0.20.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.21.0"), ["Archon 0.20.x is required"])
+        self.assertTrue(self.preflight(version="Archon CLI v0.20.2")["ready"])
 
     def test_dirty_checkout(self):
         self.write("notes.txt", "left behind\n")  # untracked
@@ -6589,7 +6614,7 @@ class PreflightTests(Repo):
         self.git("push", "-q", "origin", "HEAD:main")
         self.write("src/dirty.py", "X = 1\n")
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
-                         ["Archon 0.19.x is required", "The run checkout has uncommitted changes",
+                         ["Archon 0.20.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
 
     def test_preflight_marks_only_a_green_draft_ready_and_never_stops_on_gh(self):

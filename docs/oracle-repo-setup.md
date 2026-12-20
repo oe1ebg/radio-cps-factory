@@ -101,7 +101,7 @@ This is what an oracle repository should do. No gate of the pack checks the CI c
 1. Start a first analysis run:
 
    ```sh
-   archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"
+   archon workflow run --workflow rcf-analyze --project <project> --message "The question"
    ```
 
    Its preflight passes: `archon workflow artifacts RUN_ID preflight.json` shows `"ready": true`. Otherwise `problems` says what to correct.

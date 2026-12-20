@@ -490,7 +490,7 @@ APP_PORT_HINT = ("App mode needs Archon's git credential source (ARCHON_GIT_CRED
                  "observes, or the Console). A run that a CLI process executes has none in App mode: "
                  "`archon workflow run`, a timer's `archon trigger fire` (such as the refresh-schedule timer) and the "
                  "wake watcher (`archon workflow wake --watch`). A paused or failed run that a CLI process continues "
-                 "(`archon workflow approve`, `reject`, `respond`, `answer` or `resume`) has none either: continue it "
+                 "(`archon workflow answer` or `resume`) has none either: continue it "
                  "in archon serve")
 # Installation tokens this process has seen, so that nothing it stores or raises holds one.
 APP_TOKENS: set[str] = set()
@@ -513,10 +513,14 @@ def forge_mode() -> str:
     return "app" if app_settings() else "none"
 
 
-CONTINUE_ACTIONS = ("approve", "reject", "respond", "answer", "resume")
-# The actions that take a text, and the field of the archon serve request body that carries it
-# (RejectWorkflowRunBody of /api/openapi.json: `reason`, optional).
-CONTINUE_TEXT_FIELDS = {"reject": "reason"}
+CONTINUE_ACTIONS = ("approve", "reject", "resume")
+# approve and reject answer the run's paused wait (form: approval): `archon workflow answer --ref <ref> --choose
+# <action>`, or `POST /api/attention/answer` with {ref, choose, text} (Archon 0.20). The ref names the wait's
+# occurrence, so the owner reads it from `archon workflow attention <run>`; ANSWER_REF stands for it. Only reject
+# takes a text.
+ANSWER_ACTIONS = ("approve", "reject")
+ANSWER_REF = "<ref>"
+CONTINUE_TEXT_ACTIONS = ("reject",)
 CONTINUE_TEXT = re.compile(r"[A-Za-z0-9 ,.'-]{1,60}")
 
 
@@ -524,16 +528,29 @@ def continue_command(action: str, run_id: str, text: str = "") -> str:
     """How the owner continues a paused or failed run with action on this machine (issue #364). With App settings
     (the conflict case too, since archon serve acts as the App) only archon serve gives the runs it executes a credential
     source, so the run must continue in the server: its Console or its API. In token mode the CLI command works.
-    text (reject only) is a fixed placeholder from a template, never agent text: the CLI's text argument, or the API
-    body field. Plain words only, so it can sit inside quotes and backticks."""
+    approve and reject answer the run's wait by its ref (ANSWER_REF, which `archon workflow attention <run>` lists);
+    resume names the run. text (reject only) is a fixed placeholder from a template, never agent text: the CLI's
+    --text, or the API body field `text`. Plain words only, so it can sit inside quotes and backticks."""
     if action not in CONTINUE_ACTIONS:
         raise ValueError("Not a way to continue a run: " + action)
-    if text and (action not in CONTINUE_TEXT_FIELDS or not CONTINUE_TEXT.fullmatch(text)):
+    if text and (action not in CONTINUE_TEXT_ACTIONS or not CONTINUE_TEXT.fullmatch(text)):
         raise ValueError("Not a text to continue a run with: " + action)
     if app_settings():
-        body = ' with the JSON body `{"' + CONTINUE_TEXT_FIELDS[action] + '": "' + text + '"}`' if text else ""
-        return "the Console of archon serve, or `POST /api/workflows/runs/" + run_id + "/" + action + "`" + body + " on that server"
-    return "`archon workflow " + action + " " + run_id + (' "' + text + '"' if text else "") + "`"
+        if action in ANSWER_ACTIONS:
+            body = '{"ref": "' + ANSWER_REF + '", "choose": ["' + action + '"]' + (', "text": "' + text + '"' if text else "") + "}"
+            route = "/api/attention/answer"
+        else:
+            body, route = '{"run": "' + run_id + '"}', "/api/run/resume"
+        return "the Console of archon serve, or `POST " + route + "` with the JSON body `" + body + "` on that server"
+    if action in ANSWER_ACTIONS:
+        return ("`archon workflow answer --ref " + ANSWER_REF + " --choose " + action
+                + (' --text "' + text + '"' if text else "") + "`")
+    return "`archon workflow resume --run " + run_id + "`"
+
+
+def abandon_command(run_id: str) -> str:
+    """The CLI command that ends a run without its finish node. It makes no GitHub call, so it works in both modes."""
+    return "archon workflow abandon --run " + run_id
 
 
 # The settings a tool outside a run takes from ~/.archon/.env, where Archon reads them too.
@@ -1126,9 +1143,13 @@ def ends(items: list[Any], limit: int) -> list[Any]:
     return items[:head] + items[len(items) - (limit - head):]
 
 
+ARCHON_LINE = "0.20"  # the Archon release line this pack runs on (archon-plugin.json: >=0.20.0 <0.21.0)
+ARCHON_REQUIRED = "Archon " + ARCHON_LINE + ".x is required"
+
+
 def archon_supported(version_text: str) -> bool:
-    """Archon 0.19.x; the CLI prints for example "Archon CLI v0.19.0"."""
-    return re.search(r"(?<![\d.])0\.19\.\d+(?![\d])", version_text) is not None
+    """Archon 0.20.x; the CLI prints for example "Archon CLI v0.20.2"."""
+    return re.search(r"(?<![\d.])0\.20\.\d+(?![\d])", version_text) is not None
 
 
 class CommitRejected(ValueError):
@@ -2036,7 +2057,7 @@ def run_bench_radio_check(place: BenchRadio, name: str, check: dict[str, Any], o
 class radio_lock:
     """One run at a time per radio, machine-wide. The kernel releases the lock when the holder dies."""
     def __init__(self, port: str, wait_seconds: int):
-        home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+        home = archon_home()
         self.path = home / "radio-cps-factory" / "locks" / (hashlib.sha256(port_key(port).encode()).hexdigest()[:16] + ".lock")
         self.wait = wait_seconds
 
@@ -2135,7 +2156,14 @@ def secrets_for(policy: dict[str, Any], keep_env: str | None = None, cwd: Path |
 
 
 def archon_home() -> Path:
-    return Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+    """Archon's home, resolved as Archon resolves it: ARCHON_HOME, else ARCHON_INSTALL_HOME, else ~/.archon. A blank
+    value counts as unset: Archon 0.20 gives agent node shells an empty ARCHON_HOME and the home in ARCHON_INSTALL_HOME,
+    and an empty path would be the working directory."""
+    for name in ("ARCHON_HOME", "ARCHON_INSTALL_HOME"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return Path(value).expanduser()
+    return Path.home() / ".archon"
 
 
 def archon_command() -> list[str]:
@@ -3184,7 +3212,7 @@ class Gates:
         problems: list[str] = []
         version = execute([*NativeState(self.cwd, "x").command, "--version"], self.cwd)
         if version["exit_code"] != 0 or not archon_supported(version["stdout"]):
-            problems.append("Archon 0.19.x is required")
+            problems.append(ARCHON_REQUIRED)
         # The scope check of a merge round runs `git merge-tree --write-tree` (git 2.38), and every merge of the target
         # reads the target's .gitattributes with `git --attr-source` (git 2.40).
         found = re.search(r"(\d+)\.(\d+)", execute(["git", "--version"], self.cwd)["stdout"])
@@ -6960,7 +6988,7 @@ class Gates:
         again = ("resume the run: " + continue_command("resume", self.order_id) if completed_nodes() else
                  "start the run again. Nothing completed, so it cannot be resumed")
         raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
-                         + ". Fix the cause, then " + again + ". Or end it: archon workflow abandon " + self.order_id)
+                         + ". Fix the cause, then " + again + ". Or end it: " + abandon_command(self.order_id))
 
 
 def node_outcomes() -> list[dict[str, Any]]:
@@ -7274,7 +7302,7 @@ def oracle_checkout(source: dict[str, str], cache: Path | None = None, allowed: 
         return path, commit["stdout"].strip() if commit["exit_code"] == 0 else ""
     repo = source["repo"]
     url = repo if "://" in repo or repo.startswith("git@") else "https://github.com/" + repo + ".git"
-    home = Path(os.environ.get("ARCHON_HOME", Path.home() / ".archon"))
+    home = archon_home()
     ref = source["ref"]
     # One clone per repository and reference: runs on other references never change this checkout.
     key = hashlib.sha256((url + "\0" + ref).encode()).hexdigest()[:16]

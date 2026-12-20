@@ -1,6 +1,6 @@
 # radio-cps-factory
 
-An [Archon](https://github.com/coleam00/Archon) 0.19 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
+An [Archon](https://github.com/coleam00/Archon) 0.20 workflow pack that delivers changes to radio programming software (CPS) built from reverse-engineering oracles.
 One delivery run takes one request to a signed branch and, by default, a pull request. It never merges and never force-pushes.
 Further workflows work in the oracle repository: they run bench batches at the radios and analyse the vendor material.
 Agents never access a device; the physical radio is used only in a session planned with the operator, after the change was validated against the oracle.
@@ -93,7 +93,7 @@ flowchart TD
 
 ## Install
 
-Archon 0.19.x with the Claude provider, on macOS or Linux. Follow [Machine setup](docs/setup.md#machine-setup).
+Archon 0.20.x with the Claude provider, on macOS or Linux. Follow [Machine setup](docs/setup.md#machine-setup).
 
 ```sh
 archon plugin add oe1ebg/radio-cps-factory@v1.0.0   # runs as oe1ebg/radio-cps-factory:rcf-deliver
@@ -107,9 +107,9 @@ Use one of the two, not both. `archon plugin add` reads public repositories only
 The commands show a linked pack. An installed pack runs as `oe1ebg/radio-cps-factory:<workflow>`.
 
 ```sh
-archon --cwd /path/to/project workflow run rcf-deliver "Describe the change"          # docs/deliver.md
-archon --cwd /path/to/oracle-repo workflow run rcf-bench "What to capture or find out" # docs/bench.md
-archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"             # docs/analyze.md
+archon workflow run --workflow rcf-deliver --project <project> --message "Describe the change"          # docs/deliver.md
+archon workflow run --workflow rcf-bench --project <project> --message "What to capture or find out" # docs/bench.md
+archon workflow run --workflow rcf-analyze --project <project> --message "The question"             # docs/analyze.md
 ```
 
 - [Deliver a change](docs/deliver.md#start-a-run)

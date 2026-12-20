@@ -85,10 +85,11 @@ Every oracle repository uses this layout for its vendor material.
 In an oracle repository whose policy has an `analyze` key, with the data folder variable in `~/.archon/.env`, podman, and the rea-container image pulled by its digest ([Oracle repository setup](oracle-repo-setup.md), [Machine](#machine)):
 
 ```sh
-archon --cwd /path/to/oracle-repo workflow run oe1ebg/radio-cps-factory:rcf-analyze "The question"   # installed
-archon --cwd /path/to/oracle-repo workflow run rcf-analyze "The question"                         # linked
-archon workflow approve RUN_ID          # token mode: a bench session, when a loop plans one; reject ends the loops
-archon workflow approve RUN_ID          # token mode: or review findings still kept (review-owner); reject withholds the result
+archon workflow run --workflow oe1ebg/radio-cps-factory:rcf-analyze --project <project> --message "The question"   # installed
+archon workflow run --workflow rcf-analyze --project <project> --message "The question"                         # linked
+archon workflow answer --ref REF --choose approve          # token mode: a bench session, when a loop plans one; reject ends the loops
+archon workflow answer --ref REF --choose approve          # token mode: or review findings still kept (review-owner); reject withholds the result
+# REF is the wait's ref, as `archon workflow attention RUN_ID` lists it
 archon workflow artifacts RUN_ID        # manifest, hypotheses, open questions, logs, report
 ```
 

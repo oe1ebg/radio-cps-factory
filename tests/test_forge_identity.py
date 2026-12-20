@@ -429,7 +429,7 @@ class PreflightTests(T.Repo):
         self.write(".archon/radio-cps-factory.json", json.dumps(T.policy(publication="pull-request", **overrides)))
         self.git("commit", "-q", "--allow-empty", "-am", "policy")
         self.git("push", "-q", "origin", "HEAD:main")
-        cli = [T.PY, "-c", "print('Archon CLI v0.19.0')"]
+        cli = [T.PY, "-c", "print('Archon CLI v0.20.2')"]
         recorder = Recorder(gh)
         with patch.dict(os.environ, {"ARCHON_CLI_COMMAND": json.dumps(cli)}), \
                 patch.object(rcf, "execute", F.Forge(recorder)):

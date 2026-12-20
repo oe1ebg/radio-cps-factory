@@ -530,7 +530,7 @@ class BenchGates:
         problems: list[str] = []
         version = rcf.execute([*(self.archon or ["archon"]), "--version"], self.cwd) if self.archon is not None else None
         if version is not None and (version["exit_code"] != 0 or not rcf.archon_supported(version["stdout"])):
-            problems.append("Archon 0.19.x is required")
+            problems.append(rcf.ARCHON_REQUIRED)
         policy: dict[str, Any] = {}
         whole: dict[str, Any] = {}
         source: dict[str, Any] = {}
@@ -1450,7 +1450,7 @@ class BenchGates:
             first = failed[0]
             raise ValueError("Node " + str(first.get("node_id")) + " failed: " + str(first.get("error", "no error text"))[:400]
                              + ". Fix the cause, then resume: " + rcf.continue_command("resume", self.run_id)
-                             + ". Or end it: archon workflow abandon " + self.run_id + kept_text(kept))
+                             + ". Or end it: " + rcf.abandon_command(self.run_id) + kept_text(kept))
 
     def bench_result(self, data: dict[str, Any]) -> dict[str, Any]:
         """The run's result from the run state: ok only for a collected batch with an analysis. Writes the analysis

@@ -45,7 +45,7 @@ flowchart TD
   signers --> agent
 ```
 
-1. [ ] **Install Archon.** Archon 0.19.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
+1. [ ] **Install Archon.** Archon 0.20.x with the Claude provider, logged in. The manifest and preflight accept no other minor version. To upgrade it, see [Update Archon or the pack](#update-archon-or-the-pack).
 2. [ ] **Check the platform.** macOS or Linux. Linux needs bubblewrap (`bwrap`) with unprivileged user namespaces, for the agent sandbox and for the device isolation of gate commands; preflight refuses to run without it.
 3. [ ] **Install the pack.** Install a release, or link a checkout for development:
 
@@ -99,7 +99,7 @@ flowchart TD
 
 7. [ ] **Set up Archon's forge** (for `publication: "pull-request"`). The gate opens, comments and marks PRs through `archon forge`.
 
-   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.19.0`. Without it, preflight fails.
+   - Install the forge plugin for GitHub: `archon plugin add coleam00/Archon/plugins/forge-github@v0.20.2`. Without it, preflight fails.
    - With the automation account's token, name it in `~/.archon/config.yaml`:
 
      ```yaml
@@ -140,39 +140,37 @@ An installed release runs as `oe1ebg/radio-cps-factory:rcf-deliver` and `oe1ebg/
 
 ### Continue a run
 
-A run that waits for the owner (approve, reject, respond, answer) or that failed (resume) continues in the process that continues it.
+A run that waits for the owner (a `wait:` node: approve or reject) or that failed (resume) continues in the process that continues it.
 
-- **App mode:** continue it through `archon serve`, in its Console or with `POST /api/workflows/runs/<run>/<action>` on the server's address (`HOST` and `PORT` of `~/.archon/.env`; port 3090 by default). `<action>` is `approve`, `reject`, `respond`, `answer` or `resume`.
-- The bodies are JSON. `approve` takes an optional `comment` string, `reject` a `reason` string, `respond` a `decision` string and `answer` an `occurrence` string:
+- A wait is answered by its ref, `<run>:<occurrence>`. `archon workflow attention <run>` lists the ref and the choices the wait accepts (`approve`, `reject`).
+- **App mode:** continue it through `archon serve`, in its Console or with its API on the server's address (`HOST` and `PORT` of `~/.archon/.env`; port 3090 by default). The bodies are JSON:
 
   ```sh
-  curl -X POST -H 'Content-Type: application/json' -d '{"comment":"decision"}' http://localhost:3090/api/workflows/runs/RUN_ID/approve
-  curl -X POST -H 'Content-Type: application/json' -d '{"reason":"what to change"}' http://localhost:3090/api/workflows/runs/RUN_ID/reject
+  curl -X POST -H 'Content-Type: application/json' -d '{"ref":"REF","choose":["approve"]}' http://localhost:3090/api/attention/answer
+  curl -X POST -H 'Content-Type: application/json' -d '{"ref":"REF","choose":["reject"],"text":"what to change"}' http://localhost:3090/api/attention/answer
+  curl -X POST -H 'Content-Type: application/json' -d '{"run":"RUN_ID"}' http://localhost:3090/api/run/resume
   ```
 
-- A reject of a deliver specification needs `reason` to get a reworked specification. Without `reason`, the reject stops the run.
-- In App mode, `archon workflow approve`, `reject`, `respond`, `answer` and `resume` continue the run in the CLI process, which has no credential source. The run then fails at its first GitHub call: `request` cannot read the issue (`issue_unreadable`), or `publish` cannot push. Resume such a run through the server.
-- **Token mode:** the CLI commands work: `archon workflow approve <run>`, `archon workflow reject <run>`, `archon workflow resume <run>`, and so on.
-- `archon workflow abandon <run>` and `archon workflow attention` make no GitHub call and work in both modes.
+- A reject of a deliver specification needs `text` to get a reworked specification. Without `text`, the reject stops the run.
+- In App mode, `archon workflow answer` and `archon workflow resume` continue the run in the CLI process, which has no credential source. The run then fails at its first GitHub call: `request` cannot read the issue (`issue_unreadable`), or `publish` cannot push. Resume such a run through the server.
+- **Token mode:** the CLI commands work: `archon workflow answer --ref <ref> --choose approve`, `archon workflow answer --ref <ref> --choose reject --text "what to change"`, `archon workflow resume --run <run>`.
+- `archon workflow abandon --run <run>` and `archon workflow attention` make no GitHub call and work in both modes.
 - The run's issue comments and failure errors name the way of the machine's mode.
 
 ### Start a run through the API
 
 In App mode, a run that needs inputs (for example `target_ref` and `reuse_spec` of `rcf-deliver`) starts through `archon serve`: a label passes only the issue, and a run that the CLI starts has no credential source.
 
-1. `GET /api/codebases` lists the projects with their `id`.
-2. `POST /api/conversations` with that `id` returns a `conversationId`.
-3. `POST /api/workflows/<name>/run` starts the run in that conversation and returns its `runId`. Every value in `inputs` is a string.
+`POST /api/run/start` starts the run and returns it. `project` is the project's id, name or key (`archon project list`). Every value in `inputs` is a string.
 
 ```sh
-curl -X POST -H 'Content-Type: application/json' -d '{"codebaseId":"PROJECT_ID"}' http://localhost:3090/api/conversations
 curl -X POST -H 'Content-Type: application/json' \
-  -d '{"conversationId":"CONVERSATION_ID","message":"Same request as before","inputs":{"target_ref":"refs/heads/BRANCH"}}' \
-  http://localhost:3090/api/workflows/rcf-deliver/run
+  -d '{"workflow":"rcf-deliver","project":"OWNER/NAME","message":"Same request as before","inputs":{"target_ref":"refs/heads/BRANCH"}}' \
+  http://localhost:3090/api/run/start
 ```
 
-- Archon cuts the branch `archon/task-web-worker-<n>` for such a run. With publication `pull-request`, `init` of `rcf-deliver` and `preflight` of `rcf-analyze` put the checkout on the run's branch, `archon/task-<workflow>-<first 8 characters of the run ID>`. If the branch cannot be created, the run stops before an agent starts.
-- Archon records the branch it cut, so it refuses to adopt such a run (`--adopt`, `adopt_run_id`). Continue a deliver run with a new run and `target_ref` set to its run branch ([Continue an escalated run](deliver.md#continue-an-escalated-run)).
+- Archon cuts the run's branch for such a run (`archon isolation list` shows it). With publication `pull-request`, `init` of `rcf-deliver` and `preflight` of `rcf-analyze` put the checkout on the run's branch, `archon/task-<workflow>-<first 8 characters of the run ID>`. If the branch cannot be created, the run stops before an agent starts.
+- Archon records the branch it cut, so it refuses to adopt such a run (`--adopt`, the body field `adopt`). Continue a deliver run with a new run and `target_ref` set to its run branch ([Continue an escalated run](deliver.md#continue-an-escalated-run)).
 
 ## Product repository setup
 
@@ -222,7 +220,7 @@ In a repository whose default branch requires the merge queue, the Software Fact
    - whether the App's installation token may call `enqueuePullRequest` with `expectedHeadOid` and read the collaborator permission, so the run did not stop on an error;
    - whether the queue entry started a `merge_group` run of `ci`;
    - what the land ask's `land` answer does on a pull request that is already merged;
-   - whether `archon workflow merged --item <key> --change <pull request URL> --at <ISO time> --commit <merge commit>` takes the item to `landed` and starts the after-merge check.
+   - whether `archon item merge-record --project <owner>/<name> --item <key> --change <pull request URL> --at <ISO time> --commit <merge commit>` takes the item to `landed` and starts the after-merge check.
 
 A refusal shows only in the output of the run's `sync` node, as reason codes.
 
@@ -233,15 +231,16 @@ Update only while no run is active, in this order:
 1. **Drain.** A hold keeps new runs from starting, from any source, while running and paused runs go on. Pending runs count too.
 
    ```sh
-   archon hold set
+   archon hold set --install
    archon workflow runs --all --status running   # repeat for pending and paused; wait until all three are empty
    ```
 
    Stop the wake watcher (token mode only), and back up the Archon database.
 2. **Upgrade Archon** (stop `archon serve` first): `brew upgrade coleam00/archon/archon`, or the install method you used.
-3. **`archon provider add claude`**, again after every Archon upgrade (provider protocol 6).
+3. **`archon provider add claude`**, again after every Archon upgrade (Archon 0.20 needs provider protocol 8).
 4. **Update the forge plugin:** `archon plugin update coleam00/Archon/plugins/forge-github`.
 5. **Clean the settings** (from 0.18 to 0.19): remove `ARCHON_PORT` from `~/.archon/.env` and the shell profile. In App mode remove `GH_TOKEN` and `GITHUB_TOKEN` from them too (Archon 0.19 refuses to start with both), and `WEBHOOK_SECRET` if only runs used it.
+   From 0.19 to 0.20: `archon serve` binds `127.0.0.1` unless `HOST` is set; `BETTER_AUTH_URL` is replaced by `ARCHON_PUBLIC_URL`; a project's `.archon/.env` cannot set `ARCHON_HOME`, `PATH` or the GitHub App keys. Agent nodes get an empty `ARCHON_HOME` and the home in `ARCHON_INSTALL_HOME`; the gates read both.
 6. **Update the pack.** In a linked checkout: `git pull --ff-only`, then `python3 tools/rcf_release.py --dev` again, which also creates the link of the refresh pack. For installed packs: `archon plugin update` for `oe1ebg/radio-cps-factory` and for `oe1ebg/radio-cps-factory/packs/radio-cps-refresh`.
 7. **Labels.** The label of `rcf-triage` is now `factory:triage` (it was `archon-triage`). Create it with `tools/rcf_labels.py` in each repository that bound `rcf-triage`, and move the waiting issues to it. The `archon-*` labels of the retired SDLC pack are no longer in the palette, so `tools/rcf_labels.py` does not create them again; you can delete them from each repository.
 8. **Register the bindings** (`tools/factory_bindings.py` prints the plan, then again with `--apply`; [Bind repositories](#bind-repositories), [Setup for a target repository](intake.md#setup-for-a-target-repository)). The plan and `--apply` need `--run-as <user-id>` (the Archon user the runs act as). It never uses `--force`. `archon_refused` means Archon refused a call for the repository, and Archon's reason is on stderr; a binding file that lacks the pack's provenance is one such reason, and it refuses the repository until the operator removes the file. It writes the label bindings only as files: copy their `binding` members into the GitHub source plugin's configuration. The refresh pack moved out of the delivery pack, so the delivery pack's apply drops the old refresh bindings; register the refresh pack again where `refresh_prs` is true, and in token mode reinstall its timer (in App mode install none).
@@ -256,7 +255,7 @@ Update only while no run is active, in this order:
     Check that no job still names the old path: `launchctl list | grep -i archon` shows no job with a non-zero status, and `grep -l Cellar/archon ~/Library/LaunchAgents/*.plist` names only the current version's path.
 11. **Restart `archon serve` and, in token mode, the wake watcher** (`archon workflow wake --watch`).
 12. **Check:** `archon doctor` and `archon trigger check`.
-13. **Lift the hold:** `archon hold lift` starts what the hold kept, in arrival order. Then resume the runs that failed because they lost access ([Continue a run](#continue-a-run)).
+13. **Withdraw the hold:** `archon hold withdraw --install` starts what the hold kept, in arrival order. Then resume the runs that failed because they lost access ([Continue a run](#continue-a-run)).
 
 - Archon 0.19 removes the files of runs that ended more than 14 days ago: their artifacts directory (round records, check logs, QA tests, the approved specification), frozen workflow source and log.
 - The run row and its events stay.
