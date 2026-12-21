@@ -409,6 +409,26 @@ def read_identity(path: str) -> dict[str, Any]:
 ARCHON_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
+def archon_projects(text: str) -> list[dict[str, str]] | None:
+    """The registered projects of `archon project list --json`, as {"key", "path"} each; None when the output is not
+    that list. Archon 0.20 names the checkout `path`; older versions named it `default_cwd`. An entry without a key or a
+    checkout is left out."""
+    try:
+        projects = json.loads(text).get("projects")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(projects, list):
+        return None
+    found = []
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        key, path = project.get("key"), project.get("path") or project.get("default_cwd")
+        if isinstance(key, str) and key and isinstance(path, str) and path:
+            found.append({"key": key, "path": path})
+    return found
+
+
 def execute(argv: list[str], cwd: Path, timeout: int = 300, env: dict[str, str] | None = None,
             isolate: bool | None = None, device: str | None = None, hooks: bool = False,
             secrets: Secrets | None = None, stdin: str | None = None, mask: bool = True, nice: int = 0) -> dict[str, Any]:
@@ -3690,13 +3710,10 @@ class Gates:
     def registered_projects(self) -> list[dict[str, Any]]:
         """Archon's own project list."""
         listed = execute(["archon", "project", "list", "--json"], self.cwd, timeout=60)
-        try:
-            projects = json.loads(listed["stdout"]).get("projects", []) if listed["exit_code"] == 0 else None
-        except (ValueError, AttributeError):
-            projects = None
-        if not isinstance(projects, list):
+        projects = archon_projects(listed["stdout"]) if listed["exit_code"] == 0 else None
+        if projects is None:
             raise ValueError("The Archon project list could not be read")
-        return [p for p in projects if isinstance(p, dict) and p.get("key") and p.get("default_cwd")]
+        return projects
 
     def resolve_project(self, name: str, projects: list[dict[str, Any]]) -> tuple[str, Path]:
         """A registered project by its full key (owner/name) or by its name alone, the last segment of the key, so
@@ -3706,7 +3723,7 @@ class Gates:
         if len(found) != 1:
             raise ValueError("Seed project " + name + (" is not a registered Archon project" if not found else
                              " fits more than one registered Archon project; use the full key"))
-        return str(found[0]["key"]), Path(str(found[0]["default_cwd"]))
+        return str(found[0]["key"]), Path(str(found[0]["path"]))
 
     def export_seed(self, policy: dict[str, Any], seed: Any, paths: Any) -> dict[str, Any]:
         """Copy the named files of the seed project at one commit into the run's artifacts, from git objects only.

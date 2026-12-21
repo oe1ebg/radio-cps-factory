@@ -1,0 +1,29 @@
+{
+ "ok": true,
+ "projects": [
+  {
+   "id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+   "name": "example/other",
+   "kind": "repo",
+   "key": "example/other",
+   "path": "/checkouts/other",
+   "baseBranch": null
+  },
+  {
+   "id": "1a2b3c4d5e6f708192a3b4c5d6e7f809",
+   "name": "example/seedsrc",
+   "kind": "repo",
+   "key": "example/seedsrc",
+   "path": "/checkouts/seedsrc",
+   "baseBranch": null
+  },
+  {
+   "id": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+   "name": "example/tools",
+   "kind": "repo",
+   "key": "example/tools",
+   "path": "/checkouts/tools",
+   "baseBranch": null
+  }
+ ]
+}
