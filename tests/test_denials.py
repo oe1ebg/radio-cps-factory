@@ -206,6 +206,37 @@ class SkillTests(Denials):
         self.gates.finish({})
         self.assertFalse((self.repo / ".claude").exists())
 
+    def read_only_pack_skill(self):
+        """A pack skill as Archon 0.20 freezes a run's source: every file and folder read-only."""
+        source = self.root / "frozen" / rcf.AGENT_SKILL
+        shutil.copytree(rcf.pack_skill(), source)
+        subprocess.run(["chmod", "-R", "a-w", str(source)], check=True)
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+w", str(self.root / "frozen")], check=False)
+        return source
+
+    def test_a_read_only_pack_copy_is_placed_writable_and_replaced_on_a_resume(self):
+        source = self.read_only_pack_skill()
+        with patch.object(rcf, "pack_skill", return_value=source):
+            self.assertTrue(rcf.place_agent_skill(self.repo))
+            self.assertTrue(rcf.agent_skill_ours(self.repo))
+            self.assertEqual(self.files(self.repo / rcf.AGENT_SKILL_DIR),
+                             {**self.files(source), Path(rcf.AGENT_SKILL_MARK): rcf.AGENT_SKILL_MARK_TEXT.encode()})
+            for path in [self.repo / rcf.AGENT_SKILL_DIR, *(self.repo / rcf.AGENT_SKILL_DIR).rglob("*")]:
+                self.assertTrue(os.stat(path).st_mode & 0o200, path)
+            self.assertTrue(rcf.place_agent_skill(self.repo))  # a resume replaces the gate's own copy
+
+    def test_a_read_only_copy_left_by_an_earlier_run_is_replaced_and_removed(self):
+        self.start_oracle()
+        self.gates.denials({})
+        folder = self.repo / rcf.AGENT_SKILL_DIR
+        subprocess.run(["chmod", "-R", "a-w", str(folder)], check=True)  # as an older gate copied it
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+w", str(self.repo / ".claude")], check=False)
+        self.assertTrue(rcf.place_agent_skill(self.repo))
+        self.assertTrue(rcf.agent_skill_ours(self.repo))
+        subprocess.run(["chmod", "-R", "a-w", str(folder)], check=True)
+        self.assertIn(rcf.AGENT_SKILL_DIR, rcf.remove_agent_settings(self.repo))
+        self.assertFalse((self.repo / ".claude/skills").exists())
+
     def test_a_missing_pack_copy_writes_the_denials_without_the_skill(self):
         self.start_oracle()
         with patch.object(rcf, "pack_skill", return_value=self.root / "no-skill"):

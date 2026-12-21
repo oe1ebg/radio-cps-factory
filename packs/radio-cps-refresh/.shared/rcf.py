@@ -2537,6 +2537,26 @@ def agent_skill_ours(cwd: Path) -> bool:
         return False
 
 
+def copy_writable(source: Path, target: Path) -> None:
+    """Copy a folder from the pack so that the copy is writable. Archon 0.20 makes a run's frozen source read-only,
+    and copytree would keep those modes: the gate could then not write in the copy or remove it. Files take the
+    default modes; folders get the owner's write bit after copytree has copied their modes."""
+    shutil.copytree(source, target, symlinks=True, copy_function=shutil.copyfile)
+    for folder, _, _ in os.walk(target):
+        os.chmod(folder, os.stat(folder).st_mode | 0o700)
+
+
+def remove_writable(path: Path) -> None:
+    """Remove a folder that may hold read-only folders, as a copy from a read-only pack source left by an earlier
+    run. Links are not followed. Raises when the folder cannot be removed."""
+    for folder, names, _ in os.walk(path):
+        for name in [""] + names:
+            entry = os.path.join(folder, name) if name else folder
+            if not os.path.islink(entry):
+                os.chmod(entry, os.stat(entry).st_mode | 0o700)  # before os.walk lists it
+    shutil.rmtree(path)
+
+
 def place_agent_skill(cwd: Path) -> bool:
     """Copy the pack's skill into the checkout's .claude/skills, for the agent nodes that name it. The nodes name it
     as optional, so a skill the gate cannot place is no error: the gate writes nothing and returns False. That is the
@@ -2552,8 +2572,8 @@ def place_agent_skill(cwd: Path) -> bool:
     if folder.exists() or folder.is_symlink():
         if not agent_skill_ours(cwd):
             return False
-        shutil.rmtree(folder)
-    shutil.copytree(source, folder, symlinks=True)
+        remove_writable(folder)
+    copy_writable(source, folder)
     (folder / AGENT_SKILL_MARK).write_text(AGENT_SKILL_MARK_TEXT, encoding="utf-8")
     return True
 
@@ -2599,7 +2619,7 @@ def remove_agent_settings(cwd: Path) -> list[str]:
         return []
     removed = []
     if agent_skill_ours(cwd):
-        shutil.rmtree(cwd / AGENT_SKILL_DIR)
+        remove_writable(cwd / AGENT_SKILL_DIR)
         removed.append(AGENT_SKILL_DIR)
         with contextlib.suppress(OSError):
             (cwd / ".claude" / "skills").rmdir()  # only when nothing else is in it
