@@ -273,11 +273,10 @@ class Binder:
 
     def checkouts(self) -> dict[str, Path]:
         got = self.archon("project", "list", "--json")
-        try:
-            projects = json.loads(got["out"])["projects"] if got["code"] == 0 else []
-            return {p["key"]: Path(p["default_cwd"]) for p in projects}
-        except (ValueError, KeyError, TypeError):
-            raise Stop("archon project list gave no readable answer") from None
+        projects = rcf.archon_projects(got["out"]) if got["code"] == 0 else []
+        if projects is None:
+            raise Stop("archon project list gave no readable answer")
+        return {p["key"]: Path(p["path"]) for p in projects}
 
     # -- the state of a repository
     @staticmethod

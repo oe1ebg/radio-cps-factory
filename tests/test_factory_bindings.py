@@ -32,6 +32,7 @@ class Host:
     def __init__(self, home: Path):
         self.home, self.repos, self.calls, self.check_ok = home, {}, [], True
         self.projects, self.remove_ok = {}, True
+        self.project_list = None  # the raw output of `archon project list --json`, in place of self.projects
         self.state, self.revision, self.state_ok = None, 0, True
         self.missing = set()
         self.no_events = set()  # packs whose bindings have no event binding
@@ -140,7 +141,10 @@ class Host:
             (self.home / "triggers" / source.name).write_text(source.read_text())
             return {"code": 0, "out": "", "err": ""}
         if args[:2] == ["project", "list"]:
-            return {"code": 0, "err": "", "out": json.dumps({"projects": [{"key": k, "default_cwd": v} for k, v in self.projects.items()]})}
+            if self.project_list is not None:
+                return {"code": 0, "err": "", "out": self.project_list}
+            return {"code": 0, "err": "", "out": json.dumps({"ok": True, "projects": [  # Archon 0.20's fields
+                {"id": "0" * 32, "name": k, "kind": "repo", "key": k, "path": v, "baseBranch": None} for k, v in self.projects.items()]})}
         if args[:2] == ["trigger", "remove"]:
             if not self.remove_ok:
                 return {"code": 1, "out": "", "err": "Error: trigger example-remove-refused is locked"}
@@ -596,6 +600,16 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(lines["org/odd"]["codes"], ["profile_unknown"])
         self.assertEqual(lines["org/lost"]["codes"], ["project_not_registered"])
         self.assertEqual(code, 1)
+
+    def test_archon_0_20s_project_list_gives_the_checkouts(self):
+        """Archon 0.20 names the checkout `path`, not `default_cwd`."""
+        self.host.project_list = (Path(__file__).parent / "fixtures" / "archon-0.20.2-project-list.json").read_text()
+        self.assertEqual(self.binder().checkouts(), {"example/other": Path("/checkouts/other"),
+                                                     "example/seedsrc": Path("/checkouts/seedsrc"),
+                                                     "example/tools": Path("/checkouts/tools")})
+        self.host.project_list = json.dumps({"ok": False})
+        with self.assertRaisesRegex(fb.Stop, "archon project list gave no readable answer"):
+            self.binder().checkouts()
 
     def test_a_failing_trigger_check_stops_the_tool(self):
         self.host.add("prod", descriptor=PRODUCT)

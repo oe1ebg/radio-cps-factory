@@ -769,7 +769,8 @@ class SeedTests(Repo):
         self.commit = run("rev-parse", "HEAD")
         (self.src / "shell/a.py").write_text("A = 99\n", encoding="utf-8")  # the working tree is never read
         run("commit", "-qam", "later")
-        self.projects = [{"key": self.KEY, "default_cwd": str(self.src)}]
+        self.projects = [{"key": self.KEY, "path": str(self.src)}]
+        self.real_lookup = rcf.Gates.registered_projects
         lookup = patch.object(rcf.Gates, "registered_projects", lambda gates: self.projects)
         lookup.start()
         self.addCleanup(lookup.stop)
@@ -823,11 +824,41 @@ class SeedTests(Repo):
         context = self.init(seed="seedsrc@" + self.commit, seed_sources=["seedsrc"])
         self.assertEqual(context["seed"]["project"], self.KEY)
 
+    def archon_0_20_list(self):
+        """`archon project list --json` of Archon 0.20.2 (sanitized), with the seed project's checkout here."""
+        listed = json.loads((Path(__file__).parent / "fixtures" / "archon-0.20.2-project-list.json").read_text())
+        for project in listed["projects"]:
+            if project["key"] == self.KEY:
+                project["path"] = str(self.src)
+        return json.dumps(listed)
+
+    def test_archon_0_20_project_list_is_read(self):
+        """Archon 0.20 names the checkout `path`, not `default_cwd`; every registered project is found."""
+        self.assertEqual(rcf.archon_projects(self.archon_0_20_list()),
+                         [{"key": "example/other", "path": "/checkouts/other"}, {"key": self.KEY, "path": str(self.src)},
+                          {"key": "example/tools", "path": "/checkouts/tools"}])
+        self.assertEqual(rcf.archon_projects(json.dumps({"projects": [{"key": "example/old", "default_cwd": "/c/old"}]})),
+                         [{"key": "example/old", "path": "/c/old"}])  # Archon before 0.20
+        for text in ("", "[]", "{}", json.dumps({"projects": "x"})):
+            self.assertIsNone(rcf.archon_projects(text), text)
+
+    def test_a_seed_named_without_its_owner_resolves_from_archon_0_20s_project_list(self):
+        """jayt run 6479552a stopped with "Seed project rigpack is not a registered Archon project" on Archon 0.20.2."""
+        real_execute, listed = rcf.execute, self.archon_0_20_list()
+
+        def execute(argv, cwd, *args, **kwargs):
+            if argv == ["archon", "project", "list", "--json"]:
+                return {"exit_code": 0, "stdout": listed, "stderr": ""}
+            return real_execute(argv, cwd, *args, **kwargs)
+        with patch.object(rcf.Gates, "registered_projects", self.real_lookup), patch.object(rcf, "execute", execute):
+            context = self.init(seed="seedsrc@" + self.commit, seed_sources=["seedsrc"])
+        self.assertEqual((context["seed"]["project"], context["seed"]["files"]), (self.KEY, 3))
+
     def test_a_name_that_fits_two_projects_or_another_project_stops(self):
-        self.projects.append({"key": "other/seedsrc", "default_cwd": str(self.src)})
+        self.projects.append({"key": "other/seedsrc", "path": str(self.src)})
         with self.assertRaisesRegex(ValueError, "fits more than one registered Archon project; use the full key"):
             self.init(seed_sources=["seedsrc"])
-        self.projects.append({"key": "example/third", "default_cwd": str(self.src)})
+        self.projects.append({"key": "example/third", "path": str(self.src)})
         with self.assertRaisesRegex(ValueError, "is not in the policy's seed_sources"):
             self.init(seed="example/third@" + self.commit, seed_sources=[self.KEY])
 
@@ -916,7 +947,7 @@ class SeedTests(Repo):
             "without . or .. segments": self.lines(paths="shell/../README.md"),
             "seed_line_invalid": "Seed: " + self.KEY + "@" + self.commit + "\n",
         }
-        self.projects.append({"key": "example/other", "default_cwd": str(self.src)})
+        self.projects.append({"key": "example/other", "path": str(self.src)})
         for message, lines in cases.items():
             with self.subTest(message):
                 self.init(seed="")
