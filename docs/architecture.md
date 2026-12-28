@@ -24,7 +24,7 @@ Usage is in [Deliver a change](deliver.md) and [Setup](setup.md); every policy k
 
 ## Overview
 
-- `radio-cps-factory` is an Archon 0.19 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
+- `radio-cps-factory` is an Archon 0.21 workflow pack for one kind of project: radio programming software (CPS) built from a reverse-engineering oracle.
 - It delivers one change per run as a signed branch and, by default, a PR.
 - It never merges and never force-pushes.
 - Agents never access a device; the physical radio is used only in a radio session planned with the operator, after the candidate was validated against the project and the oracle.
@@ -82,7 +82,7 @@ The steps in detail follow.
 
 Preflight checks:
 
-- Archon 0.19.x
+- Archon 0.21.x
 - git 2.40 or newer
 - the project policy as it is now on `target_branch` (fetched from `target_remote`, not the run checkout's copy: an adopted old branch must not bring older rules; a difference is recorded and shown in the full specification, `00-specification.md`)
 - the automation signing identity (a test signature made with its key must verify against its allowed signers)

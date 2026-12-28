@@ -1163,13 +1163,13 @@ def ends(items: list[Any], limit: int) -> list[Any]:
     return items[:head] + items[len(items) - (limit - head):]
 
 
-ARCHON_LINE = "0.20"  # the Archon release line this pack runs on (archon-plugin.json: >=0.20.0 <0.21.0)
+ARCHON_LINE = "0.21"  # the Archon release line this pack runs on (archon-plugin.json: >=0.21.0 <0.22.0)
 ARCHON_REQUIRED = "Archon " + ARCHON_LINE + ".x is required"
 
 
 def archon_supported(version_text: str) -> bool:
-    """Archon 0.20.x; the CLI prints for example "Archon CLI v0.20.2"."""
-    return re.search(r"(?<![\d.])0\.20\.\d+(?![\d])", version_text) is not None
+    """Archon 0.21.x; the CLI prints for example "Archon CLI v0.21.0"."""
+    return re.search(r"(?<![\d.])" + re.escape(ARCHON_LINE) + r"\.\d+(?![\d])", version_text) is not None
 
 
 class CommitRejected(ValueError):

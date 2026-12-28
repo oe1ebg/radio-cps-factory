@@ -40,6 +40,7 @@ class Host:
         self.land = True  # the Software Factory's rendering has a land trigger
         self.problem = None  # a problem trigger check reports for the merge queue step's trigger
         self.render_fail = None  # Archon's error text for a rendering (`pack bindings --out`) it refuses
+        self.event_fail = None  # Archon's error text for an `event add` it refuses
 
     def add(self, name, descriptor=None, old=None, archived=False):
         files = {".archon/factory.json": descriptor, ".archon/radio-cps-factory.json": old}
@@ -98,10 +99,9 @@ class Host:
                     "pack": {"key": pack, "repository": "github.com/" + repo, "binding": name}}
         if pack in self.no_events:
             files = {k: v for k, v in files.items() if "selector" not in v["binding"]}
-        for value in files.values():  # as Archon's --labellers does: the limit goes last, beside the binding's own predicates
-            selector = value["binding"].get("selector", {})
-            if labellers and selector.get("kind") == "label.changed":
-                selector["predicates"].append({"field": "label.actor.login", "in": labellers})
+        for value in files.values():  # as Archon's --labellers does: a setting beside the binding
+            if labellers and value["binding"].get("selector", {}).get("kind") == "label.changed":
+                value["settings"] = {"labellers": labellers}
         return files
 
     def written(self, pack, repo, inputs, out, labellers=None):
@@ -111,12 +111,27 @@ class Host:
             (out / name).write_text(json.dumps(value))
         return files
 
-    def hand_written(self, pack, repo):
-        """A file at a path of the pack that has no provenance."""
-        base = pack + "-" + repo.replace("/", "-") + "-"
-        paths = [self.home / "triggers" / (base + "run-ended.json"), self.home / "bindings" / repo / (base + "label.json"),
-                 self.home / "bindings" / repo / (base + "run-ended.json")]
-        return any(p.exists() and "pack" not in json.loads(p.read_text()) for p in paths)
+    def events(self):
+        """The registered event binding files, by path."""
+        return {p: json.loads(p.read_text()) for p in sorted((self.home / "events" / "bindings").glob("*.json"))}
+
+    def event(self, args):
+        if args[1] == "add":
+            if self.event_fail:
+                return {"code": 1, "out": "", "err": self.event_fail}
+            given = json.loads(Path(args[2]).read_text())
+            held = {v["binding"]["bindingId"]: (p, v) for p, v in self.events().items()}
+            path, before = held.get(given["binding"]["bindingId"],
+                                    (self.home / "events" / "bindings" / (given["binding"]["bindingId"] + ".json"), {}))
+            settings = {**before.get("settings", {}), **given.get("settings", {})}  # Archon keeps the settings it holds
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({**{k: v for k, v in given.items() if k != "settings"}, "version": 1,
+                                        "sourceInstanceId": "github", **({"settings": settings} if settings else {})}))
+            return {"code": 0, "out": "", "err": ""}
+        found = [p for p, v in self.events().items() if v["binding"]["bindingId"] == args[2]]
+        for path in found:
+            path.unlink()
+        return {"code": 0 if found else 1, "out": "", "err": "" if found else "Error: No event binding"}
 
     def archon(self, args):
         if args[:2] == ["state", "get"]:
@@ -140,6 +155,8 @@ class Host:
             (self.home / "triggers").mkdir(parents=True, exist_ok=True)
             (self.home / "triggers" / source.name).write_text(source.read_text())
             return {"code": 0, "out": "", "err": ""}
+        if args[0] == "event":
+            return self.event(args)
         if args[:2] == ["project", "list"]:
             if self.project_list is not None:
                 return {"code": 0, "err": "", "out": self.project_list}
@@ -162,28 +179,16 @@ class Host:
                 return {"code": 1, "out": "", "err": "Error: --labellers limits who may start a binding by adding a label, but none "
                         "of the bindings written (" + ", ".join(b["bindingId"] for b in built) + ") is started by a label. "
                         "Nothing was written."}
-            if "--apply" in args and "--dry-run" in args and "--run-as" not in args:  # Archon 0.19.0's text
-                return {"code": 1, "out": "", "err": "Error: --dry-run writes nothing, and choosing your user for --run-as can "
-                        "create it. Pass --run-as <user-id>: `archon trigger whoami` prints yours."}
-            if "--out" in args and self.render_fail:
+            if self.render_fail:
                 return {"code": 1, "out": "", "err": self.render_fail}
-            if "--apply" in args and "--force" not in args and self.hand_written(pack, repo):
-                return {"code": 1, "out": "", "err": "counts as written by hand"}  # Archon writes nothing
-            if "--dry-run" in args:
-                return {"code": 0, "out": "", "err": ""}  # Archon prints the plan and writes nothing
-            if "--apply" in args:
-                files = self.written(pack, repo, {}, self.home / "bindings" / repo, labellers)
-                for name, value in files.items():
-                    if "selector" not in value["binding"]:
-                        (self.home / "triggers").mkdir(parents=True, exist_ok=True)
-                        (self.home / "triggers" / name).write_text(json.dumps(value))
-            else:
-                self.written(pack, repo, {}, Path(args[args.index("--out") + 1]), labellers)
+            assert "--apply" not in args and "--force" not in args, args
+            self.written(pack, repo, {}, Path(args[args.index("--out") + 1]), labellers)
             return {"code": 0, "out": "", "err": ""}
         raise AssertionError(args)
 
     def applied(self, pack=None):
-        return [c for c in self.calls if "--apply" in c and (pack is None or pack in c)]
+        """The event bindings the tool registered, in order: one per label binding of a repository."""
+        return [c for c in self.calls if c[1:3] == ["event", "add"] and (pack is None or Path(c[3]).name.startswith(pack + "-"))]
 
 
 class BindingTests(unittest.TestCase):
@@ -192,94 +197,35 @@ class BindingTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.host = Host(self.home)
-        self.sources = self.home / "sources.json"
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": []}}]}))
         env = patch.dict("os.environ", {"ARCHON_CLI_COMMAND": json.dumps(["archon"])})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(fb.ORDER_LOGINS_ENV, None)
 
-    def binder(self, apply=True, sources=True, **kwargs):
+    def binder(self, apply=True, **kwargs):
         kwargs.setdefault("run_as", "example-user")  # a plan needs it
-        return fb.Binder("org", self.host, sources=self.sources if sources else None, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
+        return fb.Binder("org", self.host, pack_dir=Path("/pack"), home=self.home, apply=apply, **kwargs)
+
+    def entries(self):
+        """The bindings of the registered event files."""
+        return [v["binding"] for v in self.host.events().values()]
+
+    def carried(self, change=None, settings=None):
+        """Replace the label event of org/prod by one as `archon event move` carries it over: without provenance."""
+        path, value = next((p, v) for p, v in self.host.events().items() if v["binding"]["bindingId"].endswith("-prod-label"))
+        value = {"version": 1, "sourceInstanceId": "github", "binding": {**value["binding"], **(change or {})},
+                 **({"settings": settings} if settings else {})}
+        path.write_text(json.dumps(value))
+        return path
 
     def run_all(self, **kwargs):
         lines = []
         code = self.binder(**kwargs).all(lines.append)
         return code, {line["repo"]: line for line in lines}
 
-    def test_event_bindings_without_a_sources_file_are_reported_and_fail_the_run(self):
-        self.host.add("prod", descriptor=PRODUCT)
-        self.host.add("site", descriptor=SITE)
-        before = self.sources.read_text()
-        code, lines = self.run_all(apply=False, sources=False)
-        self.assertEqual(code, 1)
-        self.assertEqual([(lines[r]["action"], lines[r]["codes"]) for r in ("org/prod", "org/site")],
-                         [("would_bind", ["sources_not_set"])] * 2)
-        code, lines = self.run_all(sources=False)
-        self.assertEqual(code, 1)
-        self.assertEqual([(lines[r]["action"], lines[r]["codes"]) for r in ("org/prod", "org/site")],
-                         [("bound", ["sources_not_set"])] * 2)
-        self.assertTrue((self.home / "triggers" / "radio-cps-factory-org-prod-run-ended.json").exists())
-        self.assertTrue((self.home / "bindings" / "org" / "prod" / "radio-cps-factory-org-prod-label.json").exists())
-        self.assertEqual(self.sources.read_text(), before)
-        code, lines = self.run_all(sources=False)  # a repeat run does not hide it
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "unchanged", ["sources_not_set"]))
-        code, lines = self.run_all()
-        self.assertEqual((code, lines["org/prod"]["codes"], lines["org/site"]["codes"]), (0, [], []))
-        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
-        self.assertIn("radio-cps-factory-org-prod-label", [b["bindingId"] for b in events])
-
-    def test_a_pack_without_event_bindings_needs_no_sources_file(self):
-        self.host.no_events = {"radio-cps-factory"}
-        self.host.add("prod", descriptor=PRODUCT)
-        code, lines = self.run_all(sources=False)
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "bound", []))
-
     def recorded_sources(self, repo, pack="radio-cps-factory"):
         entry = (self.host.state or {}).get("repos", {}).get(repo, {}).get(pack)
         return None if entry is None else entry["sources"]
-
-    def test_a_retire_without_a_sources_file_keeps_the_event_entries_recorded_and_fails_the_run(self):
-        self.host.add("prod", descriptor=PRODUCT)
-        self.run_all()
-        self.host.repos["prod"]["files"] = {}
-        before = self.sources.read_text()
-        code, lines = self.run_all(apply=False, sources=False)
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "would_retire", ["sources_not_set"]))
-        code, lines = self.run_all(sources=False)
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "retired", ["sources_not_set"]))
-        self.assertFalse(list((self.home / "triggers").glob("*.json")))
-        self.assertFalse(list((self.home / "bindings").rglob("*.json")))
-        self.assertEqual(self.sources.read_text(), before)
-        self.assertEqual(self.recorded_sources("org/prod"), ["radio-cps-factory-org-prod-label"])
-        code, lines = self.run_all(sources=False)  # a repeat run does not hide it
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "unchanged", ["sources_not_set"]))
-        code, lines = self.run_all()
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "retired", []))
-        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [])
-        self.assertNotIn("org/prod", self.host.state["repos"])
-
-    def test_a_retire_without_a_sources_file_and_no_event_bindings_has_no_code(self):
-        self.host.no_events = {"radio-cps-factory"}
-        self.host.add("prod", descriptor=PRODUCT)
-        self.run_all(sources=False)
-        self.host.repos["prod"]["files"] = {}
-        code, lines = self.run_all(sources=False)
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "retired", []))
-        self.assertNotIn("org/prod", self.host.state["repos"])
-
-    def test_a_run_without_a_sources_file_keeps_the_recorded_event_ids(self):
-        self.host.add("prod", descriptor=PRODUCT)
-        self.run_all()
-        self.host.variant = 1  # the binding files and the wanted event binding change
-        code, lines = self.run_all(sources=False)
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "bound", ["sources_not_set"]))
-        self.assertEqual(self.recorded_sources("org/prod"), ["radio-cps-factory-org-prod-label"])
-        code, lines = self.run_all()
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "bound", []))
-        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
-        self.assertEqual([(b["bindingId"], b["variant"]) for b in events], [("radio-cps-factory-org-prod-label", 1)])
 
     def test_a_repository_without_the_descriptor_gets_no_bindings(self):
         self.host.add("plain")
@@ -295,9 +241,8 @@ class BindingTests(unittest.TestCase):
         self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["profile"]), (0, "bound", "product"))
         self.assertEqual(len(self.host.applied("radio-cps-factory")), 1)
         self.assertFalse(self.host.applied("radio-cps-refresh"))
-        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+        events = self.entries()
         self.assertEqual([b["bindingId"] for b in events], ["radio-cps-factory-org-prod-label"])
-        self.assertTrue(self.sources.with_name("sources.json.bak").exists())
         before = len(self.host.applied())
         self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
         self.assertEqual(len(self.host.applied()), before)
@@ -306,10 +251,12 @@ class BindingTests(unittest.TestCase):
         self.host.add("prod", descriptor=PRODUCT_REFRESH)
         self.run_all()
         self.assertEqual(len(self.host.applied("radio-cps-refresh")), 1)
+        self.assertIn("radio-cps-refresh-org-prod-after-merge", [b["bindingId"] for b in self.entries()])
         self.host.repos["org/prod".split("/")[1]]["files"][".archon/factory.json"] = PRODUCT
         code, lines = self.run_all()
         self.assertEqual(lines["org/prod"]["action"], "retired")
         self.assertFalse(list((self.home / "triggers").glob("radio-cps-refresh-*")))
+        self.assertNotIn("radio-cps-refresh-org-prod-after-merge", [b["bindingId"] for b in self.entries()])
         self.host.repos["prod"]["files"][".archon/factory.json"] = PRODUCT_REFRESH
         self.run_all()
         self.host.repos["prod"]["files"][".archon/factory.json"] = PRODUCT
@@ -359,14 +306,14 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(lines["org/prod"]["action"], "retired")
         self.assertFalse(list((self.home / "triggers").glob("*.json")))
         self.assertFalse(list((self.home / "bindings").rglob("*.json")))
-        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [])
+        self.assertEqual(self.entries(), [])
 
     def test_a_repository_with_an_underscore_is_bound_and_retired(self):
         self.host.add("my_repo", descriptor=PRODUCT)
         self.run_all()
-        self.assertEqual(len(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]), 1)
+        self.assertEqual(len(self.entries()), 1)
         self.run_all()
-        self.assertEqual(len(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]), 1)
+        self.assertEqual(len(self.entries()), 1)
         del self.host.repos["my_repo"]["files"][".archon/factory.json"]
         self.assertEqual(self.run_all()[1]["org/my_repo"]["action"], "retired")
         self.assertFalse(list((self.home / "triggers").glob("*.json")))
@@ -392,7 +339,7 @@ class BindingTests(unittest.TestCase):
         left = [json.loads(p.read_text())["pack"]["repository"] for p in (self.home / "triggers").glob("*.json")]
         self.assertEqual(set(left), {"github.com/org/prod-2"})
         self.assertTrue(list((self.home / "bindings" / "org/prod-2").rglob("*.json")))
-        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
+        events = self.entries()
         self.assertEqual(len(events), 1)
         self.assertIn("prod-2", events[0]["bindingId"])
 
@@ -414,7 +361,7 @@ class BindingTests(unittest.TestCase):
         code, lines = self.run_all()
         self.assertEqual((lines["org/old"]["action"], lines["org/old"]["codes"]), ("kept", ["repo_not_listed"]))
         self.assertTrue(list((self.home / "triggers").glob("*.json")))
-        self.assertEqual(len(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]), 1)
+        self.assertEqual(len(self.entries()), 1)
 
     def test_bindings_the_tool_did_not_record_are_kept(self):
         self.host.add("web", descriptor=json.dumps({"schema_version": 1, "profile": "site"}))
@@ -446,26 +393,92 @@ class BindingTests(unittest.TestCase):
         mine.write_text(json.dumps({"binding": {"bindingId": "hand"}}))
         for apply in (False, True):
             code, lines = self.run_all(apply=apply)
-            self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "refused", ["archon_refused"]))
+            self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (1, "refused", ["binding_hand_written"]))
         self.assertEqual(json.loads(mine.read_text()), {"binding": {"bindingId": "hand"}})
+        self.assertEqual(self.entries(), [])
         self.assertFalse(list((self.home / "bindings").rglob("*.json")))
         self.assertTrue(all("--force" not in c for c in self.host.calls))
 
     def test_a_hand_written_event_binding_with_a_wanted_id_refuses_and_other_ones_survive(self):
         self.host.add("prod", descriptor=PRODUCT)
-        mine = {"bindingId": "radio-cps-factory-org-prod-label", "resource": "other"}
-        other = {"bindingId": "hand-other", "resource": "radio-cps-factory:github.com/org/prod:x",
-                 "selector": {"repository": {"host": "github.com", "path": "org/prod"}}}
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [mine, other]}}]}))
-        before = self.sources.read_text()
+        self.run_all()
+        mine = self.carried({"resource": "other"})
+        other = mine.with_name("other.json")
+        other.write_text(json.dumps({"version": 1, "sourceInstanceId": "github", "binding": {
+            "bindingId": "hand-other", "selector": {"repository": {"host": "github.com", "path": "org/prod"}}}}))
+        before = mine.read_text()
+        self.host.state, self.host.revision = None, 0
+        self.host.calls.clear()
         code, lines = self.run_all()
         self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
-        self.assertEqual((self.sources.read_text(), self.host.applied(), self.host.state), (before, [], None))
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [other]}}]}))
-        self.run_all()
+        self.assertEqual((mine.read_text(), self.host.applied(), self.host.state), (before, [], None))
+        code, lines = self.run_all(adopt=True)  # the binding file with the pack's provenance has its id
+        self.assertEqual((code, lines["org/prod"]["action"]), (0, "bound"))
+        self.assertNotIn("other", [b.get("resource") for b in self.entries()])
         del self.host.repos["prod"]["files"][".archon/factory.json"]
         self.assertEqual(self.run_all()[1]["org/prod"]["action"], "retired")
-        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [other])
+        self.assertEqual([b["bindingId"] for b in self.entries()], ["hand-other"])
+
+    def test_adopt_needs_a_binding_file_with_the_packs_provenance(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        self.carried({"resource": "other"})
+        self.host.state, self.host.revision = None, 0
+        for path in (self.home / "bindings" / "org/prod").glob("*label.json"):
+            path.unlink()
+        self.assertEqual(self.run_all(adopt=True)[1]["org/prod"]["codes"], ["binding_hand_written"])
+
+    def test_event_bindings_that_event_move_carried_over_get_their_provenance_and_the_wanted_content(self):
+        """`archon event move` writes no provenance; Archon's own --apply refuses such a binding with launch inputs."""
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        for change, state in ((None, None), ({"variant": "older"}, self.host.state)):
+            with self.subTest(change=change):
+                path = self.carried(change)
+                self.host.state = state
+                self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
+                value = json.loads(path.read_text())
+                self.assertEqual((value["pack"]["key"], value["binding"]["variant"]), ("radio-cps-factory", 0))
+                self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
+
+    def test_a_pack_update_reaches_files_with_launch_inputs_and_a_lost_registration_is_repaired(self):
+        self.host.add("web", descriptor=SITE)
+        self.run_all()
+        self.host.variant = 1
+        self.assertEqual(self.run_all()[1]["org/web"]["action"], "bound")
+        label = next(b for b in self.entries() if b["bindingId"].endswith("-web-label"))
+        self.assertEqual((label["variant"], bool(label["launch"]["inputs"]["land_policy"])), (1, True))
+        trigger = next((self.home / "triggers").glob("*run-ended.json"))
+        before = trigger.read_text()
+        trigger.unlink()
+        next(p for p in self.host.events() if p.name.endswith("-web-label.json")).unlink()
+        self.assertEqual(self.run_all()[1]["org/web"]["action"], "bound")
+        self.assertEqual(json.loads(trigger.read_text()), json.loads(before))
+        self.assertIn(label, self.entries())
+
+    def test_a_timer_binding_is_written_but_never_registered(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        built = self.host.built
+
+        def with_timer(pack, repo, labellers=None):
+            return {**built(pack, repo, labellers), "timer.json": {
+                "schedule": {"intervalSeconds": 1800}, "binding": {"bindingId": "timer", "launch": {"inputs": {}}},
+                "pack": {"key": pack, "repository": "github.com/" + repo, "binding": "timer"}}}
+        self.host.built = with_timer
+        self.run_all()
+        self.assertTrue((self.home / "bindings" / "org/prod" / "timer.json").exists())
+        self.assertFalse((self.home / "triggers" / "timer.json").exists())
+
+    def test_the_default_source_is_named_only_on_an_install_without_one(self):
+        self.host.add("prod", descriptor=PRODUCT)
+        self.run_all()
+        self.assertEqual(self.host.applied()[0][-2:], ["--source", "github"])
+        (self.home / "events" / "sources").mkdir()
+        (self.home / "events" / "sources" / "mine.json").write_text("{}")
+        self.host.variant = 1
+        self.host.calls.clear()
+        self.run_all()
+        self.assertTrue(self.host.applied() and "--source" not in self.host.applied()[0])
 
     def test_provenance_files_that_match_the_plan_are_adopted_and_later_retired(self):
         self.host.add("prod", descriptor=PRODUCT)
@@ -516,10 +529,10 @@ class BindingTests(unittest.TestCase):
     def test_the_command_line_only_plans_unless_apply_is_given(self):
         self.host.add("prod", descriptor=PRODUCT)
         with patch("builtins.print"):
-            self.assertEqual(fb.main(["--owner", "org", "--run-as", "example-user", "--sources", str(self.sources),
+            self.assertEqual(fb.main(["--owner", "org", "--run-as", "example-user",
                                       "--pack-dir", "/pack"], self.host), 0)
         self.assertFalse(list(self.home.glob("triggers")) or list(self.home.glob("bindings")))
-        self.assertTrue(all("--dry-run" in c for c in self.host.applied()))
+        self.assertEqual(self.host.applied(), [])
         self.assertFalse([c for c in self.host.calls if c[1:3] == ["state", "put"]])
         with self.assertRaises(SystemExit):
             fb.main(["--owner", "org", "--apply", "--dry-run"], self.host)
@@ -536,7 +549,7 @@ class BindingTests(unittest.TestCase):
         self.assertFalse([c for c in self.host.calls if c[1:3] == ["pack", "bindings"]])
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = fb.main(["--owner", "org", "--sources", str(self.sources), "--pack-dir", "/pack"], self.host)
+            code = fb.main(["--owner", "org", "--pack-dir", "/pack"], self.host)
         self.assertEqual((code, out.getvalue()), (1, ""))
         self.assertIn("--run-as", err.getvalue())
 
@@ -546,7 +559,7 @@ class BindingTests(unittest.TestCase):
         warned, lines = [], []
         self.host.calls.clear()
         code = self.binder(warn=warned.append, **kwargs).all(lines.append)
-        tries = [tuple(c) for c in self.host.calls if c[1:3] in (["pack", "bindings"], ["trigger", "remove"]) and "--out" not in c]
+        tries = [tuple(c) for c in self.host.calls if c[1:3] in (["event", "add"], ["trigger", "remove"])]
         self.assertEqual(len(tries), len(set(tries)), "a refused call was tried again")
         refused = [line for line in lines if line["action"] == "refused"]
         self.assertEqual((code, [line["codes"] for line in refused]), (1, [["archon_refused"]]))
@@ -560,14 +573,14 @@ class BindingTests(unittest.TestCase):
         warned = self.refused_with_reason("Error: example render refusal")
         self.assertIn("org/prod: archon pack bindings failed: Error: example render refusal", warned)
 
-    def test_archons_reason_reaches_stderr_for_a_refused_apply(self):
+    def test_archons_reason_reaches_stderr_for_a_refused_event_add_and_the_next_run_finishes(self):
         self.host.add("prod", descriptor=PRODUCT)
-        mine = self.home / "triggers" / "radio-cps-factory-org-prod-run-ended.json"
-        mine.parent.mkdir(parents=True)
-        mine.write_text(json.dumps({"binding": {"bindingId": "hand"}}))
-        for apply in (False, True):
-            warned = self.refused_with_reason("counts as written by hand", apply=apply)
-            self.assertIn("--apply failed", " ".join(warned))
+        self.host.event_fail = "Error: example event refusal"
+        self.assertIn("archon event add failed", " ".join(self.refused_with_reason("example event refusal")))
+        self.assertFalse(list((self.home / "triggers").glob("*.json")) if (self.home / "triggers").exists() else [])
+        self.host.event_fail = None
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
+        self.assertEqual([b["bindingId"] for b in self.entries()], ["radio-cps-factory-org-prod-label"])
 
     def test_archons_reason_reaches_stderr_for_a_failed_trigger_remove(self):
         self.host.add("prod", descriptor=PRODUCT)
@@ -636,9 +649,9 @@ class BindingTests(unittest.TestCase):
         code, lines = self.run_all(apply=False)
         self.assertEqual(lines["org/prod"]["action"], "would_bind")
         self.assertIsNone(self.host.state)
-        self.assertTrue(all("--dry-run" in c for c in self.host.applied()))
+        self.assertEqual(self.host.applied(), [])
         self.assertFalse(list((self.home / "triggers").glob("*.json")) if (self.home / "triggers").exists() else [])
-        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [])
+        self.assertEqual(self.entries(), [])
 
     def test_a_plan_keeps_bindings_it_would_retire(self):
         self.host.add("prod", descriptor=PRODUCT)
@@ -660,7 +673,7 @@ class BindingTests(unittest.TestCase):
         with patch.dict("os.environ"):
             os.environ.pop("RCF_TEST_DENY", None)
             lines = []
-            fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, apply=True,
+            fb.Binder("org", self.host, pack_dir=Path("/pack"), home=self.home, apply=True,
                       warn=warned.append).all(lines.append)
             self.assertEqual((lines[0]["action"], lines[0]["codes"]), ("refused", ["descriptor_unscannable"]))
             self.assertIn("RCF_TEST_DENY", " ".join(warned))
@@ -671,7 +684,7 @@ class BindingTests(unittest.TestCase):
             (self.home / ".env").write_text("export RCF_TEST_DENY='inventedterm'\n")
             warned.clear()
             lines = []
-            fb.Binder("org", self.host, sources=self.sources, pack_dir=Path("/pack"), home=self.home, apply=True,
+            fb.Binder("org", self.host, pack_dir=Path("/pack"), home=self.home, apply=True,
                       warn=warned.append).all(lines.append)
             self.assertEqual(lines[0]["codes"][0], "descriptor_leak")
             self.assertNotIn("inventedterm", json.dumps(lines) + " ".join(warned))
@@ -711,60 +724,28 @@ class BindingTests(unittest.TestCase):
         self.assertEqual((code, lines["org/web"]["codes"]), (1, ["sf_pack_missing"]))
         self.assertEqual(self.host.applied(), [])
 
-    def test_adopt_replaces_a_differing_entry_only_where_a_provenance_file_has_its_id(self):
-        self.host.add("prod", descriptor=PRODUCT)
-        self.run_all()
-        events = json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
-        planned = events[0]
-        edited = {**planned, "extra": True}
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
-        self.host.state, self.host.revision = None, 0  # written before the record existed
-        code, lines = self.run_all()
-        self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
-        code, lines = self.run_all(adopt=True)
-        self.assertEqual((code, lines["org/prod"]["action"]), (0, "bound"))
-        self.assertEqual(json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"], [planned])
-        self.assertIn("org/prod", self.host.state["repos"])
-        self.assertEqual(json.loads(self.sources.with_name("sources.json.bak").read_text())["sources"][0]["config"]["bindings"], [edited])
-        # a pair recorded with an empty list is adopted the same way
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
-        self.host.state = {**self.host.state, "repos": {"org/prod": {p: {"sources": []} for p in self.host.state["repos"]["org/prod"]}}}
-        code, lines = self.run_all(adopt=True)
-        self.assertEqual((code, lines["org/prod"]["action"]), (0, "bound"))
-        # without the provenance file the entry stays hand-written
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [edited]}}]}))
-        self.host.state, self.host.revision = None, 0
-        for path in (self.home / "bindings" / "org/prod").glob("*label.json"):
-            path.unlink()
-        code, lines = self.run_all(adopt=True)
-        self.assertEqual(lines["org/prod"]["codes"], ["binding_hand_written"])
+    LIMIT = {"labellers": ["alice-example", "bob-example"]}
 
-    def entries(self):
-        return json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
-
-    LIMIT = {"field": "label.actor.login", "in": ["alice-example", "bob-example"]}
-
-    def test_the_order_logins_limit_every_label_entry_and_only_when_set(self):
+    def test_the_order_logins_limit_every_label_binding_and_other_settings_stay(self):
         self.host.add("prod", descriptor=PRODUCT)
         self.host.add("site", descriptor=SITE)
         self.run_all()
-        self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+        self.assertFalse([v for v in self.host.events().values() if "settings" in v])
         self.assertFalse([c for c in self.host.calls if "--labellers" in c])
+        path = next(p for p in self.host.events() if p.name == "radio-cps-factory-org-prod-label.json")
+        path.write_text(json.dumps({**json.loads(path.read_text()), "settings": {"label": "mine"}}))  # archon event set --label
+        self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
         with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example, bob-example,alice-example"}):
             code, lines = self.run_all()
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/site"]["action"]), (0, "bound", "bound"))
-        labels = [e for e in self.entries() if e["selector"].get("kind") == "label.changed"]
-        self.assertTrue(labels)
-        self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
+            self.assertEqual((code, lines["org/prod"]["action"], lines["org/site"]["action"]), (0, "bound", "bound"))
+            self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
+        self.assertEqual(json.loads(path.read_text())["settings"], {"label": "mine", **self.LIMIT})
         for pack in (fb.RCF_PACK, fb.SF_PACK):
-            self.assertTrue([e for e in labels if e["bindingId"].startswith(pack + "-")], pack)
-        self.assertFalse([e for e in self.entries() if e not in labels and self.LIMIT["field"] in json.dumps(e)])
-        files = [b for b in (json.loads(p.read_text())["binding"] for p in (self.home / "bindings").rglob("*.json"))
-                 if b.get("selector", {}).get("kind") == "label.changed"]
-        self.assertTrue(files)
-        self.assertTrue(all(b["selector"]["predicates"][-1] == self.LIMIT for b in files))
-        self.run_all()  # unset again: the entries the tool owns lose the limit
-        self.assertFalse([e for e in self.entries() if self.LIMIT["field"] in json.dumps(e)])
+            limited = [v for v in self.host.events().values() if v["pack"]["key"] == pack and v["binding"]["selector"]["kind"] == "label.changed"]
+            self.assertTrue(limited and all(v["settings"]["labellers"] == self.LIMIT["labellers"] for v in limited), pack)
+        self.assertFalse([v for v in self.host.events().values() if "settings" in v and v["binding"]["selector"]["kind"] != "label.changed"])
+        self.run_all()  # unset again: nothing widens who may start work
+        self.assertEqual(json.loads(path.read_text())["settings"], {"label": "mine", **self.LIMIT})
 
     def test_the_order_logins_do_not_refuse_a_pack_without_a_label_binding(self):
         self.host.add("prod", descriptor=PRODUCT_REFRESH)
@@ -774,9 +755,9 @@ class BindingTests(unittest.TestCase):
             code, lines = self.run_all()
             self.assertEqual((code, lines["org/prod"]["codes"], lines["org/prod"]["action"]), (0, [], "bound"))
             self.assertEqual(self.run_all()[1]["org/prod"]["action"], "unchanged")
-        labels = [e for e in self.entries() if e["selector"]["kind"] == "label.changed"]
+        labels = [v for v in self.host.events().values() if v["binding"]["selector"]["kind"] == "label.changed"]
         self.assertTrue(labels)
-        self.assertTrue(all(e["selector"]["predicates"][-1] == self.LIMIT for e in labels))
+        self.assertTrue(all(v["settings"] == self.LIMIT for v in labels))
         self.assertIn("radio-cps-refresh-org-prod-after-merge", [e["bindingId"] for e in self.entries()])
         for folder, names in (("bindings/org/prod", ["after-merge", "run-ended"]), ("triggers", ["run-ended"])):
             self.assertEqual(sorted(p.name for p in (self.home / folder).glob("radio-cps-refresh-*")),
@@ -795,83 +776,28 @@ class BindingTests(unittest.TestCase):
         (self.home / ".env").write_text(fb.ORDER_LOGINS_ENV + "=alice-example,bob-example\n")
         with patch.dict("os.environ"):
             self.run_all()
-        self.assertIn(self.LIMIT, [p for e in self.entries() for p in e["selector"].get("predicates", [])])
-
-    def limited_by_hand(self, change=None):
-        """The repository's label entry, limited by hand and not recorded by the tool."""
-        self.host.add("prod", descriptor=PRODUCT)
-        self.run_all()
-        entries = self.entries()
-        for e in entries:
-            if e["bindingId"].endswith("-label"):
-                e["selector"]["predicates"].append(dict(self.LIMIT))
-                e.update(change or {})
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": entries}}]}))
-        self.host.state, self.host.revision = None, 0
-        return self.sources.read_text()
-
-    def test_an_entry_with_the_same_order_limit_is_bound_and_keeps_the_limit(self):
-        before = self.limited_by_hand()
-        with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: "alice-example,bob-example"}):
-            code, lines = self.run_all(apply=False)
-            self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "would_bind", []))
-            self.assertEqual(self.sources.read_text(), before)
-            code, lines = self.run_all()
-        self.assertEqual((code, lines["org/prod"]["action"], lines["org/prod"]["codes"]), (0, "bound", []))
-        self.assertEqual(json.loads(self.sources.read_text()), json.loads(before))
-        self.assertIn("radio-cps-factory-org-prod-label", self.recorded_sources("org/prod"))
-
-    def test_an_entry_that_differs_from_the_limited_one_is_still_hand_written(self):
-        limit = {"field": "label.actor.login", "in": ["bob-example"]}
-        for setting, change in (("alice-example,bob-example", {"resource": "other"}),
-                                ("alice-example,bob-example", "limit"),
-                                ("", None)):
-            with self.subTest(setting=setting, change=change):
-                self.setUp()
-                if change == "limit":
-                    self.limited_by_hand()
-                    entries = self.entries()
-                    for e in entries:
-                        if e["bindingId"].endswith("-label"):
-                            e["selector"]["predicates"][-1] = limit
-                    self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": entries}}]}))
-                else:
-                    self.limited_by_hand(change)
-                before = self.sources.read_text()
-                with patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: setting}):
-                    code, lines = self.run_all()
-                self.assertEqual((code, lines["org/prod"]["codes"]), (1, ["binding_hand_written"]))
-                self.assertEqual(self.sources.read_text(), before)
+        self.assertIn(self.LIMIT, [v.get("settings") for v in self.host.events().values()])
 
     def test_a_malformed_order_logins_value_stops_before_anything_is_written(self):
         self.host.add("prod", descriptor=PRODUCT)
-        before = self.sources.read_text()
         for value in (",", "zqx yzq", " , zqx-example", "zqx-example,,bob-example", "-zqx"):
             with self.subTest(value=value), patch.dict("os.environ", {fb.ORDER_LOGINS_ENV: value}):
                 with self.assertRaises(fb.Stop) as stop:
                     self.run_all()
                 self.assertIn(fb.ORDER_LOGINS_ENV, str(stop.exception))
                 self.assertNotIn("zqx", str(stop.exception))
-        self.assertEqual((self.sources.read_text(), self.host.calls, self.host.state), (before, [], None))
+        self.assertEqual((self.host.calls, self.host.state), ([], None))
 
-    def test_a_write_error_after_apply_stops_with_the_file_and_what_was_applied(self):
+    def test_a_write_error_stops_with_the_file_and_nothing_is_recorded(self):
         self.host.add("prod", descriptor=PRODUCT)
-        original = fb.atomic_write
-
-        def failing(path, value):
-            if path == self.sources:
-                raise OSError(13, "Permission denied", str(path))
-            original(path, value)
-        with patch.object(fb, "atomic_write", failing):
+        with patch.object(fb, "atomic_write", side_effect=OSError(13, "Permission denied", "/example/file")):
             with self.assertRaises(fb.Stop) as caught:
                 self.run_all()
-            self.assertIn(str(self.sources), str(caught.exception))
-            self.assertIn("Archon applied", str(caught.exception))
+            self.assertIn("/example/file", str(caught.exception))
             with patch("builtins.print"):
-                self.assertEqual(fb.main(["--owner", "org", "--apply", "--sources", str(self.sources), "--pack-dir", "/pack"], self.host), 1)
+                self.assertEqual(fb.main(["--owner", "org", "--apply", "--pack-dir", "/pack"], self.host), 1)
         self.assertIsNone(self.host.state)
         self.assertEqual(self.run_all()[1]["org/prod"]["action"], "bound")
-        self.assertIn("org/prod", self.host.state["repos"])
 
     def test_a_failed_trigger_file_write_is_repaired_by_the_next_apply(self):
         self.host.add("prod", descriptor=SITE)
@@ -903,13 +829,12 @@ class BindingTests(unittest.TestCase):
             with self.assertRaises(fb.Stop) as caught:
                 self.run_all()
         self.assertIn(str(self.home / "bindings"), str(caught.exception))
-        self.assertIn("Archon removed the triggers", str(caught.exception))
+        self.assertIn("Archon removed the triggers and event bindings", str(caught.exception))
         self.assertIn("org/prod", self.host.state["repos"])
         self.assertEqual(self.run_all()[1]["org/prod"]["action"], "retired")
 
     def sources_of(self, repo):
-        return [b for b in json.loads(self.sources.read_text())["sources"][0]["config"]["bindings"]
-                if b["selector"]["repository"]["path"] == repo]
+        return [b for b in self.entries() if b["selector"]["repository"]["path"] == repo]
 
     def land_queue_trigger(self):
         path = self.home / "triggers" / (LAND_QUEUE_TRIGGER + ".json")
@@ -925,7 +850,7 @@ class BindingTests(unittest.TestCase):
             self.assertIsNone(self.land_queue_trigger())
             code, lines = self.run_all()
             self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]), (0, "bound", []))
-            self.assertFalse(self.host.applied("radio-cps-factory"))
+            self.assertEqual(len(self.host.applied("radio-cps-factory")), 3)  # the item title only
             trigger = self.land_queue_trigger()
             self.assertEqual(trigger["on"], {"runEnded": {"workflowName": LAND, "outcome": "stop",
                                                           "inputs": {"pr": {"result": "/change"}}}})
@@ -981,19 +906,18 @@ class BindingTests(unittest.TestCase):
         self.host.add("factory", descriptor=PACK_QUEUE)
         old = "radio-cps-factory-org-factory-land-queue-from-review"
         entry = {"bindingId": old, "selector": {"repository": {"host": "github.com", "path": "org/factory"}}}
-        self.sources.write_text(json.dumps({"sources": [{"config": {"bindings": [entry]}}]}))
+        events = self.home / "events" / "bindings"
+        events.mkdir(parents=True)
+        (events / "old.json").write_text(json.dumps({"version": 1, "sourceInstanceId": "github", "binding": entry}))
         folder = self.home / "bindings" / "org" / "factory"
         folder.mkdir(parents=True)
         (folder / (old + ".json")).write_text(json.dumps({"binding": entry, "pack": {
             "key": "radio-cps-factory", "repository": "github.com/org/factory", "binding": "land-queue-from-review"}}))
         self.host.state = {"repos": {"org/factory": {"radio-cps-factory": {"sources": [old]}}}}
         with patch.dict("os.environ", {"GITHUB_APP_SLUG": "example-factory"}):
-            code, lines = self.run_all(sources=False)  # without the sources file the recorded entry stays
-            self.assertEqual((code, lines["org/factory"]["codes"]), (1, ["sources_not_set"]))
-            self.assertFalse((folder / (old + ".json")).exists())
-            self.assertEqual(self.recorded_sources("org/factory"), [old])
             code, lines = self.run_all()
             self.assertEqual((code, lines["org/factory"]["action"], lines["org/factory"]["codes"]), (0, "bound", []))
+        self.assertFalse((folder / (old + ".json")).exists())
         self.assertNotIn(old, [b["bindingId"] for b in self.sources_of("org/factory")])
         self.assertEqual(sorted(self.recorded_sources("org/factory")), sorted("radio-cps-factory-org-factory-" + n for n in ITEM_TITLE))
         self.assertIsNotNone(self.land_queue_trigger())

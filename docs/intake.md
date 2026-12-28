@@ -38,25 +38,25 @@ Setup, the checks on the issue, triage and the comments back on the issue.
 | `rcf-analyze` | `factory:analyze` | `issue` (optional) |
 | `rcf-triage` | `factory:triage` | `issue` (required) |
 
-- `.pack/pack.yaml` declares one recommended label binding per workflow of this table: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon 0.19 reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
+- `.pack/pack.yaml` declares one recommended label binding per workflow of this table: `label.changed`, action `added`, `subject.kind` `issue`, `label.name` the label, input `issue` from `subject.number`, item `issue-<number>`, `overlap: queue`. It starts nothing. Archon reads it with `archon pack bindings` (Archon docs: *Workflow Language, Pack bindings* and *CLI, pack bindings*).
 - The binding names the workflow by its YAML name. The entrypoints of `archon-plugin.json` carry the same names, because `archon pack bindings` and `archon validate` refuse a binding for a workflow that no entrypoint lists.
 - The `.shared/intake.py` gate (node `request`, after the read denials and before the first agent) turns the input into the request.
 
 ## Setup for a target repository
 
 1. Create the labels `factory:triage`, `factory:deliver`, `factory:bench` and `factory:analyze` in the repository (`tools/rcf_labels.py`, [Issue labels](labels.md)).
-2. Write and register the delivery pack's bindings, in every repository. `tools/factory_bindings.py` does this for every repository that has `.archon/factory.json` ([Profiles](profiles.md#binding-script)). By hand, start with `--dry-run`, which writes nothing:
+2. Write and register the delivery pack's bindings, in every repository. `tools/factory_bindings.py` does this for every repository that has `.archon/factory.json` ([Profiles](profiles.md#binding-script)). By hand, start with `--dry-run`, which writes nothing and needs your user ID from `archon trigger whoami`:
 
    ```sh
-   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --dry-run
+   archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --run-as <user-id> --apply --dry-run
    archon pack bindings radio-cps-factory --repo github.com/<owner>/<name> --apply
    ```
 
-   The bindings have no actor predicate: the `request` gate checks who added the label ([Who may start a run](#who-may-start-a-run)). `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage` it applies itself, and the four label bindings it prints, for the GitHub source plugin's configuration (Archon 0.19 refuses `--only` with `--apply`). Copy only the `binding` member of each printed label file into that configuration. Without a webhook, `archon tracker sync` observes the label; in token mode, `archon trigger schedule install` runs it on a timer. In App mode a timer's run has no credential source, so use a webhook source that `archon serve` observes.
+   The bindings have no actor predicate: the `request` gate checks who added the label ([Who may start a run](#who-may-start-a-run)). `--apply` registers the pack's whole set: the three run-ended bindings of `rcf-triage`, the four label bindings, and the three item-title event bindings, which are for Software Factory repositories only (`tools/factory_bindings.py` leaves them out). Remove those three with `archon event remove <binding-id>`; later applies leave them out. An install without an event source gets one named `github` that polls GitHub. In App mode `archon serve` must be the process that observes the source; in token mode the wake watcher can be.
 3. Only where the policy key `refresh_prs` is true, register the refresh pack the same way:
 
    ```sh
-   archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --dry-run
+   archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --run-as <user-id> --apply --dry-run
    archon pack bindings radio-cps-refresh --repo github.com/<owner>/<name> --apply
    ```
 

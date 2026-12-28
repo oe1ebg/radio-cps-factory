@@ -333,14 +333,13 @@ class PolicyTests(unittest.TestCase):
             self.assertTrue(str(rcf.radio_lock("/dev/ttyUSB0", 1).path).startswith("/srv/install/radio-cps-factory/locks/"))
 
     def test_archon_version(self):
-        self.assertTrue(rcf.archon_supported("0.20.12"))
-        for older in ("Archon CLI v0.15.0", "Archon CLI v0.17.2", "Archon CLI v0.18.0", "Archon CLI v0.19.0"):
+        self.assertTrue(rcf.archon_supported("0.21.12"))
+        for older in ("Archon CLI v0.15.0", "Archon CLI v0.17.2", "Archon CLI v0.18.0", "Archon CLI v0.19.0", "Archon CLI v0.20.2"):
             self.assertFalse(rcf.archon_supported(older))
         self.assertFalse(rcf.archon_supported("Archon CLI v0.13.2"))
-        self.assertTrue(rcf.archon_supported("Archon CLI v0.20.0"))
-        self.assertTrue(rcf.archon_supported("Archon CLI v0.20.2"))
-        self.assertFalse(rcf.archon_supported("Archon CLI v0.21.0"))
-        self.assertFalse(rcf.archon_supported("Archon CLI v0.200.0"))
+        self.assertTrue(rcf.archon_supported("Archon CLI v0.21.0"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.22.0"))
+        self.assertFalse(rcf.archon_supported("Archon CLI v0.210.0"))
         self.assertFalse(rcf.archon_supported("v10.14.0"))
 
     def test_run_marker_of_a_pr_body(self):
@@ -6564,7 +6563,7 @@ class LiveOracleCheckTests(Repo):
 class PreflightTests(Repo):
     """Preflight stops a run before any agent starts. Each rule is tested alone: the saved problem list names
     that rule and nothing else. The Archon CLI is a stand-in command, so no installed Archon is needed."""
-    def preflight(self, version="Archon CLI v0.20.2", exit_code=0, **overrides):
+    def preflight(self, version="Archon CLI v0.21.0", exit_code=0, **overrides):
         if overrides:
             self.write(".archon/radio-cps-factory.json", json.dumps(policy(**overrides)))
             self.git("commit", "-q", "--allow-empty", "-am", "policy")
@@ -6625,10 +6624,10 @@ class PreflightTests(Repo):
         self.assertEqual(self.gates.init({"preflight": result})["order_id"], "run1")
 
     def test_archon_version_rule(self):
-        self.assertEqual(self.problems(version="Archon CLI v0.19.0"), ["Archon 0.20.x is required"])
-        self.assertEqual(self.problems(version="Archon CLI v0.20.2", exit_code=3), ["Archon 0.20.x is required"])
-        self.assertEqual(self.problems(version="Archon CLI v0.21.0"), ["Archon 0.20.x is required"])
-        self.assertTrue(self.preflight(version="Archon CLI v0.20.2")["ready"])
+        self.assertEqual(self.problems(version="Archon CLI v0.20.2"), ["Archon 0.21.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.21.0", exit_code=3), ["Archon 0.21.x is required"])
+        self.assertEqual(self.problems(version="Archon CLI v0.22.0"), ["Archon 0.21.x is required"])
+        self.assertTrue(self.preflight(version="Archon CLI v0.21.0")["ready"])
 
     def test_dirty_checkout(self):
         self.write("notes.txt", "left behind\n")  # untracked
@@ -6645,7 +6644,7 @@ class PreflightTests(Repo):
         self.git("push", "-q", "origin", "HEAD:main")
         self.write("src/dirty.py", "X = 1\n")
         self.assertEqual(self.problems(version="Archon CLI v0.13.9"),
-                         ["Archon 0.20.x is required", "The run checkout has uncommitted changes",
+                         ["Archon 0.21.x is required", "The run checkout has uncommitted changes",
                           "Required tool missing: rcf-no-such-tool"])
 
     def test_preflight_marks_only_a_green_draft_ready_and_never_stops_on_gh(self):
