@@ -1245,7 +1245,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(root["compatibility"], refresh["compatibility"])
 
     def test_the_manifest_and_preflight_accept_the_same_archon_line(self):
-        """Both manifests pin the 0.20 line, and preflight accepts exactly that line (rcf.ARCHON_LINE)."""
+        """Both manifests pin the 0.21 line, and preflight accepts exactly that line (rcf.ARCHON_LINE)."""
         sys.path.insert(0, str(ROOT / ".shared"))
         import rcf
         line = rcf.ARCHON_LINE
@@ -1256,11 +1256,13 @@ class LayoutTests(unittest.TestCase):
         self.assertTrue(rcf.archon_supported("Archon CLI v" + line + ".0"))
         self.assertFalse(rcf.archon_supported("Archon CLI v" + str(major) + "." + str(minor + 1) + ".0"))
 
-    def test_no_pack_code_or_doc_names_a_cli_form_or_route_that_archon_0_20_removed(self):
+    def test_no_pack_code_or_doc_names_a_cli_form_or_route_that_archon_removed(self):
         """Archon 0.20 removed `workflow approve|reject|respond|title|merged|rule`, `archon complete`, `hold lift` and the
-        /api/workflows/ run routes, and takes `resume|abandon|cancel --run <id>` instead of a positional run id."""
+        /api/workflows/ run routes, and takes `resume|abandon|cancel --run <id>` instead of a positional run id.
+        Archon 0.21 reads no sources file, so `--sources` and the unserved bindings of `trigger check` are gone."""
         removed = re.compile(r"workflow (approve|reject|respond|title|merged|rule)\b|archon complete\b|hold lift\b"
-                             r"|/api/workflows/|workflow (resume|abandon|cancel) (?!--)[A-Za-z0-9<{$\"]")
+                             r"|/api/workflows/|workflow (resume|abandon|cancel) (?!--)[A-Za-z0-9<{$\"]"
+                             r"|--sources\b|unservedBindings")
         found = []
         for path in [*(ROOT / ".shared").glob("*.py"), *(ROOT / "tools").glob("*.py"), *(ROOT / "docs").glob("*.md"),
                      ROOT / "README.md", *(ROOT / ".shared").glob("*.ts")]:

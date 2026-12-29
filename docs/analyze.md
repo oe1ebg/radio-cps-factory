@@ -143,7 +143,7 @@ flowchart TD
   publish --> result["result"]
 ```
 
-1. `preflight`: Archon 0.19, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before.
+1. `preflight`: Archon 0.21, the `analyze` key (and the `bench` key with `bench: true`), the data folder, podman and the image, the automation identity (it signs a test payload), a clean checkout, the agents' settings, and the coverage before.
    - With `bench: true` also rcf-bench's preflight checks of the bench host and, when `FACTORY_BENCH_JOB_KEY` is set, of the [job signing key](bench.md#job-signing-key).
    - With `publication: "pull-request"` and `lock: "repository"` also no open result PR and the repository's lock ([Publication](#publication)); with `lock: "topic"` the `lock` node does both after the survey.
    - Problems name variables and rules, never values.

@@ -4,21 +4,23 @@
     python3 tools/factory_bindings.py --owner <org-or-user> --run-as <user-id>            # print the plan, change nothing
     python3 tools/factory_bindings.py --owner <org-or-user> --run-as <user-id> --apply    # register and retire bindings
 
-A plan needs --run-as: Archon refuses `--apply --dry-run` without it, and a plan must not create an Archon user, so
-without it the tool stops before the first repository. `archon trigger whoami` prints the id.
+A plan needs --run-as: Archon creates its default user when a binding is rendered without it, and a plan must not create
+an Archon user, so without it the tool stops before the first repository. `archon trigger whoami` prints the id.
 
 A repository holds `.archon/factory.json` (docs/profiles.md). For each repository of the owner that has it on its
 default branch, the tool binds the pack that runs the descriptor's profile: the rcf packs for `oracle` and `product`
 (the refresh pack only where the merged policy has refresh_prs), the Archon Software Factory for `site`, `service` and
-`pack`, with the profile's policy documents as absolute paths of the installed pack in the bindings' launch inputs. It
-applies them with `archon pack bindings --apply`, never with `--force`: a file at a pack path without the pack's
-provenance is hand-written, Archon refuses it, and the repository is refused with `archon_refused`. Whenever Archon
-refuses a call for a repository, the line has `archon_refused`, and Archon's error text goes to stderr.
+`pack`, with the profile's policy documents as absolute paths of the installed pack in the bindings' launch inputs.
+Archon renders and checks the binding files (`archon pack bindings --out`). The tool adds the launch inputs, writes the
+trigger files into <ARCHON_HOME>/triggers and registers the event bindings with `archon event add`. It does not use
+`archon pack bindings --apply`: since Archon 0.21 that keeps a file whose launch inputs were written after it was
+generated, so a pack update would never reach it. A file at a pack path without the pack's provenance is hand-written,
+and the repository is refused with `binding_hand_written`. Whenever Archon refuses a call for a repository, the line has
+`archon_refused`, and Archon's error text goes to stderr. The tool installs and removes no timer.
 
 Two workflows of the delivery pack run only on a Software Factory repository, which gets nothing else of that pack.
 Its item-title bindings (rcf-item-title, "Item titles" in docs/profiles.md) are bound for every Software Factory
-repository. They are event bindings only, and Archon 0.19 refuses `--apply --only`, so the tool writes their binding
-files and source entries itself. An rcf repository never gets them in its source entries.
+repository. An rcf repository never gets them.
 
 The merge queue step (rcf-land-queue, docs/profiles.md) starts from one run-ended trigger: when the Software Factory's
 land run on the repository ends `stop`, it starts rcf-land-queue with the pull request from the land result. The tool
@@ -29,30 +31,28 @@ trigger check` reports no problem with it; otherwise it removes it again and rep
 when the rendering has no land trigger. It writes the trigger only where the descriptor has `merge_queue: true` and the
 merged settings have `land_gate: policy`, with the App's bot login (from GITHUB_APP_SLUG), the profile and the
 repository as launch inputs; without the slug the repository gets `app_login_unset`. When the switch goes off, or the
-slug is unset, the trigger is retired (`land_queue_retired`). Binding files and source entries left by the step's
-earlier event bindings go with the item-title subset, which is the delivery pack's whole set for the repository.
+slug is unset, the trigger is retired (`land_queue_retired`). Binding files and event bindings left by the step's
+earlier versions go with the item-title subset, which is the delivery pack's whole set for the repository.
 
 The tool changes only what it wrote. A file is the pack's only with the pack's provenance for the repository. The pairs
-of repository and pack the tool manages, and the source entries it wrote, are in its own record, the install-scope state
-document `rcf/factory-bindings`. A repository whose descriptor is gone loses the bindings of these packs when the
-record lists them; bindings it did not record are reported as `kept` with `bindings_not_ours`. A source entry with a
-wanted id that the tool did not write and that differs is hand-written: the repository is refused with
-`binding_hand_written`, unless `--adopt` is given and Archon's binding file with the pack's provenance carries the same id.
+of repository and pack the tool manages, and the ids of the event bindings it registered, are in its own record, the
+install-scope state document `rcf/factory-bindings`. A repository whose descriptor is gone loses the bindings of these
+packs when the record lists them; bindings it did not record are reported as `kept` with `bindings_not_ours`. An event
+binding with a wanted id that has no provenance, that the record does not list and that differs is hand-written: the
+repository is refused with `binding_hand_written`, unless `--adopt` is given and a binding file with the pack's
+provenance carries the same id. `archon event move` carries bindings over without provenance, so the record matters there.
 FACTORY_ORDER_LOGINS (the environment, else <ARCHON_HOME>/.env) lists the accounts allowed to add an order label, comma
-separated. When it is set, the tool passes it to `archon pack bindings --labellers`, so every label binding, its binding
-file and its source entry, carries Archon's `label.actor.login` limit, and an existing entry with that same limit is not
-hand-written; a malformed value stops the tool. The tool passes it only for a pack whose bindings, as Archon renders
-them, have a label binding: Archon refuses the option for any other pack.
+separated. When it is set, the tool passes it to `archon pack bindings --labellers`, so every label binding carries
+Archon's `labellers` setting; a malformed value stops the tool. The tool passes it only for a pack whose bindings, as
+Archon renders them, have a label binding: Archon refuses the option for any other pack. A setting that the tool does
+not write, such as another label or a limit set by hand, stays: change it with `archon event set`.
 The deny-list variables a descriptor names are read from <ARCHON_HOME>/.env when the environment does not set them;
 a descriptor that names a credential variable there is refused with `deny_list_credential`. A
 Software Factory pack that is not installed refuses with `sf_pack_missing`. A repository the listing no longer shows is reported as `kept` with `repo_not_listed`, and
 retired only with `--retire-missing`. A repository with only the old policy file (.archon/radio-cps-factory.json) is
 left alone. A repository with both files, or an invalid descriptor, is refused, and nothing of it is bound. The tool
-stops when `archon trigger check` fails, the record cannot be read or written, or a file cannot be written after Archon applied, and exits 1 when a repository was
-refused, or when a pack's event bindings (label intake, CI waits) were skipped because no sources file is known
-(`sources_not_set`; name it with `--sources` or `$ARCHON_WEBHOOK_SOURCES`). The binding files are still written then,
-and the event-binding ids recorded before stay. A retire without the file removes the triggers and binding files and
-reports `sources_not_set` while recorded event entries remain; the pair stays recorded until a run with the file removes them.
+stops when `archon trigger check` fails, the record cannot be read or written, or a file cannot be written, and exits 1
+when a repository was refused. The next run with --apply finishes what a stopped one left.
 It prints one JSON line per repository with fixed words and reason codes, never a descriptor value. It needs `gh` and
 `archon`; run it by hand or from a scheduler.
 """
@@ -83,10 +83,9 @@ HOST = "github.com"
 POLICY_INPUTS = {"triage_policy": "triage.md", "build_policy": "build.md", "test_policy": "tests.md",
                  "review_policy": "review.md", "land_policy": "land.md", "discoveries_policy": "discoveries.md"}
 RECORD = "rcf/factory-bindings"
-SOURCES_NOT_SET = "sources_not_set"
 ORDER_LOGINS_ENV = "FACTORY_ORDER_LOGINS"  # the accounts allowed to add an order label, install-wide
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?")
-FAILING_CODES = frozenset({SOURCES_NOT_SET, "app_login_unset", LAND_QUEUE_REFUSED})  # codes that fail the run without refusing the repository
+FAILING_CODES = frozenset({"app_login_unset", LAND_QUEUE_REFUSED})  # codes that fail the run without refusing the repository
 Run = Callable[..., dict[str, Any]]
 
 
@@ -160,11 +159,11 @@ def read_json(path: Path) -> Any:
 
 class Binder:
     def __init__(self, owner: str, execute: Run = run, *, host: str | None = None, run_as: str | None = None,
-                 sources: Path | None = None, pack_dir: Path | None = None, sf_pack: str = SF_PACK,
+                 pack_dir: Path | None = None, sf_pack: str = SF_PACK,
                  apply: bool = False, retire_missing: bool = False, adopt: bool = False, home: Path | None = None,
                  warn: Callable[[str], None] = lambda text: print(text, file=sys.stderr)):
         self.owner, self.run, self.host, self.run_as = owner, execute, host, run_as
-        self.sources, self.sf_pack, self.apply, self.retire_missing = sources, sf_pack, apply, retire_missing
+        self.sf_pack, self.apply, self.retire_missing = sf_pack, apply, retire_missing
         self.adopt, self.warn = adopt, warn
         self.record: dict[str, Any] = {"repos": {}}
         self.revision = 0
@@ -181,9 +180,15 @@ class Binder:
     def archon(self, *args: str, cwd: Path | None = None, input: str | None = None) -> dict[str, Any]:
         return self.run([*rcf.archon_command(), *args], cwd, input)
 
+    def change(self, *args: str) -> None:
+        """An Archon call that changes a registration; a failure refuses the repository."""
+        got = self.archon(*args)
+        if got["code"] != 0:
+            raise self.refusal("archon " + " ".join(args[:2]) + " failed", got)
+
     def check(self, repo: str) -> None:
         if self.archon("trigger", "check")["code"] != 0:
-            raise Stop("archon trigger check failed" + (" after " + repo if repo else ""))
+            raise Stop("archon trigger check failed" + (" after " + repo if repo else "") + ": run it to see the problems")
 
     # -- the tool's own record of what it bound
     def record_load(self) -> None:
@@ -220,7 +225,7 @@ class Binder:
             raise Stop("The binding record could not be written") from None
 
     def recorded(self, repo: str, pack: str) -> list[str] | None:
-        """The source ids the tool wrote for the pair; None when the pair is not the tool's."""
+        """The ids of the event bindings the tool registered for the pair; None when the pair is not the tool's."""
         entry = self.record["repos"].get(repo, {}).get(pack)
         return list(entry["sources"]) if entry else None
 
@@ -296,50 +301,29 @@ class Binder:
                 found.append((path, value))
         return found
 
-    # -- the plugin config's event bindings
-    def source_bindings(self, document: dict[str, Any]) -> list[dict[str, Any]]:
-        found = [s["config"]["bindings"] for s in document.get("sources", [])
-                 if isinstance(s, dict) and isinstance(s.get("config"), dict) and isinstance(s["config"].get("bindings"), list)]
-        if len(found) != 1:
-            raise Stop("The sources file needs exactly one source with a bindings list")
-        return found[0]
+    # -- the registered event bindings, one file each (Archon 0.21)
+    def events(self) -> dict[str, dict[str, Any]]:
+        """The install's event binding files, by binding id."""
+        found = {}
+        for path in sorted((self.home / "events" / "bindings").glob("*.json")):
+            value = read_json(path)
+            binding = value.get("binding") if isinstance(value, dict) else None
+            if isinstance(binding, dict) and isinstance(binding.get("bindingId"), str):
+                found[binding["bindingId"]] = value
+        return found
 
-    def plan_sources(self, pack: str, repo: str, wanted: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]] | None:
-        """The sources file with the tool's entries of this pack and repository replaced by the wanted ones, by bindingId."""
-        if self.sources is None:
-            return None
-        document = read_json(self.sources)
-        if not isinstance(document, dict):
-            raise Stop("The sources file cannot be read")
-        bindings = self.source_bindings(document)
-        recorded = self.recorded(repo, pack)
-        ours = set(recorded or [])
+    def our_events(self, pack: str, repo: str, held: dict[str, dict[str, Any]]) -> set[str]:
+        """The held event bindings the tool may change for the pack and repository."""
+        ours = set(self.recorded(repo, pack) or []) | {i for i, v in held.items() if self.owned(v, pack, repo)}
         if self.adopt:
             ours |= {v["binding"].get("bindingId") for _, v in self.files(self.home / "bindings" / repo, pack, repo)}
-        by_id = {b["bindingId"]: b for b in wanted}
-        for entry in bindings:
-            known = by_id.get(entry.get("bindingId"))
-            if known is not None and entry.get("bindingId") not in ours and entry != known:
-                raise Refused("binding_hand_written")
-        merged: list[dict[str, Any]] = []
-        for entry in bindings:  # in place, so another pack's entries never move
-            if entry.get("bindingId") in by_id:
-                merged.append(by_id[entry["bindingId"]])
-            elif entry.get("bindingId") not in ours:
-                merged.append(entry)
-        merged += [b for b in wanted if b not in merged]
-        return document, bindings, merged
+        return ours & set(held)
 
-    def write_sources(self, planned: tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]] | None) -> None:
-        if planned is None or not self.apply:
-            return
-        document, bindings, merged = planned
-        if merged == bindings:
-            return
-        bindings[:] = merged
-        backup = self.sources.with_name(self.sources.name + ".bak")
-        backup.write_text(self.sources.read_text(encoding="utf-8"), encoding="utf-8")
-        atomic_write(self.sources, document)
+    @staticmethod
+    def same_event(held: dict[str, Any], value: dict[str, Any]) -> bool:
+        """Whether a held event binding is the wanted one; settings that the wanted one does not name are the operator's."""
+        settings = held.get("settings") or {}
+        return held["binding"] == value["binding"] and all(settings.get(k) == v for k, v in (value.get("settings") or {}).items())
 
     # -- binding one pack
     def render(self, pack: str, repo: str, cwd: Path) -> dict[str, dict[str, Any]]:
@@ -361,64 +345,58 @@ class Binder:
                 if isinstance(value, dict) and isinstance(value.get("binding"), dict)}
 
     def bind_pack(self, pack: str, repo: str, cwd: Path, inputs: dict[str, Any] | None = None,
-                  keep: Callable[[dict[str, Any]], bool] = lambda value: True,
-                  subset: bool = False) -> tuple[bool, list[str]]:
-        """(changed, codes): changed is True when it changed, or in a plan would change, something; codes holds
-        sources_not_set when the pack has event bindings and no sources file is known, so they were skipped.
-        Inputs go into every binding of the pack's launch (docs/profiles.md). Only the bindings `keep` accepts are
-        compared and get source entries. Without `subset` Archon's `--apply` writes the pack's whole set; with it the
-        tool writes the kept binding files itself, because Archon refuses `--apply --only`, and they must all be
-        event bindings. The kept files are then the pack's whole set for the repository: the tool removes its other
-        binding files, and its triggers but the merge queue step's (bind_land_queue)."""
-        inputs = inputs or {}
-        out = self.home / "bindings" / repo
-        rendered = self.render(pack, repo, cwd)
+                  keep: Callable[[dict[str, Any]], bool] = lambda value: True, subset: bool = False) -> bool:
+        """True when it changed, or in a plan would change, something. Inputs go into every binding of the pack's launch
+        (docs/profiles.md). The bindings `keep` accepts are the pack's whole set for the repository: what else the
+        tool registered of the pack there is removed. With `subset` the merge queue step's trigger stays
+        (bind_land_queue)."""
+        out, live = self.home / "bindings" / repo, self.home / "triggers"
         new = {}
-        for name, value in rendered.items():
+        for name, value in self.render(pack, repo, cwd).items():
             if keep(value):
-                value["binding"].setdefault("launch", {})["inputs"] = {**value["binding"]["launch"].get("inputs", {}), **inputs}
+                launch = value["binding"].setdefault("launch", {})
+                launch["inputs"] = {**launch.get("inputs", {}), **(inputs or {})}
                 new[name] = value
-        if subset and any("selector" not in v["binding"] for v in new.values()):
-            raise ValueError("only event bindings can be bound without archon pack bindings --apply")
-        old = {p.name: v for p, v in self.files(out, pack, repo) if subset or keep(v)}
-        stale = [t for t in self.triggers(pack, repo) if not land_queue(t[1])] if subset else []  # of a whole set bound before
-        recorded = self.recorded(repo, pack)
-        events = [dict(v["binding"]) for v in new.values() if "selector" in v["binding"]]
-        codes = [SOURCES_NOT_SET] if events and self.sources is None else []
-        sources = self.plan_sources(pack, repo, events)
-        files_differ = new != old or bool(stale)
-        if not files_differ and recorded is not None and (sources is None or sources[2] == sources[1]):
-            return False, codes
-        if files_differ and not subset:
-            call = [*self.pack_args(pack, repo, cwd), *self.limit_args(rendered), "--apply"] + ([] if self.apply else ["--dry-run"])
-            got = self.archon(*call)
-            if got["code"] != 0:
-                raise self.refusal("archon pack bindings --apply failed", got)
+        events = {v["binding"]["bindingId"]: name for name, v in new.items() if "selector" in v["binding"]}
+        triggers = {n: v for n, v in new.items() if "selector" not in v["binding"] and "schedule" not in v}  # a timer fires its file in out
+        old = {p.name: v for p, v in self.files(out, pack, repo)}
+        registered = {p.name: v for p, v in self.triggers(pack, repo) if not (subset and land_queue(v))}
+        held = self.events()
+        ours = self.our_events(pack, repo, held)
+        by_hand = [str(folder / name) for folder, names in ((out, new), (live, triggers)) for name in names
+                   if (folder / name).exists() and not self.owned(read_json(folder / name), pack, repo)]
+        by_hand += [i for i, name in events.items() if i in held and i not in ours and not self.same_event(held[i], new[name])]
+        if by_hand:
+            self.warn(repo + ": written by hand: " + ", ".join(by_hand))
+            raise Refused("binding_hand_written")
+        add = [name for i, name in events.items()
+               if i not in held or not self.owned(held[i], pack, repo) or not self.same_event(held[i], new[name])]
+        drop = sorted(ours - set(events))
+        if new == old and triggers == registered and not add and not drop and self.recorded(repo, pack) is not None:
+            return False
         if not self.apply:
-            return True, codes
-        what = "Archon applied the bindings of " + pack if files_differ else "Archon changed nothing of " + pack
+            return True
+        # an install without a source gets Archon's default one, which polls GitHub
+        source = [] if any((self.home / "events" / "sources").glob("*.json")) else ["--source", "github"]
         try:
-            if files_differ and subset:
-                for _, value in stale:
-                    got = self.archon("trigger", "remove", value["binding"]["bindingId"])
-                    if got["code"] != 0:
-                        raise self.refusal("archon trigger remove failed", got)
-                for name, value in new.items():
+            for name, value in new.items():
+                if old.get(name) != value:
                     atomic_write(out / name, value)
-                for name in set(old) - set(new):
-                    (out / name).unlink()
-            elif files_differ and inputs:
-                for folder in (self.home / "triggers", out):  # out last: a failure leaves it differing, so the next run repeats
-                    for path, value in self.files(folder, pack, repo):
-                        launch = value["binding"].setdefault("launch", {})
-                        launch["inputs"] = {**launch.get("inputs", {}), **inputs}
-                        atomic_write(path, value)
-            self.write_sources(sources)
+            for name in add:
+                self.change("event", "add", str(out / name), *source)
+            for name, value in triggers.items():
+                if registered.get(name) != value:
+                    atomic_write(live / name, value)
+            for name in sorted(set(registered) - set(triggers)):
+                self.change("trigger", "remove", registered[name]["binding"]["bindingId"])
+            for binding_id in drop:
+                self.change("event", "remove", binding_id)
+            for name in set(old) - set(new):
+                (out / name).unlink()
         except OSError as exc:
-            raise Stop(self.write_failed(what, repo, exc)) from None
-        # without the sources file its entries cannot be seen or changed, so the ids recorded for them stay
-        self.remember(repo, pack, [e["bindingId"] for e in events] if self.sources else (recorded or []))
-        return True, codes
+            raise Stop(self.write_failed("The bindings of " + pack + " are partly registered", repo, exc)) from None
+        self.remember(repo, pack, sorted(events))
+        return True
 
     def land_queue_trigger(self, repo: str, cwd: Path, inputs: dict[str, Any]) -> dict[str, Any] | None:
         """The run-ended trigger of the merge queue step, in the envelope of the Software Factory's land trigger for
@@ -461,9 +439,7 @@ class Binder:
             atomic_write(path, value)
             added = self.archon("trigger", "add", str(path))["code"] == 0
         if added and self.trigger_problems(binding_id):
-            got = self.archon("trigger", "remove", binding_id)
-            if got["code"] != 0:
-                raise self.refusal("archon trigger remove failed", got)
+            self.change("trigger", "remove", binding_id)
             added = False
         return True, [] if added else [LAND_QUEUE_REFUSED]
 
@@ -471,9 +447,7 @@ class Binder:
         """Remove the merge queue step's trigger of the repository; True when there was one."""
         found = [value for _, value in self.triggers(RCF_PACK, repo) if land_queue(value)]
         for value in found if self.apply else []:
-            got = self.archon("trigger", "remove", value["binding"]["bindingId"])
-            if got["code"] != 0:
-                raise self.refusal("archon trigger remove failed", got)
+            self.change("trigger", "remove", value["binding"]["bindingId"])
         return bool(found)
 
     def trigger_problems(self, binding_id: str) -> list[Any]:
@@ -491,32 +465,23 @@ class Binder:
         return (what + " for " + repo + ", but " + str(exc.filename) + " could not be written (" + str(exc.strerror)
                 + "); fix it and run the tool again with --apply")
 
-    def retire_pack(self, pack: str, repo: str) -> tuple[bool, list[str]]:
-        """Remove what the tool bound for the pack and repository; nothing when the record does not list the pair.
-        (changed, codes): codes holds sources_not_set when recorded source entries could not be removed because no
-        sources file is known. The pair then stays recorded, so a later run with the file removes them."""
-        recorded = self.recorded(repo, pack)
-        if recorded is None:
-            return False, []
-        stranded = self.sources is None and bool(recorded)
-        codes = [SOURCES_NOT_SET] if stranded else []
-        present = bool(self.triggers(pack, repo) or self.files(self.home / "bindings" / repo, pack, repo))
-        changed = present or not stranded
+    def retire_pack(self, pack: str, repo: str) -> bool:
+        """Remove what the tool bound for the pack and repository; False when the record does not list the pair."""
+        if self.recorded(repo, pack) is None:
+            return False
         if not self.apply:
-            return changed, codes
+            return True
         for _, value in self.triggers(pack, repo):
-            got = self.archon("trigger", "remove", value["binding"]["bindingId"])
-            if got["code"] != 0:
-                raise self.refusal("archon trigger remove failed", got)
+            self.change("trigger", "remove", value["binding"]["bindingId"])
+        for binding_id in sorted(self.our_events(pack, repo, self.events())):
+            self.change("event", "remove", binding_id)
         try:
             for path, _ in self.files(self.home / "bindings" / repo, pack, repo):
                 path.unlink()
-            self.write_sources(self.plan_sources(pack, repo, []))
         except OSError as exc:
-            raise Stop(self.write_failed("Archon removed the triggers of " + pack, repo, exc)) from None
-        if not stranded:
-            self.forget(repo, pack)
-        return changed, codes
+            raise Stop(self.write_failed("Archon removed the triggers and event bindings of " + pack, repo, exc)) from None
+        self.forget(repo, pack)
+        return True
 
     def retire_all(self, repo: str) -> dict[str, Any]:
         result: dict[str, Any] = {"repo": repo, "profile": None, "action": "unchanged", "codes": []}
@@ -528,10 +493,8 @@ class Binder:
         except ValueError as exc:
             self.warn(repo + ": " + str(exc))
             return {**result, "action": "refused", "codes": ["archon_refused"]}
-        action = "retired" if any(changed for changed, _ in retired) else "kept" if foreign else "unchanged"
-        codes = ["bindings_not_ours"] if foreign else []
-        codes += [c for _, more in retired for c in more if c not in codes]
-        return {**result, "action": action, "codes": codes}
+        action = "retired" if any(retired) else "kept" if foreign else "unchanged"
+        return {**result, "action": action, "codes": ["bindings_not_ours"] if foreign else []}
 
     # -- one repository
     def sf_inputs(self, kind: str, descriptor: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
@@ -594,34 +557,28 @@ class Binder:
         if cwd is None:
             return {**result, "action": "refused", "codes": ["project_not_registered"]}
         try:
+            bind_codes: list[str] = []
+            retired = False
             if family == "rcf":
-                changed, bind_codes = self.bind_pack(RCF_PACK, repo, cwd, keep=not_sf_only)
-                retired, retire_codes = False, []
+                changed = self.bind_pack(RCF_PACK, repo, cwd, keep=not_sf_only)
                 if policy.get("refresh_prs") is True:
-                    more_changed, more = self.bind_pack(REFRESH_PACK, repo, cwd)
-                    changed = more_changed or changed
-                    bind_codes += [c for c in more if c not in bind_codes]
+                    changed = self.bind_pack(REFRESH_PACK, repo, cwd) or changed
                 else:
-                    retired, retire_codes = self.retire_pack(REFRESH_PACK, repo)
+                    retired = self.retire_pack(REFRESH_PACK, repo)
             else:
-                settings = self.sf_inputs(kind, descriptor, profile)
-                changed, bind_codes = self.bind_pack(self.sf_pack, repo, cwd, settings)
-                retire_codes, login = [], None
+                changed = self.bind_pack(self.sf_pack, repo, cwd, self.sf_inputs(kind, descriptor, profile))
+                login = None
                 if descriptor.get("merge_queue") is True and {**profile, **descriptor}.get("land_gate") == "policy":
                     login = self.app_login()
                     if login is None:
                         bind_codes.append("app_login_unset")
                 # one subset of the delivery pack: the item title; then the merge queue step's trigger when it is on
-                more_changed, more = self.bind_pack(RCF_PACK, repo, cwd, keep=item_title, subset=True)
-                changed = more_changed or changed
-                bind_codes += [c for c in more if c not in bind_codes]
+                changed = self.bind_pack(RCF_PACK, repo, cwd, keep=item_title, subset=True) or changed
                 if login is None:
                     retired = self.retire_land_queue(repo)
                 else:
-                    retired = False
-                    more_changed, more = self.bind_land_queue(repo, cwd, {"app_login": login, "profile": kind})
+                    more_changed, bind_codes = self.bind_land_queue(repo, cwd, {"app_login": login, "profile": kind})
                     changed = more_changed or changed
-                    bind_codes += [c for c in more if c not in bind_codes]
         except Refused as exc:
             return {**result, "action": "refused", "codes": [exc.code]}
         except ValueError as exc:
@@ -629,7 +586,6 @@ class Binder:
             return {**result, "action": "refused", "codes": ["archon_refused"]}
         retired_code = "refresh_pack_retired" if family == "rcf" else "land_queue_retired"
         codes = ([retired_code] if changed and retired else []) + bind_codes
-        codes += [c for c in retire_codes if c not in codes]
         return {**result, "action": "bound" if changed else "retired" if retired else "unchanged", "codes": codes}
 
     def app_login(self) -> str | None:
@@ -663,7 +619,7 @@ class Binder:
 
     def all(self, emit: Callable[[dict[str, Any]], None]) -> int:
         if not self.apply and not self.run_as:
-            raise Stop("A plan needs --run-as <user-id>: Archon refuses --apply --dry-run without it, and a plan must "
+            raise Stop("A plan needs --run-as <user-id>: without it Archon may create its default user, and a plan must "
                        "not create an Archon user. `archon trigger whoami` prints yours.")
         self.logins = self.order_logins()
         self.check("")
@@ -695,9 +651,6 @@ def main(argv: list[str] | None = None, execute: Run = run) -> int:
     parser.add_argument("--owner", required=True, help="the organization or user whose repositories are bound")
     parser.add_argument("--host", help="the Archon execution host (default: Archon's)")
     parser.add_argument("--run-as", help="the Archon user the runs act as; a plan needs it (with --apply the default is Archon's)")
-    parser.add_argument("--sources", default=os.environ.get("ARCHON_WEBHOOK_SOURCES"),
-                        help="the GitHub source plugin's config file (default: $ARCHON_WEBHOOK_SOURCES); "
-                             "needed for label intake and CI waits")
     parser.add_argument("--pack-dir", help="the installed delivery pack (default: $ARCHON_HOME/workflows/radio-cps-factory)")
     parser.add_argument("--sf-pack", default=SF_PACK, help="the Software Factory pack's name")
     mode = parser.add_mutually_exclusive_group()
@@ -706,13 +659,12 @@ def main(argv: list[str] | None = None, execute: Run = run) -> int:
     parser.add_argument("--retire-missing", action="store_true",
                         help="retire the recorded bindings of repositories missing from the listing")
     parser.add_argument("--adopt", action="store_true",
-                        help="replace event bindings with a wanted id that the tool did not record, when Archon's binding "
-                             "file with the pack's provenance carries the same id")
+                        help="replace event bindings with a wanted id that the tool did not record, when a binding file "
+                             "with the pack's provenance carries the same id")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9-]+", args.owner):
         raise SystemExit("The owner must be a GitHub login.")
     binder = Binder(args.owner, execute, host=args.host, run_as=args.run_as,
-                    sources=Path(args.sources).expanduser() if args.sources else None,
                     pack_dir=Path(args.pack_dir).expanduser() if args.pack_dir else None, sf_pack=args.sf_pack,
                     apply=args.apply, retire_missing=args.retire_missing, adopt=args.adopt)
     try:
