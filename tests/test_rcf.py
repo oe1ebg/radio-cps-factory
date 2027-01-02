@@ -5857,6 +5857,25 @@ class ReviewTests(Repo):
         self.assertTrue(reviewed["review"], reviewed)
         self.assertEqual((gate["kept"], verdict["ready"]), (1, False), verdict)
 
+    def test_a_wrong_line_finding_is_checked_against_the_correction_unless_it_raises_an_open_one(self):
+        self.begin()
+        start = self.gates.round_start({})
+        self.write("src/channels.py", self.WIDE)
+        self.write("src/extra.py", "EXTRA = 1\n")  # a file that only the first round changes
+        self.gates.checkpoint({"report": {"status": "DONE", "summary": "s"}})
+        self.gates.qa_prepare({})
+        self.gates.qa({"report": self.qa_report()})
+        self.judge(start, findings={"errors": [finding()]}, route=("errors",))
+        _, gate, verdict = self.judge(self.build(self.WIDE_AGAIN), findings={
+            "code": [finding(file="src/extra.py", line=40, text="New.")],
+            "errors": [finding(file="src/extra.py", line=40, prior="R1")]},
+            resolved={"code": [{"id": "R1", "reason": "r"}]})
+        record = self.findings_of(2)
+        self.assertEqual([(x["lens"], x["codes"]) for x in record["refused"]], [("code", ["anchor"])])
+        self.assertEqual([(f["prior"], f["in_diff"]) for f in record["findings"]], [("R1", False)])
+        self.assertEqual(record["resolved"], [])
+        self.assertEqual((gate["kept"], verdict["ready"]), (1, False), verdict)
+
     def test_a_later_review_takes_new_findings_only_in_the_correction(self):
         self.begin()
         first = self.WIDE + self.TAIL
