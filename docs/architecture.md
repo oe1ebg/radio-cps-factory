@@ -371,7 +371,8 @@ A round whose checks and QA passed gets a code review before the verdict. The ru
 **Findings**
 
 - A finding names a file and a line in a hunk of the reviewed diff. On a later review a new finding must lie in the correction; one that raises an open finding again may lie anywhere in the diff. A finding about missing code names the changed line where it belongs.
-- The gate refuses a finding without such a line, with an empty text or without the fields of a finding. A refused finding does not block and is not published. The report names its lens, number, severity and reason codes, never its text, and the PR body counts the refused findings and the blocking ones among them.
+- The gate refuses a finding without such a line, with an empty text or without the fields of a finding. One exception: a blocking finding in a file of that diff, whose line is outside the hunks, is taken and marked as not in the diff (`in_diff: false`). The verifiers judge it, and their `belongs` vote demotes it when the change did not alter that code.
+- A refused finding does not block and is not published. `findings.json` and the report keep its lens, number, severity and reason codes, and, when it has the fields of a finding, its file, line and text. The PR body counts the refused findings and the blocking ones among them.
 - Other slips do not refuse a finding: its text is made one line of at most 300 characters, and an unknown requirement or earlier finding is left blank.
 - Three independent verifiers judge each blocking finding. It is `disproved` when two say it is not real, `pre_existing` when two say it was there before the change, else `kept`. A verifier without a vote upholds it.
 - A kept finding stays open until its lens or the `code` lens resolves it. A lens that raises it again replaces it; the new finding closes it when it is only a note or the verifiers demote it.

@@ -5753,16 +5753,55 @@ class ReviewTests(Repo):
         self.begin()
         start = self.build(self.WIDE)
         missing = {k: v for k, v in finding().items() if k != "line"}
-        bad = [finding(file="src/gate.py", text="Elsewhere."), finding(line=40), missing, finding(text=" ")]
+        bad = [finding(file="src/gate.py", text="Elsewhere."), finding(severity="note", line=40, text="Off by one."),
+               missing, finding(text=" ")]
         reviewed, gate, verdict = self.judge(start, findings={"code": bad})
-        self.assertEqual([x["codes"] for x in self.findings_of(1)["refused"]],
-                         [["anchor"], ["anchor"], ["shape"], ["text"]])
+        refused = self.findings_of(1)["refused"]
+        self.assertEqual([x["codes"] for x in refused], [["anchor"], ["anchor"], ["shape"], ["text"]])
         self.assertEqual((gate["refused"], gate["kept"], verdict["ready"]), (4, 0, True))
+        self.assertEqual((refused[0]["file"], refused[0]["line"], refused[0]["text"]), ("src/gate.py", 2, "Elsewhere."))
+        self.assertNotIn("text", refused[2])
         report = Path(self.gates.state.value["review"]["last"]["report"]).read_text(encoding="utf-8")
-        self.assertNotIn("Elsewhere", report)
-        self.assertEqual([x["severity"] for x in self.findings_of(1)["refused"]], ["blocking"] * 4)
+        self.assertIn("- code finding 1 (blocking): anchor at src/gate.py:2 Elsewhere.", report)
+        self.assertIn("Off by one.", report)
+        self.assertEqual([x["severity"] for x in refused], ["blocking", "note", "blocking", "blocking"])
         body = self.gates.pr_body(self.gates.approved(), self.gates.state.value["verdict"], "main")
-        self.assertIn("4 of them blocking", body)
+        self.assertIn("3 of them blocking", body)
+        self.assertNotIn("Elsewhere", body)
+
+    def test_a_blocking_finding_with_a_wrong_line_in_a_changed_file_is_not_lost(self):
+        self.begin()
+        start = self.build(self.WIDE)
+        _, gate, verdict = self.judge(start, findings={"code": [finding(line=40, text="Wrong width at the end.")]})
+        record = self.findings_of(1)
+        self.assertEqual(record["refused"], [])
+        taken = record["findings"][0]
+        self.assertEqual((taken["id"], taken["text"], taken["in_diff"]), ("R1", "Wrong width at the end.", False))
+        path = self.gates.state.value["review"]["last"]["report"]
+        report = Path(path).read_text(encoding="utf-8")
+        self.assertIn("src/channels.py:40 (line not in the diff) at ", report)
+        self.assertIn("Wrong width at the end.", report)
+        self.assertEqual((gate["kept"], verdict["ready"]), (1, False))
+        ask = self.gates.review_request(self.gates.state.value, rcf.kept_findings(record), path)
+        self.assertIn("(line not in the diff)", ask["review"])
+
+    def test_a_wrong_line_finding_that_two_verifiers_say_does_not_belong_is_pre_existing(self):
+        self.begin()
+        start = self.build(self.WIDE)
+        _, gate, verdict = self.judge(start, findings={"code": [finding(line=40)]},
+                                      votes=votes(belongs=False, voters=2))
+        self.assertEqual(self.findings_of(1)["findings"][0]["status"], "pre_existing")
+        self.assertEqual((gate["kept"], verdict["ready"]), (0, True))
+
+    def test_a_wrong_line_finding_that_raises_an_open_one_replaces_it(self):
+        self.begin()
+        self.judge(self.build(self.WIDE), findings={"errors": [finding()]}, route=("errors",))
+        _, gate, verdict = self.judge(self.build(self.WIDE_AGAIN), findings={"errors": [finding(line=40, prior="R1")]},
+                                      resolved={"code": [{"id": "R1", "reason": "r"}]})
+        record = self.findings_of(2)
+        self.assertEqual((gate["kept"], verdict["ready"]), (1, False), verdict)
+        self.assertNotIn("R1", [x["id"] for x in record["resolved"]])
+        self.assertEqual([(f["prior"], f["in_diff"]) for f in record["findings"]], [("R1", False)])
 
     def test_a_slip_beside_the_location_does_not_drop_a_blocking_finding(self):
         self.begin()
@@ -5823,7 +5862,7 @@ class ReviewTests(Repo):
         first = self.WIDE + self.TAIL
         self.judge(self.build(first), findings={"code": [finding(line=22)]})
         start = self.build(first.replace("A0 = 0", "A0 = 100"))
-        _, gate, _ = self.judge(start, findings={"code": [finding(line=22, text="New."),
+        _, gate, _ = self.judge(start, findings={"code": [finding(line=22, severity="note", text="New."),
                                                           finding(line=22, prior="R1")]})
         record = self.findings_of(2)
         self.assertEqual([x["codes"] for x in record["refused"]], [["anchor"]])

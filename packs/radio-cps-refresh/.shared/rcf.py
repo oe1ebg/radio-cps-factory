@@ -1076,7 +1076,8 @@ def review_finding(item: Any, full: dict[str, list[list[int]]], new: dict[str, l
     """A lens's finding as the gate takes it, and the reason codes why it refuses it (empty: it takes it). Only the
     shape, the location and an empty text refuse a finding: another slip must not drop a blocking one. So a line break
     or an excess in the text is removed, and an unknown requirement or earlier finding is blanked. A finding that
-    raises an open one again may lie anywhere in the diff (full), another only in what is new."""
+    raises an open one again may lie anywhere in the diff (full), another only in what is new. A blocking finding in a
+    file of that diff whose line is outside its hunks is taken with in_diff false: the verifiers judge it."""
     if (not isinstance(item, dict) or set(item) != set(REVIEW_FINDING_KEYS) or item["severity"] not in REVIEW_SEVERITIES
             or not all(isinstance(item[k], str) for k in ("file", "requirement", "text", "prior"))):
         return {}, ["shape"]
@@ -1084,8 +1085,9 @@ def review_finding(item: Any, full: dict[str, list[list[int]]], new: dict[str, l
              "requirement": item["requirement"] if item["requirement"] in requirements else "",
              "prior": item["prior"] if item["prior"] in prior else ""}
     line, anchors = item["line"], full if taken["prior"] else new
+    taken["in_diff"] = type(line) is int and any(first <= line <= last for first, last in anchors.get(item["file"], []))
     codes = []
-    if type(line) is not int or not any(first <= line <= last for first, last in anchors.get(item["file"], [])):
+    if not taken["in_diff"] and not (taken["severity"] == "blocking" and type(line) is int and item["file"] in anchors):
         codes.append("anchor")
     if not taken["text"]:
         codes.append("text")
@@ -1122,7 +1124,8 @@ def kept_findings(record: dict[str, Any]) -> list[dict[str, Any]]:
 
 def review_line(finding: dict[str, Any]) -> str:
     """The line number is that of the commit the finding was made at: a later round may have moved the line."""
-    return (finding["id"] + " " + finding["file"] + ":" + str(finding["line"]) + " at " + finding["commit"][:12]
+    return (finding["id"] + " " + finding["file"] + ":" + str(finding["line"])
+            + ("" if finding["in_diff"] else " (line not in the diff)") + " at " + finding["commit"][:12]
             + " [" + finding["lens"] + "] "
             + finding["text"] + (" (" + finding["requirement"] + ")" if finding["requirement"] else ""))
 
@@ -6114,7 +6117,8 @@ class Gates:
     def review_findings(self, data: dict[str, Any]) -> dict[str, Any]:
         """Collect the findings of the lenses that ran: those the gate forces and those the route agent picked. A
         finding must name a line of the reviewed diff: a new one on a later review a line of the correction. A refused
-        finding is recorded by reason codes, never its text."""
+        finding keeps its reason codes and, when it has the fields of a finding, its file, line and text: only the
+        run's artifacts hold them."""
         revision, state, current = self.open_review("forced")
         number, review, folder = current["round"], state["review"], current["folder"]
         current["lenses"] = [x for x in REVIEW_LENSES if x in current["forced"] or data["route"][x] is True]
@@ -6136,10 +6140,12 @@ class Gates:
                 taken, codes = (({}, ["shape"]) if position > REVIEW_LENS_FINDINGS else
                                 review_finding(item, full, new, requirements, own))
                 if codes:
-                    # Only the fixed severity token of the finding is kept, so that a refused blocker shows as one.
+                    # Only a known severity token is kept, so that a refused blocker shows as one.
                     severity = item.get("severity") if isinstance(item, dict) else None
                     refused.append({"lens": lens, "finding": position, "codes": codes,
-                                    "severity": severity if severity in REVIEW_SEVERITIES else "unknown"})
+                                    "severity": severity if severity in REVIEW_SEVERITIES else "unknown",
+                                    **({"file": taken["file"], "line": taken["line"], "text": taken["text"]}
+                                       if taken else {})})
                     continue
                 findings.append({"id": "R" + str(serial), "lens": lens, "commit": current["commit"], **taken,
                                  "status": "note" if taken["severity"] == "note" else "open"})
@@ -6186,6 +6192,7 @@ class Gates:
                   "", "## Refused by the gate", "",
                   *(["- " + x["lens"] + " finding " + str(x["finding"]) + " (" + x["severity"] + "): "
                      + ", ".join(x["codes"])
+                     + (" at " + x["file"] + ":" + str(x["line"]) + " " + x["text"] if "file" in x else "")
                      for x in record["refused"]] or ["none"])]
         report = self.artifacts / folder / "report.md"
         report.write_text("\n".join(lines) + "\n", encoding="utf-8")
