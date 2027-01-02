@@ -50,7 +50,7 @@ Review only through the section of your lens.
 
 ## Where a finding goes
 
-Each finding names a file and a line number **of the reviewed commit** that lies in a hunk of the patch (changed lines and the context lines around them). The gate refuses every other finding.
+Each finding names a file and a line number **of the reviewed commit** that lies in a hunk of the patch (changed lines and the context lines around them). The gate refuses every other finding, or passes it to the verifiers marked as not in the diff.
 
 - Missing code (an unmet requirement, a missing test or check): name the changed line where it belongs.
 - A defect in unchanged code that the change makes reachable: name the changed line that reaches it.
